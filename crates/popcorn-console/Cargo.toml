@@ -1,0 +1,12 @@
+[package]
+name = "popcorn-console"
+description = "Lock-free multi-producer crash ring buffer and log pipe (safe, host-testable)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

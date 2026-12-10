@@ -1,0 +1,18 @@
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = [
+    # Higher-half kernel at 0xffffffff80000000, non-PIE.
+    "-C", "code-model=kernel",
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+    # x86-64-v3 is the hardware floor (verified via CPUID at boot by popcorn-frame).
+    # Ring 0 keeps the target's soft-float ABI: no SSE/AVX state is touched in the
+    # kernel, so only the non-SIMD v3 integer extensions are enabled here.
+    "-C", "target-feature=+popcnt,+lzcnt,+bmi1,+bmi2,+movbe,+cmpxchg16b",
+]
+
+[alias]
+# xtask is a host binary; override the workspace-wide bare-metal target.
+xtask = "run --quiet --package xtask --target x86_64-unknown-linux-gnu --"

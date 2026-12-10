@@ -1,0 +1,13 @@
+[package]
+name = "popcorn-hal"
+description = "Safe device-facing services built on popcorn-frame primitives (framebuffer console)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+popcorn-frame.workspace = true
+
+[lints]
+workspace = true

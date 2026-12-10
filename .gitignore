@@ -1,0 +1,3 @@
+/target
+# Limine binary release is fetched, not vendored (see `cargo xtask fetch-limine`).
+/limine

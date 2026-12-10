@@ -1,0 +1,7 @@
+[toolchain]
+# Pinned nightly: popcorn-frame needs `allow_internal_unsafe` (see CLAUDE.md).
+# Bump deliberately and in its own commit.
+channel = "nightly-2026-12-10"
+components = ["rust-src", "llvm-tools", "rustfmt", "clippy"]
+targets = ["x86_64-unknown-none"]
+profile = "minimal"

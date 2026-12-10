@@ -1,0 +1,22 @@
+[package]
+name = "popcorn-kernel"
+description = "Popcorn framekernel core (safe Rust only; hardware access via popcorn-frame)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "popcorn-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+popcorn-frame.workspace = true
+popcorn-hal.workspace = true
+popcorn-mm.workspace = true
+popcorn-console.workspace = true
+
+[lints]
+workspace = true

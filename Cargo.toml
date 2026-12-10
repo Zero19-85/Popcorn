@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/popcorn-frame",
+    "crates/popcorn-hal",
+    "crates/popcorn-mm",
+    "crates/popcorn-console",
+    "crates/popcorn-kernel",
+    "xtask",
+]
+# `cargo build` at the root builds the kernel graph for x86_64-unknown-none.
+# xtask is a host tool and is only built via the `cargo xtask` alias.
+default-members = [
+    "crates/popcorn-frame",
+    "crates/popcorn-hal",
+    "crates/popcorn-mm",
+    "crates/popcorn-console",
+    "crates/popcorn-kernel",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+popcorn-frame = { path = "crates/popcorn-frame" }
+popcorn-hal = { path = "crates/popcorn-hal" }
+popcorn-mm = { path = "crates/popcorn-mm" }
+popcorn-console = { path = "crates/popcorn-console" }
+
+# Framekernel rule: every crate except popcorn-frame inherits these lints.
+# popcorn-frame does NOT set `[lints] workspace = true`; it declares its own.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1        # unoptimised Rust is painfully slow at pixel pushing
+
+[profile.release]
+panic = "abort"
+debug = true         # keep symbols for crash triage; stripped from nothing in Phase 1
+lto = "thin"
+codegen-units = 1
