@@ -6,8 +6,10 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 const KERNEL_BIN: &str = "popcorn-kernel";
@@ -23,7 +25,9 @@ commands:
   build          check guardrails, build the kernel ELF
   iso            build + package a UEFI-only Limine ISO (target/popcorn/popcorn.iso)
   run            iso + boot it in qemu-system-x86_64 with OVMF
-  test           run host unit tests for the hardware-independent crates
+  test           run host unit tests (descriptor encodings, ring buffer, memory map)
+  selftest [N..] boot each exception self-test in QEMU and check the dump
+                 (cases: bp de ud gp pf stack-overflow; default: all)
   check-unsafe   verify framekernel unsafe-code guardrails
   fetch-limine   clone the Limine binary release into ./limine
 
@@ -31,6 +35,8 @@ options:
   --release      build the kernel with the release profile
   --headless     (run) no display window; serial on stdio only
   --no-kvm       (run) force TCG even if /dev/kvm is usable
+  --selftest N   (build/iso/run) enable kernel feature selftest-N and the
+                 QEMU isa-debug-exit device
   -- <args>      (run) extra arguments passed straight to QEMU
 
 environment overrides:
@@ -43,6 +49,8 @@ struct Opts {
     release: bool,
     headless: bool,
     no_kvm: bool,
+    selftest: Option<String>,
+    positional: Vec<String>,
     qemu_extra: Vec<OsString>,
 }
 
@@ -58,7 +66,15 @@ fn main() -> ExitCode {
             Some("--release") => opts.release = true,
             Some("--headless") => opts.headless = true,
             Some("--no-kvm") => opts.no_kvm = true,
+            Some("--selftest") => match args.next().and_then(|a| a.into_string().ok()) {
+                Some(name) => opts.selftest = Some(name),
+                None => {
+                    eprintln!("--selftest needs a case name\n\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
             Some("--") => opts.qemu_extra.extend(args.by_ref()),
+            Some(p) if cmd == "selftest" && !p.starts_with('-') => opts.positional.push(p.to_owned()),
             _ => {
                 eprintln!("unknown option {a:?}\n\n{USAGE}");
                 return ExitCode::FAILURE;
@@ -70,6 +86,7 @@ fn main() -> ExitCode {
         Some("iso") => iso(&opts).map(|_| ()),
         Some("run") => run(&opts),
         Some("test") => test(),
+        Some("selftest") => selftest(&opts),
         Some("check-unsafe") => check_unsafe(),
         Some("fetch-limine") => fetch_limine(),
         Some("help" | "-h" | "--help") => {
@@ -204,6 +221,12 @@ fn build(opts: &Opts) -> Result<PathBuf> {
     if opts.release {
         cmd.arg("--release");
     }
+    if let Some(case) = &opts.selftest {
+        if !SELFTESTS.iter().any(|c| c.name == case) {
+            return Err(format!("unknown selftest {case:?}; known: {}", selftest_names()));
+        }
+        cmd.args(["--features", &format!("{KERNEL_BIN}/selftest-{case}")]);
+    }
     status(&mut cmd)?;
     let profile = if opts.release { "release" } else { "debug" };
     let elf = root().join("target").join(KERNEL_TARGET).join(profile).join(KERNEL_BIN);
@@ -304,8 +327,8 @@ fn kvm_usable() -> bool {
     fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok()
 }
 
-fn run(opts: &Opts) -> Result {
-    let iso = iso(opts)?;
+/// QEMU invocation for `iso`: q35, OVMF pflash, UEFI CD boot, serial on stdio.
+fn qemu_command(opts: &Opts, iso: &Path) -> Result<Command> {
     let code = find_firmware(
         "OVMF_CODE",
         &[
@@ -337,7 +360,7 @@ fn run(opts: &Opts) -> Result {
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,unit=1,file={}", vars.display()))
         .arg("-cdrom")
-        .arg(&iso);
+        .arg(iso);
 
     if !opts.no_kvm && kvm_usable() {
         cmd.args(["-enable-kvm", "-cpu", "host"]);
@@ -350,13 +373,257 @@ fn run(opts: &Opts) -> Result {
         // TCG's `max` model implements AVX2/BMI/FMA, satisfying x86-64-v3.
         cmd.args(["-cpu", "max"]);
     }
+    if opts.selftest.is_some() {
+        // Lets the kernel report its outcome as QEMU's exit status: (code << 1) | 1.
+        cmd.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
+    }
     if opts.headless {
         cmd.args(["-display", "none"]);
     }
     cmd.args(&opts.qemu_extra);
+    Ok(cmd)
+}
 
+fn run(opts: &Opts) -> Result {
+    let iso = iso(opts)?;
+    let mut cmd = qemu_command(opts, &iso)?;
     println!("xtask: booting (close the QEMU window or press Ctrl-C to stop)");
-    status(&mut cmd)
+    let st = cmd.status().map_err(|e| format!("failed to spawn QEMU: {e}"))?;
+    match (opts.selftest.is_some(), st.code()) {
+        (true, Some(code)) => {
+            println!("xtask: QEMU exited with {code} ({})", describe_exit(code));
+            Ok(())
+        }
+        _ if st.success() => Ok(()),
+        _ => Err(format!("QEMU exited with {st}")),
+    }
+}
+
+// --------------------------------------------------------------------------
+// Boot self-tests
+// --------------------------------------------------------------------------
+
+/// Kernel `Outcome` codes (popcorn-kernel/src/main.rs) as QEMU exit statuses.
+const EXIT_FINISHED: i32 = (0x10 << 1) | 1;
+const EXIT_TRAP_DUMPED: i32 = (0x11 << 1) | 1;
+const EXIT_PANICKED: i32 = (0x12 << 1) | 1;
+
+fn describe_exit(code: i32) -> &'static str {
+    match code {
+        EXIT_FINISHED => "kernel finished",
+        EXIT_TRAP_DUMPED => "fatal CPU exception caught and dumped",
+        EXIT_PANICKED => "kernel panic",
+        0 => "VM reset/shutdown: triple fault?",
+        _ => "unexpected",
+    }
+}
+
+struct SelfTest {
+    name: &'static str,
+    exit: i32,
+    /// Substrings that must appear in the (ANSI-stripped) serial log.
+    expect: &'static [&'static str],
+}
+
+const SELFTESTS: &[SelfTest] = &[
+    SelfTest {
+        name: "bp",
+        exit: EXIT_FINISHED,
+        expect: &[
+            "[trap] #BP Breakpoint at rip",
+            "selftest: #BP resumed with all registers preserved",
+            "Phase 1.3 complete",
+        ],
+    },
+    SelfTest { name: "de", exit: EXIT_TRAP_DUMPED, expect: &["*** CPU EXCEPTION: #DE Divide Error (vector 0) ***"] },
+    SelfTest {
+        name: "ud",
+        exit: EXIT_TRAP_DUMPED,
+        expect: &[
+            "*** CPU EXCEPTION: #UD Invalid Opcode (vector 6) ***",
+            "error  (none)",
+            "rax 0x5ca1ab1e00000000",
+            "rcx 0x5ca1ab1e00000001",
+            "rdx 0x5ca1ab1e00000002",
+            "rbx 0x5ca1ab1e00000003",
+            "rbp 0x5ca1ab1e00000005",
+            "rsi 0x5ca1ab1e00000006",
+            "rdi 0x5ca1ab1e00000007",
+            " r8 0x5ca1ab1e00000008",
+            "r11 0x5ca1ab1e0000000b",
+            "r15 0x5ca1ab1e0000000f",
+            "cs  0x0008",
+            "ss  0x0010",
+        ],
+    },
+    SelfTest {
+        name: "gp",
+        exit: EXIT_TRAP_DUMPED,
+        expect: &["*** CPU EXCEPTION: #GP General Protection (vector 13) ***", "[no selector]"],
+    },
+    SelfTest {
+        name: "pf",
+        exit: EXIT_TRAP_DUMPED,
+        expect: &[
+            "*** CPU EXCEPTION: #PF Page Fault (vector 14) ***",
+            "[read, not-present, supervisor]",
+            "cr2 lies in the boot stack guard page",
+        ],
+    },
+    SelfTest {
+        name: "stack-overflow",
+        exit: EXIT_TRAP_DUMPED,
+        expect: &["*** CPU EXCEPTION: #DF Double Fault (vector 8) ***", "cr2 lies in the boot stack guard page"],
+    },
+];
+
+/// Never acceptable in any self-test log.
+const FORBIDDEN: &[&str] =
+    &["nested CPU exception", "DOUBLE PANIC", "popcorn-frame: unhandled", "handler returned from"];
+const BANNER: &str = "Popcorn v3.0 Framekernel: Ring 0 Online";
+const SELFTEST_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn selftest_names() -> String {
+    SELFTESTS.iter().map(|c| c.name).collect::<Vec<_>>().join(" ")
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+            }
+            '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Run QEMU to completion (or timeout), returning (exit code, serial log).
+fn run_captured(mut cmd: Command, timeout: Duration) -> Result<(Option<i32>, String)> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn QEMU: {e}"))?;
+    let mut stdout = child.stdout.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let code = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st.code();
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let log = reader.join().unwrap_or_default();
+    Ok((code, String::from_utf8_lossy(&log).into_owned()))
+}
+
+fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    match code {
+        Some(c) if c == case.exit => {}
+        Some(c) => problems.push(format!(
+            "exit {c} ({}), expected {} ({})",
+            describe_exit(c),
+            case.exit,
+            describe_exit(case.exit)
+        )),
+        None => problems.push("timed out (hang, or QEMU killed)".into()),
+    }
+    for want in std::iter::once(&BANNER).chain(case.expect) {
+        if !log.contains(want) {
+            problems.push(format!("missing {want:?}"));
+        }
+    }
+    for bad in FORBIDDEN {
+        if log.contains(bad) {
+            problems.push(format!("log contains {bad:?}"));
+        }
+    }
+    if case.exit != EXIT_PANICKED && log.contains("KERNEL PANIC") {
+        problems.push("unexpected kernel panic".into());
+    }
+    // #PF must report exactly the address the test touched.
+    if let Some(rest) = log.split("selftest: expected fault address ").nth(1) {
+        let addr = rest.split_whitespace().next().unwrap_or("");
+        if !log.contains(&format!("cr2    {addr}")) {
+            problems.push(format!("cr2 does not equal the expected fault address {addr}"));
+        }
+    }
+    problems
+}
+
+fn selftest(opts: &Opts) -> Result {
+    let cases: Vec<&SelfTest> = if opts.positional.is_empty() {
+        SELFTESTS.iter().collect()
+    } else {
+        opts.positional
+            .iter()
+            .map(|n| {
+                SELFTESTS
+                    .iter()
+                    .find(|c| c.name == n)
+                    .ok_or_else(|| format!("unknown selftest {n:?}; known: {}", selftest_names()))
+            })
+            .collect::<Result<_>>()?
+    };
+
+    let logs = out_dir().join("selftest");
+    fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
+    let mut failed = Vec::new();
+    for case in &cases {
+        let case_opts = Opts {
+            release: opts.release,
+            headless: true,
+            no_kvm: opts.no_kvm,
+            selftest: Some(case.name.to_owned()),
+            ..Opts::default()
+        };
+        let iso = iso(&case_opts)?;
+        let started = Instant::now();
+        let (code, raw) = run_captured(qemu_command(&case_opts, &iso)?, SELFTEST_TIMEOUT)?;
+        let log = strip_ansi(&raw);
+        let log_path = logs.join(format!("{}.log", case.name));
+        fs::write(&log_path, &log).map_err(|e| e.to_string())?;
+        let problems = check_selftest(case, code, &log);
+        let secs = started.elapsed().as_secs_f32();
+        if problems.is_empty() {
+            println!("selftest {:<15} PASS  ({:.1}s, {})", case.name, secs, describe_exit(code.unwrap_or(-1)));
+        } else {
+            println!("selftest {:<15} FAIL  ({:.1}s) log: {}", case.name, secs, log_path.display());
+            for p in &problems {
+                println!("    - {p}");
+            }
+            failed.push(case.name);
+        }
+    }
+    if failed.is_empty() {
+        println!("xtask: all {} selftests passed (logs in {})", cases.len(), logs.display());
+        Ok(())
+    } else {
+        Err(format!("selftests failed: {}", failed.join(", ")))
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -365,7 +632,17 @@ fn run(opts: &Opts) -> Result {
 
 fn test() -> Result {
     let host = host_triple()?;
-    status(cargo().current_dir(root()).args(["test", "--target", &host, "-p", "popcorn-console", "-p", "popcorn-mm"]))
+    status(cargo().current_dir(root()).args([
+        "test",
+        "--target",
+        &host,
+        "-p",
+        "popcorn-frame",
+        "-p",
+        "popcorn-console",
+        "-p",
+        "popcorn-mm",
+    ]))
 }
 
 fn fetch_limine() -> Result {

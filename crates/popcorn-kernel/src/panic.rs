@@ -16,7 +16,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     if PANICKING.swap(true, Ordering::AcqRel) {
         // Panicked while panicking: bypass every layer that might be broken.
         serial::write_str("\n*** DOUBLE PANIC: halting ***\n");
-        cpu::halt_forever();
+        crate::stop(crate::Outcome::Panicked);
     }
 
     console::enter_panic_mode();
@@ -27,5 +27,5 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     }
     kprintln!("  {}", info.message());
     kprintln!("\x1b[91mSystem halted.\x1b[0m");
-    cpu::halt_forever()
+    crate::stop(crate::Outcome::Panicked)
 }

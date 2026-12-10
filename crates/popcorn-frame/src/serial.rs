@@ -3,8 +3,10 @@
 //! Used as the always-available debug sink (QEMU `-serial stdio`). The safe API
 //! only ever touches the COM1 register block.
 
-use core::arch::asm;
+use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::port;
 
 const COM1: u16 = 0x3F8;
 const LSR_THR_EMPTY: u8 = 1 << 5;
@@ -14,17 +16,17 @@ const TX_SPIN_LIMIT: u32 = 100_000;
 static READY: AtomicBool = AtomicBool::new(false);
 
 fn outb(port: u16, value: u8) {
+    debug_assert!((COM1..COM1 + 8).contains(&port));
     // SAFETY: only called with ports in the COM1 register block (0x3F8..=0x3FF),
     // whose writes affect the UART alone and never Rust-visible memory.
-    unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags)) }
+    unsafe { port::outb(port, value) }
 }
 
 fn inb(port: u16) -> u8 {
-    let value: u8;
+    debug_assert!((COM1..COM1 + 8).contains(&port));
     // SAFETY: as for `outb`; reading the COM1 line-status register has no side
     // effects on memory.
-    unsafe { asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags)) }
-    value
+    unsafe { port::inb(port) }
 }
 
 /// Program COM1 for 115200 8N1 with FIFOs. Called once by the frame at entry.
@@ -65,4 +67,15 @@ pub fn write_bytes(bytes: &[u8]) {
 /// Write a string, translating `\n` to `\r\n`.
 pub fn write_str(s: &str) {
     write_bytes(s.as_bytes());
+}
+
+/// `core::fmt` adapter over [`write_str`], for the frame's last-resort messages.
+#[derive(Debug)]
+pub struct Writer;
+
+impl fmt::Write for Writer {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        write_str(s);
+        Ok(())
+    }
 }

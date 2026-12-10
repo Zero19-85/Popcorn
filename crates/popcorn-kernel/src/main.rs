@@ -9,9 +9,12 @@
 
 mod console;
 mod panic;
+#[cfg(feature = "selftest")]
+mod selftest;
+mod trap;
 
 use popcorn_frame::boot::BootInfo;
-use popcorn_frame::cpu;
+use popcorn_frame::{cpu, gdt, stack};
 use popcorn_hal::fbcon::FbConsole;
 use popcorn_mm::{Bytes, MemoryStats};
 
@@ -21,6 +24,7 @@ const BANNER: &str = "Popcorn v3.0 Framekernel: Ring 0 Online";
 
 fn kmain(boot: &'static BootInfo) -> ! {
     console::init(boot.framebuffer());
+    trap::init();
 
     kprintln!("\x1b[93m{}\x1b[0m", BANNER);
     kprintln!();
@@ -52,10 +56,66 @@ fn kmain(boot: &'static BootInfo) -> ! {
 
     check_cpu_baseline();
     report_memory(boot);
+    report_cpu_tables();
+
+    #[cfg(feature = "selftest")]
+    selftest::run();
 
     kprintln!();
-    kprintln!("\x1b[92mPhase 1.2 complete.\x1b[0m Halting BSP.");
-    cpu::halt_forever()
+    kprintln!("\x1b[92mPhase 1.3 complete.\x1b[0m Halting BSP.");
+    stop(Outcome::Finished)
+}
+
+/// Why the kernel stopped. In self-test builds this becomes the QEMU exit code.
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub enum Outcome {
+    /// `kmain` ran to completion.
+    Finished = 0x10,
+    /// A fatal CPU exception was caught and dumped.
+    TrapDumped = 0x11,
+    /// A Rust panic was reported.
+    Panicked = 0x12,
+}
+
+/// Stop the kernel: halt, or exit QEMU in self-test builds.
+pub fn stop(outcome: Outcome) -> ! {
+    #[cfg(feature = "selftest")]
+    popcorn_frame::selftest::qemu_exit(outcome as u8);
+    #[cfg(not(feature = "selftest"))]
+    {
+        let _ = outcome;
+        cpu::halt_forever()
+    }
+}
+
+/// Read back what the frame loaded and check it, so a silently-ignored
+/// `lgdt`/`lidt`/`ltr` cannot go unnoticed.
+fn report_cpu_tables() {
+    let gdtr = cpu::read_gdtr();
+    let idtr = cpu::read_idtr();
+    let (gdt_base, gdt_limit) = (gdtr.base, gdtr.limit);
+    let (idt_base, idt_limit) = (idtr.base, idtr.limit);
+    let (cs, tr) = (cpu::read_cs(), cpu::read_tr());
+
+    kprintln!("  gdt         base {:#x} limit {:#x}, cs {:#06x}, tr {:#06x}", gdt_base, gdt_limit, cs, tr);
+    kprintln!(
+        "  idt         {} gates at {:#x}; IST1 #DF, IST2 NMI, IST3 #MC",
+        (usize::from(idt_limit) + 1) / 16,
+        idt_base
+    );
+    let guards = if stack::guards_active() { "\x1b[92mactive\x1b[0m" } else { "\x1b[91mUNAVAILABLE\x1b[0m" };
+    kprintln!(
+        "  stacks      boot {}, 3x IST {}, guard pages {}",
+        Bytes(stack::boot_stack_size() as u64),
+        Bytes(stack::ist_stack_size() as u64),
+        guards
+    );
+
+    assert_eq!(cs, gdt::selector::KERNEL_CODE, "CS is not the Popcorn 64-bit kernel code selector");
+    assert_eq!(tr, gdt::selector::TSS, "task register not loaded");
+    assert_eq!(usize::from(gdt_limit) + 1, gdt::GDT_ENTRIES * 8, "unexpected GDT size");
+    assert_eq!(usize::from(idt_limit) + 1, popcorn_frame::idt::IDT_ENTRIES * 16, "IDT is not 256 entries");
 }
 
 /// x86-64-v3 is Popcorn's hardware floor.

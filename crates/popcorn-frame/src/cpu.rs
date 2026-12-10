@@ -102,3 +102,78 @@ pub fn brand_string(buf: &mut [u8; 48]) -> &str {
     }
     core::str::from_utf8(buf).map(str::trim).unwrap_or("unknown CPU")
 }
+
+/// Operand of `lgdt`/`lidt`/`sgdt`/`sidt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, packed(2))]
+#[allow(missing_docs)]
+pub struct DescriptorTablePointer {
+    pub limit: u16,
+    pub base: u64,
+}
+
+macro_rules! read_cr {
+    ($(#[$m:meta])* $name:ident, $reg:literal) => {
+        $(#[$m])*
+        #[inline]
+        pub fn $name() -> u64 {
+            let v: u64;
+            // SAFETY: reading a control register in ring 0 has no side effects.
+            unsafe { asm!(concat!("mov {}, ", $reg), out(reg) v, options(nomem, nostack, preserves_flags)) }
+            v
+        }
+    };
+}
+
+read_cr!(
+    /// CR0 (protection/paging control).
+    read_cr0,
+    "cr0"
+);
+read_cr!(
+    /// CR2: linear address of the most recent page fault.
+    read_cr2,
+    "cr2"
+);
+read_cr!(
+    /// CR3: physical address of the active top-level page table (+ flags).
+    read_cr3,
+    "cr3"
+);
+read_cr!(
+    /// CR4 (architectural extensions).
+    read_cr4,
+    "cr4"
+);
+
+/// Current GDTR (`sgdt`).
+pub fn read_gdtr() -> DescriptorTablePointer {
+    let mut p = DescriptorTablePointer { limit: 0, base: 0 };
+    // SAFETY: `sgdt` stores 10 bytes into `p`, which is exactly that size.
+    unsafe { asm!("sgdt [{}]", in(reg) &raw mut p, options(nostack, preserves_flags)) }
+    p
+}
+
+/// Current IDTR (`sidt`).
+pub fn read_idtr() -> DescriptorTablePointer {
+    let mut p = DescriptorTablePointer { limit: 0, base: 0 };
+    // SAFETY: `sidt` stores 10 bytes into `p`, which is exactly that size.
+    unsafe { asm!("sidt [{}]", in(reg) &raw mut p, options(nostack, preserves_flags)) }
+    p
+}
+
+/// Current task register selector (`str`).
+pub fn read_tr() -> u16 {
+    let v: u16;
+    // SAFETY: `str` only reads the task register.
+    unsafe { asm!("str {0:x}", out(reg) v, options(nomem, nostack, preserves_flags)) }
+    v
+}
+
+/// Current code segment selector.
+pub fn read_cs() -> u16 {
+    let v: u16;
+    // SAFETY: reading CS has no side effects.
+    unsafe { asm!("mov {0:x}, cs", out(reg) v, options(nomem, nostack, preserves_flags)) }
+    v
+}

@@ -15,7 +15,9 @@
 //! * every `unsafe fn` documents its contract under `# Safety`;
 //! * no `unsafe fn` is exported unless unavoidable; prefer safe wrappers.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
+// Boot-only code paths are compiled out on the host (unit tests).
+#![cfg_attr(not(target_os = "none"), allow(dead_code))]
 // `allow_internal_unsafe` powers `entry_point!` (see below). It is an internal
 // compiler feature; we accept that deliberately and pin the toolchain.
 #![allow(internal_features)]
@@ -24,7 +26,16 @@
 pub mod boot;
 pub mod cpu;
 pub mod framebuffer;
+pub mod gdt;
+pub mod idt;
+mod paging;
+mod port;
+#[cfg(feature = "selftest")]
+pub mod selftest;
 pub mod serial;
+pub mod stack;
+mod sync;
+pub mod trap;
 
 #[cfg(target_os = "none")]
 mod entry;

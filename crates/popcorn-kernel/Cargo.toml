@@ -12,6 +12,17 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Boot self-tests: each deliberately raises one CPU exception and exits QEMU via
+# isa-debug-exit. Driven by `cargo xtask selftest`; never enable for real use.
+selftest = ["popcorn-frame/selftest"]
+selftest-bp = ["selftest"]              # int3: handler resumes, GPRs preserved
+selftest-de = ["selftest"]              # divide by zero
+selftest-ud = ["selftest"]              # ud2 with sentinel registers
+selftest-gp = ["selftest"]              # non-canonical load
+selftest-pf = ["selftest"]              # read the unmapped boot-stack guard page
+selftest-stack-overflow = ["selftest"]  # unbounded recursion -> #PF -> #DF on IST1
+
 [dependencies]
 popcorn-frame.workspace = true
 popcorn-hal.workspace = true

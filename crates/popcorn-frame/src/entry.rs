@@ -3,39 +3,52 @@
 
 use core::arch::naked_asm;
 
-use crate::{boot, cpu, serial};
+use crate::{boot, cpu, gdt, idt, port, serial, stack};
 
 unsafe extern "Rust" {
     /// Defined by `popcorn_frame::entry_point!` in the kernel crate.
     fn __popcorn_kernel_main(boot: &'static boot::BootInfo) -> !;
 }
 
-/// Raw entry: establish a well-defined frame (16-byte aligned stack, null
-/// frame pointer to terminate backtraces) before any Rust code runs.
+/// Raw entry: move onto the frame-owned, guard-paged boot stack (16-byte
+/// aligned) with a null frame pointer to terminate backtraces.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     naked_asm!(
         "xor ebp, ebp",
-        "and rsp, -16",
+        "lea rsp, [rip + {stack} + {size}]",
         "call {entry}",
         "ud2",
+        stack = sym stack::BOOT_STACK,
+        size = const stack::BOOT_STACK_BYTES,
         entry = sym frame_entry,
     )
+}
+
+fn fatal(msg: &str) -> ! {
+    serial::write_str("popcorn-frame: fatal boot error: ");
+    serial::write_str(msg);
+    serial::write_str("\n");
+    cpu::halt_forever();
 }
 
 extern "C" fn frame_entry() -> ! {
     serial::init();
 
-    let info = match boot::limine::collect() {
-        Ok(info) => info,
-        Err(msg) => {
-            serial::write_str("popcorn-frame: fatal boot error: ");
-            serial::write_str(msg);
-            serial::write_str("\n");
-            cpu::halt_forever();
-        }
-    };
+    // CPU tables first, so every later fault is caught and reported.
+    gdt::init();
+    idt::init();
+    port::mask_legacy_pic();
+
+    let info = boot::limine::collect().unwrap_or_else(|e| fatal(e));
+
+    if let Err(e) = stack::install_guards(info.hhdm_offset()) {
+        // Not fatal: the kernel reports `guards_active() == false`.
+        serial::write_str("popcorn-frame: warning: stack guard pages unavailable: ");
+        serial::write_str(e);
+        serial::write_str("\n");
+    }
 
     // SAFETY: `__popcorn_kernel_main` is defined exactly once, by the
     // `entry_point!` macro, with precisely this signature (the macro coerces the
