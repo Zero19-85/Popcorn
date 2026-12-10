@@ -72,7 +72,11 @@ pub(crate) fn install_guards(hhdm_offset: u64) -> Result<(), &'static str> {
     for (_, page) in guards() {
         // SAFETY: each guard is the first page of a frame-owned, page-aligned
         // stack static that no Rust code dereferences and no RSP points into.
-        unsafe { crate::paging::unmap_kernel_page(hhdm_offset, page)? };
+        unsafe { crate::paging::unmap_boot_page(hhdm_offset, page) }.map_err(|e| match e {
+            crate::paging::MapError::HugePageConflict => "guard page is inside a huge page",
+            crate::paging::MapError::NotMapped => "guard page not mapped",
+            _ => "guard page could not be unmapped",
+        })?;
     }
     GUARDS_ACTIVE.store(true, Ordering::Release);
     Ok(())

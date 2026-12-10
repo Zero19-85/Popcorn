@@ -23,18 +23,21 @@
 #![allow(internal_features)]
 #![feature(allow_internal_unsafe)]
 
+pub mod addr;
 pub mod boot;
 pub mod cpu;
 pub mod framebuffer;
 pub mod gdt;
 pub mod idt;
-mod paging;
+pub mod mem;
+pub mod paging;
 mod port;
+pub mod pte;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 pub mod serial;
 pub mod stack;
-mod sync;
+pub mod sync;
 pub mod trap;
 
 #[cfg(target_os = "none")]

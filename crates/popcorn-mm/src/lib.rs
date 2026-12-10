@@ -1,5 +1,11 @@
-//! Popcorn memory management. Phase 1: validate and summarise the
-//! bootloader-provided physical memory map. Allocators arrive in Phase 2.
+//! Popcorn memory management (safe policy layer).
+//!
+//! * memory-map validation and accounting,
+//! * the lock-free physical frame allocator ([`FrameAllocator`]), which also
+//!   feeds popcorn-frame's page-table code through `FrameSource`.
+//!
+//! Ownership of physical memory and all page-table writes stay in
+//! popcorn-frame; this crate decides *which* frames and *where*.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -7,6 +13,32 @@
 use core::fmt;
 
 pub use popcorn_frame::boot::{MemoryKind, MemoryRegion};
+use popcorn_frame::sync::InitOnce;
+
+pub mod frame_alloc;
+
+pub use frame_alloc::{BitmapAllocator, FrameAllocator};
+
+static FRAMES: InitOnce<FrameAllocator> = InitOnce::new(FrameAllocator::empty());
+
+/// Build the global frame allocator from popcorn-frame's view of free RAM.
+/// Call once, after boot; returns the allocator.
+pub fn init() -> Result<&'static FrameAllocator, &'static str> {
+    let words = popcorn_frame::mem::max_pfn().div_ceil(64) as usize;
+    // Allocate the bitmap first so its own frames are already owned when the
+    // free ranges are read.
+    let storage = popcorn_frame::mem::boot_alloc_atomics(words).ok_or("no memory for the frame bitmap")?;
+    let frames = FRAMES.init(|a| *a = FrameAllocator::new(storage)).ok_or("frame allocator initialised twice")?;
+    popcorn_frame::mem::for_each_free_range(|start, end| {
+        frames.bitmap().add_free_range(start, end);
+    });
+    Ok(frames)
+}
+
+/// The global frame allocator, once [`init`] has run.
+pub fn frames() -> Option<&'static FrameAllocator> {
+    FRAMES.get()
+}
 
 /// Base page size.
 pub const PAGE_SIZE: u64 = 4096;

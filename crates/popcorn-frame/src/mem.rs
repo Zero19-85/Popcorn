@@ -1,0 +1,307 @@
+//! Physical memory ownership.
+//!
+//! The frame keeps one state byte per 4 KiB physical frame. It is the ground
+//! truth for *who owns which RAM*; allocation **policy** lives in `popcorn-mm`.
+//! The only way to own RAM is a [`PhysFrame`] token minted by [`claim`], which
+//! atomically moves every covered frame FREE -> OWNED. So even a buggy (safe)
+//! allocator can never hand out the same memory twice, map page tables, or
+//! touch the kernel image.
+//!
+//! Contents of owned frames are only reachable by copy (`read_u64` /
+//! `write_u64` / `zero` through the HHDM), never by Rust reference, so a
+//! frame that is simultaneously mapped elsewhere can't create aliasing UB.
+
+use core::fmt;
+use core::ptr;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+use crate::addr::{PAGE_SIZE, PageSize, align_up};
+use crate::sync::InitOnce;
+
+/// Not RAM, or RAM the frame never hands out (kernel image, firmware, pfn 0...).
+const UNUSABLE: u8 = 0;
+// `init` zero-fills the array, which must mean "unusable".
+const _: () = assert!(UNUSABLE == 0);
+/// Usable RAM, not owned.
+const FREE: u8 = 1;
+/// Owned by a `PhysFrame` token (possibly mapped through a `KernelMapping`).
+const OWNED: u8 = 2;
+/// Owned by the frame's paging code as a page table.
+const PAGE_TABLE: u8 = 3;
+/// Permanently owned by the frame (this metadata, boot allocations).
+const RESERVED: u8 = 4;
+
+struct MemState {
+    meta: &'static [AtomicU8],
+    hhdm: u64,
+}
+
+static MEM: InitOnce<MemState> = InitOnce::new(MemState { meta: &[], hhdm: 0 });
+
+fn state() -> Option<&'static MemState> {
+    MEM.get()
+}
+
+/// Number of tracked frames (= highest usable physical address / 4 KiB).
+pub fn max_pfn() -> u64 {
+    state().map_or(0, |s| s.meta.len() as u64)
+}
+
+/// Bytes used by the frame's per-frame metadata.
+pub fn metadata_bytes() -> u64 {
+    align_up(max_pfn(), PAGE_SIZE)
+}
+
+pub(crate) fn hhdm() -> u64 {
+    state().map_or(0, |s| s.hhdm)
+}
+
+/// Build the metadata array from the boot memory map. Called once by the
+/// frame before the kernel runs.
+#[cfg(target_os = "none")]
+pub(crate) fn init(info: &crate::boot::BootInfo) -> Result<(), &'static str> {
+    use crate::addr::align_down;
+    use crate::boot::MemoryKind;
+
+    let usable = || info.memory_map().iter().filter(|r| r.kind == MemoryKind::Usable);
+    let max_pfn = usable().map(|r| align_down(r.end(), PAGE_SIZE) / PAGE_SIZE).max().ok_or("no usable memory")?;
+    let meta_len = usize::try_from(max_pfn).map_err(|_| "too much memory")?;
+    let meta_bytes = align_up(max_pfn, PAGE_SIZE);
+
+    // Place the array in the first usable region (above pfn 0) big enough for it.
+    let meta_pa = usable()
+        .map(|r| (align_up(r.base.max(PAGE_SIZE), PAGE_SIZE), align_down(r.end(), PAGE_SIZE)))
+        .find(|&(s, e)| e > s && e - s >= meta_bytes)
+        .map(|(s, _)| s)
+        .ok_or("no usable region can hold the frame metadata")?;
+
+    let hhdm = info.hhdm_offset();
+    let base = (hhdm + meta_pa) as *mut AtomicU8;
+    // SAFETY: `[meta_pa, meta_pa + meta_bytes)` is usable RAM that nothing
+    // owns yet (the kernel has not run; no tokens exist), mapped writable through
+    // the bootloader's HHDM. We zero it (all UNUSABLE) and from then on only
+    // access it as atomics; `AtomicU8` has no alignment requirement. It is
+    // marked RESERVED below, so it is never handed out or unmapped.
+    let meta: &'static [AtomicU8] = unsafe {
+        ptr::write_bytes(base.cast::<u8>(), 0, meta_bytes as usize);
+        core::slice::from_raw_parts(base, meta_len)
+    };
+
+    for r in usable() {
+        let start = align_up(r.base, PAGE_SIZE) / PAGE_SIZE;
+        let end = align_down(r.end(), PAGE_SIZE) / PAGE_SIZE;
+        for pfn in start.max(1)..end {
+            meta[pfn as usize].store(FREE, Ordering::Relaxed);
+        }
+    }
+    for pfn in meta_pa / PAGE_SIZE..(meta_pa + meta_bytes) / PAGE_SIZE {
+        meta[pfn as usize].store(RESERVED, Ordering::Relaxed);
+    }
+    MEM.init(|s| *s = MemState { meta, hhdm }).ok_or("frame memory initialised twice")?;
+    Ok(())
+}
+
+/// Exclusive ownership of a physically contiguous, size-aligned block of RAM.
+///
+/// Not `Clone`/`Copy`; only [`claim`] creates one. Dropping it leaks the
+/// memory (safe, just wasteful); return it with [`release`].
+#[must_use = "dropping a PhysFrame leaks the memory; pass it to mem::release"]
+pub struct PhysFrame {
+    pfn: u64,
+    size: PageSize,
+}
+
+impl PhysFrame {
+    /// Physical start address.
+    pub fn start(&self) -> u64 {
+        self.pfn * PAGE_SIZE
+    }
+
+    /// First 4 KiB frame number.
+    pub fn pfn(&self) -> u64 {
+        self.pfn
+    }
+
+    /// Block size.
+    pub fn size(&self) -> PageSize {
+        self.size
+    }
+
+    fn hhdm_ptr(&self, offset: u64) -> Option<*mut u64> {
+        if offset % 8 != 0 || offset >= self.size.bytes() {
+            return None;
+        }
+        Some((hhdm() + self.start() + offset) as *mut u64)
+    }
+
+    /// Read the `u64` at `offset` (8-byte aligned, in bounds) via the HHDM.
+    pub fn read_u64(&self, offset: u64) -> Option<u64> {
+        let p = self.hhdm_ptr(offset)?;
+        // SAFETY: this token owns the frame, which is usable RAM mapped through
+        // the HHDM; offset is aligned and in bounds. Volatile, no reference made.
+        Some(unsafe { ptr::read_volatile(p) })
+    }
+
+    /// Write the `u64` at `offset` via the HHDM. Returns `false` if out of bounds.
+    pub fn write_u64(&self, offset: u64, value: u64) -> bool {
+        let Some(p) = self.hhdm_ptr(offset) else { return false };
+        // SAFETY: as for `read_u64`; the frame is owned RAM, not used by any
+        // Rust object, so overwriting it cannot affect memory safety.
+        unsafe { ptr::write_volatile(p, value) };
+        true
+    }
+
+    /// Zero the whole block.
+    pub fn zero(&self) {
+        let p = (hhdm() + self.start()) as *mut u8;
+        // SAFETY: as for `write_u64`, for the whole owned block.
+        unsafe { ptr::write_bytes(p, 0, self.size.bytes() as usize) }
+    }
+
+    /// Convert a 4 KiB frame into a page table owned by the frame: zeroed, and
+    /// never reachable through a token again. Returns its physical address.
+    pub(crate) fn into_page_table(self) -> Option<u64> {
+        if self.size != PageSize::Size4K {
+            return None;
+        }
+        self.zero();
+        let meta = state()?.meta;
+        meta[self.pfn as usize].compare_exchange(OWNED, PAGE_TABLE, Ordering::AcqRel, Ordering::Relaxed).ok()?;
+        Some(self.start())
+    }
+}
+
+impl fmt::Debug for PhysFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PhysFrame({:#x}, {})", self.start(), self.size.label())
+    }
+}
+
+/// Why a claim failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimError {
+    /// Frame memory not initialised yet.
+    NotReady,
+    /// `pfn` is not aligned to the requested size.
+    Misaligned,
+    /// Beyond the highest usable frame.
+    OutOfRange,
+    /// A covered frame is not FREE (owned, reserved, page table or not RAM).
+    NotFree {
+        /// The first offending frame.
+        pfn: u64,
+    },
+}
+
+/// Atomically take ownership of the `size` block starting at `pfn`.
+pub fn claim(pfn: u64, size: PageSize) -> Result<PhysFrame, ClaimError> {
+    let meta = state().ok_or(ClaimError::NotReady)?.meta;
+    if !pfn.is_multiple_of(size.frames()) {
+        return Err(ClaimError::Misaligned);
+    }
+    let end = pfn.checked_add(size.frames()).ok_or(ClaimError::OutOfRange)?;
+    if end > meta.len() as u64 {
+        return Err(ClaimError::OutOfRange);
+    }
+    for p in pfn..end {
+        if meta[p as usize].compare_exchange(FREE, OWNED, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            for q in pfn..p {
+                meta[q as usize].store(FREE, Ordering::Release);
+            }
+            return Err(ClaimError::NotFree { pfn: p });
+        }
+    }
+    Ok(PhysFrame { pfn, size })
+}
+
+/// Give a block back. Returns its `(pfn, size)` so the allocator can reuse it.
+pub fn release(frame: PhysFrame) -> (u64, PageSize) {
+    if let Some(s) = state() {
+        for p in frame.pfn..frame.pfn + frame.size.frames() {
+            s.meta[p as usize].store(FREE, Ordering::Release);
+        }
+    }
+    (frame.pfn, frame.size)
+}
+
+/// Visit every maximal run `[start_pfn, end_pfn)` of FREE frames.
+pub fn for_each_free_range(mut f: impl FnMut(u64, u64)) {
+    let Some(s) = state() else { return };
+    let mut run: Option<u64> = None;
+    for (pfn, m) in s.meta.iter().enumerate() {
+        let free = m.load(Ordering::Relaxed) == FREE;
+        match (free, run) {
+            (true, None) => run = Some(pfn as u64),
+            (false, Some(start)) => {
+                f(start, pfn as u64);
+                run = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run {
+        f(start, s.meta.len() as u64);
+    }
+}
+
+/// Frame-state census.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct FrameCensus {
+    pub free: u64,
+    pub owned: u64,
+    pub page_tables: u64,
+    pub reserved: u64,
+}
+
+/// Count frames by state (linear scan).
+pub fn census() -> FrameCensus {
+    let mut c = FrameCensus::default();
+    if let Some(s) = state() {
+        for m in s.meta {
+            match m.load(Ordering::Relaxed) {
+                FREE => c.free += 1,
+                OWNED => c.owned += 1,
+                PAGE_TABLE => c.page_tables += 1,
+                RESERVED => c.reserved += 1,
+                _ => {}
+            }
+        }
+    }
+    c
+}
+
+/// Permanently allocate `words` zeroed atomic words from free RAM, for
+/// boot-time data structures such as `popcorn-mm`'s allocator bitmap.
+pub fn boot_alloc_atomics(words: usize) -> Option<&'static [AtomicU64]> {
+    let s = state()?;
+    let pages = align_up(words as u64 * 8, PAGE_SIZE) / PAGE_SIZE;
+    if pages == 0 {
+        return Some(&[]);
+    }
+    // First fit over FREE runs, claimed frame by frame.
+    let mut start = None;
+    for_each_free_range(|a, b| {
+        if start.is_none() && b - a >= pages {
+            start = Some(a);
+        }
+    });
+    let start = start?;
+    for pfn in start..start + pages {
+        if s.meta[pfn as usize].compare_exchange(FREE, RESERVED, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            for q in start..pfn {
+                s.meta[q as usize].store(FREE, Ordering::Release);
+            }
+            return None;
+        }
+    }
+    let base = (s.hhdm + start * PAGE_SIZE) as *mut AtomicU64;
+    // SAFETY: we just moved these frames FREE -> RESERVED, so nothing else owns
+    // them now or ever will; they are HHDM-mapped writable RAM in both the
+    // bootloader's and Popcorn's tables. Zeroed before the slice is created;
+    // page alignment satisfies `AtomicU64` alignment.
+    Some(unsafe {
+        ptr::write_bytes(base.cast::<u8>(), 0, (pages * PAGE_SIZE) as usize);
+        core::slice::from_raw_parts(base, words)
+    })
+}

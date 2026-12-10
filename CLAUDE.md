@@ -36,6 +36,19 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   code redirect control flow. Frame code that must resume elsewhere does it in the frame.
 - The `selftest` feature (deliberate faults, QEMU exit port) is for `cargo xtask selftest`
   only. Never enable it in a normal build.
+- **Memory: frame validates, mm decides.** `frame::mem` keeps one state byte per 4 KiB
+  frame (FREE/OWNED/PAGE_TABLE/RESERVED) and is the only ground truth for ownership.
+  RAM is owned only through an unforgeable `PhysFrame` from `mem::claim` (atomic
+  FREE→OWNED). Allocation *policy* (which frame, alignment search, per-CPU hints) lives
+  in `popcorn-mm`; never make soundness depend on mm being correct.
+- Owned RAM is accessed by copy (`read_u64`/`write_u64`/`zero`, volatile via the HHDM),
+  never as `&`/`&mut` handed to safe code, so double-mapped frames can't create UB.
+- All page-table writes, CR3/CR0/CR4/EFER/PAT writes and `invlpg` stay in
+  `frame::paging`/`frame::cpu`. The only safe mapping API is `paging::map_frame`
+  (an owned `PhysFrame`, RO or RW, **never executable**, only into the dynamic window
+  slot 448); `paging::unmap` consumes the `KernelMapping`. Do not add a safe API that
+  maps an arbitrary physical address or VA, or edits a PTE directly.
+- W^X holds by construction: `PageFlags` has no RWX constructor. Keep it that way.
 
 ### 3. Boot / execution model
 - Ring 0 is **64-bit long mode only**, entered via **UEFI + Limine Boot Protocol**.
@@ -50,6 +63,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - The kernel runs on the frame's boot stack, not Limine's. Every kernel/IST stack has an
   unmapped guard page beneath it, so overflow becomes #PF → #DF on IST1, never a triple
   fault. Don't move #DF off its IST or remove guards; `selftest stack-overflow` checks this.
+- Paging: Limine is asked for 5-level (LA57) and falls back to 4-level; the frame
+  detects the mode from CR4.LA57 and supports both. `kmain` calls
+  `popcorn_mm::init()` then `paging::init_kernel_space()`, which builds Popcorn's root:
+  kernel image 4K pages (text r-x, rodata+GOT r--, data/bss/stacks rw- NX, guard pages
+  absent), HHDM rw- NX over RAM-like regions with 1G/2M pages (kernel frames aliased r--),
+  framebuffer write-combining; then PAT (= Limine's layout), EFER.NXE, CR0.WP, CR3.
+  Bootloader-reclaimable memory is not reclaimed yet; tables are BSP-only (no shootdown).
+- Linker script section symbols (`__text_start`, `__text_end`, `__rodata_end`,
+  `__kernel_end`) are page-aligned and drive W^X; keep every output section inside them.
 - Ring-0 code uses the target's soft-float ABI: **no SSE/AVX in the kernel**.
   x86-64-v3 is verified via CPUID at boot; only its non-SIMD integer extensions
   (popcnt, lzcnt, bmi1/2, movbe, cx16) are enabled for kernel codegen.
@@ -57,9 +79,11 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 ## Layout
 ```
 crates/popcorn-frame    unsafe TCB: Limine requests + _start, GDT/TSS/IST, IDT + entry stubs, trap
-                        dispatch, guard-paged stacks, framebuffer mapping, COM1, cpuid/CRs, selftest
+                        dispatch, guard-paged stacks, frame ownership (mem), 4/5-level paging,
+                        PTE/W^X encoding, framebuffer mapping, COM1, cpuid/CRs/MSRs, selftest
 crates/popcorn-hal      safe device services: lock-free framebuffer text console, Terminus 8x16 font
-crates/popcorn-mm       safe memory-map validation/accounting (allocators: Phase 2)
+crates/popcorn-mm       safe memory policy: memory-map validation, lock-free bitmap frame allocator
+                        (4K/2M/1G aligned), FrameSource for page tables
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, trap policy (red register dump), panic, selftests, linker.ld
 xtask                   host build runner (std only, no crates.io deps)
@@ -72,10 +96,11 @@ limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fe
 cargo build                    # kernel graph for x86_64-unknown-none (xtask excluded)
 cargo xtask build [--release]  # guardrails + kernel ELF + ELF sanity check
 cargo xtask iso                # target/popcorn/popcorn.iso (UEFI-only, xorriso)
-cargo xtask run [--headless] [--no-kvm] [-- <qemu args>]   # QEMU q35 + OVMF pflash, serial on stdio
+cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [-- <qemu args>]
+                               # QEMU q35 + OVMF pflash, serial on stdio
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
-cargo xtask test               # host unit tests (descriptor encodings, ring buffer, memory map)
-cargo xtask selftest [bp de ud gp pf stack-overflow]   # boot each fault test, check dump + exit code
+cargo xtask test               # host unit tests (descriptors, paging math/PTEs, allocator, ring)
+cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases)
 cargo xtask check-unsafe       # framekernel guardrails only
 cargo clippy --workspace --exclude xtask && cargo fmt --all
 ```

@@ -14,7 +14,7 @@ mod selftest;
 mod trap;
 
 use popcorn_frame::boot::BootInfo;
-use popcorn_frame::{cpu, gdt, stack};
+use popcorn_frame::{cpu, gdt, mem, paging, pte, stack};
 use popcorn_hal::fbcon::FbConsole;
 use popcorn_mm::{Bytes, MemoryStats};
 
@@ -57,12 +57,13 @@ fn kmain(boot: &'static BootInfo) -> ! {
     check_cpu_baseline();
     report_memory(boot);
     report_cpu_tables();
+    init_memory();
 
     #[cfg(feature = "selftest")]
     selftest::run();
 
     kprintln!();
-    kprintln!("\x1b[92mPhase 1.3 complete.\x1b[0m Halting BSP.");
+    kprintln!("\x1b[92mPhase 2.1 complete.\x1b[0m Halting BSP.");
     stop(Outcome::Finished)
 }
 
@@ -152,5 +153,56 @@ fn report_memory(boot: &BootInfo) {
         Bytes(stats.bootloader_reclaimable + stats.acpi_reclaimable),
         Bytes(stats.kernel),
         Bytes(stats.reserved),
+    );
+}
+
+/// Bring up the frame allocator, then build Popcorn's page tables and switch CR3.
+fn init_memory() {
+    let frames = popcorn_mm::init().unwrap_or_else(|e| panic!("frame allocator: {}", e));
+    let bitmap = frames.bitmap();
+    kprintln!(
+        "  frames      {} free ({}) of {} tracked; bitmap {}, frame metadata {}",
+        bitmap.free_frames(),
+        Bytes(bitmap.free_frames() * 4096),
+        bitmap.capacity(),
+        Bytes(bitmap.capacity() / 8),
+        Bytes(mem::metadata_bytes()),
+    );
+
+    let r = paging::init_kernel_space(frames).unwrap_or_else(|e| panic!("paging: {:?}", e));
+
+    let (cr0, efer, cr3) = (cpu::read_cr0(), cpu::read_efer(), cpu::read_cr3());
+    assert_eq!(cr3 & pte::bits::ADDR, r.root, "CR3 does not hold Popcorn's root table");
+    assert_ne!(efer & cpu::EFER_NXE, 0, "EFER.NXE is off");
+    assert_ne!(cr0 & cpu::CR0_WP, 0, "CR0.WP is off");
+
+    let la57 = if r.mode.levels() == 5 { " (LA57)" } else { "" };
+    kprintln!(
+        "  paging      {}-level{}, CR3 -> {:#x}; EFER.NXE, CR0.WP on; PAT {:#x} -> {:#x}",
+        r.mode.levels(),
+        la57,
+        r.root,
+        r.pat_before,
+        cpu::read_pat()
+    );
+    kprintln!(
+        "              kernel text r-x {}, rodata r-- {}, data rw- {} (4K); {} stack guard pages unmapped",
+        r.kernel_text,
+        r.kernel_rodata,
+        r.kernel_data,
+        r.guard_pages
+    );
+    kprintln!(
+        "              hhdm rw- {} = {}{}; framebuffer WC {}",
+        r.hhdm,
+        Bytes(r.hhdm.bytes()),
+        if r.huge_1g { "" } else { " (no 1G pages)" },
+        r.framebuffer
+    );
+    kprintln!(
+        "              {} page-table frames, dynamic window {:#x}, {} frames free",
+        r.table_frames,
+        r.window_base,
+        frames.bitmap().free_frames()
     );
 }

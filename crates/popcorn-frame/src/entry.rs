@@ -3,7 +3,7 @@
 
 use core::arch::naked_asm;
 
-use crate::{boot, cpu, gdt, idt, port, serial, stack};
+use crate::{boot, cpu, gdt, idt, mem, port, serial, stack};
 
 unsafe extern "Rust" {
     /// Defined by `popcorn_frame::entry_point!` in the kernel crate.
@@ -42,6 +42,7 @@ extern "C" fn frame_entry() -> ! {
     port::mask_legacy_pic();
 
     let info = boot::limine::collect().unwrap_or_else(|e| fatal(e));
+    mem::init(info).unwrap_or_else(|e| fatal(e));
 
     if let Err(e) = stack::install_guards(info.hhdm_offset()) {
         // Not fatal: the kernel reports `guards_active() == false`.

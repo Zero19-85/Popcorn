@@ -144,6 +144,44 @@ static MEMMAP_REQUEST: Bootloader<Request<MemmapResponse>> =
 static FRAMEBUFFER_REQUEST: Bootloader<Request<FramebufferResponse>> =
     Request::new(request_id(0x9d58_27dc_d881_dd75, 0xa314_8604_f6fa_b11b));
 
+#[repr(C)]
+struct PagingModeResponse {
+    revision: u64,
+    mode: u64,
+}
+
+#[repr(C)]
+struct PagingModeRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *const PagingModeResponse,
+    mode: u64,
+    max_mode: u64,
+    min_mode: u64,
+}
+
+impl Clone for PagingModeRequest {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl Copy for PagingModeRequest {}
+
+const LIMINE_PAGING_MODE_4LVL: u64 = 0;
+const LIMINE_PAGING_MODE_5LVL: u64 = 1;
+
+/// Prefer 5-level paging (LA57) when the CPU has it; accept 4-level otherwise.
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static PAGING_MODE_REQUEST: Bootloader<PagingModeRequest> = Bootloader::new(PagingModeRequest {
+    id: request_id(0x95c1_a0ed_ab09_44cb, 0xa4e5_cb38_42f7_488a),
+    revision: 1,
+    response: ptr::null(),
+    mode: LIMINE_PAGING_MODE_5LVL,
+    max_mode: LIMINE_PAGING_MODE_5LVL,
+    min_mode: LIMINE_PAGING_MODE_4LVL,
+});
+
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END_MARKER: Bootloader<[u64; 2]> = Bootloader::new([0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62]);
@@ -234,7 +272,7 @@ fn parse_framebuffer() -> Option<Framebuffer> {
 pub(crate) fn collect() -> Result<&'static BootInfo, &'static str> {
     // Touch the markers so they are clearly part of the request block even if a
     // future linker script stops KEEPing them.
-    let _ = (REQUESTS_START_MARKER.read(), REQUESTS_END_MARKER.read());
+    let _ = (REQUESTS_START_MARKER.read(), REQUESTS_END_MARKER.read(), PAGING_MODE_REQUEST.read().mode);
 
     if BASE_REVISION_TAG.read()[2] != 0 {
         return Err("bootloader does not support Limine base revision 3");

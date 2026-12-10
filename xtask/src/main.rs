@@ -26,8 +26,8 @@ commands:
   iso            build + package a UEFI-only Limine ISO (target/popcorn/popcorn.iso)
   run            iso + boot it in qemu-system-x86_64 with OVMF
   test           run host unit tests (descriptor encodings, ring buffer, memory map)
-  selftest [N..] boot each exception self-test in QEMU and check the dump
-                 (cases: bp de ud gp pf stack-overflow; default: all)
+  selftest [N..] boot each self-test in QEMU and check dump + exit code
+                 (default: all; `cargo xtask selftest --list` shows cases)
   check-unsafe   verify framekernel unsafe-code guardrails
   fetch-limine   clone the Limine binary release into ./limine
 
@@ -37,6 +37,8 @@ options:
   --no-kvm       (run) force TCG even if /dev/kvm is usable
   --selftest N   (build/iso/run) enable kernel feature selftest-N and the
                  QEMU isa-debug-exit device
+  --memory SIZE  (run) guest RAM, e.g. 4G (default 512M)
+  --no-la57      (run) hide 5-level paging from the guest CPU (forces 4-level)
   -- <args>      (run) extra arguments passed straight to QEMU
 
 environment overrides:
@@ -50,6 +52,9 @@ struct Opts {
     headless: bool,
     no_kvm: bool,
     selftest: Option<String>,
+    memory: Option<String>,
+    no_la57: bool,
+    list: bool,
     positional: Vec<String>,
     qemu_extra: Vec<OsString>,
 }
@@ -66,6 +71,15 @@ fn main() -> ExitCode {
             Some("--release") => opts.release = true,
             Some("--headless") => opts.headless = true,
             Some("--no-kvm") => opts.no_kvm = true,
+            Some("--no-la57") => opts.no_la57 = true,
+            Some("--list") => opts.list = true,
+            Some("--memory") => match args.next().and_then(|a| a.into_string().ok()) {
+                Some(m) => opts.memory = Some(m),
+                None => {
+                    eprintln!("--memory needs a size\n\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
             Some("--selftest") => match args.next().and_then(|a| a.into_string().ok()) {
                 Some(name) => opts.selftest = Some(name),
                 None => {
@@ -222,8 +236,8 @@ fn build(opts: &Opts) -> Result<PathBuf> {
         cmd.arg("--release");
     }
     if let Some(case) = &opts.selftest {
-        if !SELFTESTS.iter().any(|c| c.name == case) {
-            return Err(format!("unknown selftest {case:?}; known: {}", selftest_names()));
+        if !SELFTESTS.iter().any(|c| c.feature == case) {
+            return Err(format!("unknown selftest feature {case:?}; known: {}", selftest_names()));
         }
         cmd.args(["--features", &format!("{KERNEL_BIN}/selftest-{case}")]);
     }
@@ -353,7 +367,8 @@ fn qemu_command(opts: &Opts, iso: &Path) -> Result<Command> {
 
     let qemu = std::env::var_os("QEMU").unwrap_or_else(|| "qemu-system-x86_64".into());
     let mut cmd = Command::new(qemu);
-    cmd.args(["-machine", "q35", "-m", "512M", "-smp", "2"])
+    let memory = opts.memory.as_deref().unwrap_or("512M");
+    cmd.args(["-machine", "q35", "-m", memory, "-smp", "2"])
         .args(["-no-reboot", "-serial", "stdio"])
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", code.display()))
@@ -362,16 +377,17 @@ fn qemu_command(opts: &Opts, iso: &Path) -> Result<Command> {
         .arg("-cdrom")
         .arg(iso);
 
+    let cpu_suffix = if opts.no_la57 { ",la57=off" } else { "" };
     if !opts.no_kvm && kvm_usable() {
-        cmd.args(["-enable-kvm", "-cpu", "host"]);
+        cmd.args(["-enable-kvm", "-cpu"]).arg(format!("host{cpu_suffix}"));
     } else {
         if !opts.no_kvm {
             eprintln!(
                 "xtask: /dev/kvm not accessible, using TCG (slow). Fix: `sudo usermod -aG kvm $USER`, then restart WSL (`wsl --shutdown`)."
             );
         }
-        // TCG's `max` model implements AVX2/BMI/FMA, satisfying x86-64-v3.
-        cmd.args(["-cpu", "max"]);
+        // TCG's `max` model implements AVX2/BMI/FMA (x86-64-v3), LA57 and 1G pages.
+        cmd.arg("-cpu").arg(format!("max{cpu_suffix}"));
     }
     if opts.selftest.is_some() {
         // Lets the kernel report its outcome as QEMU's exit status: (code << 1) | 1.
@@ -420,26 +436,41 @@ fn describe_exit(code: i32) -> &'static str {
 
 struct SelfTest {
     name: &'static str,
+    /// Kernel feature `selftest-<feature>`.
+    feature: &'static str,
+    /// Guest RAM (4G gives 1 GiB-aligned free RAM above the PCI hole).
+    memory: &'static str,
+    /// Hide LA57 from the guest to exercise 4-level paging.
+    no_la57: bool,
     exit: i32,
     /// Substrings that must appear in the (ANSI-stripped) serial log.
     expect: &'static [&'static str],
 }
 
+const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
+    SelfTest { name, feature: name, memory: "512M", no_la57: false, exit, expect }
+}
+
+const PAGING_EXPECT: &[&str] = &[
+    "selftest: paging OK",
+    "selftest: 4K page mapped",
+    "selftest: 2M page mapped",
+    "selftest: 1 GiB page mapped and unmapped",
+    "no leaks, no ownership conflicts",
+    "stack guard pages unmapped",
+];
+
 const SELFTESTS: &[SelfTest] = &[
-    SelfTest {
-        name: "bp",
-        exit: EXIT_FINISHED,
-        expect: &[
-            "[trap] #BP Breakpoint at rip",
-            "selftest: #BP resumed with all registers preserved",
-            "Phase 1.3 complete",
-        ],
-    },
-    SelfTest { name: "de", exit: EXIT_TRAP_DUMPED, expect: &["*** CPU EXCEPTION: #DE Divide Error (vector 0) ***"] },
-    SelfTest {
-        name: "ud",
-        exit: EXIT_TRAP_DUMPED,
-        expect: &[
+    case(
+        "bp",
+        EXIT_FINISHED,
+        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 2.1 complete"],
+    ),
+    case("de", EXIT_TRAP_DUMPED, &["*** CPU EXCEPTION: #DE Divide Error (vector 0) ***"]),
+    case(
+        "ud",
+        EXIT_TRAP_DUMPED,
+        &[
             "*** CPU EXCEPTION: #UD Invalid Opcode (vector 6) ***",
             "error  (none)",
             "rax 0x5ca1ab1e00000000",
@@ -455,26 +486,53 @@ const SELFTESTS: &[SelfTest] = &[
             "cs  0x0008",
             "ss  0x0010",
         ],
-    },
-    SelfTest {
-        name: "gp",
-        exit: EXIT_TRAP_DUMPED,
-        expect: &["*** CPU EXCEPTION: #GP General Protection (vector 13) ***", "[no selector]"],
-    },
-    SelfTest {
-        name: "pf",
-        exit: EXIT_TRAP_DUMPED,
-        expect: &[
+    ),
+    case("gp", EXIT_TRAP_DUMPED, &["*** CPU EXCEPTION: #GP General Protection (vector 13) ***", "[no selector]"]),
+    case(
+        "pf",
+        EXIT_TRAP_DUMPED,
+        &[
             "*** CPU EXCEPTION: #PF Page Fault (vector 14) ***",
             "[read, not-present, supervisor]",
             "cr2 lies in the boot stack guard page",
         ],
+    ),
+    case(
+        "stack-overflow",
+        EXIT_TRAP_DUMPED,
+        &["*** CPU EXCEPTION: #DF Double Fault (vector 8) ***", "cr2 lies in the boot stack guard page"],
+    ),
+    SelfTest {
+        name: "paging",
+        feature: "paging",
+        memory: "4G",
+        no_la57: false,
+        exit: EXIT_FINISHED,
+        expect: PAGING_EXPECT,
     },
     SelfTest {
-        name: "stack-overflow",
-        exit: EXIT_TRAP_DUMPED,
-        expect: &["*** CPU EXCEPTION: #DF Double Fault (vector 8) ***", "cr2 lies in the boot stack guard page"],
+        name: "paging-4level",
+        feature: "paging",
+        memory: "4G",
+        no_la57: true,
+        exit: EXIT_FINISHED,
+        expect: PAGING_EXPECT,
     },
+    case(
+        "wx-rodata",
+        EXIT_TRAP_DUMPED,
+        &["*** CPU EXCEPTION: #PF Page Fault (vector 14) ***", "[write, protection, supervisor]"],
+    ),
+    case(
+        "wx-stack-exec",
+        EXIT_TRAP_DUMPED,
+        &["*** CPU EXCEPTION: #PF Page Fault (vector 14) ***", "[fetch, protection, supervisor]"],
+    ),
+    case(
+        "vm-unmap-fault",
+        EXIT_TRAP_DUMPED,
+        &["*** CPU EXCEPTION: #PF Page Fault (vector 14) ***", "[read, not-present, supervisor]"],
+    ),
 ];
 
 /// Never acceptable in any self-test log.
@@ -485,6 +543,17 @@ const SELFTEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn selftest_names() -> String {
     SELFTESTS.iter().map(|c| c.name).collect::<Vec<_>>().join(" ")
+}
+
+/// Paging depth the case must report, if it pins one.
+fn expected_levels(case: &SelfTest, la57_available: bool) -> Option<&'static str> {
+    if case.feature != "paging" {
+        None
+    } else if case.no_la57 || !la57_available {
+        Some("4-level")
+    } else {
+        Some("5-level")
+    }
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -551,6 +620,11 @@ fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str) -> Vec<String> 
         )),
         None => problems.push("timed out (hang, or QEMU killed)".into()),
     }
+    if let Some(levels) = expected_levels(case, true)
+        && !log.contains(&format!("paging      {levels}"))
+    {
+        problems.push(format!("expected {levels} paging"));
+    }
     for want in std::iter::once(&BANNER).chain(case.expect) {
         if !log.contains(want) {
             problems.push(format!("missing {want:?}"));
@@ -575,6 +649,13 @@ fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str) -> Vec<String> 
 }
 
 fn selftest(opts: &Opts) -> Result {
+    if opts.list {
+        for c in SELFTESTS {
+            let la57 = if c.no_la57 { ", la57=off" } else { "" };
+            println!("{:<15} feature selftest-{} (RAM {}{la57})", c.name, c.feature, c.memory);
+        }
+        return Ok(());
+    }
     let cases: Vec<&SelfTest> = if opts.positional.is_empty() {
         SELFTESTS.iter().collect()
     } else {
@@ -597,7 +678,9 @@ fn selftest(opts: &Opts) -> Result {
             release: opts.release,
             headless: true,
             no_kvm: opts.no_kvm,
-            selftest: Some(case.name.to_owned()),
+            selftest: Some(case.feature.to_owned()),
+            memory: Some(case.memory.to_owned()),
+            no_la57: case.no_la57,
             ..Opts::default()
         };
         let iso = iso(&case_opts)?;

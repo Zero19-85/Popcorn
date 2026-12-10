@@ -22,17 +22,24 @@ SECTIONS
         KEEP(*(.limine_requests_end))
     } :limine_requests
 
+    /* Page-aligned section boundaries: popcorn-frame maps text r-x,
+       rodata r--, everything else rw- (NX) from these symbols. */
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    __text_start = .;
     .text : {
         *(.text .text.*)
     } :text
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    __text_end = .;
     .rodata : {
         *(.rodata .rodata.*)
+        /* Fully resolved at static link time: keep it read-only. */
+        *(.got .got.*)
     } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    __rodata_end = .;
     .data : {
         *(.data .data.*)
     } :data
@@ -42,6 +49,7 @@ SECTIONS
         *(COMMON)
     } :data
 
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
     __kernel_end = .;
 
     /DISCARD/ : {

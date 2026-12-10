@@ -86,6 +86,11 @@ impl Framebuffer {
         self.height
     }
 
+    /// `(virtual base, byte length)` of the pixel memory.
+    pub(crate) fn mapping(&self) -> (u64, u64) {
+        (self.pixels.as_ptr() as u64, (self.pixels.len() * 4) as u64)
+    }
+
     /// Pixel bit layout.
     pub fn format(&self) -> PixelFormat {
         self.format

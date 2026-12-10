@@ -9,6 +9,9 @@ use core::arch::asm;
 
 use crate::{cpu, port, stack};
 
+/// Lives in `.rodata`; the W^X self-test tries to write it.
+static RODATA_TARGET: u64 = 0x0bad_c0de;
+
 /// Sentinel loaded into GPR number `n` (hardware encoding: rax=0, rcx=1,
 /// rdx=2, rbx=3, rbp=5, rsi=6, rdi=7, r8..r15=8..15) before a fault, so the
 /// register dump can be checked exactly.
@@ -92,4 +95,34 @@ pub fn general_protection() -> ! {
 pub fn divide_error() -> ! {
     // SAFETY: never returns: the division raises #DE and the handler halts.
     unsafe { asm!("xor edx, edx", "mov eax, 1", "xor ecx, ecx", "div ecx", "ud2", options(noreturn, nostack)) }
+}
+
+/// Write to a `.rodata` word -> #PF (write, protection) when W^X and CR0.WP
+/// are enforced. `announce` receives the target address first.
+pub fn write_rodata(announce: fn(u64)) -> ! {
+    let target = &raw const RODATA_TARGET as u64;
+    announce(target);
+    // SAFETY: never returns: with Popcorn's tables the store faults before
+    // modifying anything and the #PF handler halts. (If W^X were broken the
+    // store would land and `ud2` would stop the CPU immediately, which the
+    // self-test reports as a failure.)
+    unsafe { asm!("mov qword ptr [{t}], 1", "ud2", t = in(reg) target, options(noreturn, nostack)) }
+}
+
+/// Jump into a `ret` placed on the stack -> #PF (instruction fetch,
+/// protection) when the stack is NX. `announce` receives the address first.
+pub fn execute_stack(announce: fn(u64)) -> ! {
+    let code = core::hint::black_box([0xC3u8; 16]); // ret
+    let target = code.as_ptr() as u64;
+    announce(target);
+    // SAFETY: never returns: fetching from an NX page faults and the handler
+    // halts. If NX were broken, `ret` returns to `ud2` and the CPU stops.
+    unsafe { asm!("call {t}", "ud2", t = in(reg) target, options(noreturn)) }
+}
+
+/// Load from `va` and stop: used to prove an unmapped page faults.
+pub fn read_and_halt(va: u64) -> ! {
+    // SAFETY: never returns: either the load faults (expected) and the handler
+    // halts, or it succeeds into a discarded register and `ud2` stops the CPU.
+    unsafe { asm!("mov rax, qword ptr [{a}]", "ud2", a = in(reg) va, options(noreturn, nostack)) }
 }

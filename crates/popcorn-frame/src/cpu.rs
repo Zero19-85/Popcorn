@@ -177,3 +177,113 @@ pub fn read_cs() -> u16 {
     unsafe { asm!("mov {0:x}, cs", out(reg) v, options(nomem, nostack, preserves_flags)) }
     v
 }
+
+/// CR0.WP: enforce read-only pages in ring 0.
+pub const CR0_WP: u64 = 1 << 16;
+/// CR4.PGE: global pages.
+pub const CR4_PGE: u64 = 1 << 7;
+/// CR4.LA57: 5-level paging.
+pub const CR4_LA57: u64 = 1 << 12;
+/// IA32_EFER MSR.
+pub(crate) const MSR_EFER: u32 = 0xC000_0080;
+/// IA32_PAT MSR.
+pub(crate) const MSR_PAT: u32 = 0x277;
+/// EFER.NXE: enable the no-execute bit.
+pub const EFER_NXE: u64 = 1 << 11;
+
+/// Read an MSR.
+///
+/// # Safety
+/// `msr` must exist on this CPU (otherwise `rdmsr` raises #GP).
+pub(crate) unsafe fn read_msr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: forwarded caller contract; rdmsr only reads.
+    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+/// Write an MSR.
+///
+/// # Safety
+/// `msr` must exist and `value` must not break any memory-safety invariant
+/// (e.g. EFER.LME/NXE consistency with live page tables, PAT vs. mappings).
+pub(crate) unsafe fn write_msr(msr: u32, value: u64) {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags))
+    }
+}
+
+/// IA32_EFER.
+pub fn read_efer() -> u64 {
+    // SAFETY: EFER exists on every x86_64 CPU.
+    unsafe { read_msr(MSR_EFER) }
+}
+
+/// IA32_PAT.
+pub fn read_pat() -> u64 {
+    // SAFETY: PAT is architectural on every x86_64 CPU.
+    unsafe { read_msr(MSR_PAT) }
+}
+
+/// Load CR3.
+///
+/// # Safety
+/// `value` must reference a valid top-level table that maps all code, stack
+/// and data currently in use at the same virtual addresses.
+pub(crate) unsafe fn write_cr3(value: u64) {
+    // SAFETY: forwarded caller contract.
+    unsafe { asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags)) }
+}
+
+/// Load CR0.
+///
+/// # Safety
+/// Must not disable paging/protection or otherwise invalidate the current
+/// execution environment.
+pub(crate) unsafe fn write_cr0(value: u64) {
+    // SAFETY: forwarded caller contract.
+    unsafe { asm!("mov cr0, {}", in(reg) value, options(nostack, preserves_flags)) }
+}
+
+/// Load CR4.
+///
+/// # Safety
+/// Must not toggle LA57/PAE or other bits incompatible with the active tables.
+pub(crate) unsafe fn write_cr4(value: u64) {
+    // SAFETY: forwarded caller contract.
+    unsafe { asm!("mov cr4, {}", in(reg) value, options(nostack, preserves_flags)) }
+}
+
+/// Invalidate the TLB entry for `va`.
+pub(crate) fn invlpg(va: u64) {
+    // SAFETY: invalidating a translation can only cause a refetch from the
+    // page tables; it never makes memory accessible that the tables don't map.
+    unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) }
+}
+
+/// Flush the whole TLB including global entries (toggles CR4.PGE if set).
+pub(crate) fn flush_tlb_all() {
+    let cr4 = read_cr4();
+    if cr4 & CR4_PGE != 0 {
+        // SAFETY: clearing then restoring PGE flushes all TLB entries and
+        // changes nothing else about the execution environment.
+        unsafe {
+            write_cr4(cr4 & !CR4_PGE);
+            write_cr4(cr4);
+        }
+    } else {
+        // SAFETY: reloading the current CR3 value is always valid.
+        unsafe { write_cr3(read_cr3()) }
+    }
+}
+
+/// CPUID: 1 GiB pages supported.
+pub fn has_1g_pages() -> bool {
+    cpuid(0x8000_0000, 0).eax >= 0x8000_0001 && cpuid(0x8000_0001, 0).edx & (1 << 26) != 0
+}
+
+/// CPUID: 5-level paging supported.
+pub fn has_la57() -> bool {
+    cpuid(0, 0).eax >= 7 && cpuid(7, 0).ecx & (1 << 16) != 0
+}
