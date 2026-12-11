@@ -13,9 +13,12 @@ use alloc::vec::Vec;
 use popcorn_frame::mmio::MmioRegion;
 use popcorn_frame::paging::FrameSource;
 use popcorn_frame::pci::{self, PciAddress};
+use popcorn_frame::shm::SharedMemory;
+use popcorn_frame::sync::SpinLock;
 use popcorn_frame::{iommu, irq};
 use popcorn_iommu::DmaSpace;
 
+use crate::direct::{DirectRegion, MAX_REGION_PAGES};
 use crate::{Config, Controller, DmaMemory, InterruptRouter, NvmeError, Registers, irqstat};
 
 /// I/O virtual addresses handed to the controller (above 4 GiB: no IOVA
@@ -34,43 +37,51 @@ impl Registers for MmioRegion {
 }
 
 /// DMA pages from an IOMMU domain the controller is attached to.
+///
+/// The space sits behind a spinlock so that regions can be mapped into the
+/// domain while the controller runs (bypass lanes: [`PciNvme::map_region`])
+/// through a shared `&PciNvme`. Every access is short; the lock is never
+/// held across a device wait. **The last handle of a `SharedMemory` must
+/// never be dropped under it** (its unmap shoots down other CPUs' TLBs):
+/// callers of [`PciNvme::unmap_region`] keep their own handle and drop it
+/// afterwards.
 pub struct HwDma {
-    space: DmaSpace,
+    space: SpinLock<DmaSpace>,
     frames: &'static dyn FrameSource,
 }
 
 impl core::fmt::Debug for HwDma {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "HwDma({:?})", self.space)
+        write!(f, "HwDma({:?})", self.space.lock().domain().id())
     }
 }
 
 impl HwDma {
-    /// The domain.
-    pub fn space(&self) -> &DmaSpace {
-        &self.space
+    /// Run `f` on the domain (e.g. to count its mappings).
+    pub fn with_space<T>(&self, f: impl FnOnce(&DmaSpace) -> T) -> T {
+        f(&self.space.lock())
     }
 }
 
 impl DmaMemory for HwDma {
     fn alloc_page(&mut self) -> Option<u64> {
-        self.space.alloc_page(self.frames, true).ok()
+        self.space.get_mut().alloc_page(self.frames, true).ok()
     }
     fn free_page(&mut self, iova: u64) {
         // On an invalidation failure the domain keeps (leaks) the page.
-        let _ = self.space.free_page(self.frames, iova);
+        let _ = self.space.get_mut().free_page(self.frames, iova);
     }
     fn read_u64(&self, iova: u64, off: u64) -> Option<u64> {
-        self.space.read_u64(iova, off)
+        self.space.lock().read_u64(iova, off)
     }
     fn write_u64(&self, iova: u64, off: u64, value: u64) -> bool {
-        self.space.write_u64(iova, off, value)
+        self.space.lock().write_u64(iova, off, value)
     }
     fn read_bytes(&self, iova: u64, off: u64, out: &mut [u8]) -> bool {
-        self.space.read_bytes(iova, off, out)
+        self.space.lock().read_bytes(iova, off, out)
     }
     fn write_bytes(&self, iova: u64, off: u64, data: &[u8]) -> bool {
-        self.space.write_bytes(iova, off, data)
+        self.space.lock().write_bytes(iova, off, data)
     }
 }
 
@@ -143,7 +154,7 @@ pub fn attach(addr: PciAddress, frames: &'static dyn FrameSource, cfg: Config) -
     let domain = space.domain().id();
     pci::set_bus_master(addr, true).map_err(NvmeError::Pci)?;
     let mut router = MsixRouter::new(addr);
-    match Controller::init(regs, HwDma { space, frames }, &mut router, cfg) {
+    match Controller::init(regs, HwDma { space: SpinLock::new(space), frames }, &mut router, cfg) {
         Ok(ctrl) => Ok(PciNvme { addr, domain, router, ctrl }),
         Err((e, regs, dma)) => {
             // Controller disabled by init; stop mastering before the domain goes.
@@ -174,6 +185,49 @@ impl PciNvme {
     /// MSI-X `(entry, vector)` routes.
     pub fn routes(&self) -> &[(u16, u8)] {
         self.router.routes()
+    }
+
+    /// Make `data` (rw-) and its PRP `table` (r--, one page) visible to the
+    /// controller at fresh IOVAs of its domain, for zero-copy direct I/O
+    /// ([`Controller::submit_direct`](crate::Controller::submit_direct)).
+    /// The table is filled here (entry *i* = IOVA of data page *i*) before
+    /// the device can see it. Returns the region; undo with
+    /// [`unmap_region`](Self::unmap_region).
+    pub fn map_region(&self, data: &SharedMemory, table: &SharedMemory) -> Result<DirectRegion, NvmeError> {
+        let pages = data.pages() as u64;
+        if pages > MAX_REGION_PAGES || table.pages() != 1 {
+            return Err(NvmeError::BadLength);
+        }
+        let mut space = self.ctrl.dma().space.lock();
+        let iova = space.map_shared(data, true).map_err(NvmeError::Iommu)?;
+        for (i, w) in table.words().iter().enumerate() {
+            let v = if (i as u64) < pages { iova + i as u64 * crate::PAGE as u64 } else { 0 };
+            w.store(v, core::sync::atomic::Ordering::Relaxed);
+        }
+        let t = match space.map_shared(table, false) {
+            Ok(t) => t,
+            Err(e) => {
+                // The caller still holds `data`: this drop is never the last.
+                let _ = space.unmap_shared(iova, pages);
+                return Err(NvmeError::Iommu(e));
+            }
+        };
+        DirectRegion::new(iova, pages, t)
+    }
+
+    /// Remove a region [`map_region`](Self::map_region) made. Returns only
+    /// after the IOTLB no longer holds any of it. The caller must still
+    /// hold its own handles to both shared regions (see [`HwDma`]).
+    pub fn unmap_region(&self, region: &DirectRegion) -> Result<(), NvmeError> {
+        let mut space = self.ctrl.dma().space.lock();
+        let a = space.unmap_shared(region.iova, region.pages);
+        let b = space.unmap_shared(region.table, 1);
+        a.and(b).map_err(NvmeError::Iommu)
+    }
+
+    /// Pages mapped in the controller's domain (leak accounting).
+    pub fn domain_mappings(&self) -> usize {
+        self.ctrl.dma().with_space(|s| s.domain().mappings().count())
     }
 
     /// Shut the controller down and release everything (see the module docs

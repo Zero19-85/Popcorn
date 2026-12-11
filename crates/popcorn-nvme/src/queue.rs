@@ -158,6 +158,57 @@ impl QueuePair {
         Ok(c.result)
     }
 
+    /// Submit every command of `cmds` (CIDs assigned here) in batches of at
+    /// most depth - 1, one doorbell per batch, and reap all completions of a
+    /// batch before the next. Returns DW0 or the status of each command, in
+    /// order; `Err` if the queue itself failed.
+    pub fn execute_batch(
+        &mut self,
+        regs: &impl Registers,
+        dma: &impl DmaMemory,
+        stride: u64,
+        clock: Clock,
+        cmds: &mut [Command],
+    ) -> Result<Vec<Result<u32, NvmeError>>, NvmeError> {
+        let mut out: Vec<Result<u32, NvmeError>> = Vec::with_capacity(cmds.len());
+        let room = usize::from(self.depth - 1);
+        for batch in cmds.chunks_mut(room) {
+            if self.sq_tail != self.sq_head {
+                // Commands from an earlier failure are still queued.
+                return Err(NvmeError::Timeout("submission queue busy"));
+            }
+            let first = self.next_cid;
+            for cmd in batch.iter_mut() {
+                cmd.cid = self.next_cid;
+                self.next_cid = self.next_cid.wrapping_add(1);
+                let base = u64::from(self.sq_tail) * 64;
+                for (i, w) in cmd.encode().into_iter().enumerate() {
+                    if !dma.write_u64(self.sq, base + i as u64 * 8, w) {
+                        return Err(NvmeError::Dma);
+                    }
+                }
+                self.sq_tail = (self.sq_tail + 1) % self.depth;
+            }
+            // One doorbell for the whole batch (SQEs are volatile stores,
+            // the doorbell an uncached MMIO store: program order holds).
+            if !regs.write32(sq_doorbell(self.id, stride), u32::from(self.sq_tail)) {
+                return Err(NvmeError::Mmio);
+            }
+            self.submitted += batch.len() as u64;
+            let mut got: Vec<Option<Result<u32, NvmeError>>> = alloc::vec![None; batch.len()];
+            for _ in 0..batch.len() {
+                let c = self.wait(regs, dma, stride, clock)?;
+                let i = usize::from(c.cid.wrapping_sub(first));
+                if c.sq_id != self.id || i >= batch.len() || got[i].is_some() {
+                    return Err(NvmeError::BadCompletion);
+                }
+                got[i] = Some(if c.ok() { Ok(c.result) } else { Err(NvmeError::Status { sct: c.sct, sc: c.sc }) });
+            }
+            out.extend(got.into_iter().map(|r| r.unwrap_or(Err(NvmeError::BadCompletion))));
+        }
+        Ok(out)
+    }
+
     fn wait(
         &mut self,
         regs: &impl Registers,

@@ -13,7 +13,10 @@
 //!   out* of the personality for the copy. Threads that need it meanwhile
 //!   (a system call or page fault of a sibling) sleep until it is checked
 //!   back in; nothing spins;
-//! * GPU work (DRM ioctls: device commands under the GPU lock).
+//! * GPU work (DRM ioctls: device commands under the GPU lock);
+//! * bypass-lane batches (block lanes under the storage lock, GPU lanes
+//!   under the GPU lock): the job itself takes the ring entries, runs them
+//!   and posts the completions, so the handler changes nothing before it.
 //!
 //! Protocol (the same restart model as a blocked call):
 //!
@@ -48,9 +51,12 @@ use popcorn_frame::user::UserContext;
 use popcorn_fs::service::{ServiceError, open};
 use popcorn_fs::{DirEntry, FsError, ObjectKind, Stat};
 
+use alloc::sync::Arc;
+
 use crate::elf;
 use crate::errno::*;
 use crate::files::{DirOp, o};
+use crate::lanes::{BlockGeometry, LaneCore};
 use popcorn_gpu::kms::{
     ClientId, ConnectorInfo, CrtcInfo, DumbInfo, EncoderInfo, FbInfo, FbRequest, GpuDevice, Kms, KmsError, ModeInfo,
     Node, Resources,
@@ -234,6 +240,21 @@ pub(crate) enum Key {
     /// Copy address space `mm` (checked out while it runs).
     Fork(u64),
     Gpu(GpuJob),
+    /// Serve up to `max` entries of lane `lane` (`write`: the caller may write).
+    Lane {
+        lane: u64,
+        max: u32,
+        write: bool,
+    },
+    /// The block-lane device's geometry.
+    BlkGeometry,
+}
+
+/// What lane work produced.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LaneVal {
+    Served(u64),
+    Geometry(BlockGeometry),
 }
 
 type GpuResult<S> = Result<GpuVal<<S as UserSpace>::Shared>, Errno>;
@@ -245,6 +266,7 @@ enum Out<S: UserSpace> {
     Load(Option<Result<Box<Loaded<S>>, Errno>>),
     Fork(Option<Result<Mm<S>, Errno>>),
     Gpu(GpuResult<S>),
+    Lane(Result<LaneVal, Errno>),
 }
 
 /// A result served to a handler.
@@ -253,6 +275,7 @@ pub(crate) enum Served<S: UserSpace> {
     Load(Result<Box<Loaded<S>>, Errno>),
     Fork(Result<Mm<S>, Errno>),
     Gpu(GpuResult<S>),
+    Lane(Result<LaneVal, Errno>),
 }
 
 /// Per-thread (or kernel caller) record of the current call's jobs.
@@ -274,6 +297,8 @@ enum Work<S: UserSpace> {
     Load(LoadJob),
     Fork { mm: u64, parent: Mm<S> },
     Gpu(GpuJob),
+    Lane { core: Option<Arc<LaneCore<S::Shared>>>, max: u32, write: bool },
+    BlkGeometry,
 }
 
 enum Done<S: UserSpace> {
@@ -281,6 +306,7 @@ enum Done<S: UserSpace> {
     Load(Result<Box<Loaded<S>>, Errno>),
     Fork { mm: u64, parent: Mm<S>, child: Result<Mm<S>, Errno> },
     Gpu(GpuResult<S>),
+    Lane(Result<LaneVal, Errno>),
 }
 
 /// Slow work a system call needs, to be run without the personality lock
@@ -303,6 +329,7 @@ impl<S: UserSpace> core::fmt::Debug for JobOut<S> {
             Done::Load(_) => "load",
             Done::Fork { .. } => "fork",
             Done::Gpu(_) => "gpu",
+            Done::Lane(_) => "lane",
         };
         write!(f, "JobOut({k})")
     }
@@ -319,13 +346,14 @@ pub enum Dispatch<S: UserSpace> {
 }
 
 impl<S: UserSpace> Job<S> {
-    /// What kind of work this is (`fs`, `load`, `fork`, `gpu`).
+    /// What kind of work this is (`fs`, `load`, `fork`, `gpu`, `lane`).
     pub fn kind(&self) -> &'static str {
         match &self.0 {
             Work::Fs(_) => "fs",
             Work::Load(_) => "load",
             Work::Fork { .. } => "fork",
             Work::Gpu(_) => "gpu",
+            Work::Lane { .. } | Work::BlkGeometry => "lane",
         }
     }
 
@@ -340,6 +368,10 @@ impl<S: UserSpace> Job<S> {
                 Done::Fork { mm, parent, child }
             }
             Work::Gpu(j) => Done::Gpu(run_gpu(host, j)),
+            Work::Lane { core, max, write } => {
+                Done::Lane(crate::lanes::run_lane(host, core, max, write).map(LaneVal::Served))
+            }
+            Work::BlkGeometry => Done::Lane(crate::lanes::run_geometry(host).map(LaneVal::Geometry)),
         })
     }
 }
@@ -359,24 +391,26 @@ pub(crate) enum Close {
 pub struct Deferred<S: UserSpace> {
     pub(crate) release: Vec<Mm<S>>,
     pub(crate) close: Vec<Close>,
+    /// Lanes to detach from their device and release.
+    pub(crate) lanes: Vec<Arc<LaneCore<S::Shared>>>,
 }
 
 impl<S: UserSpace> Default for Deferred<S> {
     fn default() -> Self {
-        Self { release: Vec::new(), close: Vec::new() }
+        Self { release: Vec::new(), close: Vec::new(), lanes: Vec::new() }
     }
 }
 
 impl<S: UserSpace> core::fmt::Debug for Deferred<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Deferred({} spaces, {} closes)", self.release.len(), self.close.len())
+        write!(f, "Deferred({} spaces, {} closes, {} lanes)", self.release.len(), self.close.len(), self.lanes.len())
     }
 }
 
 impl<S: UserSpace> Deferred<S> {
     /// Nothing to do.
     pub fn is_empty(&self) -> bool {
-        self.release.is_empty() && self.close.is_empty()
+        self.release.is_empty() && self.close.is_empty() && self.lanes.is_empty()
     }
 
     /// Do it (no personality lock held).
@@ -395,6 +429,9 @@ impl<S: UserSpace> Deferred<S> {
                     host.gpu(|k| k.close(client));
                 }
             }
+        }
+        for core in self.lanes {
+            crate::lanes::close_lane(host, core);
         }
         for mm in self.release {
             drop(mm.release());
@@ -699,6 +736,7 @@ impl<S: UserSpace> Linux<S> {
                 Out::Load(o) => o.take().map(Served::Load),
                 Out::Fork(o) => o.take().map(Served::Fork),
                 Out::Gpu(r) => Some(Served::Gpu(r.clone())),
+                Out::Lane(r) => Some(Served::Lane(*r)),
             };
             if let Some(s) = served {
                 log.cursor += 1;
@@ -733,6 +771,24 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn gpu(&mut self, j: GpuJob) -> GpuResult<S> {
         match self.job(Key::Gpu(j))? {
             Served::Gpu(r) => r,
+            _ => Err(EIO),
+        }
+    }
+
+    /// Serve lane `lane` for the current caller (a job): entries completed.
+    pub(crate) fn lane_job(&mut self, lane: u64, max: u32, write: bool) -> Result<u64, Errno> {
+        match self.job(Key::Lane { lane, max, write })? {
+            Served::Lane(Ok(LaneVal::Served(n))) => Ok(n),
+            Served::Lane(Err(e)) => Err(e),
+            _ => Err(EIO),
+        }
+    }
+
+    /// The block-lane device's geometry (a job).
+    pub(crate) fn blk_geometry(&mut self) -> Result<BlockGeometry, Errno> {
+        match self.job(Key::BlkGeometry)? {
+            Served::Lane(Ok(LaneVal::Geometry(g))) => Ok(g),
+            Served::Lane(Err(e)) => Err(e),
             _ => Err(EIO),
         }
     }
@@ -791,6 +847,11 @@ impl<S: UserSpace> Linux<S> {
             Key::Fs(j) => Work::Fs(j.clone()),
             Key::Load(j) => Work::Load(j.clone()),
             Key::Gpu(j) => Work::Gpu(j.clone()),
+            // A lane closed or revoked meanwhile is served as EACCES.
+            Key::Lane { lane, max, write } => {
+                Work::Lane { core: self.lanes.get(lane).cloned(), max: *max, write: *write }
+            }
+            Key::BlkGeometry => Work::BlkGeometry,
             Key::Fork(mm) => {
                 let slot = self.mms.get_mut(mm).ok_or(*mm)?;
                 match slot.mm.take() {
@@ -820,6 +881,7 @@ impl<S: UserSpace> Linux<S> {
             Done::Fs(r) => Out::Fs(r),
             Done::Load(r) => Out::Load(Some(r)),
             Done::Gpu(r) => Out::Gpu(r),
+            Done::Lane(r) => Out::Lane(r),
         };
         let key = self.logs.get_mut(&who).and_then(|l| l.running.take());
         match (key, self.logs.get_mut(&who)) {

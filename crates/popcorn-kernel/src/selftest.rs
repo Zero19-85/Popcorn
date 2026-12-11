@@ -113,6 +113,9 @@ pub fn run() {
     #[cfg(feature = "selftest-gpu")]
     crate::gputest::run();
 
+    #[cfg(feature = "selftest-win")]
+    crate::wintest::run();
+
     #[cfg(feature = "selftest-thread-stack-overflow")]
     {
         let mut p = popcorn_agent::Process::kernel("overflow");

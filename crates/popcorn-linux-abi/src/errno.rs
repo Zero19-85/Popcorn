@@ -44,6 +44,7 @@ pub const EOVERFLOW: Errno = 75;
 pub const ENOTSOCK: Errno = 88;
 pub const EOPNOTSUPP: Errno = 95;
 pub const ETIMEDOUT: Errno = 110;
+pub const EOWNERDEAD: Errno = 130;
 
 /// Map a PopcornFS error to an errno.
 pub fn from_fs(e: popcorn_fs::FsError) -> Errno {

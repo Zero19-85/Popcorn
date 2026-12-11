@@ -31,12 +31,70 @@ struct TestHost {
     logs: Vec<String>,
     spaces: Vec<MockSpace>,
     kms: Option<Kms<SoftGpu>>,
+    blk: Option<SoftBlk>,
+}
+
+/// A memory-only block-lane device: "DMA" is a copy between its disk and
+/// the attached shared memory, as the IOMMU-mapped NVMe path is in place.
+#[derive(Debug, Default)]
+struct SoftBlk {
+    disk: Vec<u8>,
+    attached: BTreeMap<u64, SoftMemory>,
+    next: u64,
+    /// Operations per `run` (one per lane batch).
+    batches: Vec<usize>,
+}
+
+impl crate::BlockLanes for SoftBlk {
+    type Memory = SoftMemory;
+    fn geometry(&self) -> crate::BlockGeometry {
+        crate::BlockGeometry { block: 512, blocks: self.disk.len() as u64 / 512, max_transfer: 16 * 4096 }
+    }
+    fn attach(&mut self, data: &SoftMemory) -> Result<u64, Errno> {
+        self.next += 1;
+        self.attached.insert(self.next, data.clone());
+        Ok(self.next)
+    }
+    fn detach(&mut self, token: u64) {
+        self.attached.remove(&token);
+    }
+    fn run(&mut self, token: u64, ops: &[crate::BlockOp]) -> Vec<i64> {
+        use crate::BlockOpKind as K;
+        self.batches.push(ops.len());
+        let mem = self.attached[&token].clone();
+        ops.iter()
+            .map(|o| {
+                let (d, n) = (o.dev as usize, o.bytes as usize);
+                match o.kind {
+                    K::Flush => 0,
+                    K::Read => {
+                        assert!(mem.write_bytes(o.offset, &self.disk[d..d + n]));
+                        n as i64
+                    }
+                    K::Write => {
+                        assert!(mem.read_bytes(o.offset, &mut self.disk[d..d + n]));
+                        n as i64
+                    }
+                }
+            })
+            .collect()
+    }
+    fn attached(&self) -> usize {
+        self.attached.len()
+    }
 }
 
 impl Host for TestHost {
     type Space = MockSpace;
     type Disk = MemDisk;
     type Gpu = SoftGpu;
+    type Blk = SoftBlk;
+    fn blk<R>(&mut self, f: impl FnOnce(&mut SoftBlk) -> R) -> Option<R> {
+        self.blk.as_mut().map(f)
+    }
+    fn new_shared(&mut self, pages: usize) -> Result<SoftMemory, Errno> {
+        Ok(SoftMemory::new(pages))
+    }
     fn new_space(&mut self) -> Result<MockSpace, Errno> {
         let s = MockSpace::default();
         self.spaces.push(s.clone());
@@ -133,6 +191,11 @@ const SCREEN: (u32, u32) = (64, 48);
 /// A world; `gpu`: the machine has a (software) GPU and the personality
 /// holds an `Object::Gpu` capability for it.
 fn world_with(gpu: bool) -> World {
+    world_cfg(gpu, true)
+}
+
+/// A world; `ntsync`: the personality holds an `Object::NtSync` capability.
+fn world_cfg(gpu: bool, ntsync: bool) -> World {
     let mut disk = MemDisk::new(2048);
     PopcornFs::format(&mut disk, [1; 16]).unwrap();
     let fs = PopcornFs::mount(disk, [7; 32]).unwrap();
@@ -155,7 +218,10 @@ fn world_with(gpu: bool) -> World {
         reg.grant_original(me, Object::Gpu(1), all).unwrap()
     });
     let kms = gpu.then(|| Kms::new(SoftGpu::new(&[SCREEN])).unwrap());
-    let l = Linux::new(Config { agent: me, auth, vol: Some(root), gpu: gpu_cap });
+    let nt_rights = Rights::READ | Rights::WRITE | Rights::GRANT | Rights::REVOKE;
+    let nt_cap = ntsync.then(|| reg.grant_original(me, Object::NtSync(1), nt_rights).unwrap());
+    let blk_cap = reg.grant_original(me, Object::BlockLane(2), nt_rights).unwrap();
+    let l = Linux::new(Config { agent: me, auth, vol: Some(root), gpu: gpu_cap, ntsync: nt_cap, blk: Some(blk_cap) });
     let agents0 = reg.agents().count();
     let caps0 = reg.caps().len(reg.agent(me).unwrap().caps());
     let h = TestHost {
@@ -167,6 +233,7 @@ fn world_with(gpu: bool) -> World {
         logs: Vec::new(),
         spaces: Vec::new(),
         kms,
+        blk: Some(SoftBlk { disk: std::vec![0; 1 << 20], ..SoftBlk::default() }),
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }
@@ -331,6 +398,9 @@ impl World {
     /// Everything a finished run must have given back.
     fn assert_no_leaks(&mut self) {
         assert_eq!(self.l.residue(), (0, 0, 0), "files, pipes, address spaces");
+        assert_eq!(self.l.ntsync_residue(), (0, 0), "NT-sync objects, queued waits");
+        assert_eq!(self.l.lane_residue(), (0, 0), "lanes, rings");
+        assert_eq!(self.h.blk.as_ref().map_or(0, |b| b.attached.len()), 0, "lane memory still device-visible");
         assert_eq!(self.l.thread_count(), 0);
         assert!(self.l.futexes.is_empty());
         for (i, s) in self.h.spaces.iter().enumerate() {
@@ -1439,5 +1509,802 @@ fn drm_mappings_are_shared_across_fork_and_released_at_exit() {
     w.exit(pid, 0);
     w.l.reap(pid);
     assert_eq!(m1.handles(), 1, "everything else let go");
+    w.assert_no_leaks();
+}
+
+// ---- /dev/ntsync ----------------------------------------------------------------
+
+mod nt {
+    pub use crate::ntsync::ioc::*;
+    pub const FOREVER: u64 = u64::MAX;
+}
+
+impl World {
+    /// An ioctl with a raw request code and `arg` copied in and out.
+    fn ioctl_raw(&mut self, tid: Id, fd: i64, req: u32, arg: &[u8]) -> (i64, Vec<u8>) {
+        let a = self.scratch(tid, 4096);
+        self.poke(tid, a, arg);
+        let r = self.call(tid, nr::IOCTL, &[fd as u64, u64::from(req), a]);
+        let out = self.peek(tid, a, arg.len());
+        self.call(tid, nr::MUNMAP, &[a, 4096]);
+        (r, out)
+    }
+
+    fn nt_create(&mut self, tid: Id, dev: i64, req: u32, a: u32, b: u32) -> i64 {
+        self.ioctl_raw(tid, dev, req, &[a.to_le_bytes(), b.to_le_bytes()].concat()).0
+    }
+
+    /// `struct ntsync_wait_args` for `fds` in fresh memory: (args, fds array).
+    fn nt_wait_args(&mut self, tid: Id, fds: &[i64], timeout: u64, owner: u32, alert: i64) -> u64 {
+        let mem = self.scratch(tid, 4096);
+        let arr: Vec<u8> = fds.iter().flat_map(|&f| (f as u32).to_le_bytes()).collect();
+        self.poke(tid, mem + 256, &arr);
+        let mut b = [0u8; 40];
+        p64(&mut b, 0, timeout);
+        p64(&mut b, 8, mem + 256);
+        p32(&mut b, 16, fds.len() as u32);
+        p32(&mut b, 28, owner);
+        p32(&mut b, 32, alert as u32);
+        self.poke(tid, mem, &b);
+        mem
+    }
+
+    /// Start a wait on `tid` (it may block): the outcome and the args address.
+    fn nt_wait(&mut self, tid: Id, dev: i64, all: bool, fds: &[i64], timeout: u64, owner: u32) -> (Out, u64) {
+        let args = self.nt_wait_args(tid, fds, timeout, owner, 0);
+        let req = if all { nt::WAIT_ALL } else { nt::WAIT_ANY };
+        (self.sys(tid, nr::IOCTL, &[dev as u64, u64::from(req), args]), args)
+    }
+
+    fn nt_read(&mut self, tid: Id, fd: i64, req: u32) -> (i64, u32, u32) {
+        let (r, b) = self.ioctl_raw(tid, fd, req, &[0; 8]);
+        (r, g32(&b, 0), g32(&b, 4))
+    }
+
+    fn nt_index(&mut self, tid: Id, args: u64) -> u32 {
+        u32::from_le_bytes(self.peek(tid, args + 20, 4).try_into().unwrap())
+    }
+}
+
+#[test]
+fn ntsync_semaphores_mutexes_events_and_waits() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let dev = w.open(pid, "/dev/ntsync", O_RDWR | O_CLOEXEC);
+    assert!(dev >= 0, "open /dev/ntsync: {dev}");
+    let path = w.cstr(pid, &format!("/proc/self/fd/{dev}"));
+    let buf = w.scratch(pid, 4096);
+    let n = w.call(pid, nr::READLINK, &[path, buf, 64]);
+    assert_eq!(w.peek(pid, buf, n as usize), b"/dev/ntsync");
+    assert_eq!(w.nt_create(pid, dev, nt::CREATE_SEM, 3, 2), -EINVAL, "count > max");
+    assert_eq!(w.nt_create(pid, dev, nt::CREATE_MUTEX, 4, 0), -EINVAL, "owner without count");
+    let s = w.nt_create(pid, dev, nt::CREATE_SEM, 0, 2);
+    let m = w.nt_create(pid, dev, nt::CREATE_MUTEX, 0, 0);
+    let e = w.nt_create(pid, dev, nt::CREATE_EVENT, 1, 0);
+    let auto = w.nt_create(pid, dev, nt::CREATE_EVENT, 0, 0);
+    assert!(s > dev && m > s && e > m && auto > e);
+    assert_eq!(w.call(pid, nr::FCNTL, &[s as u64, 1]), 1, "object fds are close-on-exec");
+    let mem = w.scratch(pid, 3 * 4096);
+    let t = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, mem + 3 * 4096, mem, 0, 0]) as Id;
+    let t2 = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, mem + 2 * 4096, mem, 0, 0]) as Id;
+
+    // Wait-any on an empty semaphore sleeps; a release hands the count over.
+    let (out, args) = w.nt_wait(t, dev, false, &[s], nt::FOREVER, 0);
+    assert_eq!(out, Out::Blocked(None));
+    assert!(!w.take_woken(t));
+    assert_eq!(w.resume(t), Out::Blocked(None), "spurious wake-up: back to sleep");
+    let (r, prev) = w.ioctl_raw(pid, s, nt::SEM_RELEASE, &1u32.to_le_bytes());
+    assert_eq!((r, g32(&prev, 0)), (0, 0), "previous count");
+    assert!(w.take_woken(t));
+    assert_eq!(w.resume(t), Out::Val(0));
+    assert_eq!(w.nt_index(t, args), 0);
+    assert_eq!(w.nt_read(pid, s, nt::SEM_READ), (0, 0, 2), "the waiter took it");
+    assert_eq!(w.ioctl_raw(pid, s, nt::SEM_RELEASE, &3u32.to_le_bytes()).0, -EOVERFLOW);
+
+    // Wait-all: nothing is taken until everything can be.
+    let deadline = w.h.now + 5_000_000;
+    let (out, args) = w.nt_wait(t, dev, true, &[s, m, e], deadline, 7);
+    assert_eq!(out, Out::Blocked(Some(deadline)));
+    w.ioctl_raw(pid, s, nt::SEM_RELEASE, &1u32.to_le_bytes());
+    assert!(!w.take_woken(t));
+    assert_eq!(w.nt_read(pid, s, nt::SEM_READ), (0, 1, 2), "partial: semaphore untouched");
+    assert_eq!(w.ioctl_raw(pid, e, nt::EVENT_SET, &[0; 4]).0, 0);
+    assert!(w.take_woken(t));
+    assert_eq!(w.resume(t), Out::Val(0));
+    assert_eq!(w.nt_index(t, args), 0);
+    assert_eq!(w.nt_read(pid, s, nt::SEM_READ), (0, 0, 2));
+    assert_eq!(w.nt_read(pid, m, nt::MUTEX_READ), (0, 7, 1));
+    assert_eq!(w.nt_read(pid, e, nt::EVENT_READ), (0, 1, 1), "manual-reset stays signaled");
+
+    // An abandoned mutex: the next owner gets it with EOWNERDEAD.
+    let (out, args) = w.nt_wait(t2, dev, false, &[auto, m], nt::FOREVER, 8);
+    assert_eq!(out, Out::Blocked(None));
+    let mut unlock = [0u8; 8];
+    p32(&mut unlock, 0, 8);
+    assert_eq!(w.ioctl_raw(pid, m, nt::MUTEX_UNLOCK, &unlock).0, -EPERM, "not the owner");
+    assert_eq!(w.ioctl_raw(pid, m, nt::MUTEX_KILL, &7u32.to_le_bytes()).0, 0);
+    assert!(w.take_woken(t2));
+    assert_eq!(w.resume(t2), Out::Val(-EOWNERDEAD));
+    assert_eq!(w.nt_index(t2, args), 1);
+    assert_eq!(w.nt_read(pid, m, nt::MUTEX_READ), (0, 8, 1), "acquired, no longer abandoned");
+    let (r, b) = w.ioctl_raw(pid, m, nt::MUTEX_UNLOCK, &unlock);
+    assert_eq!((r, g32(&b, 4)), (0, 1), "previous recursion count");
+    // Recursive acquisition by the same owner; abandonment without waiters.
+    for _ in 0..2 {
+        assert_eq!(w.nt_wait(t, dev, false, &[m], nt::FOREVER, 9).0, Out::Val(0));
+    }
+    assert_eq!(w.nt_read(pid, m, nt::MUTEX_READ), (0, 9, 2));
+    assert_eq!(w.ioctl_raw(pid, m, nt::MUTEX_KILL, &9u32.to_le_bytes()).0, 0);
+    assert_eq!(w.nt_read(pid, m, nt::MUTEX_READ), (-EOWNERDEAD, 0, 0));
+    assert_eq!(w.nt_wait(t, dev, false, &[m], nt::FOREVER, 9).0, Out::Val(-EOWNERDEAD));
+    unlock[..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(w.ioctl_raw(pid, m, nt::MUTEX_UNLOCK, &unlock).0, 0);
+
+    // Auto-reset events wake one waiter; a pulse wakes current waiters only.
+    assert_eq!(w.nt_wait(t, dev, false, &[auto], nt::FOREVER, 0).0, Out::Blocked(None));
+    assert_eq!(w.nt_wait(t2, dev, false, &[auto], nt::FOREVER, 0).0, Out::Blocked(None));
+    let (r, b) = w.ioctl_raw(pid, auto, nt::EVENT_SET, &[0; 4]);
+    assert_eq!((r, g32(&b, 0)), (0, 0));
+    assert!(w.take_woken(t) && !w.take_woken(t2));
+    assert_eq!(w.resume(t), Out::Val(0));
+    assert_eq!(w.ioctl_raw(pid, auto, nt::EVENT_PULSE, &[0; 4]).0, 0);
+    assert!(w.take_woken(t2));
+    assert_eq!(w.resume(t2), Out::Val(0));
+    assert_eq!(w.nt_read(pid, auto, nt::EVENT_READ), (0, 0, 0));
+
+    // Timeouts: absolute CLOCK_MONOTONIC; already expired = poll.
+    let d = w.h.now + 1_000_000;
+    assert_eq!(w.nt_wait(t, dev, false, &[auto], d, 0).0, Out::Blocked(Some(d)));
+    w.h.now = d;
+    assert_eq!(w.resume(t), Out::Val(-ETIMEDOUT));
+    assert_eq!(w.nt_wait(t, dev, false, &[auto], 0, 0).0, Out::Val(-ETIMEDOUT));
+
+    // Refusals.
+    assert_eq!(w.nt_wait(t, dev, true, &[s, s], nt::FOREVER, 1).0, Out::Val(-EINVAL), "duplicates in wait-all");
+    assert_eq!(w.nt_wait(t, dev, false, &[1], nt::FOREVER, 1).0, Out::Val(-EINVAL), "not an ntsync object");
+    assert_eq!(w.nt_wait(t, dev, false, &[m], nt::FOREVER, 0).0, Out::Val(-EINVAL), "a mutex needs an owner");
+    assert_eq!(w.nt_wait(t, dev, false, &vec![s; 65], nt::FOREVER, 1).0, Out::Val(-EINVAL));
+    let dev2 = w.open(pid, "/dev/ntsync", O_RDWR);
+    let foreign = w.nt_create(pid, dev2, nt::CREATE_EVENT, 1, 1);
+    assert_eq!(w.nt_wait(t, dev, false, &[foreign], nt::FOREVER, 1).0, Out::Val(-EINVAL), "another device's object");
+    let args = w.nt_wait_args(t, &[e], nt::FOREVER, 0, 0);
+    w.poke(t, args + 36, &1u32.to_le_bytes());
+    assert_eq!(w.sys(t, nr::IOCTL, &[dev as u64, u64::from(nt::WAIT_ANY), args]), Out::Val(-EINVAL), "pad");
+    assert_eq!(w.nt_read(pid, e, nt::SEM_READ).0, -EINVAL, "wrong object type");
+    assert_eq!(w.ioctl_raw(pid, e, 0x4e99, &[0; 8]).0, -ENOTTY);
+    assert_eq!(w.ioctl_raw(pid, dev, nt::SEM_READ, &[0; 8]).0, -ENOTTY, "object request on the device");
+    assert_eq!(w.call(pid, nr::READ, &[s as u64, buf, 8]), -EINVAL);
+
+    // A thread killed while waiting leaves nothing queued; closing every
+    // descriptor frees the objects (the waiter's references included).
+    assert_eq!(w.nt_wait(t2, dev, true, &[s, auto], nt::FOREVER, 3).0, Out::Blocked(None));
+    assert_eq!(w.l.ntsync_residue(), (5, 1));
+    for fd in [s, m, e, auto, foreign] {
+        assert_eq!(w.call(pid, nr::CLOSE, &[fd as u64]), 0);
+    }
+    assert_eq!(w.l.ntsync_residue(), (2, 1), "the queued wait keeps its objects");
+    assert_eq!(w.sys(t, nr::EXIT, &[0]), Out::Exit);
+    w.exit(pid, 0);
+    assert!(w.take_woken(t2));
+    assert_eq!(w.resume(t2), Out::Exit);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn ntsync_is_bounded_by_its_capability() {
+    let mut w = world_cfg(false, false);
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    assert_eq!(w.open(pid, "/dev/ntsync", O_RDWR), -EACCES, "no NT-sync capability");
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    let mut w = world();
+    let ro = w.start("/bin/prog", &["prog"], Rights::READ);
+    let dev = w.open(ro, "/dev/ntsync", O_RDWR);
+    assert!(dev >= 0);
+    assert_eq!(w.nt_create(ro, dev, nt::CREATE_EVENT, 1, 1), -EACCES, "READ cannot create");
+    w.exit(ro, 0);
+    w.l.reap(ro);
+    // Revoking the personality's capability stops every process at once.
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let dev = w.open(pid, "/dev/ntsync", O_RDWR);
+    let ev = w.nt_create(pid, dev, nt::CREATE_EVENT, 1, 0);
+    assert_eq!(w.ioctl_raw(pid, ev, nt::EVENT_SET, &[0; 4]).0, 0);
+    let cap = w.l.config().ntsync.unwrap();
+    let me = w.me;
+    w.h.reg.revoke(me, cap).unwrap();
+    assert_eq!(w.ioctl_raw(pid, ev, nt::EVENT_SET, &[0; 4]).0, -EACCES);
+    assert_eq!(w.nt_wait(pid, dev, false, &[ev], nt::FOREVER, 0).0, Out::Val(-EACCES));
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+// ---- signals / Syscall User Dispatch -------------------------------------------
+
+const SIGSYS: u64 = 31;
+const SA_SIGINFO_RESTORER: u64 = 0x4 | 0x0400_0000;
+const HANDLER: u64 = 0x40_3000;
+const RESTORER: u64 = 0x40_3800;
+/// The "Windows" code: outside the exclusion range.
+const PE_RIP: u64 = 0x40_8005;
+/// The exclusion range (the "unix side").
+const UNIX: (u64, u64) = (0x40_1000, 0x1000);
+
+impl World {
+    fn sigaction(&mut self, tid: Id, signo: u64, handler: u64, flags: u64, mask: u64) -> i64 {
+        let a = self.scratch(tid, 4096);
+        let b = [handler, flags, RESTORER, mask].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        self.poke(tid, a, &b);
+        self.call(tid, nr::RT_SIGACTION, &[signo, a, 0, 8])
+    }
+
+    fn set_rip(&mut self, tid: Id, rip: u64) {
+        self.ctx.get_mut(&tid).unwrap().regs.rip = rip;
+    }
+
+    fn sigmask(&mut self, tid: Id) -> u64 {
+        let a = self.scratch(tid, 4096);
+        assert_eq!(self.call(tid, nr::RT_SIGPROCMASK, &[0, 0, a, 8]), 0);
+        self.u64_at(tid, a)
+    }
+
+    /// A process with a SIGSYS handler and dispatch on: (pid, selector).
+    fn dispatching(&mut self) -> (Id, u64) {
+        let pid = self.start("/bin/prog", &["prog"], rw());
+        assert_eq!(self.sigaction(pid, SIGSYS, HANDLER, SA_SIGINFO_RESTORER, 0), 0);
+        let sel = self.scratch(pid, 4096);
+        assert_eq!(self.call(pid, nr::PRCTL, &[59, 1, UNIX.0, UNIX.1, sel]), 0);
+        self.poke(pid, sel, &[1]);
+        (pid, sel)
+    }
+}
+
+#[test]
+fn syscall_user_dispatch_redirects_to_sigsys_and_back() {
+    let mut w = world();
+    let (pid, sel) = w.dispatching();
+    // A "Windows" system call (NtXxx number 0x55) from outside the range.
+    w.set_rip(pid, PE_RIP);
+    let before = w.ctx[&pid].clone();
+    let calls = w.l.stats().syscalls;
+    assert_eq!(w.sys(pid, 0x55, &[11, 22, 33]), Out::Val(0), "the handler starts with RAX = 0");
+    assert_eq!(w.l.stats().dispatched, 1);
+    assert!(!w.l.stats().unknown.contains_key(&0x55), "the call itself never ran");
+    let c = w.ctx[&pid].clone();
+    assert_eq!((c.regs.rip, c.regs.rdi), (HANDLER, SIGSYS));
+    assert_eq!(c.regs.rsp % 16, 8);
+    assert_eq!(w.u64_at(pid, c.regs.rsp), RESTORER);
+    let info = w.peek(pid, c.regs.rsi, 32);
+    assert_eq!((g32(&info, 0), g32(&info, 8)), (31, 2), "SIGSYS / SYS_USER_DISPATCH");
+    assert_eq!(g64(&info, 16), PE_RIP, "si_call_addr");
+    assert_eq!((g32(&info, 24), g32(&info, 28)), (0x55, 0xC000_003E), "si_syscall, si_arch");
+    let uc = c.regs.rdx;
+    assert_eq!(w.u64_at(pid, uc + 40 + 13 * 8), 0x55, "RAX rolled back to the call number");
+    // In the handler: SIGSYS is blocked; dispatch is still on, so the
+    // handler flips the selector to ALLOW before making system calls.
+    w.poke(pid, sel, &[0]);
+    assert_eq!(w.sigmask(pid), 1 << 30);
+    assert_eq!(w.call(pid, nr::GETPID, &[]), i64::from(pid));
+    // Emulate: result in RAX, then return through the restorer.
+    w.poke(pid, uc + 40 + 13 * 8, &0x1234u64.to_le_bytes());
+    let frame = w.ctx[&pid].regs.rsp;
+    w.ctx.get_mut(&pid).unwrap().regs.rsp = frame + 8;
+    w.set_rip(pid, RESTORER + 7);
+    assert_eq!(w.sys(pid, nr::RT_SIGRETURN, &[]), Out::Val(0x1234));
+    let c = w.ctx[&pid].clone();
+    let mut want = before.regs;
+    (want.rax, want.rdi, want.rsi, want.rdx, want.r10, want.r8, want.r9) = (0x1234, 11, 22, 33, 0, 0, 0);
+    assert_eq!(c.regs, want, "back where the call was made, every register restored");
+    assert_eq!(w.sigmask(pid), 0, "mask restored");
+    assert_eq!(w.l.stats().sigreturns, 1);
+    // Selector ALLOW: calls from anywhere run.
+    assert_eq!(w.call(pid, nr::GETPID, &[]), i64::from(pid));
+    // Selector BLOCK, but inside the exclusion range: runs.
+    w.poke(pid, sel, &[1]);
+    w.set_rip(pid, UNIX.0 + 0x80);
+    assert_eq!(w.call(pid, nr::GETPID, &[]), i64::from(pid));
+    w.set_rip(pid, UNIX.0 + UNIX.1);
+    assert_eq!(w.sys(pid, nr::GETPID, &[]), Out::Val(0), "first byte past the range: dispatched");
+    assert!(w.l.stats().syscalls > calls);
+    // New threads start without dispatch.
+    w.poke(pid, sel, &[0]);
+    let mem = w.scratch(pid, 4096);
+    let t = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, mem + 4096, mem, 0, 0]) as Id;
+    assert_eq!(w.ctx[&t].syscall_dispatch(), None);
+    assert!(w.ctx[&pid].syscall_dispatch().is_some());
+    assert_eq!(w.sys(t, nr::EXIT, &[0]), Out::Exit);
+    // Turning it off.
+    assert_eq!(w.call(pid, nr::PRCTL, &[59, 0, 1, 0, 0]), -EINVAL);
+    assert_eq!(w.call(pid, nr::PRCTL, &[59, 0, 0, 0, 0]), 0);
+    assert_eq!(w.ctx[&pid].syscall_dispatch(), None);
+    assert_eq!(w.call(pid, nr::PRCTL, &[59, 1, u64::MAX, 2, 0]), -EINVAL, "wrapping range");
+    assert_eq!(w.call(pid, nr::PRCTL, &[59, 1, 0, 0, 1 << 47]), -EFAULT, "kernel-half selector");
+    assert_eq!(w.call(pid, nr::PRCTL, &[59, 9, 0, 0, 0]), -EINVAL);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn syscall_user_dispatch_kills_where_linux_does() {
+    use crate::ExitStatus::Signal;
+    let mut w = world();
+    // A selector that is neither ALLOW nor BLOCK: SIGSYS.
+    let (pid, sel) = w.dispatching();
+    w.poke(pid, sel, &[2]);
+    w.set_rip(pid, PE_RIP);
+    assert_eq!(w.sys(pid, nr::GETPID, &[]), Out::Exit);
+    assert_eq!(w.l.reap(pid), Some(Signal(31)));
+    // An unreadable selector: SIGSEGV.
+    let (pid, sel) = w.dispatching();
+    assert_eq!(w.call(pid, nr::MUNMAP, &[sel, 4096]), 0);
+    w.set_rip(pid, PE_RIP);
+    assert_eq!(w.sys(pid, nr::GETPID, &[]), Out::Exit);
+    assert_eq!(w.l.reap(pid), Some(Signal(11)));
+    // No handler, or SIGSYS blocked: SIGSYS.
+    let (pid, _) = w.dispatching();
+    assert_eq!(w.sigaction(pid, SIGSYS, 0, 0, 0), 0);
+    w.set_rip(pid, PE_RIP);
+    assert_eq!(w.sys(pid, nr::GETPID, &[]), Out::Exit);
+    assert_eq!(w.l.reap(pid), Some(Signal(31)));
+    let (pid, _) = w.dispatching();
+    let set = w.scratch(pid, 4096);
+    w.poke(pid, set, &(1u64 << 30).to_le_bytes());
+    assert_eq!(w.call(pid, nr::RT_SIGPROCMASK, &[0, set, 0, 8]), 0);
+    w.set_rip(pid, PE_RIP);
+    assert_eq!(w.sys(pid, nr::GETPID, &[]), Out::Exit);
+    assert_eq!(w.l.reap(pid), Some(Signal(31)));
+    // A handler without SA_RESTORER cannot be entered: SIGSEGV.
+    let (pid, _) = w.dispatching();
+    assert_eq!(w.sigaction(pid, SIGSYS, HANDLER, 0x4, 0), 0);
+    w.set_rip(pid, PE_RIP);
+    assert_eq!(w.sys(pid, nr::GETPID, &[]), Out::Exit);
+    assert_eq!(w.l.reap(pid), Some(Signal(11)));
+    // A forged frame (MXCSR with reserved bits) is refused: SIGSEGV.
+    let (pid, sel) = w.dispatching();
+    w.set_rip(pid, PE_RIP);
+    assert_eq!(w.sys(pid, nr::GETPID, &[]), Out::Val(0));
+    w.poke(pid, sel, &[0]);
+    let uc = w.ctx[&pid].regs.rdx;
+    let fp = w.u64_at(pid, uc + 40 + 23 * 8);
+    w.poke(pid, fp + 24, &u32::MAX.to_le_bytes());
+    let frame = w.ctx[&pid].regs.rsp;
+    w.ctx.get_mut(&pid).unwrap().regs.rsp = frame + 8;
+    assert_eq!(w.sys(pid, nr::RT_SIGRETURN, &[]), Out::Exit);
+    assert_eq!(w.l.reap(pid), Some(Signal(11)));
+    assert!(w.h.logs.iter().any(|l| l.contains("rt_sigreturn refused")));
+    w.assert_no_leaks();
+}
+
+#[test]
+fn sigaction_sigprocmask_sigaltstack_round_trip() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    assert_eq!(w.sigaction(pid, 10, HANDLER, SA_SIGINFO_RESTORER | 0x0800_0000, 0b1010 | (1 << 8)), 0);
+    let old = w.scratch(pid, 4096);
+    assert_eq!(w.call(pid, nr::RT_SIGACTION, &[10, 0, old, 8]), 0);
+    let b = w.peek(pid, old, 32);
+    assert_eq!(
+        (g64(&b, 0), g64(&b, 8), g64(&b, 16), g64(&b, 24)),
+        (HANDLER, SA_SIGINFO_RESTORER | 0x0800_0000, RESTORER, 0b1010)
+    );
+    assert_eq!(w.sigaction(pid, 9, HANDLER, 0, 0), -EINVAL, "SIGKILL cannot be caught");
+    assert_eq!(w.call(pid, nr::RT_SIGACTION, &[10, 0, old, 16]), -EINVAL, "sigsetsize");
+    // Masks: SIGKILL / SIGSTOP never stick.
+    let set = w.scratch(pid, 4096);
+    w.poke(pid, set, &u64::MAX.to_le_bytes());
+    assert_eq!(w.call(pid, nr::RT_SIGPROCMASK, &[2, set, 0, 8]), 0);
+    assert_eq!(w.sigmask(pid), u64::MAX & !(1 << 8) & !(1 << 18));
+    w.poke(pid, set, &(1u64 << 1).to_le_bytes());
+    assert_eq!(w.call(pid, nr::RT_SIGPROCMASK, &[1, set, 0, 8]), 0);
+    assert_eq!(w.sigmask(pid) & 2, 0);
+    w.poke(pid, set, &0u64.to_le_bytes());
+    assert_eq!(w.call(pid, nr::RT_SIGPROCMASK, &[2, set, 0, 8]), 0);
+    // Alternate stacks.
+    let ss = w.scratch(pid, 4096);
+    let stack = w.scratch(pid, 16384);
+    let mut b = [0u8; 24];
+    p64(&mut b, 0, stack);
+    p64(&mut b, 16, 1024);
+    w.poke(pid, ss, &b);
+    assert_eq!(w.call(pid, nr::SIGALTSTACK, &[ss, 0]), -ENOMEM, "smaller than MINSIGSTKSZ");
+    p64(&mut b, 16, 16384);
+    w.poke(pid, ss, &b);
+    assert_eq!(w.call(pid, nr::SIGALTSTACK, &[ss, 0]), 0);
+    assert_eq!(w.call(pid, nr::SIGALTSTACK, &[0, old]), 0);
+    let o = w.peek(pid, old, 24);
+    assert_eq!((g64(&o, 0), g32(&o, 8), g64(&o, 16)), (stack, 0, 16384));
+    // Frames go there for SA_ONSTACK handlers.
+    assert_eq!(w.sigaction(pid, SIGSYS, HANDLER, SA_SIGINFO_RESTORER | 0x0800_0000, 0), 0);
+    let sel = w.scratch(pid, 4096);
+    w.poke(pid, sel, &[1]);
+    assert_eq!(w.call(pid, nr::PRCTL, &[59, 1, 0, 0, sel]), 0);
+    assert_eq!(w.sys(pid, 0x18, &[]), Out::Val(0));
+    let rsp = w.ctx[&pid].regs.rsp;
+    assert!(rsp > stack && rsp < stack + 16384, "frame on the alternate stack");
+    w.poke(pid, sel, &[0]);
+    assert_eq!(w.call(pid, nr::SIGALTSTACK, &[0, old]), 0);
+    assert_eq!(g32(&w.peek(pid, old, 24), 8), 1, "SS_ONSTACK while on it");
+    assert_eq!(w.call(pid, nr::SIGALTSTACK, &[ss, 0]), -EPERM, "cannot change it while on it");
+    // Thread pointers: ARCH_SET_FS / ARCH_GET_GS.
+    assert_eq!(w.call(pid, nr::ARCH_PRCTL, &[0x1002, 0x7000_2000]), 0);
+    assert_eq!(w.call(pid, nr::ARCH_PRCTL, &[0x1001, 0x7000_3000]), 0);
+    assert_eq!(w.call(pid, nr::ARCH_PRCTL, &[0x1004, old]), 0);
+    assert_eq!(w.u64_at(pid, old), 0x7000_3000);
+    assert_eq!((w.ctx[&pid].fs_base, w.ctx[&pid].gs_base), (0x7000_2000, 0x7000_3000));
+    assert_eq!(w.call(pid, nr::ARCH_PRCTL, &[0x1001, 1 << 47]), -EPERM);
+    // execve resets handlers and the alternate stack, and turns dispatch off.
+    let prog = w.cstr(pid, "/bin/prog");
+    assert_eq!(w.sys(pid, nr::EXECVE, &[prog, 0, 0]), Out::Val(0));
+    let old = w.scratch(pid, 4096);
+    assert_eq!(w.call(pid, nr::RT_SIGACTION, &[10, 0, old, 8]), 0);
+    assert_eq!(g64(&w.peek(pid, old, 8), 0), 0, "SIG_DFL after exec");
+    assert_eq!(w.ctx[&pid].syscall_dispatch(), None);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+// ---- bypass lanes -------------------------------------------------------------
+
+mod lane {
+    pub use crate::lanes::ioc::*;
+    pub use crate::lanes::op::*;
+}
+
+const PROT_RW: u64 = 3;
+use crate::lanes::{DATA_OFFSET, MAX_DATA_PAGES};
+
+/// Ring 3's side of a lane ring (the popcorn-ring SPSC layout), driven
+/// straight on the shared memory as user code would through its mapping.
+struct UserRing {
+    mem: SoftMemory,
+    sq: u64,
+    cq: u64,
+    cq_word: usize,
+    sq_tail: u64,
+    cq_head: u64,
+}
+
+impl UserRing {
+    fn push(&mut self, s: popcorn_ring::Sqe) -> bool {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        use popcorn_ring::Entry;
+        let w = self.mem.words();
+        if self.sq_tail - w[8].load(Acquire) == self.sq {
+            return false;
+        }
+        let mut e = [0u64; 4];
+        s.encode(&mut e);
+        let slot = 16 + (self.sq_tail % self.sq) as usize * 4;
+        for (i, v) in e.into_iter().enumerate() {
+            w[slot + i].store(v, Relaxed);
+        }
+        self.sq_tail += 1;
+        w[0].store(self.sq_tail, Release);
+        true
+    }
+
+    fn pop(&mut self) -> Option<popcorn_ring::Cqe> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        use popcorn_ring::Entry;
+        let w = self.mem.words();
+        if w[self.cq_word].load(Acquire) == self.cq_head {
+            return None;
+        }
+        let slot = self.cq_word + 16 + (self.cq_head % self.cq) as usize * 2;
+        let c = popcorn_ring::Cqe::decode(&[w[slot].load(Relaxed), w[slot + 1].load(Relaxed)]);
+        self.cq_head += 1;
+        w[self.cq_word + 8].store(self.cq_head, Release);
+        Some(c)
+    }
+
+    /// Every completion now: user_data -> result.
+    fn drain(&mut self) -> BTreeMap<u64, i64> {
+        core::iter::from_fn(|| self.pop()).map(|c| (c.user_data, c.result)).collect()
+    }
+}
+
+fn sqe(opcode: u16, user_data: u64, addr: u64, len: u32, arg: u64) -> popcorn_ring::Sqe {
+    popcorn_ring::Sqe { opcode, flags: 0, len, user_data, addr, arg }
+}
+
+impl World {
+    /// `struct popcorn_lane_create` round trip: (result, structure after).
+    fn lane_create(&mut self, tid: Id, fd: i64, req: u32, sq: u32, data_pages: u32) -> (i64, Vec<u8>) {
+        let mut q = [0u8; 56];
+        p32(&mut q, 0, sq);
+        p32(&mut q, 4, data_pages);
+        self.ioctl_raw(tid, fd, req, &q)
+    }
+
+    fn lane_mmap(&mut self, tid: Id, fd: i64, off: u64, len: u64, prot: u64, flags: u64) -> i64 {
+        self.call(tid, nr::MMAP, &[0, len, prot, flags, fd as u64, off])
+    }
+
+    /// Map lane `fd`'s ring and attach Ring 3's side to it.
+    fn user_ring(&mut self, tid: Id, fd: i64, info: &[u8]) -> (u64, UserRing) {
+        let va = self.lane_mmap(tid, fd, 0, g64(info, 16), PROT_RW, MAP_SHARED);
+        assert!(va > 0, "ring mmap: {va}");
+        let mem = self.device_memory(va as u64)[0].0.clone();
+        let ring = UserRing {
+            mem,
+            sq: u64::from(g32(info, 0)),
+            cq: u64::from(g32(info, 8)),
+            cq_word: (g64(info, 24) / 8) as usize,
+            sq_tail: 0,
+            cq_head: 0,
+        };
+        (va as u64, ring)
+    }
+
+    fn enter(&mut self, tid: Id, fd: i64, max: u64) -> i64 {
+        self.call(tid, nr::IOCTL, &[fd as u64, u64::from(lane::ENTER), max])
+    }
+}
+
+fn bytes_pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)).collect()
+}
+
+#[test]
+fn block_lanes_are_zero_copy_batched_and_bounded_by_the_capability() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let dev = w.open(pid, "/dev/nvme-lane", O_RDWR | O_CLOEXEC);
+    assert!(dev >= 0, "open: {dev}");
+    let link = w.cstr(pid, &std::format!("/proc/self/fd/{dev}"));
+    let buf = w.scratch(pid, 4096);
+    let n = w.call(pid, nr::READLINK, &[link, buf, 64]);
+    assert_eq!(w.peek(pid, buf, n as usize), b"/dev/nvme-lane");
+
+    // Requests are checked exactly.
+    assert_eq!(w.lane_create(pid, dev, lane::BLK_CREATE, 3, 4).0, -EINVAL, "SQ not a power of two");
+    assert_eq!(w.lane_create(pid, dev, lane::BLK_CREATE, 2048, 4).0, -EINVAL, "SQ too large");
+    assert_eq!(w.lane_create(pid, dev, lane::BLK_CREATE, 8, 0).0, -EINVAL, "no data area");
+    assert_eq!(w.lane_create(pid, dev, lane::BLK_CREATE, 8, MAX_DATA_PAGES + 1).0, -EINVAL);
+    let mut q = [0u8; 56];
+    p32(&mut q, 0, 8);
+    p32(&mut q, 4, 4);
+    q[50] = 1;
+    assert_eq!(w.ioctl_raw(pid, dev, lane::BLK_CREATE, &q).0, -EINVAL, "reserved bytes");
+    assert_eq!(w.ioctl_raw(pid, dev, lane::ENTER, &[0; 8]).0, -ENOTTY, "ENTER on the device");
+
+    let (fd, info) = w.lane_create(pid, dev, lane::BLK_CREATE, 8, 4);
+    assert!(fd >= 0, "create: {fd}");
+    assert_eq!(i64::from(g32(&info, 12)), fd);
+    assert_eq!(g32(&info, 8), 16, "CQ twice the SQ");
+    assert_eq!((g64(&info, 16), g64(&info, 24)), (4096, 48 * 8), "ring bytes, CQ offset (own cache line)");
+    assert_eq!(g64(&info, 32), DATA_OFFSET);
+    assert_eq!((g32(&info, 40), g32(&info, 44), g64(&info, 48)), (512, 65536, 1 << 20), "geometry");
+    assert_eq!(w.l.lane_residue(), (1, 1));
+
+    // Mappings: shared, never executable; only the two offsets exist.
+    assert_eq!(w.lane_mmap(pid, fd, 0, 4096, 7, MAP_SHARED), -EACCES, "W+X");
+    assert_eq!(w.lane_mmap(pid, fd, 0, 4096, 5, MAP_SHARED), -EACCES, "R+X");
+    assert_eq!(w.lane_mmap(pid, fd, 0, 4096, PROT_RW, 2), -EINVAL, "private");
+    assert_eq!(w.lane_mmap(pid, fd, 4096, 4096, PROT_RW, MAP_SHARED), -EINVAL, "no such area");
+    let (ring_va, mut ring) = w.user_ring(pid, fd, &info);
+    let data_va = w.lane_mmap(pid, fd, DATA_OFFSET, 4 * 4096, PROT_RW, MAP_SHARED) as u64;
+    assert!(data_va > 0);
+    assert!(w.call(pid, nr::MPROTECT, &[data_va, 4096, 5]) < 0, "device mappings never become executable");
+    let data = w.device_memory(data_va)[0].0.clone();
+    assert!(w.h.blk.as_ref().unwrap().attached.is_empty(), "attached on first entry, not before");
+
+    // One batch: two writes straight out of the data area, plus refusals
+    // that complete on their own.
+    let pat = bytes_pattern(3 * 4096, 7);
+    assert!(data.write_bytes(0, &pat));
+    for s in [
+        sqe(lane::WRITE, 1, 0, 8192, 0),
+        sqe(lane::WRITE, 2, 8192, 4096, 65536),
+        sqe(lane::NOP, 3, 0, 0, 0),
+        sqe(lane::WRITE, 4, 100, 512, 0),     // data offset not page-aligned
+        sqe(lane::WRITE, 5, 0, 100, 0),       // not whole blocks
+        sqe(lane::READ, 6, 0, 4096, 1 << 20), // past the device
+        sqe(lane::READ, 7, 12288, 8192, 0),   // past the data area
+        sqe(9, 8, 0, 0, 0),                   // unknown
+    ] {
+        assert!(ring.push(s));
+    }
+    assert!(!ring.push(sqe(lane::NOP, 99, 0, 0, 0)), "SQ of 8 is full");
+    let jobs = w.jobs;
+    assert_eq!(w.enter(pid, fd, 0), 8);
+    assert_eq!(w.jobs - jobs, 1, "the batch is one job");
+    let done = ring.drain();
+    let want: BTreeMap<u64, i64> = [
+        (1, 8192),
+        (2, 4096),
+        (3, 0),
+        (4, -i64::from(EFAULT)),
+        (5, -i64::from(EINVAL)),
+        (6, -i64::from(EFAULT)),
+        (7, -i64::from(EFAULT)),
+        (8, -i64::from(EOPNOTSUPP)),
+    ]
+    .into();
+    assert_eq!(done, want);
+    {
+        let b = w.h.blk.as_ref().unwrap();
+        assert_eq!(b.batches, [2], "both writes in one device batch");
+        assert_eq!(&b.disk[..8192], &pat[..8192]);
+        assert_eq!(&b.disk[65536..65536 + 4096], &pat[8192..]);
+        assert_eq!(b.attached.len(), 1, "the data area is device-visible now");
+    }
+
+    // Read back into a cleared area; `max` bounds a batch.
+    assert!(data.write_bytes(0, &[0; 4 * 4096]));
+    assert!(ring.push(sqe(lane::READ, 10, 0, 8192, 0)));
+    assert!(ring.push(sqe(lane::READ, 11, 8192, 4096, 65536)));
+    assert!(ring.push(sqe(lane::FLUSH, 12, 0, 0, 0)));
+    assert_eq!(w.enter(pid, fd, 2), 2);
+    assert_eq!(w.enter(pid, fd, 0), 1);
+    assert_eq!(ring.drain(), [(10, 8192), (11, 4096), (12, 0)].into());
+    let mut back = std::vec![0u8; 3 * 4096];
+    assert!(data.read_bytes(0, &mut back));
+    assert_eq!(back, pat, "read in place, no copy through the kernel");
+
+    // Completion backpressure: nothing is taken that cannot complete.
+    for round in 0..2u64 {
+        for i in 0..8 {
+            assert!(ring.push(sqe(lane::NOP, 100 + round * 8 + i, 0, 0, 0)));
+        }
+        assert_eq!(w.enter(pid, fd, 0), 8);
+    }
+    for i in 0..8 {
+        assert!(ring.push(sqe(lane::NOP, 200 + i, 0, 0, 0)));
+    }
+    assert_eq!(w.enter(pid, fd, 0), 0, "CQ of 16 is full");
+    assert_eq!(ring.drain().len(), 16);
+    assert_eq!(w.enter(pid, fd, 0), 8);
+    assert_eq!(ring.drain().len(), 8);
+    assert_eq!(w.enter(pid, fd, u64::MAX), -EINVAL);
+
+    // A read-only process can read but not write.
+    let ro = w.start("/bin/prog", &["prog"], Rights::READ);
+    let rdev = w.open(ro, "/dev/nvme-lane", O_RDWR);
+    let (rfd, rinfo) = w.lane_create(ro, rdev, lane::BLK_CREATE, 4, 1);
+    assert!(rfd >= 0);
+    let (_, mut rring) = w.user_ring(ro, rfd, &rinfo);
+    assert!(rring.push(sqe(lane::WRITE, 1, 0, 4096, 0)));
+    assert!(rring.push(sqe(lane::READ, 2, 0, 4096, 0)));
+    assert_eq!(w.enter(ro, rfd, 0), 2);
+    assert_eq!(rring.drain(), [(1, -i64::from(EACCES)), (2, 4096)].into());
+    w.exit(ro, 0);
+    assert_eq!(w.l.lane_residue(), (1, 1), "the exited process's lane is gone");
+    assert_eq!(w.h.blk.as_ref().unwrap().attached.len(), 1);
+
+    // Revoking the capability tears the lane down at its next entry: the
+    // data area leaves the device first, the ring is destroyed.
+    let blk = w.l.config().blk.unwrap();
+    assert!(w.h.reg.revoke(w.me, blk).unwrap() > 0);
+    assert!(ring.push(sqe(lane::READ, 300, 0, 4096, 0)));
+    assert_eq!(w.enter(pid, fd, 0), -EACCES);
+    assert_eq!(w.l.lane_residue(), (0, 0));
+    assert!(w.h.blk.as_ref().unwrap().attached.is_empty(), "detached from the device");
+    assert_eq!(w.l.stats().lanes_revoked, 1);
+    assert_eq!(w.enter(pid, fd, 0), -EACCES, "and stays dead");
+    assert_eq!(w.open(pid, "/dev/nvme-lane", O_RDWR), -EACCES);
+    assert_eq!(ring.drain().len(), 0, "the refused entry was never taken");
+
+    // The user mappings still hold the memory until they go.
+    assert!(data.handles() > 1);
+    assert_eq!(w.call(pid, nr::MUNMAP, &[ring_va, 4096]), 0);
+    assert_eq!(w.call(pid, nr::MUNMAP, &[data_va, 4 * 4096]), 0);
+    assert_eq!(w.call(pid, nr::CLOSE, &[fd as u64]), 0);
+    assert_eq!(w.call(pid, nr::CLOSE, &[dev as u64]), 0);
+    assert_eq!(data.handles(), 1, "only the test's handle is left");
+    w.exit(pid, 0);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn block_lanes_need_the_capability_and_close_cleanly() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let dev = w.open(pid, "/dev/nvme-lane", O_RDWR);
+    let (fd, info) = w.lane_create(pid, dev, lane::BLK_CREATE, 2, 2);
+    assert!(fd >= 0);
+    let (_, mut ring) = w.user_ring(pid, fd, &info);
+    assert!(ring.push(sqe(lane::WRITE, 1, 4096, 4096, 512)));
+    assert_eq!(w.enter(pid, fd, 0), 1);
+    assert_eq!(ring.drain(), [(1, 4096)].into());
+    // Closing the descriptor destroys the ring and detaches the area even
+    // while it is still mapped; the mapping keeps the memory alive.
+    assert_eq!(w.call(pid, nr::CLOSE, &[fd as u64]), 0);
+    assert_eq!(w.l.lane_residue(), (0, 0));
+    assert!(w.h.blk.as_ref().unwrap().attached.is_empty());
+    w.exit(pid, 0);
+    w.assert_no_leaks();
+
+    // A personality without the capability: no lanes for anyone.
+    let mut w = world();
+    let blk = w.l.config().blk.unwrap();
+    w.h.reg.revoke(w.me, blk).unwrap();
+    w.h.reg.delete(w.me, blk).unwrap();
+    w.caps0 -= 1;
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    assert_eq!(w.open(pid, "/dev/nvme-lane", O_RDWR), -EACCES);
+    // No device behind the capability: creating fails cleanly.
+    let mut w2 = world();
+    w2.h.blk = None;
+    let p2 = w2.start("/bin/prog", &["prog"], rw());
+    let d2 = w2.open(p2, "/dev/nvme-lane", O_RDWR);
+    assert_eq!(w2.lane_create(p2, d2, lane::BLK_CREATE, 8, 1).0, -ENODEV);
+    assert_eq!(w2.l.lane_residue(), (0, 0));
+    w2.exit(p2, 0);
+    w2.assert_no_leaks();
+    w.exit(pid, 0);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn gpu_lanes_batch_flushes_into_one_job() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let fd = w.open(pid, "/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    let p = w.pipe(pid, fd);
+    let (wd, ht) = SCREEN;
+    let d = w.create_dumb(pid, fd, wd, ht).unwrap();
+    let fb = w.add_fb(pid, fd, &d, wd, ht);
+    assert_eq!(w.set_crtc(pid, fd, &p, Some(fb)), 0);
+    let off = w.map_dumb(pid, fd, d.handle);
+    let px = w.call(pid, nr::MMAP, &[0, d.size, PROT_RW, MAP_SHARED, fd as u64, off]) as u64;
+    let pixels = w.device_memory(px)[0].0.clone();
+
+    assert_eq!(w.lane_create(pid, fd, lane::DRM_LANE_CREATE, 16, 1).0, -EINVAL, "GPU lanes have no data area");
+    let (lfd, info) = w.lane_create(pid, fd, lane::DRM_LANE_CREATE, 16, 0);
+    assert!(lfd >= 0, "{lfd}");
+    assert_eq!((g64(&info, 32), g32(&info, 40)), (0, 0));
+    assert_eq!(w.lane_mmap(pid, lfd, DATA_OFFSET, 4096, PROT_RW, MAP_SHARED), -EINVAL);
+    let (_, mut ring) = w.user_ring(pid, lfd, &info);
+
+    // Draw 10 tiles straight into the mapped buffer, then flush them all.
+    let rect = |x: u64, y: u64, w: u64, h: u64| x | y << 16 | w << 32 | h << 48;
+    for i in 0..10u64 {
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let (px_x, px_y) = (i as u32 * 4 + x, y);
+                assert!(pixels.write_u32(u64::from(px_y * d.pitch + px_x * 4), pattern(px_x, px_y)));
+            }
+        }
+        assert!(ring.push(sqe(lane::GPU_FLUSH, i, rect(i * 4, 0, 4, 4), 0, u64::from(fb))));
+    }
+    assert!(ring.push(sqe(lane::NOP, 10, 0, 0, 0)));
+    assert!(ring.push(sqe(lane::GPU_FLUSH, 11, rect(0, 0, 4, 4), 0, 999)));
+    assert!(ring.push(sqe(lane::GPU_FLUSH, 12, rect(0, 0, 4, 4), 8, u64::from(fb))));
+    assert!(ring.push(sqe(7, 13, 0, 0, 0)));
+    let (flushes, jobs) = (w.kms().stats().flushes, w.jobs);
+    assert_eq!(w.enter(pid, lfd, 0), 14);
+    assert_eq!(w.jobs - jobs, 1, "one GPU job for the whole batch");
+    assert_eq!(w.kms().stats().flushes - flushes, 10);
+    let done = ring.drain();
+    assert!((0..=10).all(|i| done[&i] == 0), "{done:?}");
+    assert_eq!((done[&11], done[&12], done[&13]), (-i64::from(ENOENT), -i64::from(EINVAL), -i64::from(EOPNOTSUPP)));
+    let shown = w.kms().device().scanned_out(0).expect("scanout set");
+    for i in 0..10u32 {
+        let (x, y) = (i * 4 + 3, 3);
+        assert_eq!(w.kms().device().screen_pixel(shown, x, y), Some(pattern(x, y)), "tile {i} reached the display");
+    }
+    assert_eq!(w.kms().device().screen_pixel(shown, 0, 10), Some(0), "nothing outside the flushed tiles");
+
+    // Another client is not master: its flushes are refused entry by entry.
+    let fd2 = w.open(pid, "/dev/dri/card0", O_RDWR);
+    let (lfd2, info2) = w.lane_create(pid, fd2, lane::DRM_LANE_CREATE, 4, 0);
+    let (_, mut ring2) = w.user_ring(pid, lfd2, &info2);
+    assert!(ring2.push(sqe(lane::GPU_FLUSH, 1, rect(0, 0, 4, 4), 0, u64::from(fb))));
+    assert_eq!(w.enter(pid, lfd2, 0), 1);
+    assert_eq!(ring2.drain(), [(1, -i64::from(EACCES))].into());
+
+    // A process whose GPU capability lacks WRITE cannot create one.
+    let ro = w.start("/bin/prog", &["prog"], Rights::READ);
+    let rfd = w.open(ro, "/dev/dri/card0", O_RDWR);
+    assert!(rfd >= 0);
+    assert_eq!(w.lane_create(ro, rfd, lane::DRM_LANE_CREATE, 4, 0).0, -EACCES);
+    w.exit(ro, 0);
+
+    // Exit closes everything: lanes, clients, mappings.
+    w.exit(pid, 0);
     w.assert_no_leaks();
 }

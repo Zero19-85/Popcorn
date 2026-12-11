@@ -114,7 +114,7 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// Drop one reference to an open file description.
-    pub(crate) fn put_file<H: Host<Space = S>>(&mut self, _host: &mut H, id: u64) {
+    pub(crate) fn put_file<H: Host<Space = S>>(&mut self, host: &mut H, id: u64) {
         let last = self.files.get_mut(&id).is_some_and(|f| {
             f.refs -= 1;
             f.refs == 0
@@ -126,6 +126,10 @@ impl<S: UserSpace> Linux<S> {
         match f.obj {
             Obj::Vol { cap, written, .. } => self.close_vol(cap, written),
             Obj::Drm { client, .. } => self.deferred.close.push(crate::jobs::Close::Gpu { client }),
+            Obj::NtObject { obj, .. } => {
+                self.ntsync.put(obj);
+            }
+            Obj::Lane { lane } => self.drop_lane(host, lane),
             Obj::PipeR(p) | Obj::PipeW(p) => {
                 let reader = matches!(f.obj, Obj::PipeR(_));
                 let mut waiters = Vec::new();
@@ -276,7 +280,13 @@ impl<S: UserSpace> Linux<S> {
                 if flags & o::DIRECTORY != 0 {
                     return Err(ENOTDIR);
                 }
-                Obj::Dev(d, rdev)
+                if d == Dev::NtSync {
+                    self.open_ntsync(host, pid)?
+                } else if d == Dev::NvmeLane {
+                    self.open_blk_lanes(host, pid)?
+                } else {
+                    Obj::Dev(d, rdev)
+                }
             }
         };
         if flags & o::DIRECTORY != 0 && !matches!(obj, Obj::SynthDir { .. }) {
@@ -343,6 +353,8 @@ impl<S: UserSpace> Linux<S> {
             Obj::Vol { dir: true, .. } | Obj::SynthDir { .. } => return Err(EISDIR),
             // DRM event reads: no events are ever queued (no page flips).
             Obj::Drm { .. } => return Err(EAGAIN),
+            Obj::NtSyncDev { .. } | Obj::NtObject { .. } | Obj::Dev(Dev::NtSync, _) => return Err(EINVAL),
+            Obj::BlkLanes | Obj::Lane { .. } | Obj::Dev(Dev::NvmeLane, _) => return Err(EINVAL),
             Obj::Vol { cap, .. } => {
                 let (agent, cap) = (self.cfg.agent, *cap);
                 let FsVal::Data(b) = self.fs(FsJob::Read { agent, cap, off, len })? else { return Err(EIO) };
@@ -529,6 +541,20 @@ impl<S: UserSpace> Linux<S> {
             }
             Obj::PipeR(p) | Obj::PipeW(p) => StatBuf::new(DEV_PROC + 3, *p, Kind::Fifo, 0),
             Obj::Epoll { .. } => StatBuf::new(DEV_PROC + 4, 0, Kind::File, 0),
+            Obj::NtSyncDev { .. } => {
+                let rdev = vfs::makedev(10, 125);
+                let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+                st.rdev = rdev;
+                st
+            }
+            Obj::NtObject { obj, .. } => StatBuf::new(DEV_PROC + 5, *obj, Kind::File, 0),
+            Obj::BlkLanes => {
+                let rdev = vfs::makedev(10, 240);
+                let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+                st.rdev = rdev;
+                st
+            }
+            Obj::Lane { lane } => StatBuf::new(DEV_PROC + 6, *lane, Kind::File, 0),
         })
     }
 

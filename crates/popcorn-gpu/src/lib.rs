@@ -199,11 +199,14 @@ impl Format {
 /// Buffer memory a device can scan out and user space can map: a handle
 /// that keeps the pages alive while cloned (kernel: `frame::shm::SharedMemory`,
 /// exposed to the kernel only as atomics and mapped into Ring 3 rw- NX).
-pub trait Memory: Clone {
+pub trait Memory: Clone + Send + Sync + 'static {
     /// Pages in this chunk (1..=[`MAX_CHUNK_PAGES`]).
     fn pages(&self) -> usize;
     /// Identity shared by clones.
     fn id(&self) -> u64;
+    /// The memory as 64-bit atomic words (`pages * 512` of them): how the
+    /// kernel reads and writes memory that Ring 3 has mapped too (ring lanes).
+    fn words(&self) -> &[core::sync::atomic::AtomicU64];
 }
 
 /// Register access to a VirtIO PCI function's configuration windows.

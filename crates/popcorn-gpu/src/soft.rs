@@ -86,6 +86,9 @@ impl Memory for SoftMemory {
     fn id(&self) -> u64 {
         self.0.0
     }
+    fn words(&self) -> &[AtomicU64] {
+        &self.0.1
+    }
 }
 
 /// Write the pixel at byte `off` of a chunked buffer.

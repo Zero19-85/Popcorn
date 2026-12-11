@@ -31,6 +31,8 @@ mod storagetest;
 mod trap;
 #[cfg(feature = "selftest")]
 mod usertest;
+#[cfg(feature = "selftest-win")]
+mod wintest;
 
 use popcorn_agent::{Budget, Process};
 use popcorn_frame::boot::BootInfo;

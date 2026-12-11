@@ -39,6 +39,9 @@ impl Memory for SharedMemory {
     fn id(&self) -> u64 {
         SharedMemory::id(self)
     }
+    fn words(&self) -> &[core::sync::atomic::AtomicU64] {
+        SharedMemory::words(self)
+    }
 }
 
 fn window(w: Window) -> virtio::Window {

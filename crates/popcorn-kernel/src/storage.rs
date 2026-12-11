@@ -19,26 +19,42 @@
 //!
 //! The Linux personality reaches the volume only from jobs and deferred
 //! work, i.e. never under its own lock (`linux.rs`).
+//!
+//! **Bypass lanes.** If the controller has a namespace [`LANE_NSID`] (never
+//! the PopcornFS one), it is served raw to `/dev/nvme-lane` ([`NvmeLanes`]):
+//! a lane's data area (shared memory Ring 3 maps rw- NX) is mapped into the
+//! controller's IOMMU domain together with a read-only PRP table page, and
+//! its batches go to the controller zero copy, one doorbell per batch.
+//! `init` holds the original `Object::BlockLane` capability. Lane work runs
+//! under `STORAGE` like volume work; a region is unmapped from the domain
+//! (IOTLB invalidated) before its memory can be freed.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use popcorn_agent::sync::Mutex;
 use popcorn_agent::{AgentId, Budget, with_registry};
 use popcorn_bus::{BusError, SchemaId};
 use popcorn_cap::{CapId, Rights};
+use popcorn_frame::shm::SharedMemory;
 use popcorn_frame::smp;
 use popcorn_fs::blake3;
 use popcorn_fs::service::{self, Volume};
 use popcorn_fs::{BLOCK_SIZE, BlockDevice, FsError, IoError, PopcornFs};
 use popcorn_hal::pci::{self as pcidev, PciDevice};
+use popcorn_linux_abi::errno::{self, Errno};
+use popcorn_linux_abi::{BlockGeometry, BlockLanes, BlockOp, BlockOpKind};
 use popcorn_mm::Bytes;
 use popcorn_nvme::hw::{self, PciNvme};
-use popcorn_nvme::{Config, NvmeError};
+use popcorn_nvme::{Config, DirectIo, DirectOp, DirectRegion, NamespaceInfo, NvmeError};
 
 use crate::{ipc, kprintln, platform};
 
 /// The namespace PopcornFS lives on.
 pub const NSID: u32 = 1;
+/// The namespace served raw to bypass lanes, if the controller has it.
+pub const LANE_NSID: u32 = 2;
 /// Volume id of the boot volume.
 pub const BOOT_VOLUME: u64 = 1;
 /// Per-queue depth requested.
@@ -157,6 +173,122 @@ impl BlockDevice for NvmeDisk {
     }
 }
 
+/// One lane data area mapped into the controller's domain. Both handles
+/// are kept until after the unmap, so the domain never drops the last one.
+struct LaneRegion {
+    region: DirectRegion,
+    _data: SharedMemory,
+    _table: SharedMemory,
+}
+
+/// Namespace [`LANE_NSID`] served to block lanes (zero copy, batched).
+pub struct NvmeLanes {
+    dev: Arc<PciNvme>,
+    ns: NamespaceInfo,
+    regions: BTreeMap<u64, LaneRegion>,
+    next: u64,
+    /// Batches and commands sent (report / self-tests).
+    pub batches: u64,
+    /// Commands sent to the controller.
+    pub commands: u64,
+}
+
+impl core::fmt::Debug for NvmeLanes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "NvmeLanes(ns{} {} regions)", self.ns.nsid, self.regions.len())
+    }
+}
+
+impl NvmeLanes {
+    /// Lanes on namespace `nsid` of `dev`, if it exists and is not the volume's.
+    pub fn new(dev: Arc<PciNvme>, nsid: u32) -> Option<Self> {
+        if nsid == NSID {
+            return None;
+        }
+        let ns = dev.controller().namespace(nsid).ok()?;
+        Some(Self { dev, ns, regions: BTreeMap::new(), next: 1, batches: 0, commands: 0 })
+    }
+
+    /// The controller.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+    pub fn nvme(&self) -> &Arc<PciNvme> {
+        &self.dev
+    }
+}
+
+fn lane_errno(e: NvmeError) -> Errno {
+    match e {
+        NvmeError::BadLength => errno::EINVAL,
+        NvmeError::Status { sct: 0, sc: 0x80 } => errno::EFAULT,
+        _ => errno::EIO,
+    }
+}
+
+impl BlockLanes for NvmeLanes {
+    type Memory = SharedMemory;
+
+    fn geometry(&self) -> BlockGeometry {
+        let max = self.dev.controller().info().max_transfer as u32;
+        BlockGeometry { block: self.ns.lba_size, blocks: self.ns.blocks, max_transfer: max }
+    }
+
+    fn attach(&mut self, data: &SharedMemory) -> Result<u64, Errno> {
+        let table = SharedMemory::new(1).map_err(|_| errno::ENOMEM)?;
+        let region = self.dev.map_region(data, &table).map_err(|_| errno::ENOMEM)?;
+        let token = self.next;
+        self.next += 1;
+        self.regions.insert(token, LaneRegion { region, _data: data.clone(), _table: table });
+        Ok(token)
+    }
+
+    fn detach(&mut self, token: u64) {
+        let Some(r) = self.regions.remove(&token) else { return };
+        if let Err(e) = self.dev.unmap_region(&r.region) {
+            // The domain keeps what it could not prove unmapped (leaked,
+            // never freed under the device).
+            kprintln!("  nvme lane   \x1b[91munmap of lane region failed: {}\x1b[0m", e.describe());
+        }
+        drop(r); // after the IOTLB invalidation, outside the DMA lock
+    }
+
+    fn run(&mut self, token: u64, ops: &[BlockOp]) -> Vec<i64> {
+        let Some(r) = self.regions.get(&token) else { return alloc::vec![-errno::EBADF; ops.len()] };
+        let lba = u64::from(self.ns.lba_size);
+        let ios: Vec<DirectIo> = ops
+            .iter()
+            .map(|o| DirectIo {
+                op: match o.kind {
+                    BlockOpKind::Read => DirectOp::Read,
+                    BlockOpKind::Write => DirectOp::Write,
+                    BlockOpKind::Flush => DirectOp::Flush,
+                },
+                lba: o.dev / lba,
+                offset: o.offset,
+                bytes: o.bytes,
+            })
+            .collect();
+        let c = self.dev.controller();
+        let queue = c.queue_for_cpu(smp::cpu_index());
+        self.batches += 1;
+        self.commands += ios.len() as u64;
+        match c.submit_direct(queue, self.ns.nsid, &r.region, &ios) {
+            Ok(res) => res
+                .into_iter()
+                .zip(ops)
+                .map(|(r, o)| match r {
+                    Ok(()) => o.bytes as i64,
+                    Err(e) => -lane_errno(e),
+                })
+                .collect(),
+            Err(e) => alloc::vec![-lane_errno(e); ops.len()],
+        }
+    }
+
+    fn attached(&self) -> usize {
+        self.regions.len()
+    }
+}
+
 /// The `popcorn-fs` service agent and its intents.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))] // read by self-tests; later phases
@@ -180,10 +312,15 @@ pub struct Storage {
     pub volume_cap: Option<CapId>,
     /// The file service, once a volume has been served.
     pub service: Option<FileService>,
+    /// Bypass lanes on [`LANE_NSID`], if the controller has it.
+    pub lanes: Option<NvmeLanes>,
+    /// `init`'s original `Object::BlockLane` capability.
+    pub lane_cap: Option<CapId>,
 }
 
 /// Storage state (a sleeping lock: see the module docs).
-pub static STORAGE: Mutex<Storage> = Mutex::new(Storage { nvme: None, volume: None, volume_cap: None, service: None });
+pub static STORAGE: Mutex<Storage> =
+    Mutex::new(Storage { nvme: None, volume: None, volume_cap: None, service: None, lanes: None, lane_cap: None });
 
 /// The first NVMe controller (class 01:08:02) found on PCI.
 pub fn find_nvme() -> Option<PciDevice> {
@@ -338,6 +475,22 @@ pub fn init() {
         }
     };
     report_controller(&nvme);
+    if let Some(lanes) = NvmeLanes::new(nvme.clone(), LANE_NSID) {
+        let init = ipc::init_agent();
+        let cap = with_registry(|r| {
+            r.grant_original(init, popcorn_agent::Object::BlockLane(u64::from(LANE_NSID)), Rights::ALL)
+        })
+        .unwrap_or_else(|e| panic!("block lane cap: {e:?}"));
+        let g = lanes.geometry();
+        kprintln!(
+            "  nvme lane   ns{} {} served raw to /dev/nvme-lane (zero-copy batches, IOMMU-mapped lane areas)",
+            LANE_NSID,
+            Bytes(g.blocks * u64::from(g.block)),
+        );
+        let mut st = STORAGE.lock();
+        st.lanes = Some(lanes);
+        st.lane_cap = Some(cap);
+    }
     match mount(nvme) {
         Ok(fs) => {
             report_volume(&fs);

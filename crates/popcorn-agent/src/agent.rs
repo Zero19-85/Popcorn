@@ -61,8 +61,16 @@ pub enum Object {
     /// snapshots; WRITE + EXECUTE = roll back to a snapshot).
     Volume(u64),
     /// A GPU (popcorn-gpu; READ = open `/dev/dri` and query, WRITE = buffers,
-    /// framebuffers and mode setting, EXECUTE = 3D command submission).
+    /// framebuffers, mode setting and flush lanes, EXECUTE = 3D command
+    /// submission).
     Gpu(u64),
+    /// NT synchronization (`/dev/ntsync`, [`crate::ntsync`]; READ = open the
+    /// device, wait and query; WRITE = create objects and change their state).
+    NtSync(u64),
+    /// A raw block extent of an NVMe namespace served through zero-copy
+    /// bypass lanes (READ = create lanes, read blocks into lane buffers and
+    /// flush the device's write cache; WRITE = write blocks).
+    BlockLane(u64),
     /// An open file or directory of a volume (popcorn-fs; READ = read,
     /// WRITE = write/truncate). Minted as a child of the volume capability
     /// it was opened through, so it dies with it.

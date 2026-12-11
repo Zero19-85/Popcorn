@@ -48,6 +48,7 @@ pub mod pte;
 pub mod selftest;
 pub mod serial;
 pub mod shm;
+pub mod signal;
 pub mod smp;
 pub mod stack;
 pub mod sync;

@@ -21,6 +21,10 @@
 //! submit to their own queues in parallel. A command is submitted, then its
 //! completion is reaped by polling the phase tag (the source of truth); the
 //! queue's interrupt is counted per vector and CPU ([`irqstat`]).
+//!
+//! [`direct`] is the zero-copy path for bypass lanes: batches of commands
+//! whose PRPs point straight into a caller's IOMMU-mapped region, one
+//! doorbell per batch.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -28,6 +32,7 @@
 extern crate alloc;
 
 mod controller;
+pub mod direct;
 pub mod hw;
 pub mod irqstat;
 mod queue;
@@ -36,6 +41,7 @@ mod sim;
 pub mod spec;
 
 pub use controller::{Config, Controller, ControllerInfo, NamespaceInfo, QueueStats};
+pub use direct::{DirectIo, DirectOp, DirectRegion};
 
 /// Page size the driver programs (CC.MPS = 0) and the unit of every DMA buffer.
 pub const PAGE: usize = 4096;

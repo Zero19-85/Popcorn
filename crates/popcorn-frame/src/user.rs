@@ -34,10 +34,21 @@
 //! (`FXSAVE64` area, restored before and saved after every Ring-3 stint; the
 //! kernel itself never touches x87/SSE). The area is private to the frame
 //! and starts in the architectural reset state, so `FXRSTOR64` can never
-//! fault: only `FXSAVE64` of user-chosen (CPU-validated) state writes it.
+//! fault: only `FXSAVE64` of user-chosen (CPU-validated) state writes it, and
+//! `signal::sigreturn` copies a user image in only after checking its MXCSR
+//! against this CPU's MXCSR_MASK.
+//!
+//! FS/GS bases are written to their MSRs only when they changed: each CPU
+//! shadows the values it last wrote and the *token* of the context that
+//! owned them ([`UserContext`]s get a fresh token whenever their bases are
+//! set through [`UserContext::set_fs_base`] / [`UserContext::set_gs_base`],
+//! or when cloned). Resuming the same context on the same CPU with the same
+//! values skips both `WRMSR`s; any other context, or any other value, writes
+//! them. (Ring 3 can still change its own live base by loading a segment
+//! selector; that only ever affects the context that did it.)
 
 use core::arch::naked_asm;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::cpu;
 use crate::gdt::selector;
@@ -176,7 +187,7 @@ impl core::fmt::Debug for FpuState {
 }
 
 /// A Ring-3 execution context (registers + why it last left Ring 3).
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 #[repr(C)]
 pub struct UserContext {
     /// User registers. Safe code may set any value: [`run`] validates RIP
@@ -193,9 +204,48 @@ pub struct UserContext {
     /// The last exit was a SYSCALL: resume with SYSRETQ.
     after_syscall: bool,
     entries: u64,
+    /// Syscall User Dispatch configuration (`signal`), if enabled.
+    dispatch: Option<crate::signal::SyscallDispatch>,
+    /// FS/GS shadow token (0: never matches a CPU's shadow).
+    seg_token: u64,
 }
 
 const _: () = assert!(core::mem::offset_of!(UserContext, regs) == 0);
+
+impl Clone for UserContext {
+    /// A copy (fork / new thread). The copy gets no shadow token, so its
+    /// first entry always writes the FS/GS base MSRs.
+    fn clone(&self) -> Self {
+        Self {
+            regs: self.regs,
+            fs_base: self.fs_base,
+            gs_base: self.gs_base,
+            fpu: self.fpu.clone(),
+            fault_vector: self.fault_vector,
+            fault_error: self.fault_error,
+            fault_cr2: self.fault_cr2,
+            after_syscall: self.after_syscall,
+            entries: self.entries,
+            dispatch: self.dispatch,
+            seg_token: 0,
+        }
+    }
+}
+
+/// Source of FS/GS shadow tokens (0 is reserved for "none").
+static SEG_TOKENS: AtomicU64 = AtomicU64::new(1);
+
+/// This CPU's MXCSR_MASK (from `FXSAVE`); 0 until probed.
+static MXCSR_MASK: AtomicU32 = AtomicU32::new(0);
+
+/// MXCSR bits user state may set on this machine (the architectural
+/// default 0xFFBF if the CPU reported none or it was not probed yet).
+pub(crate) fn mxcsr_mask() -> u32 {
+    match MXCSR_MASK.load(Ordering::Relaxed) {
+        0 => 0xffbf,
+        m => m,
+    }
+}
 
 /// System-call arguments (Popcorn native ABI: number in RAX, arguments in
 /// RDI, RSI, RDX, R10, R8, R9; result in RAX; RCX and R11 are clobbered).
@@ -240,6 +290,61 @@ impl UserContext {
     /// Reset the x87/SSE state to its initial value (e.g. on exec).
     pub fn reset_fpu(&mut self) {
         self.fpu = FpuState::default();
+    }
+
+    /// Set the FS base (e.g. `arch_prctl(ARCH_SET_FS)`). Forces the next
+    /// entry to write the MSR even if the value did not change.
+    pub fn set_fs_base(&mut self, base: u64) {
+        self.fs_base = base;
+        self.seg_token = 0;
+    }
+
+    /// Set the user GS base (`arch_prctl(ARCH_SET_GS)`); see
+    /// [`set_fs_base`](Self::set_fs_base).
+    pub fn set_gs_base(&mut self, base: u64) {
+        self.gs_base = base;
+        self.seg_token = 0;
+    }
+
+    /// The Syscall User Dispatch configuration, if enabled.
+    pub fn syscall_dispatch(&self) -> Option<crate::signal::SyscallDispatch> {
+        self.dispatch
+    }
+
+    /// Enable (`Some`) or disable Syscall User Dispatch for this context;
+    /// build the configuration with [`crate::signal::SyscallDispatch::configure`].
+    pub fn set_syscall_dispatch(&mut self, d: Option<crate::signal::SyscallDispatch>) {
+        self.dispatch = d;
+    }
+
+    /// The x87/SSE state as an `FXSAVE64` image (what user code left).
+    pub(crate) fn fpu_image(&self) -> [u8; 512] {
+        self.fpu.0
+    }
+
+    /// Load an `FXSAVE64` image: refused (state unchanged) if its MXCSR sets
+    /// a bit this CPU's MXCSR_MASK does not allow (`FXRSTOR64` would #GP in
+    /// Ring 0). Every other field is accepted as is.
+    pub(crate) fn load_fpu_image(&mut self, img: &[u8; 512]) -> bool {
+        let mxcsr = u32::from_le_bytes([img[24], img[25], img[26], img[27]]);
+        if mxcsr & !mxcsr_mask() != 0 {
+            return false;
+        }
+        self.fpu.0 = *img;
+        // MXCSR_MASK is an output of FXSAVE; keep the image self-consistent.
+        self.fpu.0[28..32].copy_from_slice(&mxcsr_mask().to_le_bytes());
+        true
+    }
+
+    /// Take `other`'s x87/SSE state (already validated when it got there).
+    pub(crate) fn copy_fpu_from(&mut self, other: &UserContext) {
+        self.fpu = other.fpu.clone();
+    }
+
+    /// Resume with `IRETQ` (every register restored, RCX/R11 included):
+    /// for contexts the kernel rewrote wholesale (signal delivery / return).
+    pub(crate) fn resume_with_iret(&mut self) {
+        self.after_syscall = false;
     }
 }
 
@@ -352,6 +457,18 @@ pub(crate) fn init_cpu() {
         cpu::write_msr(cpu::MSR_EFER, cpu::read_efer() | EFER_SCE);
         cpu::write_cr4(cr4);
     }
+    // MXCSR_MASK (bytes 28..32 of an FXSAVE image; 0 means 0xFFBF).
+    let mut probe = FpuState::default();
+    // SAFETY: `probe` is a 16-byte aligned 512-byte area owned by this frame;
+    // FXSAVE64 only writes it (CR4.OSFXSR was just set). The kernel never
+    // uses x87/SSE, so this does not observe any kernel state.
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) probe.0.as_mut_ptr(), options(nostack, preserves_flags)) };
+    let mask = u32::from_le_bytes([probe.0[28], probe.0[29], probe.0[30], probe.0[31]]);
+    // Every CPU of a machine reports the same mask; keep the smallest seen.
+    let mask = if mask == 0 { 0xffbf } else { mask };
+    if MXCSR_MASK.compare_exchange(0, mask, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        MXCSR_MASK.fetch_and(mask, Ordering::Relaxed);
+    }
 }
 
 /// Run `ctx` in Ring 3 in `space` until it exits; see the module docs.
@@ -391,14 +508,31 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
     let old_rsp0 = me.rsp0();
     let sysret = u64::from(ctx.after_syscall);
     ctx.entries += 1;
-    // SAFETY: both bases were checked to be user (lower-half, canonical)
-    // addresses, so the WRMSRs cannot fault and `common_entry`'s sign test
-    // still tells the user GS base from a kernel one. The kernel uses
-    // neither FS nor the swapped-out GS; KERNEL_GS_BASE is only read by
-    // SWAPGS.
-    unsafe {
-        cpu::write_msr(MSR_FS_BASE, ctx.fs_base);
-        cpu::write_msr(cpu::MSR_KERNEL_GS_BASE, ctx.gs_base);
+    // FS/GS bases: skip both WRMSRs when this CPU last loaded exactly these
+    // values for this very context (see the module docs).
+    let same = ctx.seg_token != 0
+        && me.seg_token.load(Ordering::Relaxed) == ctx.seg_token
+        && me.seg_fs.load(Ordering::Relaxed) == ctx.fs_base
+        && me.seg_gs.load(Ordering::Relaxed) == ctx.gs_base;
+    if same {
+        me.seg_skips.fetch_add(1, Ordering::Relaxed);
+    } else {
+        // SAFETY: both bases were checked to be user (lower-half, canonical)
+        // addresses, so the WRMSRs cannot fault and `common_entry`'s sign
+        // test still tells the user GS base from a kernel one. The kernel
+        // uses neither FS nor the swapped-out GS; KERNEL_GS_BASE is only read
+        // by SWAPGS.
+        unsafe {
+            cpu::write_msr(MSR_FS_BASE, ctx.fs_base);
+            cpu::write_msr(cpu::MSR_KERNEL_GS_BASE, ctx.gs_base);
+        }
+        if ctx.seg_token == 0 {
+            ctx.seg_token = SEG_TOKENS.fetch_add(1, Ordering::Relaxed);
+        }
+        me.seg_token.store(ctx.seg_token, Ordering::Relaxed);
+        me.seg_fs.store(ctx.fs_base, Ordering::Relaxed);
+        me.seg_gs.store(ctx.gs_base, Ordering::Relaxed);
+        me.seg_writes.fetch_add(1, Ordering::Relaxed);
     }
     let fpu = ctx.fpu.0.as_mut_ptr();
     // SAFETY: `fpu` is the context's 16-byte aligned 512-byte area, which

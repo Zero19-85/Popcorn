@@ -838,6 +838,30 @@ impl<G: GpuDevice> Kms<G> {
         Ok(())
     }
 
+    /// A batch of flushes (one rectangle of one framebuffer each), as a
+    /// bypass lane submits them: one master check, then each flush on its
+    /// own (one bad entry does not fail the rest). Master only, like
+    /// `DIRTYFB`; an empty rectangle flushes nothing.
+    pub fn flush_batch(&mut self, client: ClientId, items: &[(u32, Rect)]) -> Vec<Result<(), KmsError>> {
+        if let Err(e) = self.master_only(client) {
+            return alloc::vec![Err(e); items.len()];
+        }
+        items
+            .iter()
+            .map(|&(fb, r)| {
+                let f = self.fbs.get(&fb).ok_or(KmsError::NoEntry)?;
+                let b = self.buffers.get(&f.buffer).ok_or(KmsError::NoEntry)?;
+                let (resource, pitch) = (b.resource, f.pitch);
+                let r = r.clamp(f.width, f.height);
+                if !r.is_empty() {
+                    self.dev.flush(resource, r, pitch)?;
+                    self.stats.flushes += 1;
+                }
+                Ok(())
+            })
+            .collect()
+    }
+
     /// `MODE_SETCRTC`. `fb`: `Some(id)` to show a framebuffer, `None` to
     /// keep the current one (Linux's `fb_id == -1`); `(x, y)`: the
     /// framebuffer position shown at the top left; a `None` mode turns the

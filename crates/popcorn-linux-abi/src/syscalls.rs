@@ -33,6 +33,7 @@ pub mod nr {
     pub const BRK: u64 = 12;
     pub const RT_SIGACTION: u64 = 13;
     pub const RT_SIGPROCMASK: u64 = 14;
+    pub const RT_SIGRETURN: u64 = 15;
     pub const IOCTL: u64 = 16;
     pub const PREAD64: u64 = 17;
     pub const PWRITE64: u64 = 18;
@@ -352,7 +353,7 @@ impl<S: UserSpace> Linux<S> {
                 v(i64::from(self.dup(host, pid, fd0, Some(a[1] as i32), 0, a[2] as u32 & o::CLOEXEC != 0)?))
             }
             nr::FCNTL => self.fcntl(host, pid, fd0, a[1] as u32, a[2]),
-            nr::IOCTL => self.ioctl(tid, pid, fd0, a[1] as u32, a[2]),
+            nr::IOCTL => self.ioctl(host, tid, pid, fd0, a[1] as u32, a[2], pending),
             nr::GETCWD => {
                 let cwd = self.procs[&pid].cwd.clone();
                 if (a[1] as usize) < cwd.len() + 1 {
@@ -516,7 +517,7 @@ impl<S: UserSpace> Linux<S> {
             }
             nr::SET_ROBUST_LIST => v(0),
             nr::ARCH_PRCTL => self.arch_prctl(tid, ctx, a[0], a[1]),
-            nr::PRCTL => self.prctl(tid, pid, a),
+            nr::PRCTL => self.prctl(tid, pid, ctx, a),
             nr::EXIT => {
                 let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
                 if p.threads.len() == 1 && p.exiting.is_none() {
@@ -583,29 +584,10 @@ impl<S: UserSpace> Linux<S> {
                 self.exit_group(host, target, ExitStatus::Signal(signo), None);
                 v(0)
             }
-            nr::RT_SIGACTION => {
-                if a[0] == 0 || a[0] > 64 || (matches!(a[0], 9 | 19) && a[1] != 0) {
-                    return Err(EINVAL);
-                }
-                if a[2] != 0 {
-                    self.put(tid, a[2], &[0u8; 32])?;
-                }
-                v(0)
-            }
-            nr::RT_SIGPROCMASK => {
-                if a[2] != 0 {
-                    self.put(tid, a[2], &[0u8; 8])?;
-                }
-                v(0)
-            }
-            nr::SIGALTSTACK => {
-                if a[1] != 0 {
-                    let mut b = [0u8; 24];
-                    b[8..12].copy_from_slice(&2u32.to_le_bytes()); // SS_DISABLE
-                    self.put(tid, a[1], &b)?;
-                }
-                v(0)
-            }
+            nr::RT_SIGACTION => self.rt_sigaction(tid, a[0] as i32, a[1], a[2], a[3]),
+            nr::RT_SIGPROCMASK => self.rt_sigprocmask(tid, a[0], a[1], a[2], a[3]),
+            nr::SIGALTSTACK => self.sigaltstack(tid, ctx, a[0], a[1]),
+            nr::RT_SIGRETURN => self.rt_sigreturn(host, tid, ctx),
             nr::PAUSE => Ok(io_block(n)),
             nr::SCHED_YIELD => Ok(Ret::Yield),
             nr::SCHED_GETAFFINITY => {
@@ -770,10 +752,28 @@ impl<S: UserSpace> Linux<S> {
         Ok(Ret::Val(r))
     }
 
-    fn ioctl(&mut self, tid: Id, pid: Id, fd: i32, req: u32, arg: u64) -> SysResult {
+    #[allow(clippy::too_many_arguments)]
+    fn ioctl<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        pid: Id,
+        fd: i32,
+        req: u32,
+        arg: u64,
+        pending: Option<Pending>,
+    ) -> SysResult {
         let file = self.fd(pid, fd)?;
-        if let Obj::Drm { client, .. } = self.files[&file].obj {
-            return self.drm_ioctl(tid, client, req, arg);
+        match self.files[&file].obj {
+            Obj::Drm { client, .. } if req == crate::lanes::ioc::DRM_LANE_CREATE => {
+                return self.drm_lane_create(host, tid, pid, client, arg);
+            }
+            Obj::Drm { client, .. } => return self.drm_ioctl(tid, client, req, arg),
+            Obj::BlkLanes => return self.blk_lanes_ioctl(host, tid, pid, req, arg),
+            Obj::Lane { lane } => return self.lane_ioctl(host, pid, lane, req, arg),
+            Obj::NtSyncDev { dev } => return self.ntsync_dev_ioctl(host, tid, pid, dev, req, arg, pending),
+            Obj::NtObject { obj, .. } => return self.ntsync_obj_ioctl(host, tid, pid, obj, req, arg),
+            _ => {}
         }
         let console = matches!(self.files[&file].obj, Obj::Dev(crate::vfs::Dev::Console, _));
         match req {
@@ -834,9 +834,9 @@ impl<S: UserSpace> Linux<S> {
                     return Err(EPERM);
                 }
                 if code == SET_FS {
-                    ctx.fs_base = addr;
+                    ctx.set_fs_base(addr);
                 } else {
-                    ctx.gs_base = addr;
+                    ctx.set_gs_base(addr);
                 }
                 Ok(Ret::Val(0))
             }
@@ -849,8 +849,9 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
-    fn prctl(&mut self, tid: Id, pid: Id, a: [u64; 6]) -> SysResult {
+    fn prctl(&mut self, tid: Id, pid: Id, ctx: &mut UserContext, a: [u64; 6]) -> SysResult {
         match a[0] {
+            popcorn_frame::signal::dispatch::PR_SET_SYSCALL_USER_DISPATCH => self.set_syscall_dispatch(ctx, a),
             15 => {
                 let mut b = self.mm(tid)?.read_cstr(a[1], 4096)?;
                 b.truncate(15);
@@ -892,6 +893,10 @@ impl<S: UserSpace> Linux<S> {
         if let Obj::Drm { client, .. } = self.file(pid, fd)?.obj {
             let writable_fd = self.file(pid, fd)?.flags & o::ACCMODE != o::RDONLY;
             return self.drm_mmap(tid, client, writable_fd, addr, len, prot, flags & SHARED != 0, fixed, off);
+        }
+        // A lane's ring or data area.
+        if let Obj::Lane { lane } = self.file(pid, fd)?.obj {
+            return self.lane_mmap(tid, lane, addr, len, prot, flags & SHARED != 0, fixed, off);
         }
         // A private copy of a file (a shared writable mapping cannot be kept
         // coherent with PopcornFS).
@@ -965,15 +970,22 @@ impl<S: UserSpace> Linux<S> {
         };
         let mut c = ctx.clone();
         c.set_return(0);
+        // New threads and processes start without Syscall User Dispatch.
+        c.set_syscall_dispatch(None);
         if newsp != 0 {
             c.regs.rsp = newsp;
         }
         if flags & cf::SETTLS != 0 {
-            c.fs_base = tls;
+            c.set_fs_base(tls);
         }
         let new = self.alloc_id();
         let clear_tid = if flags & cf::CHILD_CLEARTID != 0 { ctid } else { 0 };
-        let new_thread = Thread { pid, host: None, clear_tid, killed: false, pending: None, futex_woken: false };
+        let mut new_thread = Thread::new(pid, clear_tid);
+        new_thread.sig = self.threads.get(&tid).ok_or(ESRCH)?.sig;
+        if flags & cf::VM != 0 && flags & cf::VFORK == 0 {
+            // A thread sharing the address space gets no alternate stack.
+            new_thread.sig.alt = Default::default();
+        }
 
         if flags & cf::THREAD != 0 {
             if flags & cf::PARENT_SETTID != 0 {
@@ -994,15 +1006,16 @@ impl<S: UserSpace> Linux<S> {
         // A new process: shared memory (vfork / CLONE_VM) or a copy (fork).
         let parent = &self.procs[&pid];
         let (comm, rights, parent_mm) = (parent.comm.clone(), parent.rights, parent.mm);
-        let crate::linux::NewAgent { agent, to: to_agent, vol, gpu } = match self.new_agent(host, &comm, rights) {
-            Ok(a) => a,
-            Err(e) => {
-                if let Some(m) = forked {
-                    self.deferred.release.push(m);
+        let crate::linux::NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk } =
+            match self.new_agent(host, &comm, rights) {
+                Ok(a) => a,
+                Err(e) => {
+                    if let Some(m) = forked {
+                        self.deferred.release.push(m);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
         let mm = match forked {
             Some(m) => self.install_mm(m),
             None => {
@@ -1034,6 +1047,9 @@ impl<S: UserSpace> Linux<S> {
             to_agent,
             vol,
             gpu,
+            ntsync,
+            blk,
+            actions: parent.actions.clone(),
             rights,
             exiting: None,
             zombie: None,
@@ -1091,6 +1107,7 @@ impl<S: UserSpace> Linux<S> {
         p.exe = loaded.exe;
         p.comm = comm_of(&p.exe);
         p.cmdline = loaded.cmdline;
+        p.actions.reset_for_exec();
         let vfork_parent = p.vfork_parent.take();
         let cloexec: Vec<i32> = p.fds.iter().filter(|(_, f)| f.cloexec).map(|(&fd, _)| fd).collect();
         self.put_mm(old_mm);
@@ -1099,6 +1116,7 @@ impl<S: UserSpace> Linux<S> {
         }
         if let Some(t) = self.threads.get_mut(&tid) {
             t.clear_tid = 0;
+            t.sig.alt = Default::default();
         }
         if let Some(parent) = vfork_parent {
             self.wake_tid(parent);

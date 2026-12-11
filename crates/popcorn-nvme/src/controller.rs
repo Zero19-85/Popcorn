@@ -340,6 +340,28 @@ impl<R: Registers, D: DmaMemory> Controller<R, D> {
         self.io.get(queue).ok_or(NvmeError::NoQueue)
     }
 
+    pub(crate) fn io_queue(&self, queue: usize) -> Result<&SpinLock<QueuePair>, NvmeError> {
+        self.io(queue)
+    }
+
+    pub(crate) fn regs(&self) -> &R {
+        &self.regs
+    }
+
+    pub(crate) fn stride(&self) -> u64 {
+        self.stride
+    }
+
+    pub(crate) fn clock(&self) -> Clock {
+        self.clock
+    }
+
+    /// The controller's DMA memory (e.g. to map lane regions into its
+    /// domain while it runs).
+    pub fn dma(&self) -> &D {
+        &self.dma
+    }
+
     /// Read `out.len()` bytes (whole logical blocks, at most
     /// [`ControllerInfo::max_transfer`]) from `lba` of `nsid` through I/O
     /// queue `queue`.

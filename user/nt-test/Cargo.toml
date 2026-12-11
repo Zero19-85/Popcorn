@@ -1,0 +1,34 @@
+[package]
+name = "nt-test"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Popcorn Windows-primitives test program: ntsync stress, Syscall User Dispatch + SIGSYS + rt_sigreturn, per-thread GS bases, zero-copy NVMe/GPU lanes (static x86_64-unknown-linux-musl)"
+
+# Not part of the kernel workspace: an ordinary Linux program, built by
+# `cargo xtask` for x86_64-unknown-linux-musl and stored on PopcornFS as
+# /bin/nt-test.
+#
+# The one documented exception to "user programs are safe Rust": what it
+# tests (raw `syscall` from chosen addresses, a SIGSYS handler that edits
+# the ucontext, an rt_sigreturn restorer, GS-relative loads, shared ring
+# mappings) cannot be expressed through std. All of it lives in src/sys.rs
+# behind safe wrappers; `cargo xtask check-unsafe` enforces that nothing
+# else in the crate uses `unsafe`, asm or `allow(unsafe_code)`, and that
+# every unsafe block carries a `// SAFETY:` comment.
+[workspace]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

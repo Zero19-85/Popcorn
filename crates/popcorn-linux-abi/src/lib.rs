@@ -32,6 +32,11 @@
 //! the lock dropped, replaying the call with the result ([`jobs`]); slow
 //! teardown is [`Deferred`].
 //!
+//! Windows-on-Linux primitives: [`ntsync`] (`/dev/ntsync`, in-kernel NT
+//! semaphores, mutexes and events), Syscall User Dispatch with `SIGSYS`
+//! delivery and `rt_sigreturn`, per-thread FS/GS bases, and [`lanes`]
+//! (zero-copy ring lanes to the NVMe controller and the GPU).
+//!
 //! Everything here is hardware independent and host-tested (with a
 //! hash-map user space and PopcornFS on a `MemDisk`).
 
@@ -45,9 +50,12 @@ pub mod elf;
 pub mod errno;
 mod files;
 pub mod jobs;
+pub mod lanes;
 mod linux;
 pub mod mm;
+pub mod ntsync;
 mod procfs;
+mod signals;
 pub mod stack;
 mod syscalls;
 pub mod vfs;
@@ -56,5 +64,6 @@ pub mod vfs;
 mod tests;
 
 pub use jobs::{Deferred, Dispatch, Job, JobOut};
+pub use lanes::{BlockGeometry, BlockLanes, BlockOp, BlockOpKind};
 pub use linux::{Config, Effects, ExitStatus, Host, Linux, NewThread, ProcInfo, Progress, Stats, SystemInfo};
 pub use mm::{Prot, UserSpace};

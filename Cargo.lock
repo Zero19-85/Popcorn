@@ -94,6 +94,7 @@ dependencies = [
  "popcorn-frame",
  "popcorn-fs",
  "popcorn-gpu",
+ "popcorn-ring",
 ]
 
 [[package]]

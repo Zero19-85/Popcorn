@@ -243,12 +243,18 @@ fn check_unsafe() -> Result {
         }
     }
     // User programs (built for Linux, run by the personality) follow the
-    // same rule: safe Rust only.
+    // same rule: safe Rust only. One documented exception: user/nt-test may
+    // use `unsafe` (raw syscalls, a SIGSYS handler, GS loads) in src/sys.rs
+    // only, every unsafe line documented by a `// SAFETY:` comment.
     let user = root().join("user");
     for dir in
         fs::read_dir(&user).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("Cargo.toml").exists())
     {
         let rel = dir.strip_prefix(root()).unwrap().display().to_string();
+        if rel == UNSAFE_USER_CRATE {
+            check_unsafe_user(&dir, &mut problems)?;
+            continue;
+        }
         let manifest = fs::read_to_string(dir.join("Cargo.toml")).map_err(|e| format!("{rel}: {e}"))?;
         if !manifest.contains("[lints.rust]\nunsafe_code = \"forbid\"") {
             problems.push(format!("{rel}/Cargo.toml: missing `[lints.rust] unsafe_code = \"forbid\"`"));
@@ -275,12 +281,70 @@ fn check_unsafe() -> Result {
     }
     if problems.is_empty() {
         println!(
-            "xtask: unsafe guardrails ok (only {FRAME_CRATE} may contain unsafe code; user/ programs are safe Rust)"
+            "xtask: unsafe guardrails ok (only {FRAME_CRATE} may contain unsafe code; user/ programs are safe Rust, except {UNSAFE_USER_CRATE}/{UNSAFE_USER_FILE})"
         );
         Ok(())
     } else {
         Err(format!("framekernel guardrail violations:\n  {}", problems.join("\n  ")))
     }
+}
+
+/// The one user program allowed `unsafe`, and the only file that may hold it.
+const UNSAFE_USER_CRATE: &str = "user/nt-test";
+const UNSAFE_USER_FILE: &str = "src/sys.rs";
+
+/// Guardrails of [`UNSAFE_USER_CRATE`]: crate-wide `deny(unsafe_code)` +
+/// `undocumented_unsafe_blocks`, unsafe/asm only in [`UNSAFE_USER_FILE`], no
+/// `unsafe fn`, and a `// SAFETY:` comment right before every line naming
+/// `unsafe` there.
+fn check_unsafe_user(dir: &Path, problems: &mut Vec<String>) -> Result {
+    let rel = UNSAFE_USER_CRATE;
+    let manifest = fs::read_to_string(dir.join("Cargo.toml")).map_err(|e| format!("{rel}: {e}"))?;
+    if !manifest.contains("[lints.rust]\nunsafe_code = \"deny\"") {
+        problems.push(format!("{rel}/Cargo.toml: missing `[lints.rust] unsafe_code = \"deny\"`"));
+    }
+    if !manifest.contains("undocumented_unsafe_blocks = \"deny\"") {
+        problems.push(format!("{rel}/Cargo.toml: missing `[lints.clippy] undocumented_unsafe_blocks = \"deny\"`"));
+    }
+    let main = fs::read_to_string(dir.join("src/main.rs")).map_err(|e| format!("{rel}/src/main.rs: {e}"))?;
+    if !main.lines().any(|l| l.trim() == "#![deny(unsafe_code)]") {
+        problems.push(format!("{rel}/src/main.rs: missing `#![deny(unsafe_code)]`"));
+    }
+    let mut files = vec![];
+    rust_files(&dir.join("src"), &mut files);
+    for f in files {
+        let src = fs::read_to_string(&f).map_err(|e| e.to_string())?;
+        let name = f.strip_prefix(root()).unwrap().display().to_string();
+        let exempt = f == dir.join(UNSAFE_USER_FILE);
+        let lines: Vec<&str> = src.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if !exempt {
+                for banned in ["unsafe ", "unsafe{", "allow(unsafe_code)", "global_asm!", "asm!("] {
+                    if code.contains(banned) {
+                        problems.push(format!("{name}:{}: `{banned}` outside {rel}/{UNSAFE_USER_FILE}", i + 1));
+                    }
+                }
+                continue;
+            }
+            if code.contains("unsafe fn") || code.contains("unsafe trait") {
+                problems.push(format!("{name}:{}: no `unsafe fn`/`unsafe trait` (keep the exception minimal)", i + 1));
+            }
+            if code.contains("unsafe") && !code.contains("allow(unsafe_code)") {
+                // The nearest non-blank line above that is not code must be
+                // a comment block containing `SAFETY:`.
+                let documented = lines[..i]
+                    .iter()
+                    .rev()
+                    .take_while(|l| l.trim_start().starts_with("//"))
+                    .any(|l| l.trim_start().starts_with("// SAFETY:"));
+                if !documented {
+                    problems.push(format!("{name}:{}: `unsafe` without a `// SAFETY:` comment right above", i + 1));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // --------------------------------------------------------------------------
@@ -466,7 +530,11 @@ fn run(opts: &Opts) -> Result {
     if opts.linux {
         let img = out_dir().join("linux.img");
         disk::make_linux_disk(&img, LINUX_DISK_MIB)?;
-        cmd.args(["-device", "intel-iommu"]).args(nvme_args(&img));
+        // A raw namespace 2 for /dev/nvme-lane (contents not kept).
+        let lane = out_dir().join("lane.img");
+        let file = fs::File::create(&lane).map_err(|e| format!("{}: {e}", lane.display()))?;
+        file.set_len(16 << 20).map_err(|e| e.to_string())?;
+        cmd.args(["-device", "intel-iommu"]).args(nvme_args(&img, Some(&lane)));
     }
     println!("xtask: booting (close the QEMU window or press Ctrl-C to stop)");
     let st = cmd.status().map_err(|e| format!("failed to spawn QEMU: {e}"))?;
@@ -525,6 +593,8 @@ struct SelfTest {
     /// Screenshot `gpu0` over QMP when the guest prints
     /// [`screen::READY`] and check it against the drawn pattern.
     screenshot: bool,
+    /// Attach a raw NVMe namespace 2 of this many MiB for bypass lanes (0: none).
+    lane_mib: u64,
 }
 
 const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
@@ -541,6 +611,7 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
         linux: false,
         reboot_expect: &[],
         screenshot: false,
+        lane_mib: 0,
     }
 }
 
@@ -651,6 +722,7 @@ const fn smp_case(
         linux: false,
         reboot_expect: &[],
         screenshot: false,
+        lane_mib: 0,
     }
 }
 
@@ -729,6 +801,7 @@ const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: 
         linux: true,
         reboot_expect: LINUX_REBOOT_EXPECT,
         screenshot: false,
+        lane_mib: 0,
     }
 }
 
@@ -776,6 +849,55 @@ const fn gpu_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         linux: true,
         reboot_expect: &[],
         screenshot: true,
+        lane_mib: 0,
+    }
+}
+
+const WIN_EXPECT: &[&str] = &[
+    "nvme lane   ns2 16.0 MiB served raw to /dev/nvme-lane",
+    "GPU cap -> /dev/dri, NT-sync cap -> /dev/ntsync, block-lane cap -> /dev/nvme-lane",
+    "nt-test: ntsync stress: 8 threads x 2000 iterations",
+    "counter 16000 exact, mutex free, semaphore drained",
+    "auto-reset 4 sets -> 4 single wakes, abandoned mutex -> EOWNERDEAD",
+    "nt-test: ntsync OK",
+    "Windows-style syscalls -> SIGSYS (si_code 2, arch 0xc000003e",
+    "and selector ALLOW pass through",
+    "nt-test: gs/fs: 4 threads x own TEB",
+    "nt-test: sud OK",
+    "selftest: win sud:",
+    "rt_sigreturn",
+    "nt-test: nvme lane: 4 rounds x 1024 KiB written + read back zero-copy",
+    "bad entries refused alone",
+    "nt-test: gpu lane:",
+    "64 tile flushes in 1 ENTER",
+    "nt-test: lanes OK",
+    "nt-test: lanes ro: WRITE refused (-EACCES) per entry, READ served",
+    "selftest: win lanes: data areas IOMMU-mapped zero copy",
+    "selftest: win revocation:",
+    "selftest: win run 1: ntsync + sud + lanes exit code 0",
+    "selftest: win run 3: ntsync + sud + lanes exit code 0",
+    "selftest: win third run left every count as the second: zero leaks",
+    "selftest: win OK",
+    "Phase 3.3 complete",
+];
+
+/// Windows execution primitives: the Linux userland plus a raw NVMe lane
+/// namespace and a VirtIO-GPU behind the IOMMU `qemu` adds.
+const fn win_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "win",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: WIN_EXPECT,
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 16,
     }
 }
 
@@ -794,6 +916,7 @@ const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         linux: false,
         reboot_expect: NVME_REBOOT_EXPECT,
         screenshot: false,
+        lane_mib: 0,
     }
 }
 
@@ -852,6 +975,7 @@ const SELFTESTS: &[SelfTest] = &[
         linux: false,
         reboot_expect: &[],
         screenshot: false,
+        lane_mib: 0,
     },
     SelfTest {
         name: "paging-4level",
@@ -866,6 +990,7 @@ const SELFTESTS: &[SelfTest] = &[
         linux: false,
         reboot_expect: &[],
         screenshot: false,
+        lane_mib: 0,
     },
     case(
         "wx-rodata",
@@ -908,6 +1033,7 @@ const SELFTESTS: &[SelfTest] = &[
         linux: false,
         reboot_expect: &[],
         screenshot: false,
+        lane_mib: 0,
     },
     case(
         "thread-stack-overflow",
@@ -927,6 +1053,7 @@ const SELFTESTS: &[SelfTest] = &[
         linux: false,
         reboot_expect: &[],
         screenshot: false,
+        lane_mib: 0,
     },
     SelfTest {
         name: "smp-4level",
@@ -941,6 +1068,7 @@ const SELFTESTS: &[SelfTest] = &[
         linux: false,
         reboot_expect: &[],
         screenshot: false,
+        lane_mib: 0,
     },
     SelfTest {
         name: "smp-topology",
@@ -962,6 +1090,7 @@ const SELFTESTS: &[SelfTest] = &[
         linux: false,
         reboot_expect: &[],
         screenshot: false,
+        lane_mib: 0,
     },
     SelfTest {
         name: "iommu",
@@ -976,6 +1105,7 @@ const SELFTESTS: &[SelfTest] = &[
         linux: false,
         reboot_expect: &[],
         screenshot: false,
+        lane_mib: 0,
     },
     SelfTest {
         name: "iommu-amd",
@@ -990,6 +1120,7 @@ const SELFTESTS: &[SelfTest] = &[
         linux: false,
         reboot_expect: &[],
         screenshot: false,
+        lane_mib: 0,
     },
     nvme_case("nvme", &["-device", "intel-iommu"]),
     nvme_case("nvme-amd", &["-device", "amd-iommu,dma-remap=on"]),
@@ -1002,17 +1133,30 @@ const SELFTESTS: &[SelfTest] = &[
     linux_case("linux-4level", &["-device", "intel-iommu"], true),
     gpu_case("gpu", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
     gpu_case("gpu-amd", &["-device", "amd-iommu,dma-remap=on", "-device", GPU_DEVICE]),
+    win_case("win", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
+    win_case("win-amd", &["-device", "amd-iommu,dma-remap=on", "-device", GPU_DEVICE]),
 ];
 
-/// QEMU arguments attaching `img` as an NVMe controller's namespace 1.
-fn nvme_args(img: &Path) -> [OsString; 4] {
-    [
-        "-drive".into(),
-        format!("file={},if=none,id=nvm,format=raw", img.display()),
-        "-device".into(),
-        "nvme,serial=popcorn0,drive=nvm".into(),
-    ]
-    .map(OsString::from)
+/// QEMU arguments attaching `img` as an NVMe controller's namespace 1 (and
+/// `lane`, if any, as its raw namespace 2 for bypass lanes).
+fn nvme_args(img: &Path, lane: Option<&Path>) -> Vec<OsString> {
+    let drive = |p: &Path, id: &str| format!("file={},if=none,id={id},format=raw", p.display());
+    let args: Vec<String> = match lane {
+        None => vec!["-drive".into(), drive(img, "nvm"), "-device".into(), "nvme,serial=popcorn0,drive=nvm".into()],
+        Some(lane) => vec![
+            "-drive".into(),
+            drive(img, "nvm"),
+            "-drive".into(),
+            drive(lane, "nvmlane"),
+            "-device".into(),
+            "nvme,serial=popcorn0,id=nvme0".into(),
+            "-device".into(),
+            "nvme-ns,drive=nvm,bus=nvme0,nsid=1".into(),
+            "-device".into(),
+            "nvme-ns,drive=nvmlane,bus=nvme0,nsid=2".into(),
+        ],
+    };
+    args.into_iter().map(OsString::from).collect()
 }
 
 /// Never acceptable in any self-test log.
@@ -1195,7 +1339,15 @@ fn selftest(opts: &Opts) -> Result {
                 let file = fs::File::create(&img).map_err(|e| format!("{}: {e}", img.display()))?;
                 file.set_len(case.disk_mib << 20).map_err(|e| e.to_string())?;
             }
-            qemu_extra.extend(nvme_args(&img));
+            let lane = (case.lane_mib > 0)
+                .then(|| {
+                    let lane = logs.join(format!("{}-lane.img", case.name));
+                    let file = fs::File::create(&lane).map_err(|e| format!("{}: {e}", lane.display()))?;
+                    file.set_len(case.lane_mib << 20).map_err(|e| e.to_string())?;
+                    Ok::<_, String>(lane)
+                })
+                .transpose()?;
+            qemu_extra.extend(nvme_args(&img, lane.as_deref()));
         }
         let qmp = logs.join(format!("{}.qmp", case.name));
         let ppm = logs.join(format!("{}.ppm", case.name));

@@ -226,6 +226,10 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
                     popcorn_gpu::kms::Node::Render => "/dev/dri/renderD128".into(),
                 },
                 Some(Obj::Epoll { .. }) => "anon_inode:[eventpoll]".into(),
+                Some(Obj::NtSyncDev { .. }) => "/dev/ntsync".into(),
+                Some(Obj::NtObject { .. }) => "anon_inode:ntsync".into(),
+                Some(Obj::BlkLanes) => "/dev/nvme-lane".into(),
+                Some(Obj::Lane { .. }) => "anon_inode:popcorn-lane".into(),
                 None => return Err(ENOENT),
             })
         }

@@ -2,9 +2,10 @@
 //! the kernel's own `popcorn-fs` crate (format, then write files through
 //! the same copy-on-write tree the kernel mounts).
 //!
-//! The image holds one static musl binary, `user/linux-test`, under three
+//! The image holds the static musl binary `user/linux-test` under three
 //! names (`/bin/lxtest`, `/sbin/init`, `/bin/sh`; PopcornFS deduplicates
-//! their extents), plus `/etc/rc`, `/etc/motd` and empty `/tmp`, `/var`.
+//! their extents), `user/nt-test` as `/bin/nt-test` (the Windows-primitives
+//! test), plus `/etc/rc`, `/etc/motd` and empty `/tmp`, `/var`.
 
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
@@ -18,6 +19,8 @@ use crate::{Result, cargo, root, status};
 pub const USER_TARGET: &str = "x86_64-unknown-linux-musl";
 /// The test program's crate (outside the kernel workspace).
 pub const USER_CRATE: &str = "user/linux-test";
+/// The Windows-primitives test program's crate.
+pub const NT_CRATE: &str = "user/nt-test";
 
 /// The script `/sbin/init` runs.
 pub const RC: &str = "\
@@ -73,7 +76,12 @@ impl BlockDevice for FileDisk {
 
 /// Build the musl test program; returns the binary.
 pub fn build_user() -> Result<PathBuf> {
-    let dir = root().join(USER_CRATE);
+    build_program(USER_CRATE, "lxtest")
+}
+
+/// Build the static musl program in `krate` whose binary is `bin`.
+fn build_program(krate: &str, bin: &str) -> Result<PathBuf> {
+    let dir = root().join(krate);
     let target_dir = root().join("target").join("user");
     let mut cmd = cargo();
     cmd.current_dir(&dir)
@@ -83,7 +91,7 @@ pub fn build_user() -> Result<PathBuf> {
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_BUILD_TARGET");
     status(&mut cmd).map_err(|e| format!("{e} (is the {USER_TARGET} target installed? see rust-toolchain.toml)"))?;
-    let bin = target_dir.join(USER_TARGET).join("release").join("lxtest");
+    let bin = target_dir.join(USER_TARGET).join("release").join(bin);
     let data = fs::read(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
     // A static-pie or static executable: ELF64, x86_64, and no PT_INTERP.
     let phoff = u64::from_le_bytes(data[32..40].try_into().unwrap()) as usize;
@@ -100,6 +108,8 @@ pub fn build_user() -> Result<PathBuf> {
 pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     let bin = build_user()?;
     let program = fs::read(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    let nt_bin = build_program(NT_CRATE, "nt-test")?;
+    let nt = fs::read(&nt_bin).map_err(|e| format!("{}: {e}", nt_bin.display()))?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -120,18 +130,20 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     for p in ["/bin/lxtest", "/sbin/init", "/bin/sh"] {
         fs.write_file(p, &program).map_err(|e| fail(p, e))?;
     }
+    fs.write_file("/bin/nt-test", &nt).map_err(|e| fail("/bin/nt-test", e))?;
     fs.write_file("/etc/rc", RC.as_bytes()).map_err(|e| fail("/etc/rc", e))?;
     fs.write_file("/etc/motd", MOTD.as_bytes()).map_err(|e| fail("/etc/motd", e))?;
     fs.commit().map_err(|e| fail("commit", e))?;
     let info = fs.info();
     fs.unmount().map_err(|e| fail("unmount", e))?;
     println!(
-        "xtask: disk   {} ({} MiB PopcornFS, {} of {} blocks used; /bin/lxtest = /sbin/init = /bin/sh, {} KiB)",
+        "xtask: disk   {} ({} MiB PopcornFS, {} of {} blocks used; /bin/lxtest = /sbin/init = /bin/sh, {} KiB; /bin/nt-test {} KiB)",
         img.display(),
         mib,
         info.used_blocks,
         info.total_blocks,
-        program.len() / 1024
+        program.len() / 1024,
+        nt.len() / 1024
     );
     Ok(())
 }

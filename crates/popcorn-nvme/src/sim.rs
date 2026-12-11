@@ -511,3 +511,107 @@ fn failed_init_disables_and_frees_everything() {
     assert_eq!(sim.borrow().csts & spec::CSTS_RDY, 0, "controller disabled again");
     assert!(sim.borrow().routes.is_empty(), "interrupt routes released");
 }
+
+/// A region of `pages` contiguous sim pages plus its PRP table page.
+fn region(dma: &mut SimDma, pages: u64) -> crate::DirectRegion {
+    let first = dma.alloc_page().unwrap();
+    for i in 1..pages {
+        assert_eq!(dma.alloc_page(), Some(first + i * PAGE as u64), "sim IOVAs are contiguous");
+    }
+    let table = dma.alloc_page().unwrap();
+    let r = crate::DirectRegion::new(first, pages, table).unwrap();
+    for i in 0..pages {
+        assert!(dma.write_u64(table, i * 8, r.table_entry(i)));
+    }
+    r
+}
+
+#[test]
+fn direct_batches_are_zero_copy_with_one_doorbell_per_batch() {
+    use crate::{DirectIo, DirectOp};
+    let sim = Sim::new(8192, 512);
+    sim.borrow_mut().mqes = 8; // depth 8: batches of at most 7
+    let c = bring_up(&sim, 1, 0x30);
+    let mut dma = SimDma(sim.clone());
+    let r = region(&mut dma, 32);
+    // Fill the region directly (as Ring 3 would through its mapping).
+    let data = pattern(32 * PAGE, 3);
+    for (i, chunk) in data.chunks(PAGE).enumerate() {
+        assert!(dma.write_bytes(r.table_entry(i as u64), 0, chunk));
+    }
+    // 10 writes of mixed sizes (1, 2 and 3+ pages: PRP1 only, PRP2, table).
+    let sizes = [1u64, 2, 3, 4, 1, 16, 1, 2, 1, 1];
+    let mut ios = Vec::new();
+    let (mut off, mut lba) = (0u64, 100u64);
+    for &n in &sizes {
+        ios.push(DirectIo { op: DirectOp::Write, lba, offset: off * PAGE as u64, bytes: n * PAGE as u64 });
+        off += n;
+        lba += n * 8;
+    }
+    ios.push(DirectIo { op: DirectOp::Flush, lba: 0, offset: 0, bytes: 0 });
+    let before = c.queue_stats()[0].submitted;
+    let res = c.submit_direct(0, 1, &r, &ios).unwrap();
+    assert!(res.iter().all(Result::is_ok), "{res:?}");
+    assert_eq!(c.queue_stats()[0].submitted - before, 11, "two batches (7 + 4), every command sent");
+    let disk = sim.borrow().disk[100 * 512..100 * 512 + 32 * PAGE].to_vec();
+    assert_eq!(disk, data, "every page reached the medium straight from the region");
+
+    // Read it back into a cleared region, as one batch; invalid entries fail alone.
+    for i in 0..32 {
+        assert!(dma.write_bytes(r.table_entry(i), 0, &[0; PAGE]));
+    }
+    let reads = [
+        DirectIo { op: DirectOp::Read, lba: 100, offset: 0, bytes: 16 * PAGE as u64 },
+        DirectIo { op: DirectOp::Read, lba: 100, offset: 0, bytes: 17 * PAGE as u64 }, // beyond transfer limit
+        DirectIo { op: DirectOp::Read, lba: 100 + 128, offset: 16 * PAGE as u64, bytes: 16 * PAGE as u64 },
+        DirectIo { op: DirectOp::Read, lba: 0, offset: 31 * PAGE as u64, bytes: 2 * PAGE as u64 }, // past the region
+        DirectIo { op: DirectOp::Read, lba: 0, offset: 100, bytes: 512 },                          // unaligned
+        DirectIo { op: DirectOp::Read, lba: 8191, offset: 0, bytes: 1024 },                        // past the namespace
+        DirectIo { op: DirectOp::Read, lba: 0, offset: 0, bytes: 100 },                            // partial block
+    ];
+    let res = c.submit_direct(0, 1, &r, &reads).unwrap();
+    assert_eq!(
+        res,
+        [
+            Ok(()),
+            Err(NvmeError::BadLength),
+            Ok(()),
+            Err(NvmeError::BadLength),
+            Err(NvmeError::BadLength),
+            Err(NvmeError::Status { sct: 0, sc: 0x80 }),
+            Err(NvmeError::BadLength)
+        ]
+    );
+    let mut back = alloc::vec![0u8; 32 * PAGE];
+    for (i, chunk) in back.chunks_mut(PAGE).enumerate() {
+        assert!(dma.read_bytes(r.table_entry(i as u64), 0, chunk));
+    }
+    assert_eq!(back, data, "read straight into the region");
+    assert_eq!(c.submit_direct(0, 2, &r, &reads[..1]).unwrap(), [Err(NvmeError::BadNamespace)]);
+    assert_eq!(c.submit_direct(5, 1, &r, &reads[..1]), Err(NvmeError::NoQueue));
+    // Device errors come back per command; the queue keeps working.
+    sim.borrow_mut().mem.remove(&r.table_entry(5));
+    let res = c.submit_direct(0, 1, &r, &reads[..1]).unwrap();
+    assert_eq!(res, [Err(NvmeError::Status { sct: 0, sc: 0x04 })], "a page the device cannot reach");
+    assert_eq!(c.submit_direct(0, 1, &r, &reads[2..3]).unwrap(), [Ok(())]);
+}
+
+#[test]
+fn direct_regions_check_their_shape() {
+    use crate::DirectRegion;
+    assert!(DirectRegion::new(0x1000, 0, 0x2000).is_err());
+    assert!(DirectRegion::new(0x1000, 513, 0x2000).is_err());
+    assert!(DirectRegion::new(0x1001, 1, 0x2000).is_err());
+    let r = DirectRegion::new(0x10_0000, 512, 0x20_0000).unwrap();
+    assert_eq!(r.prps(0, 4096), Ok((0x10_0000, 0)));
+    assert_eq!(r.prps(4096, 8192), Ok((0x10_1000, 0x10_2000)));
+    assert_eq!(r.prps(4096, 3 * 4096), Ok((0x10_1000, 0x20_0010)), "list starts at entry 2 of the table");
+    assert_eq!(
+        r.prps(509 * 4096, 3 * 4096),
+        Ok((0x10_0000 + 509 * 4096, 0x20_0000 + 510 * 8)),
+        "ends at the last entry"
+    );
+    assert_eq!(r.prps(510 * 4096, 3 * 4096), Err(NvmeError::BadLength));
+    assert_eq!(r.prps(0, 0), Err(NvmeError::BadLength));
+    assert_eq!(r.prps(u64::MAX & !0xfff, 4096), Err(NvmeError::BadLength));
+}

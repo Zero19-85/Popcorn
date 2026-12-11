@@ -1,0 +1,419 @@
+//! Everything `unsafe` in nt-test, behind safe wrappers.
+//!
+//! This is the documented exception to "user programs are safe Rust"
+//! (CLAUDE.md): Wine/Proton-style primitives need a `syscall` instruction at
+//! an address of our choosing (outside / inside the Syscall User Dispatch
+//! exclusion range), an `rt_sigreturn` restorer, a SIGSYS handler that edits
+//! the interrupted context, GS-relative loads and shared ring mappings.
+//! `cargo xtask check-unsafe` checks that no other file of this crate uses
+//! `unsafe`, `asm!`/`global_asm!` or `allow(unsafe_code)`, and that every
+//! line here naming `unsafe` follows a `// SAFETY:` comment.
+//!
+//! The wrappers are sound for any arguments: buffers are Rust slices whose
+//! length covers what the kernel may write (checked against the ioctl
+//! size), only requests without kernel-written embedded pointers pass the
+//! generic ioctl wrapper, mappings are owned and unmapped on drop, and the
+//! "Windows" syscall stub only accepts `getpid` or numbers no Linux system
+//! call uses.
+
+#![allow(unsafe_code)]
+
+use std::arch::{asm, global_asm};
+use std::marker::PhantomData;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+/// An errno value.
+pub type Errno = i32;
+
+pub const EINVAL: Errno = 22;
+
+mod nr {
+    pub const IOCTL: u64 = 16;
+    pub const MMAP: u64 = 9;
+    pub const MPROTECT: u64 = 10;
+    pub const MUNMAP: u64 = 11;
+    pub const RT_SIGACTION: u64 = 13;
+    pub const GETPID: u64 = 39;
+    pub const PRCTL: u64 = 157;
+    pub const ARCH_PRCTL: u64 = 158;
+    pub const CLOCK_GETTIME: u64 = 228;
+}
+
+/// One raw system call. Private: every caller in this module passes only
+/// pointers to live buffers large enough for what the call may write.
+fn raw(n: u64, a: [u64; 6]) -> i64 {
+    let r: i64;
+    // SAFETY: `syscall` clobbers rcx/r11 (declared) and memory only through
+    // the pointer arguments, which the callers below derive from live Rust
+    // buffers of sufficient size (or which the kernel only reads).
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n as i64 => r,
+            in("rdi") a[0], in("rsi") a[1], in("rdx") a[2],
+            in("r10") a[3], in("r8") a[4], in("r9") a[5],
+            lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+    }
+    r
+}
+
+fn ret(r: i64) -> Result<u64, Errno> {
+    if (-4095..0).contains(&r) { Err(-r as Errno) } else { Ok(r as u64) }
+}
+
+/// `ioctl` request size field.
+fn ioc_size(req: u32) -> usize {
+    ((req >> 16) & 0x3fff) as usize
+}
+
+const fn ioc(dir: u32, ty: u8, n: u32, size: u32) -> u32 {
+    (dir << 30) | (size << 16) | ((ty as u32) << 8) | n
+}
+
+/// Requests the generic wrapper accepts: their structures embed no pointer
+/// the kernel writes through (the ntsync wait's object array is only read).
+const STRUCT_IOCTLS: &[u32] = &[
+    // ntsync
+    ioc(1, b'N', 0x80, 8),
+    ioc(3, b'N', 0x81, 4),
+    ioc(3, b'N', 0x82, 40),
+    ioc(3, b'N', 0x83, 40),
+    ioc(1, b'N', 0x84, 8),
+    ioc(3, b'N', 0x85, 8),
+    ioc(1, b'N', 0x86, 4),
+    ioc(1, b'N', 0x87, 8),
+    ioc(2, b'N', 0x88, 4),
+    ioc(2, b'N', 0x89, 4),
+    ioc(2, b'N', 0x8a, 4),
+    ioc(2, b'N', 0x8b, 8),
+    ioc(2, b'N', 0x8c, 8),
+    ioc(2, b'N', 0x8d, 8),
+    // lanes
+    ioc(3, b'P', 0x01, 56),
+    ioc(3, b'd', 0x40, 56),
+    // DRM: SETCRTC (reads its connector array), RMFB, CREATE/MAP/DESTROY_DUMB, ADDFB
+    ioc(3, b'd', 0xa2, 104),
+    ioc(3, b'd', 0xaf, 4),
+    ioc(3, b'd', 0xb2, 32),
+    ioc(3, b'd', 0xb3, 16),
+    ioc(3, b'd', 0xb4, 4),
+    ioc(3, b'd', 0xae, 28),
+];
+
+/// `ioctl(fd, req, buf)` for the requests in [`STRUCT_IOCTLS`]; `buf` must
+/// hold the request's structure.
+pub fn ioctl(fd: &impl AsRawFd, req: u32, buf: &mut [u8]) -> Result<u64, Errno> {
+    if !STRUCT_IOCTLS.contains(&req) || ioc_size(req) > buf.len() {
+        return Err(EINVAL);
+    }
+    ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, u64::from(req), buf.as_mut_ptr() as u64, 0, 0, 0]))
+}
+
+/// Lane `ENTER` (`_IO('P', 2)`): `arg` is a count, not a pointer.
+pub fn lane_enter(fd: &impl AsRawFd, max: u32) -> Result<u64, Errno> {
+    ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, u64::from(ioc(0, b'P', 0x02, 0)), u64::from(max), 0, 0, 0]))
+}
+
+/// `DRM_IOCTL_MODE_GETRESOURCES` twice: (crtcs, connectors).
+pub fn drm_resources(fd: &impl AsRawFd) -> Result<(Vec<u32>, Vec<u32>), Errno> {
+    let req = ioc(3, b'd', 0xa0, 64);
+    let mut q = [0u8; 64];
+    ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, u64::from(req), q.as_mut_ptr() as u64, 0, 0, 0]))?;
+    let n = |o: usize| u32::from_le_bytes(q[o..o + 4].try_into().unwrap()).min(64) as usize;
+    let (mut fbs, mut crtcs, mut conns, mut encs) =
+        (vec![0u32; n(32)], vec![0u32; n(36)], vec![0u32; n(40)], vec![0u32; n(44)]);
+    let mut q2 = [0u8; 64];
+    for (i, v) in [&mut fbs, &mut crtcs, &mut conns, &mut encs].into_iter().enumerate() {
+        q2[8 * i..8 * i + 8].copy_from_slice(&(v.as_mut_ptr() as u64).to_le_bytes());
+        q2[32 + 4 * i..36 + 4 * i].copy_from_slice(&(v.len() as u32).to_le_bytes());
+    }
+    // The kernel writes at most the counts given (each array's length).
+    ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, u64::from(req), q2.as_mut_ptr() as u64, 0, 0, 0]))?;
+    Ok((crtcs, conns))
+}
+
+/// `DRM_IOCTL_MODE_GETCONNECTOR` twice: (connected, modes as raw
+/// `drm_mode_modeinfo`s).
+pub fn drm_connector(fd: &impl AsRawFd, id: u32) -> Result<(bool, Vec<[u8; 68]>), Errno> {
+    let req = ioc(3, b'd', 0xa7, 80);
+    let mut q = [0u8; 80];
+    q[48..52].copy_from_slice(&id.to_le_bytes());
+    ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, u64::from(req), q.as_mut_ptr() as u64, 0, 0, 0]))?;
+    let count = u32::from_le_bytes(q[32..36].try_into().unwrap()).min(64) as usize;
+    let connected = u32::from_le_bytes(q[60..64].try_into().unwrap()) == 1;
+    let mut modes = vec![[0u8; 68]; count];
+    let mut q2 = [0u8; 80];
+    q2[48..52].copy_from_slice(&id.to_le_bytes());
+    q2[8..16].copy_from_slice(&(modes.as_mut_ptr() as u64).to_le_bytes());
+    q2[32..36].copy_from_slice(&(count as u32).to_le_bytes());
+    ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, u64::from(req), q2.as_mut_ptr() as u64, 0, 0, 0]))?;
+    Ok((connected, modes))
+}
+
+/// Take ownership of a descriptor an ioctl just returned.
+pub fn adopt(fd: u64) -> OwnedFd {
+    // SAFETY: the kernel just created this descriptor for us (CREATE_* /
+    // lane creation return value); nothing else in the program owns it.
+    unsafe { OwnedFd::from_raw_fd(fd as i32) }
+}
+
+/// A shared mapping of a device descriptor (rw-), seen as 64-bit atomics
+/// (the kernel and devices write it concurrently). Unmapped on drop.
+pub struct Mapping {
+    ptr: *mut AtomicU64,
+    len: usize,
+}
+
+// SAFETY: the mapping is plain memory exposed only as atomics; moving the
+// owner to another thread or sharing `&Mapping` cannot cause data races.
+unsafe impl Send for Mapping {}
+// SAFETY: as above: every access goes through `AtomicU64`.
+unsafe impl Sync for Mapping {}
+
+const PROT_RW: u64 = 3;
+const MAP_SHARED: u64 = 1;
+
+impl Mapping {
+    /// `mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, off)`.
+    pub fn new(fd: &impl AsRawFd, off: u64, len: usize) -> Result<Self, Errno> {
+        if len == 0 || len % 4096 != 0 {
+            return Err(EINVAL);
+        }
+        let va = ret(raw(nr::MMAP, [0, len as u64, PROT_RW, MAP_SHARED, fd.as_raw_fd() as u64, off]))?;
+        Ok(Self { ptr: va as *mut AtomicU64, len })
+    }
+
+    /// The memory as words.
+    pub fn words(&self) -> &[AtomicU64] {
+        // SAFETY: the kernel mapped `len` bytes rw- at `ptr` (page-aligned,
+        // so 8-byte aligned); they stay mapped until `drop` unmaps them, and
+        // `AtomicU64` tolerates the concurrent writes of the kernel/device.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len / 8) }
+    }
+
+    /// Bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Try `mprotect` to `prot`; a success is undone (back to rw-).
+    pub fn mprotect_probe(&self, prot: u64) -> Result<(), Errno> {
+        ret(raw(nr::MPROTECT, [self.ptr as u64, self.len as u64, prot, 0, 0, 0]))?;
+        let _ = raw(nr::MPROTECT, [self.ptr as u64, self.len as u64, PROT_RW, 0, 0, 0]);
+        Ok(())
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let _ = raw(nr::MUNMAP, [self.ptr as u64, self.len as u64, 0, 0, 0, 0]);
+    }
+}
+
+/// Try `mmap(NULL, len, prot, flags, fd, off)` at a kernel-chosen address;
+/// a mapping that was made is unmapped at once.
+pub fn mmap_probe(fd: &impl AsRawFd, off: u64, len: u64, prot: u64, flags: u64) -> Result<(), Errno> {
+    const FIXED: u64 = 0x10 | 0x10_0000;
+    let va = ret(raw(nr::MMAP, [0, len, prot, flags & !FIXED, fd.as_raw_fd() as u64, off]))?;
+    let _ = raw(nr::MUNMAP, [va, len, 0, 0, 0, 0]);
+    Ok(())
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds (the clock ntsync deadlines use).
+pub fn monotonic_ns() -> u64 {
+    let mut ts = [0u64; 2];
+    let _ = raw(nr::CLOCK_GETTIME, [1, ts.as_mut_ptr() as u64, 0, 0, 0, 0]);
+    ts[0] * 1_000_000_000 + ts[1]
+}
+
+// ---- Syscall User Dispatch ---------------------------------------------------
+
+// The exclusion range ("Unix side") holds a getpid stub and the signal
+// restorer; the "Windows side" stub lies outside it.
+global_asm!(
+    ".text",
+    ".p2align 6",
+    ".globl nt_allowed_start",
+    "nt_allowed_start:",
+    "nt_allowed_getpid:",
+    "    mov eax, 39",
+    "    syscall",
+    "    ret",
+    "nt_restore_rt:",
+    "    mov eax, 15",
+    "    syscall",
+    "    ud2",
+    ".globl nt_allowed_end",
+    "nt_allowed_end:",
+    "    int3",
+    ".p2align 6",
+    "nt_win_syscall:",
+    "    mov rax, rdi",
+    "    mov rdi, rsi",
+    "    syscall",
+    "nt_win_after:",
+    "    ret",
+);
+
+// SAFETY: these name the labels above; only `nt_allowed_getpid` and
+// `nt_win_syscall` are ever called (with the C ABI they implement), the
+// others are used for their addresses only.
+unsafe extern "C" {
+    fn nt_allowed_start();
+    fn nt_allowed_getpid() -> u64;
+    fn nt_restore_rt();
+    fn nt_allowed_end();
+    fn nt_win_syscall(n: u64, a0: u64) -> u64;
+    fn nt_win_after();
+}
+
+/// The exclusion range `[start, end)`.
+pub fn allowed_range() -> (u64, u64) {
+    (nt_allowed_start as *const () as usize as u64, nt_allowed_end as *const () as usize as u64)
+}
+
+/// The address right after the "Windows side" `syscall` (what SIGSYS
+/// reports as `si_call_addr`).
+pub fn win_call_site() -> u64 {
+    nt_win_after as *const () as usize as u64
+}
+
+/// `getpid` from inside the exclusion range.
+pub fn allowed_getpid() -> u64 {
+    // SAFETY: the stub issues getpid (no memory arguments) and returns per
+    // the C ABI, clobbering only rax/rcx/r11.
+    unsafe { nt_allowed_getpid() }
+}
+
+/// A system call from outside the exclusion range: `getpid` (39) or a
+/// number no Linux system call uses (>= 0x1000, `ENOSYS` if it runs).
+pub fn win_syscall(n: u64, a0: u64) -> u64 {
+    assert!(n == nr::GETPID || n >= 0x1000, "win_syscall: {n} could be a real system call");
+    // SAFETY: getpid ignores its arguments and unknown numbers fail with
+    // ENOSYS, so `a0` is never used as a pointer; the stub follows the C ABI.
+    unsafe { nt_win_syscall(n, a0) }
+}
+
+/// What the SIGSYS handler saw last, and how often it ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sigsys {
+    pub count: u64,
+    pub signo: u64,
+    pub code: u64,
+    pub call_addr: u64,
+    pub syscall: u64,
+    pub arch: u64,
+    pub rax: u64,
+    pub rip: u64,
+}
+
+static SIG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Counters of the handler.
+pub fn sigsys() -> Sigsys {
+    let g = |i: usize| SIG[i].load(Ordering::Acquire);
+    Sigsys { count: g(0), signo: g(1), code: g(2), call_addr: g(3), syscall: g(4), arch: g(5), rax: g(6), rip: g(7) }
+}
+
+/// The "Windows system call" the handler emulates.
+pub fn emulated(n: u64, a0: u64) -> u64 {
+    n.wrapping_mul(3).wrapping_add(a0)
+}
+
+/// SIGSYS handler: records the siginfo and ucontext fields, emulates the
+/// call into the context's rax and returns (through `nt_restore_rt`).
+/// Makes no system call (the selector may still say BLOCK).
+extern "C" fn sigsys_handler(sig: i32, info: *const u8, uc: *mut u8) {
+    // SAFETY: the kernel passes this delivery's siginfo (128 bytes) and
+    // ucontext (uc_mcontext.gregs at byte 40, 23 u64s) on our stack; they
+    // live until we return. Unaligned accessors are used throughout.
+    unsafe {
+        let code = info.add(8).cast::<i32>().read_unaligned();
+        let call = info.add(16).cast::<u64>().read_unaligned();
+        let n = info.add(24).cast::<i32>().read_unaligned();
+        let arch = info.add(28).cast::<u32>().read_unaligned();
+        let gregs = uc.add(40).cast::<u64>();
+        let rax = gregs.add(13).read_unaligned();
+        let rdi = gregs.add(8).read_unaligned();
+        let rip = gregs.add(16).read_unaligned();
+        for (i, v) in [sig as u64, code as u64, call, n as u64, u64::from(arch), rax, rip].into_iter().enumerate() {
+            SIG[i + 1].store(v, Ordering::Relaxed);
+        }
+        gregs.add(13).write_unaligned(emulated(n as u64, rdi));
+    }
+    SIG[0].fetch_add(1, Ordering::Release);
+}
+
+/// Install the SIGSYS handler (SA_SIGINFO | SA_RESTORER, restorer in the
+/// exclusion range).
+pub fn install_sigsys() -> Result<(), Errno> {
+    const SIGSYS: u64 = 31;
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    let handler: extern "C" fn(i32, *const u8, *mut u8) = sigsys_handler;
+    let act =
+        [handler as *const () as usize as u64, SA_SIGINFO | SA_RESTORER, nt_restore_rt as *const () as usize as u64, 0];
+    ret(raw(nr::RT_SIGACTION, [SIGSYS, act.as_ptr() as u64, 0, 8, 0, 0])).map(|_| ())
+}
+
+/// `prctl(PR_SET_SYSCALL_USER_DISPATCH, ON, start, len, selector)`.
+pub fn sud_on(selector: &'static AtomicU8) -> Result<(), Errno> {
+    let (s, e) = allowed_range();
+    ret(raw(nr::PRCTL, [59, 1, s, e - s, selector as *const AtomicU8 as u64, 0])).map(|_| ())
+}
+
+/// `prctl(PR_SET_SYSCALL_USER_DISPATCH, OFF)` (set the selector to ALLOW first).
+pub fn sud_off() -> Result<(), Errno> {
+    ret(raw(nr::PRCTL, [59, 0, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// A raw `prctl(PR_SET_SYSCALL_USER_DISPATCH, ...)` whose selector argument
+/// is a number (for refusal checks; the kernel only validates it).
+pub fn sud_raw(mode: u64, offset: u64, len: u64, selector: u64) -> Result<(), Errno> {
+    ret(raw(nr::PRCTL, [59, mode, offset, len, selector, 0])).map(|_| ())
+}
+
+// ---- GS base ("TEB") ------------------------------------------------------------
+
+/// A thread environment block stand-in: what GS points at.
+#[repr(C, align(64))]
+pub struct Teb {
+    pub words: [AtomicU64; 8],
+}
+
+/// Proof that this thread's GS base points at a live [`Teb`].
+pub struct GsGuard {
+    _thread: PhantomData<*const ()>,
+}
+
+/// `arch_prctl(ARCH_SET_GS, teb)` for the calling thread.
+pub fn set_gs(teb: &'static Teb) -> Result<GsGuard, Errno> {
+    ret(raw(nr::ARCH_PRCTL, [0x1001, teb as *const Teb as u64, 0, 0, 0, 0]))?;
+    Ok(GsGuard { _thread: PhantomData })
+}
+
+impl GsGuard {
+    /// `mov rax, gs:[8 * i]`.
+    pub fn read(&self, i: usize) -> u64 {
+        assert!(i < 8);
+        let v: u64;
+        // SAFETY: this thread's GS base is a live `'static` Teb (the guard
+        // is !Send and only made by `set_gs`), `8 * i` lies inside it, and
+        // its words are atomics (an aligned 8-byte load is atomic).
+        unsafe {
+            asm!("mov {v}, qword ptr gs:[{off}]", v = out(reg) v, off = in(reg) 8 * i as u64, options(nostack, readonly))
+        };
+        v
+    }
+}
+
+/// `arch_prctl(ARCH_GET_GS)` / `ARCH_GET_FS`: (gs, fs).
+pub fn bases() -> (u64, u64) {
+    let (mut gs, mut fs) = (0u64, 0u64);
+    let _ = raw(nr::ARCH_PRCTL, [0x1004, &mut gs as *mut u64 as u64, 0, 0, 0, 0]);
+    let _ = raw(nr::ARCH_PRCTL, [0x1003, &mut fs as *mut u64 as u64, 0, 0, 0, 0]);
+    (gs, fs)
+}

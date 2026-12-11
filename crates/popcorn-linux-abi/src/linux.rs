@@ -27,6 +27,8 @@ pub trait Host {
     type Disk: BlockDevice;
     /// The GPU behind `/dev/dri` (its buffer memory is what user spaces map).
     type Gpu: GpuDevice<Memory = <Self::Space as UserSpace>::Shared>;
+    /// The block device behind `/dev/nvme-lane`.
+    type Blk: crate::lanes::BlockLanes<Memory = <Self::Space as UserSpace>::Shared>;
     /// A fresh, empty user address space.
     fn new_space(&mut self) -> Result<Self::Space, Errno>;
     /// Monotonic nanoseconds (the scheduler's deadline clock).
@@ -52,6 +54,13 @@ pub trait Host {
     /// only from jobs and deferred work (in the kernel this takes the GPU
     /// lock, a sleeping mutex, and may wait for the device).
     fn gpu<R>(&mut self, f: impl FnOnce(&mut Kms<Self::Gpu>) -> R) -> Option<R>;
+    /// Run `f` on the block-lane device (`None`: none). Like
+    /// [`fs`](Self::fs), only from jobs and deferred work (in the kernel this
+    /// takes the storage lock).
+    fn blk<R>(&mut self, f: impl FnOnce(&mut Self::Blk) -> R) -> Option<R>;
+    /// Fresh zeroed shared memory of `pages` pages (1..=512) that user
+    /// spaces can map and the kernel reads as atomics (lane rings and data).
+    fn new_shared(&mut self, pages: usize) -> Result<<Self::Space as UserSpace>::Shared, Errno>;
     /// Machine facts for `/proc` and `uname`.
     fn system(&self) -> SystemInfo;
 }
@@ -81,6 +90,12 @@ pub struct Config {
     /// GPU capability (`Object::Gpu`, READ | WRITE | EXECUTE | GRANT), if
     /// the machine has one: processes get it attenuated to their rights.
     pub gpu: Option<CapId>,
+    /// NT synchronization capability (`Object::NtSync`, READ | WRITE |
+    /// GRANT) behind `/dev/ntsync`.
+    pub ntsync: Option<CapId>,
+    /// Block-lane capability (`Object::BlockLane`, READ | WRITE | GRANT)
+    /// behind `/dev/popcorn/nvme-lane`, if the machine serves one.
+    pub blk: Option<CapId>,
 }
 
 /// A thread the kernel must start.
@@ -171,6 +186,18 @@ pub struct Stats {
     pub page_faults: u64,
     /// Processes killed by faults or signals.
     pub kills: u64,
+    /// System calls redirected to a `SIGSYS` handler (Syscall User Dispatch).
+    pub dispatched: u64,
+    /// Successful `rt_sigreturn`s.
+    pub sigreturns: u64,
+    /// Bypass lanes created.
+    pub lanes_created: u64,
+    /// Lanes torn down because their capability was revoked.
+    pub lanes_revoked: u64,
+    /// Lane `ENTER` batches served.
+    pub lane_batches: u64,
+    /// Lane entries completed.
+    pub lane_entries: u64,
     /// Calls answered with ENOSYS, by number.
     pub unknown: BTreeMap<u64, u64>,
     /// Calls by number.
@@ -220,6 +247,21 @@ pub(crate) enum Obj {
     Epoll {
         interest: BTreeMap<i32, (u32, u64)>,
     },
+    /// An open `/dev/nvme-lane` (creates block lanes).
+    BlkLanes,
+    /// A bypass lane (block or GPU).
+    Lane {
+        lane: u64,
+    },
+    /// An open `/dev/ntsync` (an NT-sync device).
+    NtSyncDev {
+        dev: u64,
+    },
+    /// An NT-sync object of device `dev`.
+    NtObject {
+        obj: popcorn_agent::ntsync::ObjId,
+        dev: u64,
+    },
 }
 
 /// An open file description (shared by `dup` and `fork`).
@@ -255,6 +297,8 @@ pub(crate) enum Wait {
     Futex { key: (u64, u64) },
     /// A vfork child to exec or exit.
     Vfork { child: Id },
+    /// An NT-sync wait queued in the core.
+    NtSync { id: popcorn_agent::ntsync::WaitId },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -272,6 +316,15 @@ pub(crate) struct Thread {
     pub killed: bool,
     pub pending: Option<Pending>,
     pub futex_woken: bool,
+    /// Signal mask and alternate stack.
+    pub sig: crate::signals::ThreadSignals,
+}
+
+impl Thread {
+    /// A thread of `pid` with default signal state.
+    pub(crate) fn new(pid: Id, clear_tid: u64) -> Self {
+        Self { pid, host: None, clear_tid, killed: false, pending: None, futex_woken: false, sig: Default::default() }
+    }
 }
 
 #[derive(Debug)]
@@ -292,6 +345,12 @@ pub(crate) struct Proc {
     pub vol: Option<CapId>,
     /// GPU capability (`/dev/dri`), attenuated to `rights`.
     pub gpu: Option<CapId>,
+    /// NT synchronization capability (`/dev/ntsync`).
+    pub ntsync: Option<CapId>,
+    /// Block-lane capability (`/dev/popcorn/nvme-lane`).
+    pub blk: Option<CapId>,
+    /// Signal handlers.
+    pub actions: crate::signals::Actions,
     pub rights: Rights,
     pub exiting: Option<ExitStatus>,
     pub zombie: Option<ExitStatus>,
@@ -348,6 +407,11 @@ pub struct Linux<S: UserSpace> {
     pub(crate) caller: Id,
     pub(crate) stats: Stats,
     pub(crate) boot_ns: u64,
+    /// NT synchronization objects of every `/dev/ntsync` device.
+    pub(crate) ntsync: popcorn_agent::ntsync::NtSync<Id>,
+    /// Bypass lanes by id, and the rings they serve.
+    pub(crate) lanes: BTreeMap<u64, alloc::sync::Arc<crate::lanes::LaneCore<S::Shared>>>,
+    pub(crate) rings: popcorn_ring::Rings,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Linux<S> {
@@ -385,6 +449,9 @@ impl<S: UserSpace> Linux<S> {
             caller: 0,
             stats: Stats::default(),
             boot_ns: 0,
+            ntsync: popcorn_agent::ntsync::NtSync::new(),
+            lanes: BTreeMap::new(),
+            rings: popcorn_ring::Rings::new(),
         }
     }
 
@@ -514,18 +581,21 @@ impl<S: UserSpace> Linux<S> {
                 Some(c) if rights != Rights::NONE => r.delegate(cfg.agent, c, to, rights).map(Some).map_err(|_| ()),
                 _ => Ok(None),
             };
-            // The GPU capability carries the same READ / WRITE as the volume one
-            // (EXECUTE, 3D submission, is never handed out implicitly).
-            let gpu_rights = rights & (Rights::READ | Rights::WRITE);
-            match (give(cfg.vol, rights), give(cfg.gpu, gpu_rights)) {
-                (Ok(vol), Ok(gpu)) => Ok(NewAgent { agent: a, to, vol, gpu }),
-                _ => {
-                    let _ = r.exit(a);
-                    let _ = r.delete(cfg.agent, to);
-                    r.forget(a);
-                    Err(EACCES)
-                }
-            }
+            // The GPU, NT-sync and block-lane capabilities carry the same READ /
+            // WRITE as the volume one (EXECUTE, 3D submission, is never
+            // handed out implicitly). The volume is required; a device
+            // capability the personality no longer holds (revoked) just
+            // leaves the process without that device.
+            let rw = rights & (Rights::READ | Rights::WRITE);
+            let Ok(vol) = give(cfg.vol, rights) else {
+                let _ = r.exit(a);
+                let _ = r.delete(cfg.agent, to);
+                r.forget(a);
+                return Err(EACCES);
+            };
+            let mut device = |cap| give(cap, rw).ok().flatten();
+            let (gpu, ntsync, blk) = (device(cfg.gpu), device(cfg.ntsync), device(cfg.blk));
+            Ok(NewAgent { agent: a, to, vol, gpu, ntsync, blk })
         })
     }
 
@@ -644,7 +714,7 @@ impl<S: UserSpace> Linux<S> {
         let loaded = self.load_job(job)?;
         let pid = self.alloc_id();
         let comm = comm_of(path);
-        let NewAgent { agent, to: to_agent, vol, gpu } = match self.new_agent(host, &comm, rights) {
+        let NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk } = match self.new_agent(host, &comm, rights) {
             Ok(a) => a,
             Err(e) => {
                 self.deferred.release.push(loaded.mm);
@@ -666,6 +736,9 @@ impl<S: UserSpace> Linux<S> {
             to_agent,
             vol,
             gpu,
+            ntsync,
+            blk,
+            actions: Default::default(),
             rights,
             exiting: None,
             zombie: None,
@@ -687,8 +760,7 @@ impl<S: UserSpace> Linux<S> {
         p.exe = loaded.exe;
         p.cmdline = loaded.cmdline;
         p.threads.insert(pid);
-        self.threads
-            .insert(pid, Thread { pid, host: None, clear_tid: 0, killed: false, pending: None, futex_woken: false });
+        self.threads.insert(pid, Thread::new(pid, 0));
         let name = self.procs[&pid].comm.clone();
         self.effects.spawn.push(NewThread { tid: pid, pid, agent, name, ctx: loaded.ctx });
         self.stats.processes += 1;
@@ -769,10 +841,16 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn exit_thread<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id) {
         let Some(t) = self.threads.remove(&tid) else { return };
         self.finish_jobs(tid);
-        if let Some(Pending { wait: Wait::Futex { key }, .. }) = t.pending
-            && let Some(q) = self.futexes.get_mut(&key)
-        {
-            q.retain(|w| w.0 != tid);
+        match t.pending {
+            Some(Pending { wait: Wait::Futex { key }, .. }) => {
+                if let Some(q) = self.futexes.get_mut(&key) {
+                    q.retain(|w| w.0 != tid);
+                }
+            }
+            Some(Pending { wait: Wait::NtSync { id }, .. }) => {
+                self.ntsync.finish(id);
+            }
+            _ => {}
         }
         let Some(p) = self.procs.get_mut(&t.pid) else { return };
         p.threads.remove(&tid);
@@ -960,7 +1038,14 @@ impl<S: UserSpace> Linux<S> {
         }
         let pending = t.pending.take();
         let sc = ctx.syscall();
-        let pending = pending.filter(|p| p.nr == sc.nr);
+        let (pending, stale) = match pending {
+            Some(p) if p.nr == sc.nr => (Some(p), None),
+            other => (None, other),
+        };
+        // A wait abandoned for another call leaves its queue.
+        if let Some(Pending { wait: Wait::NtSync { id }, .. }) = stale {
+            self.ntsync.finish(id);
+        }
         // The caller's address space is being copied by a fork: wait for it
         // (with the call's restart state kept).
         if self.mm_busy(tid).is_some() {
@@ -975,9 +1060,15 @@ impl<S: UserSpace> Linux<S> {
                 *self.stats.by_nr.entry(sc.nr).or_default() += 1;
             }
         }
+        let fresh = pending.is_none() && !self.replaying(tid);
         self.rewind_jobs(tid);
         self.caller = tid;
-        let r = self.dispatch(host, tid, ctx, sc.nr, sc.args, pending);
+        // Syscall User Dispatch first: a redirected call never runs.
+        let redirected = if fresh { self.user_dispatch(host, tid, ctx) } else { None };
+        let r = match redirected {
+            Some(r) => r,
+            None => self.dispatch(host, tid, ctx, sc.nr, sc.args, pending),
+        };
         match self.take_job(tid) {
             Ok(Some(job)) => {
                 if let Some(t) = self.threads.get_mut(&tid) {
@@ -1052,6 +1143,8 @@ pub(crate) struct NewAgent {
     pub to: CapId,
     pub vol: Option<CapId>,
     pub gpu: Option<CapId>,
+    pub ntsync: Option<CapId>,
+    pub blk: Option<CapId>,
 }
 
 /// Queue the close of a volume file capability (committed first if it was

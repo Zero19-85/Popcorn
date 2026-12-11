@@ -16,7 +16,10 @@
 //!     with interrupts on (taking `STORAGE` / `GPU`, sleeping mutexes, as
 //!     needed), then re-enters to replay the call with the result;
 //!   - slow teardown (committing closed files, freeing dead address spaces,
-//!     closing DRM clients) is deferred and run right after `LINUX` drops;
+//!     closing DRM clients, detaching bypass lanes from the NVMe domain) is
+//!     deferred and run right after `LINUX` drops;
+//!   - bypass-lane batches are jobs too: block lanes run under `STORAGE`,
+//!     GPU lanes under `GPU`;
 //!   - a fork's copy checks the parent's address space out of `LINUX`:
 //!     siblings that need it sleep in the scheduler until it is back.
 //! * Lock order. Sleeping mutexes (may block, interrupts on, never taken
@@ -34,7 +37,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use popcorn_agent::sched::{self, Pid, Placement, Tid};
 use popcorn_agent::user::{self, Step, UserHandler};
-use popcorn_agent::{Budget, Registry, with_registry};
+use popcorn_agent::{Budget, Object, Registry, with_registry};
 use popcorn_cap::Rights;
 use popcorn_frame::addr::PageSize;
 use popcorn_frame::mem::PhysFrame;
@@ -49,7 +52,7 @@ use popcorn_linux_abi::errno::{self, Errno};
 use popcorn_linux_abi::{Config, Deferred, Dispatch, ExitStatus, Host, Linux, Progress, Prot, SystemInfo, UserSpace};
 
 use crate::gpu::{GPU, KGpu};
-use crate::storage::{NvmeDisk, STORAGE};
+use crate::storage::{NvmeDisk, NvmeLanes, STORAGE};
 use crate::{console, ipc, kprintln, platform};
 
 /// Scheduler process ids of Linux processes (kept apart from native ones).
@@ -156,6 +159,7 @@ impl Host for KernelHost {
     type Space = KSpace;
     type Disk = NvmeDisk;
     type Gpu = KGpu;
+    type Blk = NvmeLanes;
 
     fn new_space(&mut self) -> Result<KSpace, Errno> {
         AddressSpace::new().map(KSpace).map_err(|_| errno::ENOMEM)
@@ -195,6 +199,15 @@ impl Host for KernelHost {
         let mut g = GPU.lock();
         let kms = g.kms.as_mut()?;
         Some(f(kms))
+    }
+
+    fn blk<R>(&mut self, f: impl FnOnce(&mut NvmeLanes) -> R) -> Option<R> {
+        let mut st = STORAGE.lock();
+        st.lanes.as_mut().map(f)
+    }
+
+    fn new_shared(&mut self, pages: usize) -> Result<SharedMemory, Errno> {
+        SharedMemory::new(pages).map_err(|_| errno::ENOMEM)
     }
 
     fn system(&self) -> SystemInfo {
@@ -311,6 +324,10 @@ pub struct Snapshot {
     pub threads: usize,
     /// (open files, pipes, address spaces).
     pub residue: (usize, usize, usize),
+    /// NT-sync (objects, queued waits).
+    pub ntsync: (usize, usize),
+    /// Bypass (lanes, rings).
+    pub lanes: (usize, usize),
 }
 
 /// Current counters (`None`: no personality).
@@ -323,13 +340,21 @@ pub fn snapshot() -> Option<Snapshot> {
         processes: l.processes().len(),
         threads: l.thread_count(),
         residue: l.residue(),
+        ntsync: l.ntsync_residue(),
+        lanes: l.lane_residue(),
     })
 }
 
 /// Start the personality if a volume is served: agent `linux` with a
-/// READ | WRITE | GRANT volume capability. Returns whether it is up.
+/// READ | WRITE | GRANT volume capability, plus (READ | WRITE | GRANT) the
+/// GPU (and EXECUTE), NT-sync and block-lane capabilities `init` holds.
+/// Returns whether it is up.
 pub fn init() -> bool {
-    let Some(init_vol) = STORAGE.lock().volume_cap else {
+    let (init_vol, init_blk) = {
+        let st = STORAGE.lock();
+        (st.volume_cap, st.lane_cap)
+    };
+    let Some(init_vol) = init_vol else {
         kprintln!("  linux       no volume: personality not started");
         return false;
     };
@@ -347,16 +372,26 @@ pub fn init() -> bool {
             }
             None => None,
         };
+        let rwg = Rights::READ | Rights::WRITE | Rights::GRANT;
+        // NT synchronization is pure kernel state: `init` mints the
+        // original and keeps it (all rights, REVOKE included).
+        let init_nt = r.grant_original(init, Object::NtSync(1), Rights::ALL)?;
+        let ntsync = Some(r.delegate(init, init_nt, to_linux, rwg)?);
+        let blk = match init_blk {
+            Some(c) => Some(r.delegate(init, c, to_linux, rwg)?),
+            None => None,
+        };
         let auth = r.agent(agent).expect("just spawned").self_cap();
-        Ok::<_, popcorn_agent::AgentError>(Config { agent, auth, vol: Some(vol), gpu })
+        Ok::<_, popcorn_agent::AgentError>(Config { agent, auth, vol: Some(vol), gpu, ntsync, blk })
     })
     .unwrap_or_else(|e| panic!("linux personality agent: {e:?}"));
     *LINUX.lock() = Some(Linux::new(cfg));
     sched::install_idle_hook();
     kprintln!(
-        "  linux       personality agent {} (volume cap READ|WRITE|GRANT{}); x86-64 syscall ABI, static ELF64 + static-pie",
+        "  linux       personality agent {} (volume cap READ|WRITE|GRANT{}, NT-sync cap -> /dev/ntsync{}); x86-64 syscall ABI, static ELF64 + static-pie",
         cfg.agent,
         if cfg.gpu.is_some() { ", GPU cap -> /dev/dri" } else { "" },
+        if cfg.blk.is_some() { ", block-lane cap -> /dev/nvme-lane" } else { "" },
     );
     true
 }

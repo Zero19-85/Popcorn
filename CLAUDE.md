@@ -20,6 +20,13 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - `popcorn-frame` itself does **not** inherit workspace lints; it sets its own.
 - User programs under `user/` (Linux binaries for the personality, outside the workspace) are
   safe Rust too: `#![forbid(unsafe_code)]` + `[lints.rust] unsafe_code = "forbid"`.
+  **One documented exception:** `user/nt-test` (the Windows-primitives Ring-3 test: raw
+  `SYSCALL`s outside an exclusion range, a SIGSYS handler that edits the `ucontext`, GS-relative
+  TEB loads) has `unsafe_code = "deny"` crate-wide and `#![allow(unsafe_code)]` in
+  `src/sys.rs` only, where every `unsafe` block carries a `// SAFETY:` comment
+  (`clippy::undocumented_unsafe_blocks = deny`), with no `unsafe fn`/`unsafe trait`;
+  `src/main.rs` is `#![deny(unsafe_code)]`. It is Ring-3 test code that the kernel already
+  treats as hostile, not part of the TCB. Do not extend the exception to another file or crate.
 - `cargo xtask check-unsafe` enforces these rules and runs on every `build`/`iso`/`run`.
 
 ### 2. Rules inside `popcorn-frame`
@@ -114,6 +121,25 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   never are), so it is right from user, kernel, and the SYSCALL/SYSRET windows. Keep all of
   that, and every SYSCALL/SYSRET/IRETQ-to-user path, inside `user.rs`/`idt.rs`. User ABI:
   `nr` in rax, args rdi, rsi, rdx, r10, r8, r9, result rax; rcx/r11 are clobbered.
+- **Signals and Syscall User Dispatch (`frame::signal`).** The frame owns the x86-64 Linux
+  `rt_sigframe` layout (pretcode, 304-byte `ucontext_t` with `mcontext` gregs at +40, 128-byte
+  `siginfo_t`, 64-byte-aligned 512-byte FXSAVE64 image; 128-byte red zone skipped; handler RSP
+  = 16n + 8) and every write of a redirected RIP: `deliver` / `redirect_syscall` build the frame
+  through `UserMemory` (validated copies only) and point RIP at the handler with a reset FPU;
+  `sigreturn` restores GPRs/RIP/RSP/RFLAGS from the frame but forces the user CS/SS, and loads
+  the FPU image only if its MXCSR passes this CPU's MXCSR_MASK (otherwise nothing changes and the
+  personality kills the thread). Both resume with IRETQ (RCX/R11 exact); `user::run` still refuses
+  kernel-half RIP/RSP and sanitises RFLAGS on the next entry. `SyscallDispatch` (per
+  `UserContext`) holds the SUD exclusion range + selector address and only *decides*
+  (`Filter::{Allow, Block, ...}`); whether a SIGSYS is deliverable is the personality's policy.
+  Never add a safe API that sets a context's RIP or CS/SS to an arbitrary value outside this
+  module.
+- **FS/GS bases:** `UserContext::set_fs_base` / `set_gs_base` (user-half only) reset the
+  context's segment token. `user::run` skips both WRMSRs when this CPU's per-CPU shadow
+  (`seg_token`, `seg_fs`, `seg_gs`) shows that it last loaded exactly these bases for this very
+  context, so a Wine thread resumed on the same CPU pays no MSR write. Any new path that writes
+  `MSR_FS_BASE` / `KERNEL_GS_BASE` must update or clear that shadow. Counters:
+  `smp::segment_base_stats() -> (written, skipped)`.
 - **User memory copies** go only through `AddressSpace::read_user` / `write_user`: every page
   of the range is checked under the regions lock first (any mapping for reads, a private rw-
   page for writes; shared regions refused), then copied through the owned frames. Nothing is
@@ -174,7 +200,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   IOMMU (one I/O queue + MSI-X vector per CPU) and a PopcornFS volume on namespace 1 is
   mounted if present (boot never formats), served by agent `popcorn-fs` (`file.open`,
   `file.snapshot.create`, `file.snapshot.rollback` in the `file` namespace; `init` holds
-  the original `Object::Volume` capability).
+  the original `Object::Volume` capability). If the controller has namespace 2
+  (`storage::LANE_NSID`, never the PopcornFS namespace), it is served raw to bypass lanes
+  (`NvmeLanes`); `init` holds the original `Object::BlockLane(2)` capability.
   Lock order: `STORAGE` before `RINGS` / `BUS` before the agent registry (`with_registry`).
 - `gpu::init` (after storage) attaches the first modern VirtIO-GPU (1AF4:1050) behind the IOMMU
   (`popcorn_gpu::hw::attach`: refused without an enforcing IOMMU or without
@@ -182,7 +210,11 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   vector on CPU 0) under the KMS core; `init` holds the original `Object::Gpu` capability.
 - `linux::init` (after storage, if a volume is served) starts the Linux personality: agent
   `linux` (child of `init`) with a delegated READ|WRITE|GRANT volume capability (and, if a GPU is
-  up, a READ|WRITE|EXECUTE|GRANT GPU capability); the idle hook
+  up, a READ|WRITE|EXECUTE|GRANT GPU capability). It also gets a READ|WRITE|GRANT
+  `Object::NtSync(1)` capability (minted for `init` here) and, if lanes are served, a
+  READ|WRITE|GRANT block-lane capability. Processes get attenuated copies at spawn. Only the
+  volume capability is required: a device capability that `init` has revoked is skipped, not
+  fatal. The idle hook
   is installed so APs run user threads. A normal boot then runs `/sbin/init` from the volume
   and waits for it.
 - **Lock order** (kernel; also in `kernel/linux.rs`):
@@ -192,6 +224,13 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
     `STORAGE` before `RINGS` / `BUS` before the registry. `SCHED` is a leaf (the tick and the
     GPU's MSI-X handler take it from IRQ context, via `sched::wake`).
+  - `STORAGE` before the NVMe `HwDma` space lock (`SpinLock<DmaSpace>`, taken by lane region
+    map/unmap and queue memory). Never drop the last `SharedMemory` handle under it:
+    `unmap_region` callers keep their own handle, which is dropped after the lock (the frame
+    rule: no `SharedMemory` drop under `VM`).
+  - A lane's `LaneState` spinlock is a leaf, held only for a field access (server check-out/
+    check-in, attach token, closed flag), under `LINUX` or inside `STORAGE`, never across a
+    device call or a job. Lane jobs take `STORAGE` or `GPU` with no spinlock held.
   - Frame-internal: `regions` before `VM`, heap before `VM` (see the frame rules).
 - Linker script section symbols (`__text_start`, `__text_end`, `__rodata_end`,
   `__kernel_end`) are page-aligned and drive W^X; keep every output section inside them.
@@ -207,8 +246,9 @@ crates/popcorn-frame    unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IS
                         PCI ECAM + MSI/MSI-X/BAR mapping, IOMMU engine (VT-d, AMD-Vi), guard-paged
                         stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
                         context switch (task), Ring 3 entry/exit + SYSCALL/SYSRET (user), shared
-                        memory (shm), user address spaces, framebuffer mapping, COM1, CPU regs,
-                        selftest (incl. the Ring-3 test program)
+                        memory (shm), user address spaces, signal frames + Syscall User Dispatch
+                        (signal), framebuffer mapping, COM1, CPU regs, selftest (incl. the Ring-3
+                        test program)
 crates/popcorn-hal      safe device services: framebuffer console + font, ACPI parsers (MADT, MCFG,
                         DMAR, IVRS, FADT, HPET), CPUID topology + cache domains, timer calibration,
                         PCI enumeration (host-tested)
@@ -226,7 +266,9 @@ crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained aud
                         dispatched again after the wake-up), preempted by the timer and the wake IPI;
                         sync.rs: sleeping Mutex (contenders block in the scheduler); objects include
                         Object::Volume/File/Ring/Namespace/Intent and Object::Gpu (READ open/query,
-                        WRITE buffers/framebuffers/mode set, EXECUTE 3D)
+                        WRITE buffers/framebuffers/mode set/flush lanes, EXECUTE 3D), Object::NtSync
+                        and Object::BlockLane; ntsync.rs: NT semaphores/mutexes (owner, abandonment)/
+                        events with atomic wait-any/wait-all queues (host-tested)
 crates/popcorn-ring     safe zero-copy rings over shared memory: cache-line-padded SPSC + Vyukov MPSC
                         queues (acquire/release, free-running u64 indices, peer indices validated ->
                         Corrupt), io_uring-style Sqe(4 words)/Cqe(2 words), IoRing (SQ + optional CQ)
@@ -248,7 +290,9 @@ crates/popcorn-gpu      safe GPU stack (host-tested): VirtIO-GPU 1.x protocol en
 crates/popcorn-nvme     safe NVMe driver: spec encoding, admin + per-CPU I/O queue pairs (phase tags, PRP
                         lists, timeouts), Identify/Read/Write/Flush, shutdown; generic over Registers/
                         DmaMemory/InterruptRouter (host-tested against a simulated controller); hw.rs binds
-                        BAR0 MmioRegion + IOMMU DmaSpace + frame MSI-X
+                        BAR0 MmioRegion + IOMMU DmaSpace + frame MSI-X; direct.rs = zero-copy DirectRegion
+                        (shared pages at contiguous IOVAs + an r-- PRP table page, <= 512 pages) and
+                        submit_direct (batches of depth-1 commands, one doorbell per batch)
 crates/popcorn-fs       safe PopcornFS: pure-Rust BLAKE3 (hash/keyed/derive_key), CoW Merkle B+tree (digest-
                         carrying pointers, verify on every read), content-addressed deduplicated extents,
                         A/B superblocks, O(1) snapshots + rollback, mark-and-sweep GC, content-bound MAC'd
@@ -259,19 +303,26 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         (demand paging, brk/mmap/munmap/mprotect/mremap, PROT_NONE parking, fork copy, exact
                         page accounting), processes = agents holding an attenuated volume cap, threads,
                         fds/pipes/epoll/poll, futexes, clone/fork/vfork/execve/wait4, /proc /sys /dev,
-                        ~120 syscalls; Linux<S>::syscall is the dispatcher, Host is the kernel side
+                        ~130 syscalls; signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
+                        prctl), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
+                        popcorn-ring); Linux<S>::syscall is the dispatcher, Host is the kernel side
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), storage (storage.rs:
                         NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
                         panic, selftests (selftest.rs; SMP/IOMMU in hwtest.rs, ring/bus in ipctest.rs,
-                        Ring 3 in usertest.rs, NVMe/PopcornFS in storagetest.rs, Linux in linuxtest.rs),
+                        Ring 3 in usertest.rs, NVMe/PopcornFS in storagetest.rs, Linux in linuxtest.rs,
+                        Windows primitives in wintest.rs; NvmeLanes in storage.rs),
                         linux.rs (KSpace = frame AddressSpace + mm frames, KernelHost, LINUX lock, one
                         floating scheduler thread per Linux thread), gpu.rs (boot GPU, GPU sleeping mutex,
                         MSI-X wake-ups; selftest gputest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, suite, drm, tools); not a workspace
                         member; depends on Smithay's `drm` crate (safe DRM/KMS bindings) for `lxtest drm`
+user/nt-test            static musl Ring-3 test of the Windows primitives (ntsync stress, SUD -> SIGSYS ->
+                        rt_sigreturn, per-thread GS TEBs, block + GPU lanes); the one unsafe user program
+                        (src/sys.rs only, see rule 1); no dependencies
 xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
-                        user/linux-test for x86_64-unknown-linux-musl and writes PopcornFS images
+                        user/linux-test and user/nt-test for x86_64-unknown-linux-musl and writes
+                        PopcornFS images
 boot/limine.conf        Limine config (copied into the ISO)
 limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fetch-limine`)
 ```
@@ -285,11 +336,13 @@ cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--smp 4] [-- 
                                # QEMU q35 + OVMF pflash, serial on stdio
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
 cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland: boots /sbin/init
-cargo xtask disk [PATH]        # build user/linux-test, write target/popcorn/linux.img (PopcornFS:
-                               # /bin/lxtest = /sbin/init = /bin/sh, /etc/rc, /etc/motd, /tmp, /var)
+                               # (namespace 2 = a 16 MiB lane.img served to /dev/nvme-lane)
+cargo xtask disk [PATH]        # build user/linux-test + user/nt-test, write target/popcorn/linux.img
+                               # (PopcornFS: /bin/lxtest = /sbin/init = /bin/sh, /bin/nt-test, /etc/rc,
+                               # /etc/motd, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
-                               # PopcornFS, Linux ABI incl. DRM ioctls)
+                               # PopcornFS, Linux ABI incl. DRM ioctls, ntsync, signals/SUD, lanes)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
@@ -300,7 +353,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # AMD-Vi: MSI-X controlq, rogue DMA blocked + logged, `lxtest drm` from Ring 3
                                # 3x with zero leaks, QMP screendump of gpu0 checked pixel for pixel),
                                # linux/linux-amd/linux-4level (Linux userland image under VT-d/AMD-Vi:
-                               # /sbin/init run twice, refusals, zero-leak accounting, reboot persistence)
+                               # /sbin/init run twice, refusals, zero-leak accounting, reboot persistence),
+                               # win/win-amd (Linux image + 16 MiB lane namespace + virtio-gpu under VT-d/
+                               # AMD-Vi: `nt-test` ntsync 8-thread stress, SUD SIGSYS round trips + FS/GS
+                               # under preemption, NVMe + GPU lanes, read-only lane; 3 runs with zero
+                               # leaks, then block-lane revocation -> EACCES from Ring 3)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
@@ -346,8 +403,12 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   spaces, closing DRM clients) is `Deferred` and runs right after `LINUX` drops.
   Blocking calls return `Step::Block` and record a `Pending` (what they wait for) instead of
   sleeping under the lock. Wake-ups and new threads come back as `Effects` and are applied
-  before the lock is dropped (so a new thread is attached before it can run). No signal
-  handlers: default actions only (SIGCHLD/URG/WINCH/CONT ignored, everything else kills); no
+  before the lock is dropped (so a new thread is attached before it can run). Signal
+  handlers run for one source only: a SUD `SIGSYS` (`signals.rs`; `rt_sigaction` per process,
+  mask and `sigaltstack` per thread; a blocked, ignored or default SIGSYS kills, as do an
+  unreadable selector (SIGSEGV) and a refused `rt_sigreturn` frame (SIGSEGV)). Every other
+  signal takes its default action (SIGCHLD/URG/WINCH/CONT ignored, everything else kills).
+  `execve` clears the SUD configuration and resets handled signals. No
   shared file mappings, no `rename` (EXDEV). W^X is absolute: no W+X segment, mmap or
   mprotect, ever (DRM dumb buffers are `MAP_SHARED` rw-/r--, never executable, and cannot be
   mprotect'ed or mremap'ed). Wall clock starts at 2026-01-01 (no RTC driver).
@@ -358,6 +419,32 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   3D). The first primary writer is DRM master; mode setting and DIRTYFB are master-only; the
   render node has no KMS. Ioctl sizes are checked exactly against the uapi layouts; every
   decision is the KMS core's. Each ioctl is one GPU job.
+- **`/dev/ntsync`** (`linux-abi/ntsync.rs` over `popcorn_agent::ntsync`, Linux's ntsync uapi):
+  gated by the process's `Object::NtSync` capability, re-checked on every ioctl (READ = open,
+  wait, `*_READ`; WRITE = create objects, release/unlock/kill, event set/reset/pulse). Waits
+  never spin and never leave the kernel: an unsatisfiable wait is queued and returns
+  `Ret::Block`. The thread that changes an object acquires it for the queued waiters under
+  `LINUX` (wait-all waiters first, atomically) and wakes them. An abandoned mutex gives
+  `EOWNERDEAD` with the mutex acquired. A dying thread's queued wait goes with it; objects are
+  refcounted by descriptors and queued waits.
+- **Bypass lanes** (`linux-abi/lanes.rs`): `/dev/nvme-lane` (misc 10,240; `Object::BlockLane`:
+  READ = create, read and flush, WRITE = write) and the DRM private ioctl `0x40` on
+  `card0` (GPU WRITE) create a lane fd. That fd holds a `popcorn_ring::IoRing` owned by the
+  personality's agent (user mapping = `UserClaim` submit + reap, kernel = `Server`) and a
+  `SharedMemory` data area. Rules:
+  - Both mappings are `MAP_SHARED` rw-, **never executable**, and cannot be mprotect'ed or
+    mremap'ed.
+  - The ring is never in a device domain. A block data area is mapped rw- into the NVMe
+    domain at its first `ENTER`, with an r-- PRP table page; GPU lanes carry only flush
+    rectangles of the client's own framebuffers.
+  - Each `ENTER` re-checks the capability and runs the whole batch as one job, under an
+    exclusive server check-out (a concurrent `ENTER` gets `EBUSY`). Every SQE is validated
+    alone (bad ones complete with an errno; the rest still run). Block I/O goes only to the
+    lane namespace, never the PopcornFS one.
+  - Teardown (last close, or the first `ENTER` after a revocation, which then answers
+    `EACCES` from then on): destroy the ring (endpoints revoked), unmap the data area from the
+    IOMMU domain (IOTLB invalidated), and only then free the memory, as `Deferred` work.
+  - `Linux::lane_residue()` must be `(0, 0)` after every process is gone.
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
   own source. (`user/linux-test` is not in the workspace: it uses Smithay's `drm` crate so

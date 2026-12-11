@@ -66,6 +66,15 @@ pub(crate) struct PerCpu {
     call: SpinLock<Option<Call>>,
     call_posted: AtomicU64,
     call_done: AtomicU64,
+    /// FS/GS base shadow (`user::run`): the context token and the values
+    /// last written to IA32_FS_BASE / IA32_KERNEL_GS_BASE on this CPU
+    /// (token 0: unknown, write both).
+    pub(crate) seg_token: AtomicU64,
+    pub(crate) seg_fs: AtomicU64,
+    pub(crate) seg_gs: AtomicU64,
+    /// Ring-3 entries that wrote the base MSRs / skipped them.
+    pub(crate) seg_writes: AtomicU64,
+    pub(crate) seg_skips: AtomicU64,
     /// AP stacks: idle, #DF, NMI, #MC (never freed).
     _stacks: Option<[KernelStack; 4]>,
 }
@@ -117,6 +126,11 @@ impl PerCpu {
             call: SpinLock::new(None),
             call_posted: AtomicU64::new(0),
             call_done: AtomicU64::new(0),
+            seg_token: AtomicU64::new(0),
+            seg_fs: AtomicU64::new(0),
+            seg_gs: AtomicU64::new(0),
+            seg_writes: AtomicU64::new(0),
+            seg_skips: AtomicU64::new(0),
             _stacks: None,
         }
     }
@@ -295,6 +309,13 @@ pub fn cpu_index() -> usize {
 /// CPUs known to the frame (BSP + every AP Popcorn tried to start).
 pub fn cpu_count() -> usize {
     CPU_COUNT.load(Ordering::Acquire)
+}
+
+/// Ring-3 entries, summed over CPUs, that wrote the FS/GS base MSRs and that
+/// found them already holding the context's values (see `user::run`).
+pub fn segment_base_stats() -> (u64, u64) {
+    registered()
+        .fold((0, 0), |(w, s), c| (w + c.seg_writes.load(Ordering::Relaxed), s + c.seg_skips.load(Ordering::Relaxed)))
 }
 
 /// CPUs currently online.
