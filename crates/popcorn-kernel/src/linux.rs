@@ -28,7 +28,9 @@
 //!   are jobs / deferred work, see [`popcorn_linux_abi::Host::attest`]),
 //!   `EXT` (never held with another lock but a registry lookup), `SNAP`
 //!   (table operations only; `snapd` takes `LINUX` and `STORAGE` one at a
-//!   time, never under `SNAP`).
+//!   time, never under `SNAP`), `ADAPT` (the soft-start service: taken by
+//!   shim jobs and `adaptd`, never with `LINUX`; the personality's
+//!   soft-start events leave `with_linux` after `LINUX` drops).
 //!   Spinlocks (short, interrupts off): `LINUX` before the agent registry
 //!   before `SCHED`; `STORAGE` before `BUS` before the registry. `LINUX` and
 //!   the sleeping mutexes are never held together. Nothing is held across
@@ -231,6 +233,10 @@ impl Host for KernelHost {
     fn tsc(&self) -> u64 {
         cpu::rdtsc()
     }
+
+    fn shim(&mut self, pid: i32, shim: u64, args: &[u64]) -> Result<u64, i64> {
+        crate::adapt::call(pid, shim, args)
+    }
 }
 
 static LINUX: SpinLock<Option<Linux<KSpace>>> = SpinLock::new(None);
@@ -239,15 +245,17 @@ static LINUX: SpinLock<Option<Linux<KSpace>>> = SpinLock::new(None);
 /// (still under the lock, so a new thread is attached before it can run),
 /// then drop the lock and run the deferred teardown.
 fn with_linux<R>(f: impl FnOnce(&mut Linux<KSpace>, &mut KernelHost) -> R) -> Option<R> {
-    let (r, deferred) = {
+    let (r, deferred, events) = {
         let mut g = LINUX.lock();
         let l = g.as_mut()?;
         let mut host = KernelHost;
         let r = f(l, &mut host);
         start_and_wake(l, &mut host);
-        (r, l.take_deferred())
+        (r, l.take_deferred(), l.take_adapt_events())
     };
     run_deferred(deferred);
+    // Soft-start events go to `adaptd` with no personality lock held.
+    crate::adapt::post(events);
     Some(r)
 }
 
@@ -391,6 +399,8 @@ pub struct Snapshot {
     pub ntsync: (usize, usize),
     /// Bypass (lanes, rings).
     pub lanes: (usize, usize),
+    /// Native Win32 (processes with state, handles).
+    pub win32: (usize, usize),
 }
 
 /// Current counters (`None`: no personality).
@@ -405,6 +415,7 @@ pub fn snapshot() -> Option<Snapshot> {
         residue: l.residue(),
         ntsync: l.ntsync_residue(),
         lanes: l.lane_residue(),
+        win32: l.win32_residue(),
     })
 }
 
@@ -608,4 +619,60 @@ pub fn alive(pid: i32) -> bool {
 #[cfg_attr(not(feature = "selftest-snap"), allow(dead_code))]
 pub fn checkpoint_holds() -> usize {
     LINUX.lock().as_ref().map_or(0, |l| l.checkpoint_holds())
+}
+
+// ---- native Win32 soft-start (kernel/adapt.rs) --------------------------------
+
+/// Let missing Win32 symbols block for the soft-start service.
+pub fn set_adapt(on: bool) {
+    with_linux(|l, _| l.set_adapt(on));
+}
+
+/// Bind `shim` to `symbol` in `pid` only, sandbox it and wake its waiters.
+pub fn win32_bind(
+    pid: i32,
+    symbol: &popcorn_win32_rs::MissingSymbol,
+    shim: popcorn_win32_rs::ShimRef,
+) -> Result<(), Errno> {
+    with_linux(|l, _| l.win32_bind(pid, symbol, shim)).ok_or(errno::ENOSYS)?
+}
+
+/// Unbind shim `id` from `pid`.
+pub fn win32_unbind(pid: i32, id: u64) {
+    with_linux(|l, _| l.win32_unbind(pid, id));
+}
+
+/// Take `pid` out of the sandbox (a contained process runs on).
+pub fn win32_leave(pid: i32) {
+    with_linux(|l, _| l.win32_leave(pid));
+}
+
+/// `pid`'s calls to `symbol` fail cleanly from now on.
+pub fn win32_give_up(pid: i32, symbol: &popcorn_win32_rs::MissingSymbol) {
+    with_linux(|l, _| l.win32_give_up(pid, symbol));
+}
+
+/// Serve `symbol` with `shim` in every process.
+pub fn win32_promote(symbol: &popcorn_win32_rs::MissingSymbol, shim: popcorn_win32_rs::ShimRef) {
+    with_linux(|l, _| l.win32_promote(symbol, shim));
+}
+
+/// Stop serving shim `id` anywhere.
+pub fn win32_retire(id: u64) {
+    with_linux(|l, _| l.win32_retire(id));
+}
+
+/// Kill process `pid` (SIGKILL).
+pub fn kill(pid: i32) {
+    with_linux(|l, h| l.kill(h, pid, 9));
+}
+
+/// What identifies `pid` (program, working directory, name, arguments).
+pub fn identifiers(pid: i32) -> Option<alloc::vec::Vec<alloc::string::String>> {
+    LINUX.lock().as_ref()?.identifiers(pid)
+}
+
+/// `pid`'s working directory.
+pub fn cwd_of(pid: i32) -> Option<alloc::string::String> {
+    LINUX.lock().as_ref()?.cwd_of(pid)
 }

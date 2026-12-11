@@ -111,6 +111,24 @@ pub enum AuditKind {
     SnapDenied,
     /// A checkpoint image failed its BLAKE3 verification (a = checkpoint id, b = section code).
     SnapTampered,
+    /// A Win32 handle operation was refused by its capability (a = handle, b = NTSTATUS).
+    Win32Denied,
+    /// A process called a Win32 symbol nothing implements (a = import slot, b = first 8 bytes
+    /// of the BLAKE3 digest of `dll!symbol`).
+    Win32Missing,
+    /// The agent installed a shim for a missing symbol (a = shim id, b = incident id).
+    AdaptShimInstalled,
+    /// A shim failed its stability window and the process was rewound to the pre-shim
+    /// checkpoint (a = shim id, b = reason code).
+    AdaptRolledBack,
+    /// A shim passed its stability window and was promoted (a = shim id, b = incident id).
+    AdaptPromoted,
+    /// An anonymized shim bundle was exported (a = shim id, b = first 8 bytes of its digest).
+    AdaptExported,
+    /// A shim was retired (a = shim id).
+    AdaptRetired,
+    /// An adapt request was refused (a = shim / incident id or 0, b = errno).
+    AdaptDenied,
 }
 
 /// One immutable log record.

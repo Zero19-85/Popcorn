@@ -12,7 +12,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
   `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-gpu`, `popcorn-fs`,
   `popcorn-linux-abi`, `popcorn-console`, `popcorn-npu`, `popcorn-kv`, `popcorn-crypto`, `popcorn-attest`,
-  `popcorn-ext`, `popcorn-snap`, `xtask`, and any new crate)
+  `popcorn-ext`, `popcorn-snap`, `popcorn-win32-rs`, `popcorn-adapt`, `xtask`, and any new crate)
   MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
@@ -264,9 +264,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `snap` (child of `init`), a top-level `snap` namespace serving `snap.create` / `snap.restore` /
   `snap.fork` / `snap.drop`, thread `snapd`, a per-boot random MAC key; `init` holds the original
   `Object::Snap(1)`.
+  Then `adapt::init` (needs the personality and `snap`): agent `adapt` (child of `init`), a
+  top-level `adapt` namespace with `adapt.missing_symbol` (sent by the service; providers get
+  READ to listen) / `adapt.install_shim` / `adapt.export_bundle` / `adapt.retire_shim`, a
+  READ|WRITE|EXECUTE volume capability (working-directory snapshots), a per-boot secret bundle
+  seed, thread `adaptd`; `init` holds the original `Object::Adapt(1)`; the personality is told
+  to block missing Win32 symbols (`set_adapt`).
 - **Lock order** (kernel; also in `kernel/linux.rs`):
   - Sleeping mutexes (`popcorn_agent::sync::Mutex`: may block, held with interrupts on):
-    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`. Never taken under any spinlock,
+    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`. Never taken under any spinlock,
     never from IRQ context, and never held together with `LINUX`. `ATTEST` is never held with any other sleeping
     mutex (the personality reaches it only from jobs and deferred work, `Host::attest`; signing runs
     under it with no spinlock held). `STORAGE` and `GPU` are never nested in each other.
@@ -280,9 +286,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     checkpoint table and is never held with `STORAGE`, `LINUX` or any other lock but the
     registry (an entry is taken out while it is worked on); `snapd` takes `LINUX` (freeze,
     capture, restore) and `STORAGE` (snapshots, subtree restore) one at a time, never both.
-  - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` before the registry, `BUS` and `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
+    `ADAPT` (the soft-start service: engine, shims, pre-shim checkpoints) is never held with
+    `LINUX`, `SNAP`, `STORAGE` or any other sleeping mutex; `adaptd` drops it before it calls
+    into the personality or `snap`, and shim calls take it from personality jobs (`LINUX`
+    dropped). Under it the registry and `BUS` are taken for short sections only (`popcorn_adapt::Reg`):
+    no shim, test vector or ML-DSA signature runs under a spinlock.
+  - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` / `ADAPT` before the registry, `BUS` and `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
-    dropping its mutex, then wakes).
+    dropping its mutex, then wakes). `adapt.rs`'s `EVENTS` spinlock is a leaf (`with_linux`
+    hands the personality's soft-start events over after `LINUX` drops).
   - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
     `STORAGE` before `RINGS` / `BUS` before the registry. `SCHED` is a leaf (the tick and the
     GPU's MSI-X handler take it from IRQ context, via `sched::wake`).
@@ -381,7 +393,10 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         ~130 syscalls; signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
                         prctl), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
                         popcorn-ring), snap.rs (freeze/park threads, capture, restore, fork from a
-                        checkpoint); Linux<S>::syscall is the dispatcher, Host is the kernel side
+                        checkpoint), win32.rs (native Win32 fast paths: WIN32_IMPORT / WIN32_CALL syscalls
+                        into popcorn-win32-rs, LxEnv, soft-start blocking + sandbox containment +
+                        AdaptEvents, Win32 state in checkpoints); Linux<S>::syscall is the dispatcher, Host
+                        is the kernel side
 crates/popcorn-npu      safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
                         (kind NPU/GPU/CPU, cost model, engines, start/poll/next_event), Op::{Gemv, Present},
                         TensorMemory operands, software int8 GEMV; soft.rs = SoftDevice (modelled clock: the
@@ -425,6 +440,23 @@ crates/popcorn-snap     safe process checkpoints (host-tested): image.rs = Check
                         id/address/protection + a manifest MAC), bounds-checked to_bytes/from_bytes; wire.rs =
                         Writer/Reader; service.rs = snap.* intents (Snap / Checkpoint capabilities, audited) +
                         the Table of live checkpoints (budget charge, sweep on revocation)
+crates/popcorn-win32-rs safe clean-room Win32/NT hot paths (host-tested): names.rs (strict DLL/symbol/hint/NT
+                        path validation), nt.rs (NTSTATUS, access masks, page protections), registry.rs =
+                        Win32Registry (symbol table of natives + promoted shims: Binding::{Native, Shim, Missing,
+                        Unavailable}), handles.rs (handle table: each handle a capability derived from the
+                        process's NT-sync / volume / GPU capability), process.rs = Win32Process (imports,
+                        dispatch, NtCreateEvent/SetEvent/Wait*/Release* over the NT-sync engine, QPC/QPF
+                        (10 MHz, TSC), NtAllocate/Free/ProtectVirtualMemory with W^X, NtCreateFile/Read/Write
+                        over PopcornFS, DxgiPresent/Submit over GPU lanes, MissingSymbol traps), env.rs = Env
+                        (the host side: memory, waits, files, lanes, shims)
+crates/popcorn-adapt    safe "Borg" soft-start (host-tested): engine.rs = Engine (one case per process: checkpoint
+                        -> notify -> bind on trial -> promote / roll back, attempts, windows, queued symbols ->
+                        Actions), shim.rs = Shims (fuel-metered Wasm shims in their own popcorn-ext Runtime, no
+                        imports, verified against signature test vectors in a throw-away instance; registered
+                        safe-Rust NativeShims), bundle.rs = Bundle (canonical PCSB body, custom sections
+                        stripped) + Forbidden (identifier scan, ASCII + UTF-16) + SignedBundle (BLAKE3 digest,
+                        fresh ML-DSA-65 key per bundle); service.rs = adapt.* intents + Adapt (audited,
+                        capability-gated, outbox); Reg = registry access in short sections
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), storage (storage.rs:
                         NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
@@ -441,7 +473,10 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects 
                         HID polling; selftest attesttest.rs), ext.rs (EXT sleeping mutex: Wasm runtime, ext.*
                         intents, extd thread running invocations in blocking fuel slices, filter/observe
                         hooks; selftest exttest.rs), snap.rs (SNAP sleeping mutex: checkpoint table, snap.*
-                        intents, snapd thread, frame-backed PageStore; selftest snaptest.rs), linker.ld
+                        intents, snapd thread, frame-backed PageStore; selftest snaptest.rs), adapt.rs (ADAPT
+                        sleeping mutex: soft-start service, adapt.* intents, adaptd thread performing engine
+                        actions through snap + the personality, shim calls for personality jobs, NATIVES;
+                        selftest adapttest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, suite, drm, game, enclave, intruder,
                         tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
@@ -452,7 +487,8 @@ user/linux-test         static musl multi-call test program (init, sh, suite, dr
                         DIR CTL` is the live-checkpoint subject (memory, a sleeping TLS thread, files, an
                         open descriptor; mutate/verify on command)
 user/nt-test            static musl Ring-3 test of the Windows primitives (ntsync stress, SUD -> SIGSYS ->
-                        rt_sigreturn, per-thread GS TEBs, block + GPU lanes); the one unsafe user program
+                        rt_sigreturn, per-thread GS TEBs, block + GPU lanes, `adapt DIR`: native Win32 fast
+                        paths + a game loop calling a missing XInput symbol); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
 xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test for x86_64-unknown-linux-musl and writes
@@ -483,7 +519,10 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # TPM driver vs. SimTpm, attest.* intents, /dev/popcorn-attest + sealed enclaves,
                                # Wasm verifier/interpreter/fuel/host gating + ext.* intents, checkpoint seal/
                                # serialization/tamper rejection + snap.* intents, freeze/capture/restore/fork,
-                               # context images, PopcornFS subtree restore + tree digests)
+                               # context images, PopcornFS subtree restore + tree digests, Win32 names/
+                               # handles-as-capabilities/NT sync/QPC/W^X VM/files/DXGI lanes/MissingSymbol,
+                               # WIN32_IMPORT/CALL from Ring 3 + soft-start blocking/containment/Win32
+                               # checkpoints, soft-start engine/shims/bundles/PII stripping/adapt.* intents)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
@@ -516,7 +555,12 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # snap/snap-amd (Linux image under VT-d/AMD-Vi: `lxtest snap` frozen and
                                # checkpointed with a PopcornFS scope, mutated, a flipped page bit -> -74,
                                # restored (RAM, threads, fd offset, files rewound; the process verifies itself),
-                               # forked from the checkpoint; 3 runs with zero frame/page-table/heap/cap leaks)
+                               # forked from the checkpoint; 3 runs with zero frame/page-table/heap/cap leaks),
+                               # adapt/adapt-amd (Linux image under VT-d/AMD-Vi: `nt-test adapt` calls QPC, NT
+                               # events, W^X NtAllocate/NtProtect, NtCreateFile from Ring 3, then a missing
+                               # XInput symbol: checkpoint + CoW snapshot, a faulting Wasm shim rewound (RAM +
+                               # PopcornFS), a correct one promoted, a signed bundle exported with zero
+                               # identifiers, rogue refused; 3 runs with zero leaks)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
@@ -724,6 +768,53 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     `Object::Checkpoint` (EXECUTE restore/fork, WRITE drop) derived from it, so
     revocation drops every checkpoint (`snapd` sweeps: frames, holds and the volume snapshot are
     released).
+- **Native Win32 fast paths (`popcorn-win32-rs` + `linux-abi/win32.rs`):**
+  - Two syscalls outside the Linux numbering reach the dispatcher directly: `WIN32_IMPORT`
+    (0x5732_0001: dll, symbol, signature hint -> slot; names validated strictly) and
+    `WIN32_CALL` (0x5732_0002: slot, args array, `argc | VALUES_ONLY`). With `VALUES_ONLY` a
+    native that would write through an argument is refused (`STATUS_INVALID_PARAMETER`);
+    shims never touch process memory.
+  - Every handle is a capability derived from the process's NT-sync, volume or GPU capability
+    and re-checked on use: revoking the parent disables every handle at once. Refusals are
+    counted and audited `Win32Denied`.
+  - NT waits are the kernel NT-sync engine's (queued, `Ret::Block`, never spinning). QPC is
+    10 MHz from the TSC, monotonic. Virtual memory goes through the process's `Mm`: W^X is
+    absolute (RWX allocations and protections -> `STATUS_DYNAMIC_CODE_BLOCKED`). Files are
+    PopcornFS open file descriptions (volume work is a job; `\??\Z:\` is the root). DXGI
+    present / submit go through the process's GPU lanes.
+  - An unknown symbol is a structured `MissingSymbol { dll, symbol, signature_hint }`, audited
+    `Win32Missing`: without the soft-start service the call returns
+    `STATUS_ENTRYPOINT_NOT_FOUND`; with it the thread blocks (`Wait::Symbol`) and one
+    `AdaptEvent::Missing` is queued (a re-issued or restarted call queues none).
+  - While a shim is on trial the process is **sandboxed**: a fault or an exit request freezes
+    and parks it (never kills it), a shim trap blocks the caller; each is an `AdaptEvent`.
+    Leaving the sandbox thaws a contained process (a held exit then completes).
+  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 2: imports, allocations,
+    handles, sync-object states, file offsets; lane handles -> `-EOPNOTSUPP`), never per-process
+    shim bindings: a rewind drops the trial shim. `Linux::win32_residue()` must be `(0, 0)`
+    once every process is gone.
+- **Soft-start (`popcorn-adapt` + `kernel/adapt.rs`):**
+  - Pipeline per case (one per process, others queued): checkpoint (freeze, capture through
+    `snap` with a PopcornFS snapshot of the working directory, thaw) -> `adapt.missing_symbol`
+    (names, case and attempt only: never a pid, path or memory) -> `adapt.install_shim` ->
+    trial in the sandbox -> promote (clean exit, or a quiet `POLICY.window_ns`) or roll back (fault,
+    fuel trap, capability refusal, bad exit: the process and its directory are rewound to the
+    pre-shim checkpoint and the shim retired) -> after `max_attempts` or `wait_ns`, give up
+    (`STATUS_ENTRYPOINT_NOT_FOUND`). A rewind that fails kills the process.
+  - Shims are fuel-metered Wasm (no imports, `shim` export with the hint's arity) or registered
+    safe-Rust `NativeShim`s, verified against their signature test vectors in a throw-away
+    instance before binding; they run in personality jobs, never under `LINUX` or the registry.
+  - Authority: install needs WRITE on `Object::Adapt` and mints `Object::Shim(id)` as its
+    child (revoking the service capability retires every shim through it: `adaptd` sweeps);
+    export needs EXECUTE on the shim (the opt-in), and only a promoted shim exports; retire
+    needs WRITE. Every outcome is audited (`AdaptShimInstalled`, `AdaptRolledBack`,
+    `AdaptPromoted`, `AdaptExported`, `AdaptRetired`, `AdaptDenied`).
+  - Bundles hold only the verified shim (Wasm custom sections stripped), its DLL / symbol /
+    hint and its test vectors, in a canonical encoding; sealing refuses any registered
+    identifier (the AK fingerprint, every program path, working directory, name and argument of
+    a process that hit a case; ASCII and UTF-16) and signs a BLAKE3 digest with a **fresh**
+    ML-DSA-65 key per bundle (from a ratcheted secret seed: never the AK, which would identify
+    the machine). Bundles wait in the sender's outbox and are handed out once.
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
   own source. (`user/linux-test` is not in the workspace: it uses Smithay's `drm` crate so

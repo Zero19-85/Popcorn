@@ -417,3 +417,224 @@ pub fn bases() -> (u64, u64) {
     let _ = raw(nr::ARCH_PRCTL, [0x1003, &mut fs as *mut u64 as u64, 0, 0, 0, 0]);
     (gs, fs)
 }
+
+// ---- native Win32 fast paths (popcorn-win32-rs) ------------------------------
+//
+// Two system calls outside the Linux numbering: `WIN32_IMPORT` resolves a
+// (dll, symbol, signature hint) to a slot, `WIN32_CALL` calls a slot with an
+// array of 64-bit arguments. The wrappers below are typed: every pointer
+// they pass names a live Rust buffer of the size the function writes, and
+// the untyped [`win32_values`] sets `VALUES_ONLY`, so the kernel refuses any
+// function that would write through an argument (shims never touch memory).
+
+/// `GetProcAddress`.
+const WIN32_IMPORT: u64 = 0x5732_0001;
+/// Call an import slot.
+const WIN32_CALL: u64 = 0x5732_0002;
+/// The caller passed no pointer the kernel may write through.
+const VALUES_ONLY: u64 = 1 << 63;
+
+/// NTSTATUS values used here.
+pub mod status {
+    pub const SUCCESS: u32 = 0;
+    pub const TIMEOUT: u32 = 0x102;
+    pub const ENTRYPOINT_NOT_FOUND: u32 = 0xC000_0139;
+    pub const DYNAMIC_CODE_BLOCKED: u32 = 0xC000_0604;
+}
+
+/// Page protections.
+pub mod page {
+    pub const READWRITE: u32 = 0x04;
+    pub const EXECUTE_READ: u32 = 0x20;
+    pub const EXECUTE_READWRITE: u32 = 0x40;
+}
+
+/// Resolve `dll!symbol` (with a signature hint, may be empty) to a slot.
+pub fn win32_import(dll: &str, symbol: &str, hint: &str) -> Result<u64, Errno> {
+    let (d, s, h) = (dll.as_bytes(), symbol.as_bytes(), hint.as_bytes());
+    ret(raw(
+        WIN32_IMPORT,
+        [d.as_ptr() as u64, d.len() as u64, s.as_ptr() as u64, s.len() as u64, h.as_ptr() as u64, h.len() as u64],
+    ))
+}
+
+/// Call `slot` with `args`; `values_only` must be set unless every pointer
+/// in `args` names a live buffer large enough for what the function writes.
+fn call(slot: u64, args: &[u64], values_only: bool) -> u64 {
+    assert!(args.len() <= 16);
+    let flag = if values_only { VALUES_ONLY } else { 0 };
+    raw(WIN32_CALL, [slot, args.as_ptr() as u64, args.len() as u64 | flag, 0, 0, 0]) as u64
+}
+
+/// Call `slot` with plain values (any function that would write through an
+/// argument is refused with `STATUS_INVALID_PARAMETER`). This is how a
+/// program calls a symbol that may be provided by a soft-start shim.
+pub fn win32_values(slot: u64, args: &[u64]) -> u64 {
+    call(slot, args, true)
+}
+
+fn slot(dll: &str, symbol: &str) -> Result<u64, Errno> {
+    win32_import(dll, symbol, "")
+}
+
+fn nt(symbol: &str, args: &[u64]) -> Result<u32, Errno> {
+    Ok(call(slot("ntdll.dll", symbol)?, args, false) as u32)
+}
+
+/// `QueryPerformanceFrequency`.
+pub fn qpf() -> Result<u64, Errno> {
+    let mut v = 0u64;
+    let ok = call(slot("kernel32.dll", "QueryPerformanceFrequency")?, &[&raw mut v as u64], false);
+    if ok == 1 { Ok(v) } else { Err(EINVAL) }
+}
+
+/// `QueryPerformanceCounter`.
+pub fn qpc() -> Result<u64, Errno> {
+    let mut v = 0u64;
+    let ok = call(slot("kernel32.dll", "QueryPerformanceCounter")?, &[&raw mut v as u64], false);
+    if ok == 1 { Ok(v) } else { Err(EINVAL) }
+}
+
+/// `NtCreateEvent(&h, EVENT_ALL_ACCESS, NULL, manual ? Notification :
+/// Synchronization, initial)`: (status, handle).
+pub fn nt_create_event(manual: bool, initial: bool) -> Result<(u32, u64), Errno> {
+    let mut h = 0u64;
+    let ty = if manual { 0 } else { 1 };
+    let s = nt("NtCreateEvent", &[&raw mut h as u64, 0x1F_0003, 0, ty, u64::from(initial)])?;
+    Ok((s, h))
+}
+
+/// `NtSetEvent(h, NULL)`.
+pub fn nt_set_event(h: u64) -> Result<u32, Errno> {
+    nt("NtSetEvent", &[h, 0])
+}
+
+/// `NtWaitForSingleObject(h, FALSE, timeout)`: `None` waits forever, a
+/// timeout is relative, in 100 ns units.
+pub fn nt_wait(h: u64, timeout_100ns: Option<u64>) -> Result<u32, Errno> {
+    let t = timeout_100ns.map(|t| -(t as i64));
+    let ptr = t.as_ref().map_or(0, |t| t as *const i64 as u64);
+    nt("NtWaitForSingleObject", &[h, 0, ptr])
+}
+
+/// `NtClose(h)`.
+pub fn nt_close(h: u64) -> Result<u32, Errno> {
+    nt("NtClose", &[h])
+}
+
+/// `NtAllocateVirtualMemory(CURRENT_PROCESS, &base = NULL, 0, &size,
+/// MEM_COMMIT | MEM_RESERVE, prot)`.
+pub fn nt_allocate(size: u64, prot: u32) -> Result<Result<NtMemory, u32>, Errno> {
+    let (mut base, mut len) = (0u64, size);
+    let s = nt(
+        "NtAllocateVirtualMemory",
+        &[u64::MAX, &raw mut base as u64, 0, &raw mut len as u64, 0x3000, u64::from(prot)],
+    )?;
+    Ok(if s == status::SUCCESS { Ok(NtMemory { base: base as *mut u8, len: len as usize, prot }) } else { Err(s) })
+}
+
+/// Private memory from `NtAllocateVirtualMemory`, freed on drop. Its
+/// protection changes only through [`NtMemory::protect`], so the copies
+/// below know when it is readable / writable.
+pub struct NtMemory {
+    base: *mut u8,
+    len: usize,
+    prot: u32,
+}
+
+impl NtMemory {
+    /// `NtProtectVirtualMemory` of the whole allocation; the status.
+    pub fn protect(&mut self, prot: u32) -> Result<u32, Errno> {
+        let (mut base, mut len, mut old) = (self.base as u64, self.len as u64, 0u32);
+        let s = nt(
+            "NtProtectVirtualMemory",
+            &[u64::MAX, &raw mut base as u64, &raw mut len as u64, u64::from(prot), &raw mut old as u64],
+        )?;
+        if s == status::SUCCESS {
+            self.prot = prot;
+        }
+        Ok(s)
+    }
+
+    /// Copy `data` in at `off` (only while it is read-write).
+    pub fn write(&mut self, off: usize, data: &[u8]) -> Result<(), Errno> {
+        if self.prot != page::READWRITE || off.checked_add(data.len()).is_none_or(|e| e > self.len) {
+            return Err(EINVAL);
+        }
+        // SAFETY: [base + off, + len) lies inside this allocation, which the
+        // kernel mapped rw- (`prot` tracks every change made through
+        // `protect`, the only way to change it) and which only this owner
+        // references; `data` is a distinct Rust buffer.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.base.add(off), data.len()) };
+        Ok(())
+    }
+
+    /// Copy `n` bytes out from `off` (while it is readable).
+    pub fn read(&self, off: usize, n: usize) -> Result<Vec<u8>, Errno> {
+        let readable = matches!(self.prot, page::READWRITE | page::EXECUTE_READ);
+        if !readable || off.checked_add(n).is_none_or(|e| e > self.len) {
+            return Err(EINVAL);
+        }
+        let mut out = vec![0u8; n];
+        // SAFETY: the range lies inside this allocation, mapped readable
+        // (see `write`); `out` is a fresh buffer of `n` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(self.base.add(off), out.as_mut_ptr(), n) };
+        Ok(out)
+    }
+}
+
+impl Drop for NtMemory {
+    fn drop(&mut self) {
+        let (mut base, mut len) = (self.base as u64, 0u64);
+        let _ = nt("NtFreeVirtualMemory", &[u64::MAX, &raw mut base as u64, &raw mut len as u64, 0x8000]);
+    }
+}
+
+/// `NtCreateFile(&h, access, {name}, &iosb, NULL, NORMAL, 0, disposition,
+/// SYNCHRONOUS_IO_NONALERT, NULL, 0)` of an NT path (`\??\Z:\...` or
+/// relative to the working directory): (status, handle).
+pub fn nt_create_file(path: &str, access: u32, disposition: u32) -> Result<(u32, u64), Errno> {
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let bytes = u16::try_from(units.len() * 2).map_err(|_| EINVAL)?;
+    let mut name = [0u8; 16];
+    name[0..2].copy_from_slice(&bytes.to_le_bytes());
+    name[2..4].copy_from_slice(&bytes.to_le_bytes());
+    name[8..16].copy_from_slice(&(units.as_ptr() as u64).to_le_bytes());
+    let mut oa = [0u8; 48];
+    oa[0..4].copy_from_slice(&48u32.to_le_bytes());
+    oa[16..24].copy_from_slice(&(name.as_ptr() as u64).to_le_bytes());
+    let (mut h, mut iosb) = (0u64, [0u64; 2]);
+    let args = [
+        &raw mut h as u64,
+        u64::from(access),
+        oa.as_ptr() as u64,
+        iosb.as_mut_ptr() as u64,
+        0,
+        0x80,
+        0,
+        u64::from(disposition),
+        0x20,
+        0,
+        0,
+    ];
+    let s = nt("NtCreateFile", &args)?;
+    Ok((s, h))
+}
+
+/// `NtReadFile` / `NtWriteFile` at the file pointer: (status, bytes).
+fn file_io(symbol: &str, h: u64, buf: u64, len: usize) -> Result<(u32, u64), Errno> {
+    let mut iosb = [0u64; 2];
+    let len = u32::try_from(len).map_err(|_| EINVAL)?;
+    let s = nt(symbol, &[h, 0, 0, 0, iosb.as_mut_ptr() as u64, buf, u64::from(len), 0, 0])?;
+    Ok((s, iosb[1]))
+}
+
+/// `NtWriteFile(h, data)` at the file pointer.
+pub fn nt_write_file(h: u64, data: &[u8]) -> Result<(u32, u64), Errno> {
+    file_io("NtWriteFile", h, data.as_ptr() as u64, data.len())
+}
+
+/// `NtReadFile(h, buf)` at the file pointer.
+pub fn nt_read_file(h: u64, buf: &mut [u8]) -> Result<(u32, u64), Errno> {
+    file_io("NtReadFile", h, buf.as_mut_ptr() as u64, buf.len())
+}

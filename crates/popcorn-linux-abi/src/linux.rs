@@ -71,6 +71,14 @@ pub trait Host {
     fn new_shared(&mut self, pages: usize) -> Result<<Self::Space as UserSpace>::Shared, Errno>;
     /// Machine facts for `/proc` and `uname`.
     fn system(&self) -> SystemInfo;
+    /// Call soft-start shim `shim` for process `pid` (a Win32 import bound
+    /// to a provider's shim): its value, or a negative errno if it trapped
+    /// or is gone. Like [`fs`](Self::fs), only from jobs (in the kernel this
+    /// takes the soft-start lock and runs the shim under fuel).
+    fn shim(&mut self, pid: Id, shim: u64, args: &[u64]) -> Result<u64, i64> {
+        let _ = (pid, shim, args);
+        Err(-38)
+    }
 }
 
 /// Machine facts.
@@ -329,6 +337,9 @@ pub(crate) enum Wait {
     Vfork { child: Id },
     /// An NT-sync wait queued in the core.
     NtSync { id: popcorn_agent::ntsync::WaitId },
+    /// A Win32 symbol nothing implements yet (the soft-start service is
+    /// finding a shim).
+    Symbol,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -409,6 +420,8 @@ pub(crate) struct Proc {
     pub umask: u32,
     /// Frozen for a checkpoint: its threads park ([`crate::snap`]).
     pub frozen: bool,
+    /// Native Win32 state ([`crate::win32`]), once it used the fast paths.
+    pub win32: Option<alloc::boxed::Box<crate::win32::Win32State>>,
 }
 
 /// An address space shared by `users` processes (vfork / `CLONE_VM`).
@@ -466,6 +479,12 @@ pub struct Linux<S: UserSpace> {
     pub(crate) rings: popcorn_ring::Rings,
     /// Open file descriptions held by checkpoints, by checkpoint id.
     pub(crate) holds: BTreeMap<u64, Vec<u64>>,
+    /// Shims promoted to serve every process's Win32 imports.
+    pub(crate) win32: popcorn_win32_rs::Win32Registry,
+    /// Missing symbols block for the soft-start service.
+    pub(crate) adapt_on: bool,
+    /// Events for the soft-start service.
+    pub(crate) adapt_events: Vec<crate::win32::AdaptEvent>,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Linux<S> {
@@ -507,6 +526,9 @@ impl<S: UserSpace> Linux<S> {
             lanes: BTreeMap::new(),
             rings: popcorn_ring::Rings::new(),
             holds: BTreeMap::new(),
+            win32: popcorn_win32_rs::Win32Registry::new(),
+            adapt_on: false,
+            adapt_events: Vec::new(),
         }
     }
 
@@ -810,6 +832,7 @@ impl<S: UserSpace> Linux<S> {
             start_ns: host.now_ns(),
             umask: 0o022,
             frozen: false,
+            win32: None,
         };
         // stdin/stdout/stderr: the console.
         let console = self.new_file(Obj::Dev(Dev::Console, crate::vfs::makedev(5, 1)), 2);
@@ -946,6 +969,12 @@ impl<S: UserSpace> Linux<S> {
     /// The last thread of `pid` is gone: release everything it holds,
     /// release its vfork parent, reparent its children and leave a zombie.
     fn finish_process<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id) {
+        if self.procs.get(&pid).is_some_and(|p| p.win32.is_some()) {
+            self.win32_drop(host, pid);
+            if self.adapt_on {
+                self.adapt_events.push(crate::win32::AdaptEvent::Gone { pid });
+            }
+        }
         self.close_all(host, pid);
         let Some(p) = self.procs.get_mut(&pid) else { return };
         let status = p.exiting.unwrap_or(ExitStatus::Code(0));
@@ -1043,6 +1072,10 @@ impl<S: UserSpace> Linux<S> {
             17 => sig::BUS,
             _ => sig::SEGV,
         };
+        // A shim on trial: the process is kept (frozen) so it can be rewound.
+        if let Some(step) = self.contain_fault(tid, ctx) {
+            return step;
+        }
         let comm = self.procs.get(&pid).map(|p| p.comm.clone()).unwrap_or_default();
         host.log(format_args!(
             "linux: pid {} ({}) killed by signal {}: vector {} at rip {:#x}, addr {:#x}, error {:#x}",
@@ -1115,6 +1148,11 @@ impl<S: UserSpace> Linux<S> {
         }
         // Frozen for a checkpoint: park before anything of the call happens.
         if let Some(step) = self.park_in_call(tid, ctx) {
+            return Dispatch::Step(step);
+        }
+        // A shim on trial: an exit request is held so the process can still
+        // be rewound.
+        if let Some(step) = self.contain_exit(tid, ctx) {
             return Dispatch::Step(step);
         }
         let Some(t) = self.threads.get_mut(&tid) else { return Dispatch::Step(Step::Exit) };

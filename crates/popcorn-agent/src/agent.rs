@@ -102,6 +102,18 @@ pub enum Object {
     /// One process checkpoint (READ = status, EXECUTE = restore the process
     /// to it or fork a new process from it, WRITE = drop it).
     Checkpoint(u64),
+    /// A Win32 kernel object behind one handle of a process's handle table
+    /// (popcorn-win32-rs; value = kind << 56 | object id). READ = wait /
+    /// query / read data, WRITE = change state / write data, EXECUTE =
+    /// present / submit (GPU lanes), GRANT = duplicate the handle.
+    Win32(u64),
+    /// The Borg soft-start service of popcorn-adapt (READ = status, WRITE =
+    /// install shims: each is minted as an [`Object::Shim`] child of this
+    /// capability, EXECUTE = export anonymized shim bundles).
+    Adapt(u64),
+    /// One installed Win32 shim (READ = status, EXECUTE = export its bundle,
+    /// WRITE = retire it). Deleting or revoking it retires the shim.
+    Shim(u64),
     /// An open file or directory of a volume (popcorn-fs; READ = read,
     /// WRITE = write/truncate). Minted as a child of the volume capability
     /// it was opened through, so it dies with it.

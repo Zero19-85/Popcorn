@@ -137,6 +137,10 @@ impl Host for TestHost {
     fn tsc(&self) -> u64 {
         self.tsc
     }
+    /// Shim 99 traps (out of fuel); others add their arguments to 1000 x id.
+    fn shim(&mut self, _pid: Id, shim: u64, args: &[u64]) -> Result<u64, i64> {
+        if shim == 99 { Err(-62) } else { Ok(args.iter().sum::<u64>() + 1000 * shim) }
+    }
 }
 
 // ---- programs -------------------------------------------------------------
@@ -2630,7 +2634,7 @@ mod checkpoints {
 
     /// Park every thread of `pid`: blocked ones re-enter their call, the
     /// others are "preempted".
-    fn park_all(w: &mut World, pid: Id, blocked: &[Id]) {
+    pub(super) fn park_all(w: &mut World, pid: Id, blocked: &[Id]) {
         w.l.freeze(pid).unwrap();
         w.pump();
         assert_eq!(w.l.all_parked(pid), Some(false));
@@ -2648,7 +2652,7 @@ mod checkpoints {
     }
 
     /// What the kernel does: capture, copy every page into a sealed image.
-    fn checkpoint(w: &mut World, pid: Id, id: u64, store: &mut VecStore) -> Ck {
+    pub(super) fn checkpoint(w: &mut World, pid: Id, id: u64, store: &mut VecStore) -> Ck {
         let c = w.l.capture(pid, id).unwrap();
         let mut cp = Ck::new(Meta { id, pid: c.pid, comm: c.comm.clone(), created_ns: 0, generation: 0 });
         cp.threads = c.threads.clone();
@@ -2663,7 +2667,7 @@ mod checkpoints {
     }
 
     /// What the kernel does before a restore / fork: verify, rebuild.
-    fn rebuild(w: &mut World, cp: &Ck, store: &VecStore) -> crate::mm::Mm<MockSpace> {
+    pub(super) fn rebuild(w: &mut World, cp: &Ck, store: &VecStore) -> crate::mm::Mm<MockSpace> {
         cp.verify(store, &KEY).unwrap();
         let space = w.h.new_space().unwrap();
         let mut mm = crate::build_mm(space, &cp.regions, &cp.process).unwrap();
@@ -2833,5 +2837,382 @@ mod checkpoints {
         w.l.reap(pid);
         let _ = w.l.reap(child);
         w.assert_no_leaks();
+    }
+}
+
+// ---- native Win32 fast paths and soft-start hooks (popcorn-win32-rs) -------
+
+mod win32 {
+    use super::*;
+    use crate::Prot;
+    use crate::win32::{AdaptEvent, VALUES_ONLY, WIN32_CALL, WIN32_IMPORT};
+    use popcorn_win32_rs::nt::{access, disposition, mem, page, status};
+    use popcorn_win32_rs::{MissingSymbol, ShimRef};
+
+    /// A Win32 program's view: one scratch area per thread for arguments
+    /// and out-parameters.
+    struct Nt {
+        area: BTreeMap<Id, u64>,
+    }
+
+    const OUT: u64 = 0x100;
+    const OUT2: u64 = 0x140;
+    const TMO: u64 = 0x180;
+    const IOSB: u64 = 0x1c0;
+    const BUF: u64 = 0x800;
+    const ARGS: u64 = 0xf00;
+
+    impl Nt {
+        fn new() -> Self {
+            Self { area: BTreeMap::new() }
+        }
+        fn area(&mut self, w: &mut World, tid: Id) -> u64 {
+            if let Some(&a) = self.area.get(&tid) {
+                return a;
+            }
+            let a = w.scratch(tid, 4096);
+            self.area.insert(tid, a);
+            a
+        }
+        fn import(&mut self, w: &mut World, tid: Id, dll: &str, sym: &str, hint: &str) -> i64 {
+            let a = self.area(w, tid);
+            w.poke(tid, a + 0x400, dll.as_bytes());
+            w.poke(tid, a + 0x500, sym.as_bytes());
+            w.poke(tid, a + 0x600, hint.as_bytes());
+            let l = |s: &str| s.len() as u64;
+            w.call(tid, WIN32_IMPORT, &[a + 0x400, l(dll), a + 0x500, l(sym), a + 0x600, l(hint)])
+        }
+        fn nt(&mut self, w: &mut World, tid: Id, sym: &str) -> u64 {
+            let dll = if sym.starts_with("Nt") { "ntdll" } else { "kernel32" };
+            let s = self.import(w, tid, dll, sym, "");
+            assert!(s >= 0, "{sym}: {s}");
+            s as u64
+        }
+        /// Call `sym`; arguments that are scratch offsets are relocated.
+        fn sys(&mut self, w: &mut World, tid: Id, sym: &str, args: &[u64]) -> Out {
+            let slot = self.nt(w, tid, sym);
+            let a = self.area(w, tid);
+            let bytes: Vec<u8> = args.iter().flat_map(|v| v.to_le_bytes()).collect();
+            w.poke(tid, a + ARGS, &bytes);
+            w.sys(tid, WIN32_CALL, &[slot, a + ARGS, args.len() as u64])
+        }
+        fn call(&mut self, w: &mut World, tid: Id, sym: &str, args: &[u64]) -> u32 {
+            match self.sys(w, tid, sym, args) {
+                Out::Val(v) => v as u32,
+                o => panic!("{sym}: {o:?}"),
+            }
+        }
+        fn at(&mut self, w: &mut World, tid: Id, off: u64) -> u64 {
+            self.area(w, tid) + off
+        }
+        fn u64(&mut self, w: &mut World, tid: Id, off: u64) -> u64 {
+            let a = self.at(w, tid, off);
+            w.u64_at(tid, a)
+        }
+        fn event(&mut self, w: &mut World, tid: Id, manual: bool, signaled: bool) -> u64 {
+            let out = self.at(w, tid, OUT);
+            let ty = if manual { 0 } else { 1 };
+            assert_eq!(self.call(w, tid, "NtCreateEvent", &[out, 0x1F_0003, 0, ty, u64::from(signaled)]), 0);
+            self.u64(w, tid, OUT)
+        }
+        fn wait0(&mut self, w: &mut World, tid: Id, h: u64) -> u32 {
+            let t = self.at(w, tid, TMO);
+            w.poke(tid, t, &0i64.to_le_bytes());
+            self.call(w, tid, "NtWaitForSingleObject", &[h, 0, t])
+        }
+        /// NtCreateFile of `path` (an NT path).
+        fn create(&mut self, w: &mut World, tid: Id, path: &str, mask: u32, disp: u32) -> u32 {
+            let a = self.area(w, tid);
+            let units: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            w.poke(tid, a + 0x300, &units);
+            let mut us = [0u8; 16];
+            us[0..2].copy_from_slice(&(units.len() as u16).to_le_bytes());
+            us[2..4].copy_from_slice(&(units.len() as u16).to_le_bytes());
+            us[8..16].copy_from_slice(&(a + 0x300).to_le_bytes());
+            w.poke(tid, a + 0x2c0, &us);
+            let mut oa = [0u8; 48];
+            oa[0..4].copy_from_slice(&48u32.to_le_bytes());
+            oa[16..24].copy_from_slice(&(a + 0x2c0).to_le_bytes());
+            w.poke(tid, a + 0x280, &oa);
+            let args = [a + OUT, u64::from(mask), a + 0x280, a + IOSB, 0, 0x80, 0, u64::from(disp), 0x20, 0, 0];
+            self.call(w, tid, "NtCreateFile", &args)
+        }
+        fn io(&mut self, w: &mut World, tid: Id, write: bool, h: u64, data_len: u64, at: Option<u64>) -> u32 {
+            let a = self.area(w, tid);
+            let off = match at {
+                Some(o) => {
+                    w.poke(tid, a + TMO, &o.to_le_bytes());
+                    a + TMO
+                }
+                None => 0,
+            };
+            let f = if write { "NtWriteFile" } else { "NtReadFile" };
+            self.call(w, tid, f, &[h, 0, 0, 0, a + IOSB, a + BUF, data_len, off, 0])
+        }
+    }
+
+    fn finish(w: &mut World, pid: Id) {
+        w.exit(pid, 0);
+        w.l.reap(pid);
+        assert_eq!(w.l.win32_residue(), (0, 0));
+        w.assert_no_leaks();
+    }
+
+    #[test]
+    fn ring3_reaches_the_native_fast_paths() {
+        let mut w = world();
+        let pid = w.start("/bin/prog", &["prog"], rw());
+        let mut nt = Nt::new();
+        // GetProcAddress: names checked, one slot per symbol.
+        assert_eq!(nt.import(&mut w, pid, "C:\\evil.dll", "x", ""), -EINVAL);
+        let s1 = nt.nt(&mut w, pid, "NtClose");
+        assert_eq!(nt.nt(&mut w, pid, "NtClose"), s1);
+        assert_eq!(w.call(pid, WIN32_CALL, &[s1, 0, 17]), -EINVAL);
+        // Sync objects over the kernel NT-sync engine.
+        let e = nt.event(&mut w, pid, true, false);
+        assert_eq!(nt.wait0(&mut w, pid, e), status::TIMEOUT);
+        let out2 = nt.at(&mut w, pid, OUT2);
+        assert_eq!(nt.call(&mut w, pid, "NtSetEvent", &[e, out2]), 0);
+        assert_eq!(nt.wait0(&mut w, pid, e), status::WAIT_0);
+        assert_eq!(w.l.ntsync_residue().0, 1);
+        // QPC: 10 MHz, monotonic, a BOOL API.
+        let out = nt.at(&mut w, pid, OUT);
+        assert_eq!(nt.call(&mut w, pid, "QueryPerformanceFrequency", &[out]), 1);
+        assert_eq!(nt.u64(&mut w, pid, OUT), 10_000_000);
+        assert_eq!(nt.call(&mut w, pid, "QueryPerformanceCounter", &[out]), 1);
+        let t0 = nt.u64(&mut w, pid, OUT);
+        w.h.now += 1_000_000;
+        assert_eq!(nt.call(&mut w, pid, "QueryPerformanceCounter", &[out]), 1);
+        assert_eq!(nt.u64(&mut w, pid, OUT) - t0, 10_000);
+        // Values only: a pointer-writing native is refused outright.
+        let slot = nt.nt(&mut w, pid, "QueryPerformanceCounter");
+        let args = nt.at(&mut w, pid, ARGS);
+        w.poke(pid, args, &out.to_le_bytes());
+        assert_eq!(w.call(pid, WIN32_CALL, &[slot, args, 1 | VALUES_ONLY]), i64::from(status::INVALID_PARAMETER));
+        // Virtual memory: W^X absolute.
+        let (base, size) = (nt.at(&mut w, pid, OUT), nt.at(&mut w, pid, OUT2));
+        let commit = u64::from(mem::COMMIT | mem::RESERVE);
+        w.poke(pid, base, &0u64.to_le_bytes());
+        w.poke(pid, size, &8192u64.to_le_bytes());
+        let rwx = [u64::MAX, base, 0, size, commit, u64::from(page::EXECUTE_READWRITE)];
+        assert_eq!(nt.call(&mut w, pid, "NtAllocateVirtualMemory", &rwx), status::DYNAMIC_CODE_BLOCKED);
+        let rw_ = [u64::MAX, base, 0, size, commit, u64::from(page::READWRITE)];
+        assert_eq!(nt.call(&mut w, pid, "NtAllocateVirtualMemory", &rw_), 0);
+        let va = nt.u64(&mut w, pid, OUT);
+        w.poke(pid, va + 10, b"jit code");
+        let old = nt.at(&mut w, pid, TMO);
+        let rx = [u64::MAX, base, size, u64::from(page::EXECUTE_READ), old];
+        assert_eq!(nt.call(&mut w, pid, "NtProtectVirtualMemory", &rx), 0);
+        assert_eq!(w.l.mm(pid).unwrap().vma(va).unwrap().1.prot, Prot::from_bits(5));
+        let back = [u64::MAX, base, size, u64::from(page::EXECUTE_READWRITE), old];
+        assert_eq!(nt.call(&mut w, pid, "NtProtectVirtualMemory", &back), status::DYNAMIC_CODE_BLOCKED);
+        assert_eq!(w.peek(pid, va + 10, 8), b"jit code");
+        w.poke(pid, size, &0u64.to_le_bytes());
+        let free = [u64::MAX, base, size, u64::from(mem::RELEASE)];
+        assert_eq!(nt.call(&mut w, pid, "NtFreeVirtualMemory", &free), 0);
+        assert!(w.l.mm(pid).unwrap().vma(va).is_none());
+        // Files over PopcornFS: a volume job each.
+        let rwm = access::GENERIC_READ | access::GENERIC_WRITE;
+        assert_eq!(nt.create(&mut w, pid, "\\??\\Z:\\tmp\\save.dat", rwm, disposition::OVERWRITE_IF), 0);
+        let f = nt.u64(&mut w, pid, OUT);
+        let buf = nt.at(&mut w, pid, BUF);
+        w.poke(pid, buf, b"level 3, 1200 gold");
+        let jobs = w.jobs;
+        assert_eq!(nt.io(&mut w, pid, true, f, 18, None), 0);
+        assert!(w.jobs > jobs, "the write ran as a job");
+        assert_eq!(nt.io(&mut w, pid, false, f, 4, Some(9)), 0);
+        assert_eq!(w.peek(pid, buf, 4), b"1200");
+        assert_eq!(nt.io(&mut w, pid, false, f, 4, None), status::END_OF_FILE);
+        assert_eq!(nt.call(&mut w, pid, "NtClose", &[f]), 0);
+        assert_eq!(w.slurp(pid, "/tmp/save.dat"), b"level 3, 1200 gold");
+        assert_eq!(nt.create(&mut w, pid, "\\??\\C:\\x", rwm, disposition::OPEN), status::OBJECT_PATH_NOT_FOUND);
+        // A read-only process cannot create files; its denial is audited.
+        let ro = w.start("/bin/prog", &["ro"], Rights::READ);
+        let mut nt2 = Nt::new();
+        assert_eq!(nt2.create(&mut w, ro, "\\??\\Z:\\tmp\\x", rwm, disposition::OVERWRITE_IF), status::ACCESS_DENIED);
+        let agent = w.l.procs[&ro].agent;
+        assert!(w.h.reg.agent(agent).unwrap().audit().count(AuditKind::Win32Denied) >= 1);
+        assert_eq!(w.l.win32_stats(ro).unwrap().denied, 1);
+        w.exit(ro, 0);
+        w.l.reap(ro);
+        // Handles stay until exit; teardown releases objects and caps.
+        assert_eq!(w.l.win32_residue(), (1, 1));
+        finish(&mut w, pid);
+    }
+
+    #[test]
+    fn a_blocked_nt_wait_sleeps_and_a_revoked_capability_stops_handles() {
+        let mut w = world();
+        let pid = w.start("/bin/prog", &["prog"], rw());
+        let mut nt = Nt::new();
+        let e = nt.event(&mut w, pid, false, false);
+        let mem = w.scratch(pid, 4 * 4096);
+        let t = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, mem + 4 * 4096, mem, 0, 0]) as Id;
+        // Thread t waits forever: it sleeps in the kernel, never spinning.
+        assert_eq!(nt.sys(&mut w, t, "NtWaitForSingleObject", &[e, 0, 0]), Out::Blocked(None));
+        assert_eq!(w.l.ntsync_residue().1, 1, "one queued wait");
+        assert_eq!(nt.call(&mut w, pid, "NtSetEvent", &[e, 0]), 0);
+        assert!(w.take_woken(t));
+        assert_eq!(w.resume(t), Out::Val(i64::from(status::WAIT_0)));
+        // A relative timeout comes back at its deadline.
+        let tmo = nt.at(&mut w, t, TMO);
+        w.poke(t, tmo, &(-20_000i64).to_le_bytes());
+        let args = [e, 0, tmo];
+        assert_eq!(nt.sys(&mut w, t, "NtWaitForSingleObject", &args), Out::Blocked(Some(w.h.now + 2_000_000)));
+        w.h.now += 3_000_000;
+        assert_eq!(w.resume(t), Out::Val(i64::from(status::TIMEOUT)));
+        assert_eq!(w.l.ntsync_residue().1, 0);
+        // Revoking the personality's NT-sync capability: every handle stops.
+        let nt_cap = w.l.config().ntsync.unwrap();
+        w.h.reg.revoke(w.me, nt_cap).unwrap();
+        assert_eq!(nt.wait0(&mut w, pid, e), status::ACCESS_DENIED);
+        assert_eq!(nt.call(&mut w, pid, "NtClose", &[e]), 0, "closing still works");
+        assert_eq!(w.sys(t, nr::EXIT, &[0]), Out::Exit);
+        finish(&mut w, pid);
+    }
+
+    fn xinput() -> MissingSymbol {
+        MissingSymbol::new("xinput1_4", "XInputGetStateEx", "u32(u32,ptr)").unwrap()
+    }
+
+    #[test]
+    fn missing_symbols_block_for_soft_start_and_sandboxes_contain() {
+        let mut w = world();
+        let pid = w.start("/bin/prog", &["game"], rw());
+        let mut nt = Nt::new();
+        let slot = nt.import(&mut w, pid, "XINPUT1_4.dll", "XInputGetStateEx", "u32(u32,ptr)") as u64;
+        let args = nt.at(&mut w, pid, ARGS);
+        w.poke(pid, args, &[2u64.to_le_bytes(), 0u64.to_le_bytes()].concat());
+        let call = |w: &mut World| w.sys(pid, WIN32_CALL, &[slot, args, 2]);
+        // Without the soft-start service: a clean error, audited.
+        assert_eq!(call(&mut w), Out::Val(i64::from(status::ENTRYPOINT_NOT_FOUND)));
+        let agent = w.l.procs[&pid].agent;
+        assert_eq!(w.h.reg.agent(agent).unwrap().audit().count(AuditKind::Win32Missing), 1);
+        assert!(w.l.take_adapt_events().is_empty());
+        // With it: the thread blocks and the service hears of it, once.
+        w.l.set_adapt(true);
+        assert_eq!(call(&mut w), Out::Blocked(None));
+        assert_eq!(w.l.take_adapt_events(), vec![AdaptEvent::Missing { pid, symbol: xinput() }]);
+        assert_eq!(w.resume(pid), Out::Blocked(None), "a spurious wake-up waits on");
+        assert!(w.l.take_adapt_events().is_empty());
+        // Frozen while waiting: parked in the call, which restarts.
+        w.l.freeze(pid).unwrap();
+        assert_eq!(w.resume(pid), Out::Blocked(None));
+        assert_eq!(w.l.all_parked(pid), Some(true));
+        w.l.thaw(pid);
+        assert_eq!(w.resume(pid), Out::Blocked(None));
+        // A shim is bound: the process resumes on trial, in the sandbox.
+        w.l.win32_bind(pid, &xinput(), ShimRef { id: 3, args: 2 }).unwrap();
+        w.pump();
+        assert!(w.take_woken(pid) && w.l.sandboxed(pid));
+        assert_eq!(w.resume(pid), Out::Val(3002));
+        // A fault on trial is contained: frozen and parked, not killed.
+        let mut c = w.ctx[&pid].clone();
+        assert_eq!(w.l.fault(&mut w.h, pid, &mut c, 14, 4, 0xdead_0000), Step::Wait { deadline: None });
+        assert_eq!(w.l.take_adapt_events(), vec![AdaptEvent::Fault { pid }]);
+        assert!(w.l.exit_status(pid).is_none());
+        assert_eq!(w.l.resume_parked(&mut w.h, pid), None, "stays parked");
+        w.l.win32_leave(pid);
+        assert_eq!(w.l.resume_parked(&mut w.h, pid), Some(Step::Resume));
+        // A trapping shim on trial blocks the caller for the rewind; outside
+        // the sandbox it is only an error status.
+        w.l.win32_bind(pid, &xinput(), ShimRef { id: 99, args: 2 }).unwrap();
+        assert_eq!(call(&mut w), Out::Blocked(None));
+        w.l.win32_leave(pid);
+        w.l.win32_unbind(pid, 99);
+        w.l.win32_bind(pid, &xinput(), ShimRef { id: 99, args: 2 }).unwrap();
+        w.l.win32_leave(pid);
+        assert_eq!(call(&mut w), Out::Val(i64::from(status::INTERNAL_ERROR)));
+        // An exit request on trial is held; leaving the sandbox lets it go.
+        w.l.win32_bind(pid, &xinput(), ShimRef { id: 4, args: 2 }).unwrap();
+        assert_eq!(w.sys(pid, nr::EXIT_GROUP, &[0]), Out::Blocked(None));
+        assert_eq!(w.l.take_adapt_events(), vec![AdaptEvent::Exit { pid, code: 0 }]);
+        assert_eq!(w.ctx[&pid].regs.rax, nr::EXIT_GROUP, "rewound to re-issue");
+        w.l.win32_leave(pid);
+        // Promotion serves everyone; retirement stops it everywhere.
+        let other = w.start("/bin/prog", &["other"], rw());
+        let mut nt2 = Nt::new();
+        let s2 = nt2.import(&mut w, other, "xinput1_4", "XInputGetStateEx", "") as u64;
+        let a2 = nt2.at(&mut w, other, ARGS);
+        assert_eq!(w.sys(other, WIN32_CALL, &[s2, a2, 0]), Out::Blocked(None));
+        assert!(w.l.win32_promote(&xinput(), ShimRef { id: 5, args: 1 }));
+        w.pump();
+        assert!(w.take_woken(other));
+        assert_eq!(w.resume(other), Out::Val(5000));
+        w.l.win32_retire(5);
+        assert_eq!(w.sys(other, WIN32_CALL, &[s2, a2, 0]), Out::Blocked(None));
+        w.l.win32_give_up(other, &xinput());
+        assert_eq!(w.resume(other), Out::Val(i64::from(status::ENTRYPOINT_NOT_FOUND)));
+        w.l.take_adapt_events();
+        assert_eq!(w.resume(pid), Out::Exit, "the held exit completes");
+        assert_eq!(w.l.take_adapt_events(), vec![AdaptEvent::Gone { pid }]);
+        w.l.reap(pid);
+        finish(&mut w, other);
+    }
+
+    #[test]
+    fn win32_state_is_checkpointed_and_rewound() {
+        use super::checkpoints::{checkpoint, park_all, rebuild};
+        let mut w = world();
+        let pid = w.start("/bin/prog", &["game"], rw());
+        let mut nt = Nt::new();
+        let e = nt.event(&mut w, pid, true, true);
+        let out = nt.at(&mut w, pid, OUT);
+        assert_eq!(nt.call(&mut w, pid, "NtCreateSemaphore", &[out, 0x1F_0003, 0, 2, 5]), 0);
+        let s = nt.u64(&mut w, pid, OUT);
+        let dup = nt.at(&mut w, pid, OUT2);
+        assert_eq!(nt.call(&mut w, pid, "NtDuplicateObject", &[u64::MAX, e, u64::MAX, dup, 0, 0, 2]), 0);
+        let e2 = nt.u64(&mut w, pid, OUT2);
+        let rwm = access::GENERIC_READ | access::GENERIC_WRITE;
+        assert_eq!(nt.create(&mut w, pid, "\\??\\Z:\\tmp\\slot.dat", rwm, disposition::OVERWRITE_IF), 0);
+        let f = nt.u64(&mut w, pid, OUT);
+        let buf = nt.at(&mut w, pid, BUF);
+        w.poke(pid, buf, b"AAAA");
+        assert_eq!(nt.io(&mut w, pid, true, f, 4, None), 0);
+        // The game then misses a symbol: checkpoint it, parked in the call.
+        w.l.set_adapt(true);
+        let slot = nt.import(&mut w, pid, "xinput1_4", "XInputGetStateEx", "") as u64;
+        let args = nt.at(&mut w, pid, ARGS);
+        assert_eq!(w.sys(pid, WIN32_CALL, &[slot, args, 0]), Out::Blocked(None));
+        park_all(&mut w, pid, &[pid]);
+        let mut store = popcorn_snap::VecStore::default();
+        let cp = checkpoint(&mut w, pid, 1, &mut store);
+        assert_eq!(cp.threads[0].restart, Some(WIN32_CALL));
+        w.l.thaw(pid);
+        // On trial: the state changes.
+        w.l.win32_bind(pid, &xinput(), ShimRef { id: 3, args: 0 }).unwrap();
+        assert_eq!(w.resume(pid), Out::Val(3000));
+        assert_eq!(nt.call(&mut w, pid, "NtResetEvent", &[e, 0]), 0);
+        assert_eq!(nt.call(&mut w, pid, "NtClose", &[s]), 0);
+        w.poke(pid, buf, b"BBBB");
+        assert_eq!(nt.io(&mut w, pid, true, f, 4, None), 0);
+        assert_eq!(nt.wait0(&mut w, pid, e2), status::TIMEOUT);
+        // Rewind: handles, object states, file offset and bindings as they
+        // were; the call is issued again and misses the symbol again.
+        park_all(&mut w, pid, &[]);
+        let mm = rebuild(&mut w, &cp, &store);
+        w.l.restore(&mut w.h, pid, 1, &cp.threads, &cp.handles, &cp.process, mm).unwrap();
+        w.pump();
+        assert!(!w.l.sandboxed(pid));
+        assert_eq!(w.l.win32_residue(), (1, 4));
+        assert_eq!(w.resume(pid), Out::Blocked(None), "missing again: the trial shim is gone");
+        w.l.take_adapt_events();
+        w.l.win32_give_up(pid, &xinput());
+        assert_eq!(w.resume(pid), Out::Val(i64::from(status::ENTRYPOINT_NOT_FOUND)));
+        assert_eq!(nt.wait0(&mut w, pid, e2), status::WAIT_0, "event signaled again, shared by both handles");
+        assert_eq!(nt.call(&mut w, pid, "NtResetEvent", &[e, 0]), 0);
+        assert_eq!(nt.wait0(&mut w, pid, e2), status::TIMEOUT);
+        let prev = nt.at(&mut w, pid, OUT2);
+        assert_eq!(nt.call(&mut w, pid, "NtReleaseSemaphore", &[s, 1, prev]), 0);
+        assert_eq!(nt.u64(&mut w, pid, OUT2) as u32, 2, "count as checkpointed");
+        w.poke(pid, buf, b"CC");
+        assert_eq!(nt.io(&mut w, pid, true, f, 2, None), 0, "offset 4, as checkpointed");
+        for h in [e, e2, s, f] {
+            assert_eq!(nt.call(&mut w, pid, "NtClose", &[h]), 0);
+        }
+        assert_eq!(w.slurp(pid, "/tmp/slot.dat"), b"AAAACCBB", "the volume is the kernel's to rewind");
+        w.l.release_checkpoint(&mut w.h, 1);
+        cp.release(&mut store);
+        finish(&mut w, pid);
     }
 }

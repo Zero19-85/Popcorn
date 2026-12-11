@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "popcorn-adapt"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-bus",
+ "popcorn-cap",
+ "popcorn-crypto",
+ "popcorn-ext",
+ "popcorn-ring",
+ "popcorn-snap",
+ "popcorn-win32-rs",
+]
+
+[[package]]
 name = "popcorn-agent"
 version = "3.0.0"
 dependencies = [
@@ -98,6 +112,7 @@ dependencies = [
 name = "popcorn-kernel"
 version = "3.0.0"
 dependencies = [
+ "popcorn-adapt",
  "popcorn-agent",
  "popcorn-attest",
  "popcorn-bus",
@@ -117,6 +132,7 @@ dependencies = [
  "popcorn-nvme",
  "popcorn-ring",
  "popcorn-snap",
+ "popcorn-win32-rs",
 ]
 
 [[package]]
@@ -143,6 +159,7 @@ dependencies = [
  "popcorn-gpu",
  "popcorn-ring",
  "popcorn-snap",
+ "popcorn-win32-rs",
 ]
 
 [[package]]
@@ -186,6 +203,15 @@ dependencies = [
  "popcorn-cap",
  "popcorn-crypto",
  "popcorn-ring",
+]
+
+[[package]]
+name = "popcorn-win32-rs"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-cap",
+ "popcorn-crypto",
 ]
 
 [[package]]

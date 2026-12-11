@@ -61,6 +61,7 @@ pub mod snap;
 pub mod stack;
 mod syscalls;
 pub mod vfs;
+pub mod win32;
 
 #[cfg(test)]
 mod tests;
@@ -70,3 +71,4 @@ pub use lanes::{BlockGeometry, BlockLanes, BlockOp, BlockOpKind};
 pub use linux::{Config, Effects, ExitStatus, Host, Linux, NewThread, ProcInfo, Progress, Stats, SystemInfo};
 pub use mm::{Prot, UserSpace};
 pub use snap::{Captured, build_mm};
+pub use win32::{AdaptEvent, VALUES_ONLY, WIN32_CALL, WIN32_IMPORT};

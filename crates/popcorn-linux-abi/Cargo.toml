@@ -18,6 +18,8 @@ popcorn-attest = { workspace = true, default-features = false }
 popcorn-crypto.workspace = true
 # Checkpoint images (process / thread state encoding, image types).
 popcorn-snap.workspace = true
+# Native Win32 / NT fast paths (WIN32_IMPORT / WIN32_CALL).
+popcorn-win32-rs.workspace = true
 
 [lints]
 workspace = true

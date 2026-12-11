@@ -17,6 +17,8 @@ members = [
     "crates/popcorn-attest",
     "crates/popcorn-ext",
     "crates/popcorn-snap",
+    "crates/popcorn-win32-rs",
+    "crates/popcorn-adapt",
     "crates/popcorn-fs",
     "crates/popcorn-linux-abi",
     "crates/popcorn-console",
@@ -42,6 +44,8 @@ default-members = [
     "crates/popcorn-attest",
     "crates/popcorn-ext",
     "crates/popcorn-snap",
+    "crates/popcorn-win32-rs",
+    "crates/popcorn-adapt",
     "crates/popcorn-fs",
     "crates/popcorn-linux-abi",
     "crates/popcorn-console",
@@ -72,6 +76,8 @@ popcorn-crypto = { path = "crates/popcorn-crypto" }
 popcorn-attest = { path = "crates/popcorn-attest" }
 popcorn-ext = { path = "crates/popcorn-ext" }
 popcorn-snap = { path = "crates/popcorn-snap" }
+popcorn-win32-rs = { path = "crates/popcorn-win32-rs" }
+popcorn-adapt = { path = "crates/popcorn-adapt" }
 popcorn-linux-abi = { path = "crates/popcorn-linux-abi" }
 popcorn-console = { path = "crates/popcorn-console" }
 

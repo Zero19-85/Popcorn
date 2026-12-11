@@ -936,6 +936,47 @@ const fn snap_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
     }
 }
 
+const ADAPT_EXPECT: &[&str] = &[
+    "serves adapt.missing_symbol/install_shim/export_bundle/retire_shim",
+    "nt-test: adapt ok (8 polls)",
+    "selftest: adapt pid",
+    "missed xinput1_4.dll!XInputGetStateEx: checkpointed + snapshot, provider told (names only)",
+    "faulting Wasm shim trapped on trial -> process + /var/adapt rewound, shim retired",
+    "correct shim passed (clean exit) and was promoted; save file = one clean pass",
+    "selftest: adapt bundle",
+    "custom section stripped",
+    "forged byte rejected; rogue install/export -13",
+    "selftest: adapt run 1: OK",
+    "selftest: adapt run 2: OK",
+    "selftest: adapt run 3: OK",
+    "cases/checkpoints/shims/outbox 0, Win32 handles 0",
+    "selftest: adapt third run left every count as the second: zero leaks",
+    "selftest: adapt OK",
+    BOOT_COMPLETE,
+];
+
+/// Native Win32 fast paths + soft-start: the Linux userland on NVMe behind
+/// the IOMMU `qemu` adds; `nt-test adapt` misses a symbol, a faulting shim is
+/// rewound, a good one promoted and exported.
+const fn adapt_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "adapt",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: ADAPT_EXPECT,
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 0,
+        kv_mib: 0,
+    }
+}
+
 /// The VirtIO-GPU the GPU cases add: modern PCI, DMA through the IOMMU.
 const GPU_DEVICE: &str = "virtio-gpu-pci,iommu_platform=on,id=gpu0";
 
@@ -1329,6 +1370,8 @@ const SELFTESTS: &[SelfTest] = &[
     ext_case("ext-amd", &["-device", "amd-iommu,dma-remap=on"]),
     snap_case("snap", &["-device", "intel-iommu"]),
     snap_case("snap-amd", &["-device", "amd-iommu,dma-remap=on"]),
+    adapt_case("adapt", &["-device", "intel-iommu"]),
+    adapt_case("adapt-amd", &["-device", "amd-iommu,dma-remap=on"]),
 ];
 
 /// QEMU arguments attaching `img` as an NVMe controller's namespace 1 (and
@@ -1685,6 +1728,10 @@ fn test() -> Result {
         "popcorn-ext",
         "-p",
         "popcorn-snap",
+        "-p",
+        "popcorn-win32-rs",
+        "-p",
+        "popcorn-adapt",
     ]))
 }
 

@@ -218,18 +218,28 @@ fn volume_cap(req: &Request) -> Option<CapId> {
     with_registry(|r| r.resolve_handle(req.client, req.vol).ok())
 }
 
-fn create(req: &Request, parent: CapId, volume: Option<u64>) -> i64 {
-    let Some(key) = key() else { return -38 };
-    let id = match SNAP.lock().as_mut() {
-        Some(s) => s.table.next_id(),
-        None => return -38,
-    };
-    let refuse = |errno: i64| with_registry(|r| service::audit(r, req, id, Err(Failure::errno(errno))));
-    if let Err(e) = linux::freeze(req.pid, FREEZE_TIMEOUT_NS) {
-        return refuse(e);
-    }
+/// The file-system scope of a checkpoint: `path`, snapshotted (and later
+/// rewound) with `client`'s volume capability `cap` on volume `volume`.
+pub(crate) struct Scope<'a> {
+    pub path: &'a str,
+    pub client: AgentId,
+    pub cap: Option<CapId>,
+    pub volume: u64,
+}
+
+/// A fresh checkpoint id (unique across `snap.*` and the soft-start
+/// service: personality file holds and snapshot names are keyed by it).
+pub(crate) fn next_id() -> Option<u64> {
+    SNAP.lock().as_mut().map(|s| s.table.next_id())
+}
+
+/// Freeze `pid`, capture it as checkpoint `id` (and snapshot `scope`), thaw
+/// it, seal the image. On failure nothing is left behind.
+pub(crate) fn take_checkpoint(pid: i32, id: u64, scope: Option<Scope<'_>>) -> Result<Checkpoint<PhysFrame>, i64> {
+    let key = key().ok_or(errno::ENOSYS)?;
+    linux::freeze(pid, FREEZE_TIMEOUT_NS)?;
     // Everything of the process is parked: capture memory and state.
-    let captured = linux::capture(req.pid, id, |c| {
+    let captured = linux::capture(pid, id, |c| {
         let mut cp = Checkpoint::new(Meta {
             id,
             pid: c.pid,
@@ -258,38 +268,56 @@ fn create(req: &Request, parent: CapId, volume: Option<u64>) -> i64 {
         Ok(Ok(cp)) => cp,
         Ok(Err(e)) => {
             linux::release_checkpoint(id);
-            linux::thaw(req.pid);
-            return refuse(e.errno());
+            linux::thaw(pid);
+            return Err(e.errno());
         }
         Err(e) => {
-            linux::thaw(req.pid);
-            return refuse(e);
+            linux::thaw(pid);
+            return Err(e);
         }
     };
     // Still frozen: the file system scope.
     let mut failed = None;
-    if let (Some(scope), Some(vol)) = (req.scope.as_deref(), volume) {
+    if let Some(scope) = scope {
         let name = snapshot_name(id);
-        let cap = volume_cap(req);
         let mut st = STORAGE.lock();
-        let r = match (st.volume.as_mut(), cap) {
-            (Some(v), Some(cap)) => with_registry(|r| v.snapshot(r, req.client, cap, &name))
+        let r = match (st.volume.as_mut(), scope.cap) {
+            (Some(v), Some(cap)) => with_registry(|r| v.snapshot(r, scope.client, cap, &name))
                 .map_err(errno::from_service)
-                .and_then(|_| v.fs().tree_digest(Some(&name), scope).map_err(|_| errno::ENOENT)),
+                .and_then(|_| v.fs().tree_digest(Some(&name), scope.path).map_err(|_| errno::ENOENT)),
             _ => Err(errno::ENODEV),
         };
         drop(st);
         match r {
-            Ok(digest) => cp.fs = Some(FsScope { volume: vol, snapshot: name, path: scope.into(), digest: digest.0 }),
+            Ok(digest) => {
+                cp.fs =
+                    Some(FsScope { volume: scope.volume, snapshot: name, path: scope.path.into(), digest: digest.0 })
+            }
             Err(e) => failed = Some(e),
         }
     }
-    linux::thaw(req.pid);
+    linux::thaw(pid);
     let failed = failed.or_else(|| cp.seal(&key).err().map(SnapError::errno));
-    if let Some(errno) = failed {
-        discard(cp, req.client, 0);
-        return refuse(errno);
+    match failed {
+        Some(errno) => {
+            release(cp);
+            Err(errno)
+        }
+        None => Ok(cp),
     }
+}
+
+fn create(req: &Request, parent: CapId, volume: Option<u64>) -> i64 {
+    let Some(id) = next_id() else { return -38 };
+    let refuse = |errno: i64| with_registry(|r| service::audit(r, req, id, Err(Failure::errno(errno))));
+    let scope = match (req.scope.as_deref(), volume) {
+        (Some(path), Some(volume)) => Some(Scope { path, client: req.client, cap: volume_cap(req), volume }),
+        _ => None,
+    };
+    let cp = match take_checkpoint(req.pid, id, scope) {
+        Ok(cp) => cp,
+        Err(e) => return refuse(e),
+    };
     let bytes = cp.page_bytes();
     if with_registry(|r| r.charge(req.client, Resource::MemoryBytes, bytes)).is_err() {
         discard(cp, req.client, 0);
@@ -314,11 +342,17 @@ fn create(req: &Request, parent: CapId, volume: Option<u64>) -> i64 {
 /// Free a checkpoint: its frames, its hold on open files, its snapshot, its
 /// budget charge.
 fn discard(cp: Checkpoint<PhysFrame>, owner: AgentId, charged: u64) {
-    let id = cp.meta.id;
-    let snapshot = cp.fs.as_ref().map(|f| f.snapshot.clone());
     if charged > 0 {
         with_registry(|r| r.refund(owner, Resource::MemoryBytes, charged)).ok();
     }
+    release(cp);
+}
+
+/// Free a checkpoint that was never charged: its frames, its hold on open
+/// files, its volume snapshot.
+pub(crate) fn release(cp: Checkpoint<PhysFrame>) {
+    let id = cp.meta.id;
+    let snapshot = cp.fs.as_ref().map(|f| f.snapshot.clone());
     cp.release(&mut FrameStore);
     linux::release_checkpoint(id);
     if let Some(name) = snapshot {
@@ -368,46 +402,57 @@ fn with_entry<T>(id: u64, f: impl FnOnce(&Entry<PhysFrame>) -> Result<T, Failure
 
 fn restore(req: &Request, id: u64, volume: Option<u64>) -> Result<i32, Failure> {
     with_entry(id, |e| {
-        let cp = &e.cp;
-        let pid = cp.meta.pid;
-        if let Some(f) = &cp.fs
+        if let Some(f) = &e.cp.fs
             && Some(f.volume) != volume
         {
             return Err(Failure::errno(13));
         }
-        linux::freeze(pid, FREEZE_TIMEOUT_NS).map_err(Failure::errno)?;
-        let fail = |f: Failure| {
-            linux::thaw(pid);
-            Err(f)
-        };
-        if let Some(f) = &cp.fs {
-            let cap = volume_cap(req);
-            let mut st = STORAGE.lock();
-            let r = match (st.volume.as_mut(), cap) {
-                (Some(v), Some(cap)) => {
-                    match with_registry(|r| v.restore_subtree(r, req.client, cap, &f.snapshot, &f.path)) {
-                        Ok(_) => Ok(v.fs().tree_digest(None, &f.path).map(|d| d.0)),
-                        Err(e) => Err(errno::from_service(e)),
-                    }
-                }
-                _ => Err(errno::ENODEV),
-            };
-            drop(st);
-            match r {
-                Ok(Ok(d)) if d == f.digest => {}
-                Ok(_) => return fail(tampered(SnapError::Tampered(Section::Fs))),
-                Err(errno) => return fail(Failure::errno(errno)),
-            }
-        }
-        let mm = match rebuild(cp) {
-            Ok(mm) => mm,
-            Err(errno) => return fail(Failure::errno(errno)),
-        };
-        match linux::restore(pid, id, cp, mm) {
-            Ok(()) => Ok(pid),
-            Err(errno) => fail(Failure::errno(errno)),
-        }
+        rewind(&e.cp, req.client, volume_cap(req)).map(|()| e.cp.meta.pid)
     })
+}
+
+/// Check checkpoint `cp`'s seal (every page digest and the manifest MAC).
+pub(crate) fn verify(cp: &Checkpoint<PhysFrame>) -> Result<(), Failure> {
+    let key = key().ok_or(Failure::errno(38))?;
+    cp.verify(&FrameStore, &key).map_err(tampered)
+}
+
+/// Put process `cp.meta.pid` back to verified checkpoint `cp`: freeze it,
+/// rewind the scoped directory (with `client`'s volume capability `cap`)
+/// and check its digest, rebuild its memory, replace its threads,
+/// descriptors and state. On failure it is thawed as it was.
+pub(crate) fn rewind(cp: &Checkpoint<PhysFrame>, client: AgentId, cap: Option<CapId>) -> Result<(), Failure> {
+    let pid = cp.meta.pid;
+    let id = cp.meta.id;
+    linux::freeze(pid, FREEZE_TIMEOUT_NS).map_err(Failure::errno)?;
+    let fail = |f: Failure| {
+        linux::thaw(pid);
+        Err(f)
+    };
+    if let Some(f) = &cp.fs {
+        let mut st = STORAGE.lock();
+        let r = match (st.volume.as_mut(), cap) {
+            (Some(v), Some(cap)) => match with_registry(|r| v.restore_subtree(r, client, cap, &f.snapshot, &f.path)) {
+                Ok(_) => Ok(v.fs().tree_digest(None, &f.path).map(|d| d.0)),
+                Err(e) => Err(errno::from_service(e)),
+            },
+            _ => Err(errno::ENODEV),
+        };
+        drop(st);
+        match r {
+            Ok(Ok(d)) if d == f.digest => {}
+            Ok(_) => return fail(tampered(SnapError::Tampered(Section::Fs))),
+            Err(errno) => return fail(Failure::errno(errno)),
+        }
+    }
+    let mm = match rebuild(cp) {
+        Ok(mm) => mm,
+        Err(errno) => return fail(Failure::errno(errno)),
+    };
+    match linux::restore(pid, id, cp, mm) {
+        Ok(()) => Ok(()),
+        Err(errno) => fail(Failure::errno(errno)),
+    }
 }
 
 fn fork(id: u64) -> Result<i32, Failure> {

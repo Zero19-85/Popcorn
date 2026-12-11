@@ -138,6 +138,8 @@ pub fn run() {
     crate::exttest::run();
     #[cfg(feature = "selftest-snap")]
     crate::snaptest::run();
+    #[cfg(feature = "selftest-adapt")]
+    crate::adapttest::run();
 
     #[cfg(feature = "selftest-thread-stack-overflow")]
     {

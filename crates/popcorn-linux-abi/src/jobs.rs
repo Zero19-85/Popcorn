@@ -255,6 +255,20 @@ pub(crate) enum Key {
     },
     /// The block-lane device's geometry.
     BlkGeometry,
+    /// Flush one rectangle of framebuffer `fb` through GPU lane `lane`
+    /// (a Win32 `DxgiPresent`).
+    Present {
+        lane: u64,
+        fb: u32,
+        rect: [u32; 4],
+    },
+    /// Call soft-start shim `shim` for process `pid` (a Win32 import bound
+    /// to a shim).
+    Shim {
+        pid: Id,
+        shim: u64,
+        args: Vec<u64>,
+    },
 }
 
 /// What lane work produced.
@@ -275,6 +289,7 @@ enum Out<S: UserSpace> {
     Fork(Option<Result<Mm<S>, Errno>>),
     Gpu(GpuResult<S>),
     Lane(Result<LaneVal, Errno>),
+    Shim(Result<u64, i64>),
 }
 
 /// A result served to a handler.
@@ -285,6 +300,7 @@ pub(crate) enum Served<S: UserSpace> {
     Fork(Result<Mm<S>, Errno>),
     Gpu(GpuResult<S>),
     Lane(Result<LaneVal, Errno>),
+    Shim(Result<u64, i64>),
 }
 
 /// Per-thread (or kernel caller) record of the current call's jobs.
@@ -309,6 +325,8 @@ enum Work<S: UserSpace> {
     Gpu(GpuJob),
     Lane { core: Option<Arc<LaneCore<S::Shared>>>, max: u32, write: bool },
     BlkGeometry,
+    Present { core: Option<Arc<LaneCore<S::Shared>>>, fb: u32, rect: [u32; 4] },
+    Shim { pid: Id, shim: u64, args: Vec<u64> },
 }
 
 enum Done<S: UserSpace> {
@@ -318,6 +336,7 @@ enum Done<S: UserSpace> {
     Fork { mm: u64, parent: Mm<S>, child: Result<Mm<S>, Errno> },
     Gpu(GpuResult<S>),
     Lane(Result<LaneVal, Errno>),
+    Shim(Result<u64, i64>),
 }
 
 /// Slow work a system call needs, to be run without the personality lock
@@ -342,6 +361,7 @@ impl<S: UserSpace> core::fmt::Debug for JobOut<S> {
             Done::Fork { .. } => "fork",
             Done::Gpu(_) => "gpu",
             Done::Lane(_) => "lane",
+            Done::Shim(_) => "shim",
         };
         write!(f, "JobOut({k})")
     }
@@ -366,7 +386,8 @@ impl<S: UserSpace> Job<S> {
             Work::Load(_) => "load",
             Work::Fork { .. } => "fork",
             Work::Gpu(_) => "gpu",
-            Work::Lane { .. } | Work::BlkGeometry => "lane",
+            Work::Lane { .. } | Work::BlkGeometry | Work::Present { .. } => "lane",
+            Work::Shim { .. } => "shim",
         }
     }
 
@@ -386,6 +407,10 @@ impl<S: UserSpace> Job<S> {
                 Done::Lane(crate::lanes::run_lane(host, core, max, write).map(LaneVal::Served))
             }
             Work::BlkGeometry => Done::Lane(crate::lanes::run_geometry(host).map(LaneVal::Geometry)),
+            Work::Present { core, fb, rect } => {
+                Done::Lane(crate::lanes::run_present(host, core, fb, rect).map(LaneVal::Served))
+            }
+            Work::Shim { pid, shim, args } => Done::Shim(host.shim(pid, shim, &args)),
         })
     }
 }
@@ -761,6 +786,7 @@ impl<S: UserSpace> Linux<S> {
                 Out::Fork(o) => o.take().map(Served::Fork),
                 Out::Gpu(r) => Some(Served::Gpu(r.clone())),
                 Out::Lane(r) => Some(Served::Lane(*r)),
+                Out::Shim(r) => Some(Served::Shim(*r)),
             };
             if let Some(s) = served {
                 log.cursor += 1;
@@ -821,6 +847,25 @@ impl<S: UserSpace> Linux<S> {
         match self.job(Key::BlkGeometry)? {
             Served::Lane(Ok(LaneVal::Geometry(g))) => Ok(g),
             Served::Lane(Err(e)) => Err(e),
+            _ => Err(EIO),
+        }
+    }
+
+    /// Flush one rectangle through GPU lane `lane` (a job).
+    pub(crate) fn present_job(&mut self, lane: u64, fb: u32, rect: [u32; 4]) -> Result<u64, Errno> {
+        match self.job(Key::Present { lane, fb, rect })? {
+            Served::Lane(Ok(LaneVal::Served(n))) => Ok(n),
+            Served::Lane(Err(e)) => Err(e),
+            _ => Err(EIO),
+        }
+    }
+
+    /// Call shim `shim` for process `pid` (a job). A failure is the shim's
+    /// negative errno, as a positive [`Errno`].
+    pub(crate) fn shim_job(&mut self, pid: Id, shim: u64, args: &[u64]) -> Result<u64, Errno> {
+        match self.job(Key::Shim { pid, shim, args: args.to_vec() })? {
+            Served::Shim(Ok(v)) => Ok(v),
+            Served::Shim(Err(e)) => Err(e.saturating_neg().max(1)),
             _ => Err(EIO),
         }
     }
@@ -887,6 +932,10 @@ impl<S: UserSpace> Linux<S> {
                 Work::Lane { core: self.lanes.get(lane).cloned(), max: *max, write: *write }
             }
             Key::BlkGeometry => Work::BlkGeometry,
+            Key::Present { lane, fb, rect } => {
+                Work::Present { core: self.lanes.get(lane).cloned(), fb: *fb, rect: *rect }
+            }
+            Key::Shim { pid, shim, args } => Work::Shim { pid: *pid, shim: *shim, args: args.clone() },
             Key::Fork(mm) => {
                 let slot = self.mms.get_mut(mm).ok_or(*mm)?;
                 match slot.mm.take() {
@@ -918,6 +967,7 @@ impl<S: UserSpace> Linux<S> {
             Done::Load(r) => Out::Load(Some(r)),
             Done::Gpu(r) => Out::Gpu(r),
             Done::Lane(r) => Out::Lane(r),
+            Done::Shim(r) => Out::Shim(r),
         };
         let key = self.logs.get_mut(&who).and_then(|l| l.running.take());
         match (key, self.logs.get_mut(&who)) {

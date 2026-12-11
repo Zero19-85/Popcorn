@@ -195,6 +195,13 @@ fn ring_errno(e: RingError) -> Errno {
     }
 }
 
+impl<M> LaneCore<M> {
+    /// A GPU lane (flush rectangles of the client's framebuffers).
+    pub(crate) fn is_gpu(&self) -> bool {
+        matches!(self.kind, LaneKind::Gpu { .. })
+    }
+}
+
 impl<M: Memory> LaneCore<M> {
     fn checkout(&self) -> Result<Server, Errno> {
         let mut st = self.state.lock();
@@ -332,6 +339,28 @@ impl<M: Memory> LaneCore<M> {
         if let Some(t) = token {
             dev.detach(t);
         }
+    }
+}
+
+/// Flush one rectangle of framebuffer `fb` through GPU lane `core` (a job:
+/// no personality lock held). A closed or revoked lane answers `EACCES`.
+pub(crate) fn run_present<H: Host>(
+    host: &mut H,
+    core: Option<Arc<LaneCore<<H::Space as UserSpace>::Shared>>>,
+    fb: u32,
+    rect: [u32; 4],
+) -> Result<u64, Errno> {
+    let core = core.ok_or(EACCES)?;
+    let LaneKind::Gpu { client } = core.kind else { return Err(EINVAL) };
+    if core.state.lock().closed {
+        return Err(EACCES);
+    }
+    let r = Rect::new(rect[0], rect[1], rect[2], rect[3]);
+    let out = host.gpu(|k| k.flush_batch(client, &[(fb, r)])).ok_or(ENODEV)?;
+    match out.into_iter().next() {
+        Some(Ok(())) => Ok(1),
+        Some(Err(e)) => Err(kms_errno(e)),
+        None => Err(EIO),
     }
 }
 

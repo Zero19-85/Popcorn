@@ -10,6 +10,9 @@
 extern crate alloc;
 
 mod accel;
+mod adapt;
+#[cfg(feature = "selftest-adapt")]
+mod adapttest;
 mod attest;
 #[cfg(feature = "selftest-attest")]
 mod attesttest;
@@ -114,6 +117,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
     linux::init();
     ext::init();
     snap::init();
+    adapt::init();
 
     #[cfg(feature = "selftest")]
     selftest::run();

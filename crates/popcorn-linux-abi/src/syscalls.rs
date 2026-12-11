@@ -257,6 +257,9 @@ impl<S: UserSpace> Linux<S> {
         let pid = self.pid_of(tid)?;
         let fd0 = a[0] as i32;
         let v = |x: i64| Ok(Ret::Val(x));
+        if n == crate::win32::WIN32_IMPORT || n == crate::win32::WIN32_CALL {
+            return self.win32(host, tid, n, a, pending);
+        }
         match n {
             // ---- files -------------------------------------------------
             nr::READ | nr::PREAD64 => {
@@ -1075,6 +1078,8 @@ impl<S: UserSpace> Linux<S> {
             autoreap: ppid == 0,
             start_ns: host.now_ns(),
             umask: parent.umask,
+            // Windows has no fork: handles and imports are not inherited.
+            win32: None,
         };
         self.procs.insert(new, child);
         if let Some(pp) = self.procs.get_mut(&ppid) {
@@ -1119,6 +1124,7 @@ impl<S: UserSpace> Linux<S> {
         let loaded = self.load_job(job)?;
         // Point of no return: the old image goes, other threads die.
         self.kill_threads(pid, Some(tid));
+        self.win32_drop(host, pid);
         let new_mm = self.install_mm(loaded.mm);
         let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
         let old_mm = core::mem::replace(&mut p.mm, new_mm);

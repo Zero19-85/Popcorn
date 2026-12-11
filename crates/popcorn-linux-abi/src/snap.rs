@@ -18,7 +18,10 @@
 //!   it back ([`Linux::finish_capture`]). Refused: a sealed address space
 //!   (`EPERM`, an enclave is never inspected), a shared one (vfork /
 //!   `CLONE_VM`), device mappings and descriptors that are device sessions
-//!   (DRM, lanes, NT-sync, attestation) (`EOPNOTSUPP`).
+//!   (DRM, lanes, NT-sync, attestation) (`EOPNOTSUPP`). Native Win32 state
+//!   ([`crate::win32`]) is part of the process state: imports, allocations
+//!   and handles (sync objects with their state, files held like
+//!   descriptors; GPU lane handles are device sessions: `EOPNOTSUPP`).
 //! * The checkpoint **holds a reference** to every open file description its
 //!   descriptors name, like a stopped fork child would (a pipe keeps its end
 //!   open while a checkpoint holds it), until [`Linux::release_checkpoint`].
@@ -123,7 +126,7 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
     })
 }
 
-const STATE_VERSION: u8 = 1;
+const STATE_VERSION: u8 = 2;
 const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
 const MAX_FD: i32 = 1 << 16;
 
@@ -140,6 +143,8 @@ struct ProcImage {
     brk_start: u64,
     brk: u64,
     actions: Vec<(i32, SigAction)>,
+    /// Native Win32 state ([`crate::win32`]): imports, allocations, handles.
+    win32: Option<Vec<u8>>,
 }
 
 fn bad(_: popcorn_snap::SnapError) -> Errno {
@@ -165,6 +170,13 @@ impl ProcImage {
             for v in [a.handler, a.flags, a.restorer, a.mask] {
                 w.u64(v);
             }
+        }
+        match &self.win32 {
+            Some(b) => {
+                w.u8(1);
+                w.bytes(b);
+            }
+            None => w.u8(0),
         }
         w.0
     }
@@ -198,6 +210,11 @@ impl ProcImage {
             last = signo;
             actions.push((signo, a));
         }
+        let win32 = match r.u8().map_err(bad)? {
+            0 => None,
+            1 => Some(r.bytes(1 << 22).map_err(bad)?),
+            _ => return Err(EINVAL),
+        };
         let ok = r.is_empty()
             && (rights.bits() & !(Rights::READ | Rights::WRITE).bits()) == 0
             && rights.contains(Rights::READ)
@@ -208,7 +225,7 @@ impl ProcImage {
         if !ok {
             return Err(EINVAL);
         }
-        Ok(Self { rights, comm, exe, cmdline, cwd, umask, exe_digest, brk_start, brk, actions })
+        Ok(Self { rights, comm, exe, cmdline, cwd, umask, exe_digest, brk_start, brk, actions, win32 })
     }
 }
 
@@ -452,6 +469,8 @@ impl<S: UserSpace> Linux<S> {
                 path: path.into(),
             });
         }
+        let mut win32_files = Vec::new();
+        let win32 = self.win32_capture(pid, &mut win32_files)?;
         let mut regions = Vec::new();
         for (start, v) in mm.vmas() {
             regions.push(Region { start, end: v.end, prot: v.prot.bits(), kind: vma_code(v.kind) });
@@ -479,11 +498,12 @@ impl<S: UserSpace> Linux<S> {
             brk_start: mm.brk_start,
             brk: mm.brk,
             actions: p.actions.iter().collect(),
+            win32,
         }
         .encode();
         let comm = p.comm.clone();
         // Nothing can fail from here on.
-        let held: BTreeSet<u64> = handles.iter().map(|h| h.file).collect();
+        let held: BTreeSet<u64> = handles.iter().map(|h| h.file).chain(win32_files).collect();
         for &f in &held {
             self.files.get_mut(&f).expect("open").refs += 1;
         }
@@ -534,6 +554,12 @@ impl<S: UserSpace> Linux<S> {
                 return Err(EBADF);
             }
             offsets.push((h.file, h.offset));
+        }
+        if let Some(w) = &proc.win32 {
+            let files = crate::win32::files_of(w)?;
+            if files.iter().any(|f| !held.contains(f)) {
+                return Err(EBADF);
+            }
         }
         if threads.is_empty() {
             return Err(EINVAL);
@@ -598,6 +624,17 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
+    /// Put a checkpoint's Win32 state in place (validated by `prepare`; a
+    /// capability the process lost meanwhile leaves it without that state,
+    /// logged).
+    fn install_win32<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id, ckpt: u64, image: Option<&[u8]>) {
+        let Some(image) = image else { return };
+        let held = self.holds.get(&ckpt).cloned().unwrap_or_default();
+        if let Err(e) = self.win32_install(host, pid, image, &held) {
+            host.log(format_args!("linux: pid {pid}: Win32 state not restored ({e})"));
+        }
+    }
+
     fn install_files(&mut self, fds: &BTreeMap<i32, Fd>, offsets: &[(u64, u64)]) {
         for f in fds.values() {
             self.files.get_mut(&f.file).expect("held").refs += 1;
@@ -637,8 +674,10 @@ impl<S: UserSpace> Linux<S> {
             self.retire_thread(t);
         }
         self.procs.get_mut(&pid).expect("present").threads.clear();
+        self.win32_drop(host, pid);
         self.close_all(host, pid);
         self.install_files(&inst.fds, &inst.offsets);
+        self.install_win32(host, pid, ckpt, inst.proc.win32.as_deref());
         let new_mm = self.install_mm(mm);
         let p = self.procs.get_mut(&pid).expect("present");
         let old_mm = core::mem::replace(&mut p.mm, new_mm);
@@ -720,8 +759,10 @@ impl<S: UserSpace> Linux<S> {
             start_ns: host.now_ns(),
             umask: inst.proc.umask,
             frozen: false,
+            win32: None,
         };
         self.procs.insert(pid, proc);
+        self.install_win32(host, pid, ckpt, inst.proc.win32.as_deref());
         // The main thread (tid = the old pid, else the first) gets the pid.
         let main = inst.threads.iter().position(|t| t.0 == pid_then).unwrap_or(0);
         let mut list = inst.threads;

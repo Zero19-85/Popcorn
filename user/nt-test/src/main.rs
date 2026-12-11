@@ -20,6 +20,16 @@
 //!   `/dev/dri/card0`. `ro`: run with READ-only rights, writes must be
 //!   refused entry by entry. `denied`: after the capability was revoked,
 //!   opening the device must fail with EACCES.
+//! * `nt-test adapt DIR`: the native Win32 fast paths (no Linux ABI in
+//!   between): QueryPerformanceCounter/Frequency, NT events (a wait that
+//!   sleeps in the kernel and is woken by another thread), W^X virtual
+//!   memory and NtCreateFile/NtWriteFile/NtReadFile on PopcornFS; then, in
+//!   DIR, a "game loop" that calls `XINPUT1_4.dll!XInputGetStateEx`, which
+//!   nothing implements: the call blocks until the kernel's soft-start
+//!   service binds a shim. A faulting shim must be rewound (memory and DIR)
+//!   without the program noticing; at the end the loop's answers and the
+//!   save file must hold exactly one clean pass. A canary (`DIR/canary`)
+//!   lives in memory and on disk: it must never leave in a bundle.
 //!
 //! Exit code 0 when every check passed; failures print `nt-test: FAIL ...`.
 
@@ -56,8 +66,9 @@ fn main() -> ExitCode {
         Some("sud") => sud(arg(2, 2000)),
         Some("lanes") if args.get(2).is_some_and(|a| a == "denied") => lanes_denied(),
         Some("lanes") => lanes(args.get(2).is_some_and(|a| a == "ro")),
+        Some("adapt") => adapt(args.get(2).map_or("/var/adapt", String::as_str)),
         _ => {
-            println!("usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied]");
+            println!("usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR");
             Err(())
         }
     };
@@ -713,5 +724,108 @@ fn gpu_lane() -> R {
     check!(sys::ioctl(&card, drm_req(0xaf, 4), &mut r).is_ok(), "RMFB");
     let mut d = handle.to_le_bytes();
     check!(sys::ioctl(&card, drm_req(0xb4, 4), &mut d).is_ok(), "DESTROY_DUMB");
+    Ok(())
+}
+
+// ---- native Win32 fast paths + soft-start ------------------------------------------
+
+/// Calls of the "game loop" to the missing symbol.
+const PAD_POLLS: u64 = 8;
+
+/// What `XInputGetStateEx(pad, state)` should answer with no pads:
+/// `ERROR_DEVICE_NOT_CONNECTED` for pads 0-3, `ERROR_BAD_ARGUMENTS` beyond.
+fn pad_answer(pad: u64) -> u64 {
+    if pad < 4 { 1167 } else { 160 }
+}
+
+fn fast_paths() -> R {
+    use sys::{page, status};
+    // QueryPerformanceCounter: 10 MHz, monotonic, TSC-backed.
+    let f = sys::qpf();
+    check!(f == Ok(10_000_000), "QueryPerformanceFrequency: {f:?}");
+    let t0 = sys::qpc().map_err(|_| ())?;
+    thread::sleep(Duration::from_millis(3));
+    let t1 = sys::qpc().map_err(|_| ())?;
+    check!(t1 > t0 && t1 - t0 >= 20_000, "QueryPerformanceCounter: {t0} -> {t1} over 3 ms");
+    // NT sync on the kernel's engine: a zero timeout polls, a signal is seen.
+    let (s, e) = sys::nt_create_event(true, false).map_err(|_| ())?;
+    check!(s == status::SUCCESS && e != 0, "NtCreateEvent: {s:#x}");
+    check!(sys::nt_wait(e, Some(0)) == Ok(status::TIMEOUT), "unsignaled event");
+    check!(sys::nt_set_event(e) == Ok(status::SUCCESS), "NtSetEvent");
+    check!(sys::nt_wait(e, Some(0)) == Ok(status::SUCCESS), "signaled event");
+    check!(sys::nt_close(e) == Ok(status::SUCCESS), "NtClose");
+    // A wait without timeout sleeps until another thread signals.
+    let (_, gate) = sys::nt_create_event(false, false).map_err(|_| ())?;
+    let woke = Arc::new(AtomicBool::new(false));
+    let w2 = woke.clone();
+    let waiter = thread::spawn(move || {
+        let r = sys::nt_wait(gate, None);
+        w2.store(true, Ordering::Release);
+        r
+    });
+    thread::sleep(Duration::from_millis(20));
+    check!(!woke.load(Ordering::Acquire), "an unsignaled wait returned");
+    check!(sys::nt_set_event(gate) == Ok(status::SUCCESS), "NtSetEvent (gate)");
+    let r = waiter.join().map_err(|_| ())?;
+    check!(r == Ok(status::SUCCESS), "woken waiter: {r:?}");
+    check!(sys::nt_wait(gate, Some(0)) == Ok(status::TIMEOUT), "auto-reset event left signaled");
+    sys::nt_close(gate).map_err(|_| ())?;
+    // Virtual memory: W^X absolute.
+    let rwx = sys::nt_allocate(8192, page::EXECUTE_READWRITE).map_err(|_| ())?;
+    check!(matches!(rwx, Err(status::DYNAMIC_CODE_BLOCKED)), "RWX allocation not refused");
+    let mut m =
+        sys::nt_allocate(8192, page::READWRITE).map_err(|_| ())?.map_err(|s| println!("nt-test: FAIL alloc {s:#x}"))?;
+    const CODE: &[u8] = b"\xc3 pretend jit";
+    m.write(100, CODE).map_err(|_| ())?;
+    check!(m.protect(page::EXECUTE_READ) == Ok(status::SUCCESS), "rw- -> r-x");
+    check!(m.protect(page::EXECUTE_READWRITE) == Ok(status::DYNAMIC_CODE_BLOCKED), "r-x -> rwx not refused");
+    check!(m.read(100, CODE.len()).as_deref() == Ok(CODE), "contents across protections");
+    drop(m);
+    Ok(())
+}
+
+fn adapt(dir: &str) -> R {
+    use sys::status;
+    std::fs::create_dir_all(dir).map_err(|e| println!("nt-test: FAIL mkdir {dir}: {e}"))?;
+    std::env::set_current_dir(dir).map_err(|e| println!("nt-test: FAIL chdir {dir}: {e}"))?;
+    fast_paths()?;
+    // The canary: in memory and on disk, never in a bundle.
+    let canary = format!("PII-CANARY-{}-{:x}", std::process::id(), sys::qpc().unwrap_or(0));
+    std::fs::write("canary", &canary).map_err(|_| ())?;
+    // The save file, through NtCreateFile on PopcornFS (relative to DIR).
+    let rw = 0x8000_0000 | 0x4000_0000;
+    let (s, save) = sys::nt_create_file("save.dat", rw, 5).map_err(|_| ())?;
+    check!(s == status::SUCCESS, "NtCreateFile: {s:#x}");
+    check!(sys::nt_write_file(save, b"level 1") == Ok((status::SUCCESS, 7)), "NtWriteFile");
+    // The game loop. The first call blocks until a shim is bound; a shim
+    // that faults is rewound (this memory and DIR included) and the call is
+    // issued again, so what follows sees exactly one clean pass.
+    let slot = sys::win32_import("XINPUT1_4.dll", "XInputGetStateEx", "u32(u32,ptr)").map_err(|_| ())?;
+    let mut answers = Vec::new();
+    for i in 0..PAD_POLLS {
+        let v = sys::win32_values(slot, &[i % 6, 0]);
+        check!(v != u64::from(status::ENTRYPOINT_NOT_FOUND), "no shim was provided");
+        answers.push(v);
+        sys::nt_write_file(save, format!(" {v}").as_bytes()).map_err(|_| ())?;
+    }
+    let want: Vec<u64> = (0..PAD_POLLS).map(|i| pad_answer(i % 6)).collect();
+    check!(answers == want, "answers {answers:?}");
+    let mut expect = b"level 1".to_vec();
+    for v in &want {
+        expect.extend_from_slice(format!(" {v}").as_bytes());
+    }
+    check!(sys::nt_close(save) == Ok(status::SUCCESS), "NtClose (save)");
+    let (s, again) = sys::nt_create_file("save.dat", 0x8000_0000, 1).map_err(|_| ())?;
+    check!(s == status::SUCCESS, "reopen: {s:#x}");
+    let mut buf = vec![0u8; 256];
+    let (s, n) = sys::nt_read_file(again, &mut buf).map_err(|_| ())?;
+    check!(
+        s == status::SUCCESS && buf[..n as usize] == expect[..],
+        "save file: '{}'",
+        String::from_utf8_lossy(&buf[..n as usize])
+    );
+    sys::nt_close(again).map_err(|_| ())?;
+    check!(std::fs::read_to_string("canary").ok().as_deref() == Some(canary.as_str()), "canary");
+    println!("nt-test: adapt ok ({} polls)", answers.len());
     Ok(())
 }

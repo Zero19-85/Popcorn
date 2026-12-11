@@ -3,7 +3,7 @@ name = "nt-test"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Popcorn Windows-primitives test program: ntsync stress, Syscall User Dispatch + SIGSYS + rt_sigreturn, per-thread GS bases, zero-copy NVMe/GPU lanes (static x86_64-unknown-linux-musl)"
+description = "Popcorn Windows-primitives test program: ntsync stress, Syscall User Dispatch + SIGSYS + rt_sigreturn, per-thread GS bases, zero-copy NVMe/GPU lanes, native Win32 fast paths + soft-start (static x86_64-unknown-linux-musl)"
 
 # Not part of the kernel workspace: an ordinary Linux program, built by
 # `cargo xtask` for x86_64-unknown-linux-musl and stored on PopcornFS as
