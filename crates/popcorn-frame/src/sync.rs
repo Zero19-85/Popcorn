@@ -53,8 +53,17 @@ impl<T> fmt::Debug for InitOnce<T> {
     }
 }
 
-/// Test-and-test-and-set spin lock. Interrupts are not touched: callers must
-/// not take the same lock from a trap handler (none do in Phase 2.1).
+/// Test-and-test-and-set spin lock that is **interrupt-safe**: `lock`
+/// disables interrupts on the current CPU before acquiring, and the guard
+/// restores the previous interrupt state after releasing. So a handler that
+/// takes the same lock can never interrupt its holder on the same CPU.
+///
+/// While spinning, a waiter services TLB shootdown requests addressed to its
+/// CPU, so a CPU that holds a lock and waits for a shootdown acknowledgement
+/// cannot deadlock with a CPU spinning on that lock with interrupts off.
+///
+/// Guards should be dropped in LIFO order (an outer guard dropped first
+/// would re-enable interrupts while the inner lock is still held).
 pub struct SpinLock<T> {
     locked: AtomicBool,
     value: UnsafeCell<T>,
@@ -70,17 +79,63 @@ impl<T> SpinLock<T> {
         Self { locked: AtomicBool::new(false), value: UnsafeCell::new(value) }
     }
 
-    /// Acquire, spinning.
+    /// Acquire, spinning (interrupts disabled until the guard drops).
     pub fn lock(&self) -> SpinGuard<'_, T> {
+        let irq = irq_save();
         loop {
             if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                return SpinGuard { lock: self };
+                return SpinGuard { lock: self, irq };
             }
             while self.locked.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
+                relax();
             }
         }
     }
+
+    /// Acquire only if free right now.
+    pub fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
+        let irq = irq_save();
+        if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            Some(SpinGuard { lock: self, irq })
+        } else {
+            irq_restore(irq);
+            None
+        }
+    }
+}
+
+/// Disable interrupts; returns whether they were enabled.
+#[cfg(target_os = "none")]
+fn irq_save() -> bool {
+    let was = crate::cpu::interrupts_enabled();
+    crate::cpu::disable_interrupts();
+    was
+}
+
+#[cfg(target_os = "none")]
+fn irq_restore(was: bool) {
+    if was {
+        crate::cpu::enable_interrupts();
+    }
+}
+
+/// One iteration of a busy-wait: pause, and service TLB shootdowns.
+#[cfg(target_os = "none")]
+pub(crate) fn relax() {
+    core::hint::spin_loop();
+    crate::smp::service_shootdown();
+}
+
+// Host unit tests run in user mode: no interrupt flag, no per-CPU state.
+#[cfg(not(target_os = "none"))]
+fn irq_save() -> bool {
+    false
+}
+#[cfg(not(target_os = "none"))]
+fn irq_restore(_was: bool) {}
+#[cfg(not(target_os = "none"))]
+pub(crate) fn relax() {
+    core::hint::spin_loop();
 }
 
 impl<T> fmt::Debug for SpinLock<T> {
@@ -89,9 +144,10 @@ impl<T> fmt::Debug for SpinLock<T> {
     }
 }
 
-/// Exclusive access to a [`SpinLock`]'s value.
+/// Exclusive access to a [`SpinLock`]'s value (interrupts off while held).
 pub struct SpinGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    irq: bool,
 }
 
 impl<T> Deref for SpinGuard<'_, T> {
@@ -112,6 +168,7 @@ impl<T> DerefMut for SpinGuard<'_, T> {
 impl<T> Drop for SpinGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        irq_restore(self.irq);
     }
 }
 

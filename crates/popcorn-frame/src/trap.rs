@@ -281,6 +281,12 @@ fn fallback(frame: &TrapFrame, ctx: &TrapContext) {
 
 /// Rust side of the common entry stub.
 pub(crate) extern "C" fn dispatch(frame: &TrapFrame) {
+    // External interrupts and IPIs (never exceptions: devices and IPIs can
+    // only target allocated vectors >= 0x40 or frame vectors).
+    if frame.vector >= 32 {
+        crate::irq::dispatch(frame.vector as u8);
+        return;
+    }
     // Capture CR2 first: any nested #PF would overwrite it.
     let ctx = TrapContext { cr2: cpu::read_cr2(), cr3: cpu::read_cr3() };
     match handler() {

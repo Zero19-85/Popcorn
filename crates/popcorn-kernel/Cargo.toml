@@ -29,10 +29,13 @@ selftest-vm-unmap-fault = ["selftest"]  # touch a page after unmap -> #PF (not-p
 selftest-heap = ["selftest"]            # Vec/Box/BTreeMap/Arc on the frame-validated heap; trim
 selftest-agents = ["selftest"]          # two agents in two processes: context switch, CR3, caps, budgets
 selftest-thread-stack-overflow = ["selftest"]  # kernel thread recursion -> guard -> #DF on IST1
+selftest-smp = ["selftest"]             # APs online, per-CPU tables, x2APIC ticks, IPIs, TLB shootdown, IRQ-safe locks
+selftest-iommu = ["selftest"]           # IOMMU default deny, domains, read-only IOVAs, detach, MSI/MSI-X routing
 
 [dependencies]
 popcorn-frame.workspace = true
 popcorn-hal.workspace = true
+popcorn-iommu.workspace = true
 popcorn-mm.workspace = true
 popcorn-cap.workspace = true
 popcorn-agent.workspace = true

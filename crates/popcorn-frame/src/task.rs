@@ -16,7 +16,10 @@
 //! * a suspended `Task` that is **dropped** is never resumed and its stack is
 //!   leaked, never reused, because pinned values may still live on it.
 //!
-//! Single CPU (BSP) only; interrupts stay disabled across a switch.
+//! Per CPU: each CPU has its own current context, hand-off slot and saved
+//! RSP (in its `smp::PerCpu`), and TSS.RSP0 follows the running context's
+//! stack. A suspended `Task` may be resumed on any CPU. Interrupts stay
+//! disabled across a switch; each context keeps its own RFLAGS.IF.
 
 use core::arch::naked_asm;
 use core::fmt;
@@ -145,24 +148,46 @@ enum Handoff {
     Exited { running: Running },
 }
 
-struct Cpu {
+/// One CPU's context-switch state (lives in its `smp::PerCpu`).
+pub(crate) struct CpuTasks {
     current: Option<Running>,
     handoff: Handoff,
-    switches: u64,
 }
 
-static CPU: SpinLock<Cpu> = SpinLock::new(Cpu { current: None, handoff: Handoff::None, switches: 0 });
-/// Where [`raw_switch`] stores the outgoing RSP.
-static SAVED_RSP: AtomicU64 = AtomicU64::new(0);
+impl CpuTasks {
+    pub(crate) const fn new() -> Self {
+        Self { current: None, handoff: Handoff::None }
+    }
+}
 
-/// Context switches performed so far.
+/// Context switches performed so far (all CPUs).
+static SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+fn cpu() -> &'static SpinLock<CpuTasks> {
+    &crate::smp::current().tasks
+}
+
+fn saved_rsp() -> *mut u64 {
+    crate::smp::current().saved_rsp.as_ptr()
+}
+
+/// RSP0 for a context: top of its kernel stack (the CPU's idle/boot stack
+/// for the boot context).
+fn rsp0_for(running: &Running) -> u64 {
+    match &running.stack {
+        TaskStack::Kernel(s) => s.top(),
+        TaskStack::Boot => crate::smp::current().idle_rsp0(),
+    }
+}
+
+/// Context switches performed so far (all CPUs).
 pub fn switch_count() -> u64 {
-    CPU.lock().switches
+    SWITCHES.load(Ordering::Relaxed)
 }
 
-/// Tag of the running context (0 for the boot context).
+/// Tag of the context running on this CPU (0 for its boot context).
 pub fn current_tag() -> u64 {
-    CPU.lock().current.as_ref().map_or(0, |r| r.tag)
+    cpu().lock().current.as_ref().map_or(0, |r| r.tag)
 }
 
 fn boot_running() -> Running {
@@ -174,31 +199,36 @@ fn boot_running() -> Running {
 /// context switches back to this one.
 pub fn switch_to(mut next: Task, park: fn(Task)) {
     let running = next.inner.take().expect("task without context");
-    let (rsp, root) = (next.rsp, running.space.root());
+    let (rsp, root, rsp0) = (next.rsp, running.space.root(), rsp0_for(&running));
+    // Interrupts off from here until the incoming context restores its own
+    // RFLAGS: this CPU's state must not change under us (or migrate).
+    crate::cpu::disable_interrupts();
+    let save = saved_rsp();
     {
-        let mut cpu = CPU.lock();
+        let mut cpu = cpu().lock();
         assert!(matches!(cpu.handoff, Handoff::None), "context switch re-entered");
         let prev = cpu.current.take().unwrap_or_else(boot_running);
         cpu.current = Some(running);
         cpu.handoff = Handoff::Suspended { running: prev, park };
-        cpu.switches += 1;
     }
-    crate::cpu::disable_interrupts();
+    SWITCHES.fetch_add(1, Ordering::Relaxed);
+    crate::smp::current().set_rsp0(rsp0);
     // SAFETY: `rsp` is the saved stack pointer of a suspended context (or a
     // fresh one built by `spawn`) whose stack is mapped in the kernel half,
     // which every address space shares; `root` is a live root table (the
     // running context now holds a handle to it). The current context's
     // registers are saved on its own stack, which stays mapped and unused
     // until something switches back to it.
-    unsafe { raw_switch(SAVED_RSP.as_ptr(), rsp, root) };
+    unsafe { raw_switch(save, rsp, root) };
     finish_switch();
 }
 
 /// Called on the incoming context right after every switch: complete the
 /// hand-off of the outgoing one.
 fn finish_switch() {
-    let handoff = mem::replace(&mut CPU.lock().handoff, Handoff::None);
-    let rsp = SAVED_RSP.load(Ordering::Relaxed);
+    let handoff = mem::replace(&mut cpu().lock().handoff, Handoff::None);
+    // This CPU's slot, written by `raw_switch` just now.
+    let rsp = crate::smp::current().saved_rsp.load(Ordering::Relaxed);
     match handoff {
         Handoff::Suspended { running, park } => park(Task { rsp, inner: Some(running) }),
         // The exited context's stack holds no live frames: free it.
@@ -210,18 +240,21 @@ fn finish_switch() {
 /// Never returns: switch away from a context whose entry function returned.
 fn exit_to(mut next: Task) -> ! {
     let running = next.inner.take().expect("task without context");
-    let (rsp, root) = (next.rsp, running.space.root());
+    let (rsp, root, rsp0) = (next.rsp, running.space.root(), rsp0_for(&running));
+    crate::cpu::disable_interrupts();
+    let save = saved_rsp();
     {
-        let mut cpu = CPU.lock();
+        let mut cpu = cpu().lock();
         let prev = cpu.current.take().expect("exiting context is not current");
         cpu.current = Some(running);
         cpu.handoff = Handoff::Exited { running: prev };
-        cpu.switches += 1;
     }
+    SWITCHES.fetch_add(1, Ordering::Relaxed);
+    crate::smp::current().set_rsp0(rsp0);
     // SAFETY: as in `switch_to`. The outgoing context is never resumed; only
     // frame frames (`task_main`) remain on its stack, which the incoming side
     // frees in `finish_switch`.
-    unsafe { raw_switch(SAVED_RSP.as_ptr(), rsp, root) };
+    unsafe { raw_switch(save, rsp, root) };
     unreachable!("exited context resumed");
 }
 

@@ -182,9 +182,132 @@ static PAGING_MODE_REQUEST: Bootloader<PagingModeRequest> = Bootloader::new(Pagi
     min_mode: LIMINE_PAGING_MODE_4LVL,
 });
 
+#[repr(C)]
+struct RsdpResponse {
+    revision: u64,
+    /// Physical address (base revision >= 3).
+    address: u64,
+}
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static RSDP_REQUEST: Bootloader<Request<RsdpResponse>> =
+    Request::new(request_id(0xc5e7_7b6b_397e_7b43, 0x2763_7845_accd_cf3c));
+
+#[repr(C)]
+struct MpInfo {
+    processor_id: u32,
+    lapic_id: u32,
+    reserved: u64,
+    goto_address: u64,
+    extra_argument: u64,
+}
+
+#[repr(C)]
+struct MpResponse {
+    revision: u64,
+    flags: u32,
+    bsp_lapic_id: u32,
+    cpu_count: u64,
+    cpus: *const *mut MpInfo,
+}
+
+#[repr(C)]
+struct MpRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *const MpResponse,
+    flags: u64,
+}
+
+impl Clone for MpRequest {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl Copy for MpRequest {}
+
+/// Request flag / response flag: x2APIC enabled on every CPU.
+const LIMINE_MP_X2APIC: u64 = 1;
+
+/// Ask for the CPU list, with every CPU switched to x2APIC mode if possible.
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MP_REQUEST: Bootloader<MpRequest> = Bootloader::new(MpRequest {
+    id: request_id(0x95a6_7b81_9a1b_857e, 0xa0b6_1b72_3b6a_73e0),
+    revision: 0,
+    response: ptr::null(),
+    flags: LIMINE_MP_X2APIC,
+});
+
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END_MARKER: Bootloader<[u64; 2]> = Bootloader::new([0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62]);
+
+/// Physical address of the ACPI RSDP, if the bootloader found one.
+pub(crate) fn rsdp() -> Option<u64> {
+    response(&RSDP_REQUEST).map(|r| r.address).filter(|&a| a != 0)
+}
+
+/// One CPU from the MP response.
+#[derive(Clone, Copy)]
+pub(crate) struct MpCpu {
+    info: *mut MpInfo,
+    pub(crate) lapic_id: u32,
+}
+
+impl MpCpu {
+    /// Release this AP: it jumps to `goto` with its info block in RDI.
+    /// Frame-private: only `smp::start_aps` calls it, once per AP.
+    pub(crate) fn start(&self, goto: u64, extra: u64) {
+        // SAFETY: `info` is a valid, aligned `limine_mp_info` in
+        // bootloader-reclaimable memory (HHDM-mapped in Popcorn's tables and
+        // never reclaimed). The AP spins on `goto_address` and reads
+        // `extra_argument` only after seeing it change, so `extra` is stored
+        // first and `goto` published with a release store, as Limine requires.
+        unsafe {
+            ptr::write_volatile(&raw mut (*self.info).extra_argument, extra);
+            let goto_slot = &*(&raw const (*self.info).goto_address).cast::<core::sync::atomic::AtomicU64>();
+            goto_slot.store(goto, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// The MP response.
+pub(crate) struct Mp {
+    pub(crate) bsp_lapic_id: u32,
+    pub(crate) x2apic: bool,
+    pub(crate) cpu_count: usize,
+    cpus: *const *mut MpInfo,
+}
+
+impl Mp {
+    pub(crate) fn cpus(&self) -> impl Iterator<Item = MpCpu> + '_ {
+        (0..self.cpu_count).map(|i| {
+            // SAFETY: `cpus` points to `cpu_count` valid pointers to info blocks.
+            let info = unsafe { *self.cpus.add(i) };
+            // SAFETY: each points at a valid, aligned info block.
+            let lapic_id = unsafe { ptr::read_volatile(&raw const (*info).lapic_id) };
+            MpCpu { info, lapic_id }
+        })
+    }
+}
+
+/// The bootloader's MP response, if any.
+pub(crate) fn mp() -> Option<Mp> {
+    let ptr = MP_REQUEST.read().response;
+    // SAFETY: as in `response`.
+    let r = unsafe { ptr.as_ref() }?;
+    if r.cpus.is_null() {
+        return None;
+    }
+    Some(Mp {
+        bsp_lapic_id: r.bsp_lapic_id,
+        x2apic: u64::from(r.flags) & LIMINE_MP_X2APIC != 0,
+        cpu_count: usize::try_from(r.cpu_count).ok()?.min(crate::smp::MAX_CPUS),
+        cpus: r.cpus,
+    })
+}
 
 /// Resolve a response pointer. Limine places responses in
 /// bootloader-reclaimable memory mapped through the HHDM, and leaves the
@@ -273,6 +396,7 @@ pub(crate) fn collect() -> Result<&'static BootInfo, &'static str> {
     // Touch the markers so they are clearly part of the request block even if a
     // future linker script stops KEEPing them.
     let _ = (REQUESTS_START_MARKER.read(), REQUESTS_END_MARKER.read(), PAGING_MODE_REQUEST.read().mode);
+    let _ = MP_REQUEST.read().flags;
 
     if BASE_REVISION_TAG.read()[2] != 0 {
         return Err("bootloader does not support Limine base revision 3");

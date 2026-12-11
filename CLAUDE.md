@@ -9,7 +9,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - **`popcorn-frame` is the only crate permitted to contain `unsafe` code**: raw
   pointers, inline/naked asm, port I/O, MSRs, control registers, `link_section`,
   `no_mangle`/`export_name`, `UnsafeCell` + `unsafe impl Sync`, etc.
-- **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-mm`, `popcorn-cap`,
+- **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
   `popcorn-agent`, `popcorn-console`, `xtask`, and any new crate) MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
@@ -46,9 +46,12 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - All page-table writes, CR3/CR0/CR4/EFER/PAT writes and `invlpg` stay in
   `frame::paging`/`frame::cpu`. The only safe mapping API is `paging::map_frame`
   (an owned `PhysFrame`, RO or RW, **never executable**, only into the dynamic window
-  slot 448, VA recycled); `paging::unmap` consumes the `KernelMapping`. Heap (slot 449)
-  and thread stacks (slot 450) are mapped only by `frame::heap` / `stack::KernelStack`,
-  rw- NX. Do not add a safe API that maps an arbitrary physical address or VA, or
+  slot 448, VA recycled); `paging::unmap` consumes the `KernelMapping`. Device memory is
+  mapped only through `mmio::MmioRegion` (window MMIO area, UC rw- NX), whose `claim`
+  refuses RAM-kind memory-map regions, the MSI window `0xFEE00000..0xFEF00000`, addresses
+  beyond MAXPHYADDR and overlaps with other claims; accessors are bounds-checked and honour
+  holes. Heap (slot 449) and thread stacks (slot 450) are mapped only by `frame::heap` /
+  `stack::KernelStack`, rw- NX. Do not add a safe API that maps an arbitrary physical address or VA, or
   edits a PTE directly.
 - Kernel top-level entries (256..511) are all created by `init_kernel_space` and then
   frozen: `AddressSpace::new` copies them into every process root. Never add a kernel
@@ -66,7 +69,25 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   A suspended context is handed to safe code (`park`) only after it is fully saved, on
   the next context's stack. A dropped suspended `Task` **leaks** its stack (pinned data
   may live there); only a context whose entry function *returned* has its stack freed.
-  Single CPU; interrupts stay off across a switch.
+  Run queues are per CPU (`smp::current().tasks`); interrupts stay off across a switch.
+- **SMP:** every CPU has its own `PerCpu` block (GS base; `gs:[0]` self pointer), GDT,
+  TSS (IST1-3 + RSP0) and idle stack; APs come up through Limine MP into `smp::ap_entry`.
+  `SpinLock` is IRQ-safe (saves IF, `cli`, restores on drop) and services TLB shootdowns
+  while spinning; never hold one across a context switch or a wait on another CPU.
+  Every unmap of a kernel mapping (`Tables::unmap`) shoots down the other online CPUs'
+  TLBs *before* the frame or pruned tables are released; keep that order.
+- **Interrupts:** x2APIC only (MSR access), no 8259, every I/O APIC pin masked. Vectors:
+  0x30 timer, 0x40..0xEF allocatable via `irq::alloc_vector`, 0xF0 shootdown, 0xF1 wake,
+  0xFE APIC error, 0xFF spurious. IPIs, MSI and MSI-X may only target *allocated* vectors
+  on online CPUs (a device raising an exception vector would corrupt the trap frame);
+  the frame composes every MSI message, and MSI-X tables are holes in driver BAR views.
+- **DMA: frame validates, iommu decides.** `pci::init` clears bus mastering on every
+  endpoint; `pci::set_bus_master(on)` is refused unless an enforcing IOMMU covers the
+  device (`iommu::guards`). IOMMU units (found by the frame in its own DMAR/IVRS copies)
+  start in default deny and are never switched off. A `iommu::Domain` maps only owned
+  4 KiB `PhysFrame`s (below 2^39, never the MSI range) and returns a frame from `unmap`
+  only after the IOTLB invalidation completed; dropping a domain detaches its devices
+  first. Interrupt remapping is not enabled yet (MSIs pass through untranslated).
 
 ### 3. Boot / execution model
 - Ring 0 is **64-bit long mode only**, entered via **UEFI + Limine Boot Protocol**.
@@ -87,11 +108,14 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   kernel image 4K pages (text r-x, rodata+GOT r--, data/bss/stacks rw- NX, guard pages
   absent), HHDM rw- NX over RAM-like regions with 1G/2M pages (kernel frames aliased r--),
   framebuffer write-combining; then PAT (= Limine's layout), EFER.NXE, CR0.WP, CR3.
-  Bootloader-reclaimable memory is not reclaimed yet; tables are BSP-only (no shootdown).
+  Bootloader-reclaimable memory is not reclaimed yet; APs load the same kernel CR3.
   `kmain` then calls `popcorn_mm::init_heap()` (sizes the arena, registers the policy,
   `reconcile`s the frame bitmap with the frame's boot allocations) and bootstraps the
   `init` agent. Boot allocations taken after `popcorn_mm::init()` must be followed by
-  `FrameAllocator::reconcile()`.
+  `FrameAllocator::reconcile()`. Then `platform`: ACPI walk (RSDP -> XSDT, checksums;
+  copies of MADT/MCFG/DMAR/IVRS/FADT/HPET), IOMMU default deny, PCI (ECAM, bus mastering
+  off), x2APIC + I/O APIC masking + LAPIC timer calibration (CPUID 0x15 / hypervisor
+  leaf / ACPI PM timer) + 100 Hz tick, AP start-up, CPU/cache topology.
 - Linker script section symbols (`__text_start`, `__text_end`, `__rodata_end`,
   `__kernel_end`) are page-aligned and drive W^X; keep every output section inside them.
 - Ring-0 code uses the target's soft-float ABI: **no SSE/AVX in the kernel**.
@@ -100,11 +124,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 
 ## Layout
 ```
-crates/popcorn-frame    unsafe TCB: Limine requests + _start, GDT/TSS/IST, IDT + entry stubs, trap
-                        dispatch, guard-paged stacks + KernelStack, frame ownership (mem), 4/5-level
-                        paging, AddressSpace, PTE/W^X encoding, heap granule arena + GlobalAlloc
-                        bridge, context switch (task), framebuffer mapping, COM1, CPU regs, selftest
-crates/popcorn-hal      safe device services: lock-free framebuffer text console, Terminus 8x16 font
+crates/popcorn-frame    unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IST + GS (smp, AP entry,
+                        cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, x2APIC
+                        (timer, IPIs), I/O APIC masking, PM timer, ACPI table walker, MMIO claims,
+                        PCI ECAM + MSI/MSI-X/BAR mapping, IOMMU engine (VT-d, AMD-Vi), guard-paged
+                        stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
+                        context switch (task), framebuffer mapping, COM1, CPU regs, selftest
+crates/popcorn-hal      safe device services: framebuffer console + font, ACPI parsers (MADT, MCFG,
+                        DMAR, IVRS, FADT, HPET), CPUID topology + cache domains, timer calibration,
+                        PCI enumeration (host-tested)
+crates/popcorn-iommu    safe DMA-firewall policy: firewall state, IOVA allocator, DmaSpace, fault text
 crates/popcorn-mm       safe memory policy: memory-map validation, lock-free bitmap frame allocator
                         (4K/2M/1G aligned, FrameSource), kernel heap policy (slabs + page runs)
 crates/popcorn-cap      safe object capabilities: generation-tagged CapIds, attenuating derivation,
@@ -112,7 +141,8 @@ crates/popcorn-cap      safe object capabilities: generation-tagged CapIds, atte
 crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained audit ring, Registry
                         (capability-mediated), cooperative round-robin scheduler
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
-crates/popcorn-kernel   safe kernel core: kmain, trap policy (red register dump), panic, selftests, linker.ld
+crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, trap policy (red register dump), panic,
+                        selftests (selftest.rs; SMP/IOMMU in hwtest.rs), linker.ld
 xtask                   host build runner (std only, no crates.io deps)
 boot/limine.conf        Limine config (copied into the ISO)
 limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fetch-limine`)
@@ -123,11 +153,15 @@ limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fe
 cargo build                    # kernel graph for x86_64-unknown-none (xtask excluded)
 cargo xtask build [--release]  # guardrails + kernel ELF + ELF sanity check
 cargo xtask iso                # target/popcorn/popcorn.iso (UEFI-only, xorriso)
-cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [-- <qemu args>]
+cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--smp 4] [-- <qemu args>]
                                # QEMU q35 + OVMF pflash, serial on stdio
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
-cargo xtask test               # host unit tests (descriptors, paging, heap arena/policy, caps, agents, ring)
-cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases)
+cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, ring, ACPI,
+                               # topology, PCI, IOMMU discovery/policy)
+cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
+                               # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
+                               # iommu-amd (amd-iommu,dma-remap=on + edu)
+cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask check-unsafe       # framekernel guardrails only
 cargo clippy --workspace --exclude xtask && cargo fmt --all
 ```
@@ -140,6 +174,10 @@ Self-test logs: `target/popcorn/selftest/<case>.log`. QEMU exit codes: 33 finish
 ## Conventions
 - Kernel output: `kprint!`/`kprintln!` → crash ring → serial + framebuffer. Never
   block or spin waiting on another CPU in logging or panic paths.
+- QEMU quirks: amd-iommu translates emulated devices only with `dma-remap=on` and after
+  a per-device INVALIDATE_DEVTAB_ENTRY; its IO_PAGE_FAULT events carry devfn (not BDF)
+  and put the access direction in non-spec bits. VT-d serves cached translations without
+  logging permission faults. Same-vector IPIs coalesce while pending (one IRR bit).
 - Hardware-independent logic goes in crates that are testable on the host
   (`#![cfg_attr(not(test), no_std)]`); add host tests to `cargo xtask test`.
 - Workspace has **zero external dependencies**. Adding one needs justification

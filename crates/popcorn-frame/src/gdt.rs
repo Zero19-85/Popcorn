@@ -15,6 +15,7 @@
 //! (SS = base+8 = 0x18, CS = base+16 = 0x20). There are no 32-bit segments.
 
 use core::mem::size_of;
+#[cfg(target_os = "none")]
 use core::sync::atomic::AtomicU64;
 
 /// Segment selectors (RPL included for user selectors).
@@ -143,15 +144,8 @@ pub const fn build_gdt(tss_base: u64) -> [u64; GDT_ENTRIES] {
 }
 
 // ---------------------------------------------------------------------------
-// BSP instance. (SMP will give each CPU its own GDT/TSS/IST set.)
+// Per-CPU instances (see `smp::PerCpu`)
 // ---------------------------------------------------------------------------
-
-/// The GDT is atomics because the CPU itself writes it (`ltr` sets the TSS
-/// busy bit); atomics make that external mutation well-defined for Rust.
-static GDT: [AtomicU64; GDT_ENTRIES] = [const { AtomicU64::new(0) }; GDT_ENTRIES];
-
-#[cfg(target_os = "none")]
-static TSS: crate::sync::InitOnce<TaskStateSegment> = crate::sync::InitOnce::new(TaskStateSegment::new());
 
 /// IST index (1-based, as stored in IDT gates) for #DF.
 pub const IST_DOUBLE_FAULT: u8 = 1;
@@ -160,35 +154,28 @@ pub const IST_NMI: u8 = 2;
 /// IST index for #MC.
 pub const IST_MACHINE_CHECK: u8 = 3;
 
-/// Build the TSS + GDT, load GDTR, reload all segment registers, and `ltr`.
+/// Fill `gdt` for the TSS at `tss_base`, load GDTR, reload all segment
+/// registers, and `ltr`. Runs once per CPU, on that CPU, with its own GDT
+/// (atomics because the CPU itself writes it: `ltr` sets the TSS busy bit).
 #[cfg(target_os = "none")]
-pub(crate) fn init() {
+pub(crate) fn load(gdt: &'static [AtomicU64; GDT_ENTRIES], tss_base: u64) {
     use core::arch::asm;
     use core::sync::atomic::Ordering;
 
     use crate::cpu::DescriptorTablePointer;
-    use crate::stack;
 
-    let tss = TSS
-        .init(|tss| {
-            tss.interrupt_stacks[usize::from(IST_DOUBLE_FAULT - 1)] = stack::IST_DOUBLE_FAULT.top();
-            tss.interrupt_stacks[usize::from(IST_NMI - 1)] = stack::IST_NMI.top();
-            tss.interrupt_stacks[usize::from(IST_MACHINE_CHECK - 1)] = stack::IST_MACHINE_CHECK.top();
-        })
-        .expect("GDT/TSS initialised twice");
-
-    for (slot, value) in GDT.iter().zip(build_gdt(tss as *const _ as u64)) {
+    for (slot, value) in gdt.iter().zip(build_gdt(tss_base)) {
         slot.store(value, Ordering::Relaxed);
     }
     let gdtr =
-        DescriptorTablePointer { limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16, base: GDT.as_ptr() as u64 };
+        DescriptorTablePointer { limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16, base: gdt.as_ptr() as u64 };
 
     // SAFETY: GDTR points at a 'static, fully initialised GDT whose code and data
     // descriptors are valid for the current privilege level. The far return
     // reloads CS with the 64-bit kernel code selector at the very next
     // instruction; the data selectors are valid writable segments; the TSS
-    // descriptor references a 'static TSS and is loaded once (ltr would #GP on a
-    // busy TSS). None of this changes memory visible to Rust.
+    // descriptor references this CPU's 'static TSS and is loaded once per CPU
+    // (ltr would #GP on a busy TSS). GS is not reloaded, so its base is kept.
     unsafe {
         asm!(
             "lgdt [{gdtr}]",

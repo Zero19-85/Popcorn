@@ -82,8 +82,10 @@ const WINDOW_AREAS: [(PageSize, u64, usize); 3] = [
     (PageSize::Size2M, 64 << 30, 1 << 15), // 64 GiB of 2 MiB slots
     (PageSize::Size1G, 128 << 30, 64),     // 64 GiB of 1 GiB slots
 ];
+/// Frame-internal MMIO mappings (uncached, never recycled): 64 GiB.
+const MMIO_AREA: (u64, u64) = (192 << 30, 256 << 30);
 /// Bytes of [`WINDOW_SLOT`] in use by the areas.
-const WINDOW_SPAN: u64 = 192 << 30;
+const WINDOW_SPAN: u64 = 256 << 30;
 
 /// Thread stack slots: 128 KiB apart, 4096 of them.
 pub(crate) const STACK_SLOT_BYTES: u64 = 128 << 10;
@@ -278,6 +280,11 @@ impl Tables {
     /// With `src`, page tables left empty are unlinked and given back, except
     /// the root and the tables directly under it (shared kernel-half entries
     /// must never change once address spaces have copied them).
+    ///
+    /// Every other online CPU drops the translation (TLB shootdown) before
+    /// this returns and before any emptied table is released, so neither the
+    /// page nor a freed table can be reached through a stale TLB or
+    /// paging-structure-cache entry once its frame is reused.
     fn unmap(&self, va: u64, size: PageSize, src: Option<&dyn FrameSource>) -> Result<u64, MapError> {
         if !self.mode.is_canonical(va) {
             return Err(MapError::NotMapped);
@@ -300,8 +307,16 @@ impl Tables {
                 }
                 self.write(table, index, 0);
                 cpu::invlpg(va);
+                let freed =
+                    if src.is_some() { self.prune(&path, usize::from(level), usize::from(top), va) } else { [0; 4] };
+                crate::smp::shootdown(Some(va));
                 if let Some(src) = src {
-                    self.prune(&path, usize::from(level), usize::from(top), va, src);
+                    for t in freed.into_iter().filter(|&t| t != 0) {
+                        if let Some(frame) = mem::from_page_table(t) {
+                            src.release_frame(frame);
+                            TABLES_FREED.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
                 return Ok(pte::decode_leaf(entry, found).pa);
             }
@@ -310,8 +325,11 @@ impl Tables {
         Err(MapError::NotMapped)
     }
 
-    /// Free empty tables from `level` upwards, stopping below the root's children.
-    fn prune(&self, path: &[(u64, usize); 5], level: usize, top: usize, va: u64, src: &dyn FrameSource) {
+    /// Unlink empty tables from `level` upwards, stopping below the root's
+    /// children. Returns the unlinked tables; the caller frees them after
+    /// the shootdown.
+    fn prune(&self, path: &[(u64, usize); 5], level: usize, top: usize, va: u64) -> [u64; 4] {
+        let mut freed = [0; 4];
         for l in level..top.saturating_sub(1) {
             let (t, _) = path[l - 1];
             if (0..512).any(|i| self.read(t, i) != 0) {
@@ -320,13 +338,11 @@ impl Tables {
             let (parent, index) = path[l];
             self.write(parent, index, 0);
             // INVLPG also drops every paging-structure-cache entry, so no
-            // stale pointer to `t` survives before it is reused.
+            // stale pointer to `t` survives on this CPU.
             cpu::invlpg(va);
-            if let Some(frame) = mem::from_page_table(t) {
-                src.release_frame(frame);
-                TABLES_FREED.fetch_add(1, Ordering::Relaxed);
-            }
+            freed[l - level] = t;
         }
+        freed
     }
 
     /// Map `[va, va+len) -> [pa, pa+len)` with the largest fitting pages up to
@@ -423,6 +439,8 @@ struct Vm {
     win_2m: SlotBitmap<512>,
     win_1g: SlotBitmap<1>,
     stacks: SlotBitmap<{ STACK_SLOTS / 64 }>,
+    /// Next free offset in the MMIO area.
+    mmio_next: u64,
 }
 
 impl Vm {
@@ -457,7 +475,52 @@ static VM: SpinLock<Vm> = SpinLock::new(Vm {
     win_2m: SlotBitmap::new(WINDOW_AREAS[1].2),
     win_1g: SlotBitmap::new(WINDOW_AREAS[2].2),
     stacks: SlotBitmap::new(STACK_SLOTS),
+    mmio_next: MMIO_AREA.0,
 });
+
+/// Map the physical MMIO range `[pa, pa + len)` uncached, rw-, NX into the
+/// window's MMIO area (2 MiB pages where possible); returns the VA of `pa`.
+/// Frame-internal: the caller has validated that the range is device
+/// memory it owns (see `mmio`), never RAM. VA is not recycled.
+pub(crate) fn map_mmio(pa: u64, len: u64) -> Result<u64, MapError> {
+    use crate::addr::{align_down, align_up};
+    let mut vm = VM.lock();
+    let (Some(mode), Some(src)) = (vm.tables.as_ref().map(|t| t.mode), vm.src) else { return Err(MapError::NotActive) };
+    let (start, end) = (align_down(pa, 4096), align_up(pa.checked_add(len).ok_or(MapError::Misaligned)?, 4096));
+    let two_m = PageSize::Size2M.bytes();
+    // Keep VA and PA congruent modulo 2 MiB so large ranges can use 2M pages.
+    let off = align_up(vm.mmio_next, two_m) + start % two_m;
+    if off + (end - start) > MMIO_AREA.1 {
+        return Err(MapError::WindowExhausted);
+    }
+    vm.mmio_next = off + (end - start);
+    let va0 = mode.top_slot_base(WINDOW_SLOT) + off;
+    let tables = vm.tables.as_ref().expect("checked above");
+    let flags = PageFlags::READ_WRITE.with_cache(CacheMode::Uncached);
+    let mut done = 0;
+    while done < end - start {
+        let size = best_page_size(va0 + done, start + done, end - start - done, false);
+        tables.map(va0 + done, start + done, size, flags, src, &mut MapStats::default())?;
+        done += size.bytes();
+    }
+    Ok(va0 + (pa - start))
+}
+
+/// Remove an MMIO mapping made by [`map_mmio`] (same `pa`/`len`/returned
+/// `va`). Afterwards no CPU can reach the device through it.
+pub(crate) fn unmap_mmio(va: u64, pa: u64, len: u64) {
+    use crate::addr::{align_down, align_up};
+    let vm = VM.lock();
+    let Some(tables) = vm.tables.as_ref() else { return };
+    let (start, end) = (align_down(pa, 4096), align_up(pa + len, 4096));
+    let va0 = va - (pa - start);
+    let mut done = 0;
+    while done < end - start {
+        let size = best_page_size(va0 + done, start + done, end - start - done, false);
+        let _ = tables.unmap(va0 + done, size, vm.src);
+        done += size.bytes();
+    }
+}
 
 /// Whether Popcorn's own page tables are active.
 pub fn is_active() -> bool {
@@ -971,6 +1034,7 @@ mod tests {
             assert!(offset >= end, "areas overlap");
             end = offset + slots as u64 * size.bytes();
         }
+        assert!(end <= MMIO_AREA.0 && MMIO_AREA.1 <= WINDOW_SPAN, "MMIO area overlaps the slot areas");
         assert!(end <= WINDOW_SPAN);
         assert!(WINDOW_SPAN <= PagingMode::Level4.top_slot_size());
         assert!(STACK_SLOTS as u64 * STACK_SLOT_BYTES <= PagingMode::Level4.top_slot_size());

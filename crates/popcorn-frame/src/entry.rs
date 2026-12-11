@@ -3,7 +3,7 @@
 
 use core::arch::naked_asm;
 
-use crate::{boot, cpu, gdt, idt, mem, port, serial, stack};
+use crate::{boot, cpu, idt, mem, port, serial, smp, stack};
 
 unsafe extern "Rust" {
     /// Defined by `popcorn_frame::entry_point!` in the kernel crate.
@@ -37,7 +37,7 @@ extern "C" fn frame_entry() -> ! {
     serial::init();
 
     // CPU tables first, so every later fault is caught and reported.
-    gdt::init();
+    smp::init_bsp();
     idt::init();
     port::mask_legacy_pic();
 

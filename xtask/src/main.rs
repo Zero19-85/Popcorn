@@ -39,6 +39,7 @@ options:
                  QEMU isa-debug-exit device
   --memory SIZE  (run) guest RAM, e.g. 4G (default 512M)
   --no-la57      (run) hide 5-level paging from the guest CPU (forces 4-level)
+  --smp TOPOLOGY (run) QEMU -smp value, e.g. 8 or 4,cores=2,threads=2 (default 4)
   -- <args>      (run) extra arguments passed straight to QEMU
 
 environment overrides:
@@ -54,6 +55,7 @@ struct Opts {
     selftest: Option<String>,
     memory: Option<String>,
     no_la57: bool,
+    smp: Option<String>,
     list: bool,
     positional: Vec<String>,
     qemu_extra: Vec<OsString>,
@@ -77,6 +79,13 @@ fn main() -> ExitCode {
                 Some(m) => opts.memory = Some(m),
                 None => {
                     eprintln!("--memory needs a size\n\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Some("--smp") => match args.next().and_then(|a| a.into_string().ok()) {
+                Some(t) => opts.smp = Some(t),
+                None => {
+                    eprintln!("--smp needs a CPU count or topology\n\n{USAGE}");
                     return ExitCode::FAILURE;
                 }
             },
@@ -368,7 +377,8 @@ fn qemu_command(opts: &Opts, iso: &Path) -> Result<Command> {
     let qemu = std::env::var_os("QEMU").unwrap_or_else(|| "qemu-system-x86_64".into());
     let mut cmd = Command::new(qemu);
     let memory = opts.memory.as_deref().unwrap_or("512M");
-    cmd.args(["-machine", "q35", "-m", memory, "-smp", "2"])
+    let smp = opts.smp.as_deref().unwrap_or("4");
+    cmd.args(["-machine", "q35", "-m", memory, "-smp", smp])
         .args(["-no-reboot", "-serial", "stdio"])
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", code.display()))
@@ -442,13 +452,17 @@ struct SelfTest {
     memory: &'static str,
     /// Hide LA57 from the guest to exercise 4-level paging.
     no_la57: bool,
+    /// QEMU `-smp` value.
+    smp: &'static str,
+    /// Extra QEMU arguments (devices).
+    qemu: &'static [&'static str],
     exit: i32,
     /// Substrings that must appear in the (ANSI-stripped) serial log.
     expect: &'static [&'static str],
 }
 
 const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
-    SelfTest { name, feature: name, memory: "512M", no_la57: false, exit, expect }
+    SelfTest { name, feature: name, memory: "512M", no_la57: false, smp: "4", qemu: &[], exit, expect }
 }
 
 const PAGING_EXPECT: &[&str] = &[
@@ -468,14 +482,48 @@ const AGENTS_EXPECT: &[&str] = &[
     "revoked alpha's cap -> stale",
     "process roots freed",
     "selftest: agents OK",
-    "Phase 2.2 complete",
+    "Phase 2.3 complete",
+];
+
+const SMP_EXPECT: &[&str] = &[
+    "IOMMU: unavailable",
+    "x2apic      BSP apic id 0",
+    "via ACPI PM timer",
+    "4/4 CPUs online via Limine MP",
+    "4 CPUs online, each with its own GDT, TSS (RSP0 + IST1-3) and GS base",
+    "x2APIC timer ticking on every CPU",
+    "IPIs delivered: 10 per CPU",
+    "exception/frame vectors refused",
+    "TLB shootdown: 3 AP(s) dropped the stale translation",
+    "IRQ-safe spinlock: 4 CPUs",
+    "no IOMMU: bus mastering for edu",
+    "2 thread(s)/core",
+    "SMT siblings: (0,1) (2,3)",
+    "selftest: smp OK",
+    "Phase 2.3 complete",
+];
+
+const IOMMU_EXPECT: &[&str] = &[
+    "default-deny on 1 unit(s)",
+    "enforcing",
+    "BAR0 0x",
+    "default deny: edu DMA write to RAM",
+    "RAM unchanged",
+    "default deny: edu DMA read of RAM",
+    "64 bytes copied, 0 faults",
+    "device write blocked",
+    "detached: DMA to IOVA",
+    "edu MSI vector",
+    "e1000e 0000:00:02.0 MSI-X entry 0",
+    "selftest: iommu OK",
+    "Phase 2.3 complete",
 ];
 
 const SELFTESTS: &[SelfTest] = &[
     case(
         "bp",
         EXIT_FINISHED,
-        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 2.2 complete"],
+        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 2.3 complete"],
     ),
     case("de", EXIT_TRAP_DUMPED, &["*** CPU EXCEPTION: #DE Divide Error (vector 0) ***"]),
     case(
@@ -518,6 +566,8 @@ const SELFTESTS: &[SelfTest] = &[
         feature: "paging",
         memory: "4G",
         no_la57: false,
+        smp: "4",
+        qemu: &[],
         exit: EXIT_FINISHED,
         expect: PAGING_EXPECT,
     },
@@ -526,6 +576,8 @@ const SELFTESTS: &[SelfTest] = &[
         feature: "paging",
         memory: "4G",
         no_la57: true,
+        smp: "4",
+        qemu: &[],
         exit: EXIT_FINISHED,
         expect: PAGING_EXPECT,
     },
@@ -553,7 +605,7 @@ const SELFTESTS: &[SelfTest] = &[
             "Box<align 4096>",
             "all frames returned",
             "selftest: heap OK",
-            "Phase 2.2 complete",
+            "Phase 2.3 complete",
         ],
     ),
     case("agents", EXIT_FINISHED, AGENTS_EXPECT),
@@ -562,6 +614,8 @@ const SELFTESTS: &[SelfTest] = &[
         feature: "agents",
         memory: "512M",
         no_la57: true,
+        smp: "4",
+        qemu: &[],
         exit: EXIT_FINISHED,
         expect: AGENTS_EXPECT,
     },
@@ -570,6 +624,63 @@ const SELFTESTS: &[SelfTest] = &[
         EXIT_TRAP_DUMPED,
         &["*** CPU EXCEPTION: #DF Double Fault (vector 8) ***", "cr2 lies in the kernel thread stack guard page"],
     ),
+    SelfTest {
+        name: "smp",
+        feature: "smp",
+        memory: "512M",
+        no_la57: false,
+        smp: "4,sockets=1,cores=2,threads=2",
+        qemu: &["-device", "edu"],
+        exit: EXIT_FINISHED,
+        expect: SMP_EXPECT,
+    },
+    SelfTest {
+        name: "smp-4level",
+        feature: "smp",
+        memory: "512M",
+        no_la57: true,
+        smp: "4,sockets=1,cores=2,threads=2",
+        qemu: &["-device", "edu"],
+        exit: EXIT_FINISHED,
+        expect: SMP_EXPECT,
+    },
+    SelfTest {
+        name: "smp-topology",
+        feature: "smp",
+        memory: "512M",
+        no_la57: false,
+        smp: "8,sockets=2,cores=2,threads=2",
+        qemu: &[],
+        exit: EXIT_FINISHED,
+        expect: &[
+            "8/8 CPUs online",
+            "2 package(s), 4 core(s), 2 thread(s)/core",
+            "L3 2 domain(s)",
+            "TLB shootdown: 7 AP(s)",
+            "IRQ-safe spinlock: 8 CPUs",
+            "selftest: smp OK",
+        ],
+    },
+    SelfTest {
+        name: "iommu",
+        feature: "iommu",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu: &["-device", "intel-iommu", "-device", "edu"],
+        exit: EXIT_FINISHED,
+        expect: IOMMU_EXPECT,
+    },
+    SelfTest {
+        name: "iommu-amd",
+        feature: "iommu",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu: &["-device", "amd-iommu,dma-remap=on", "-device", "edu"],
+        exit: EXIT_FINISHED,
+        expect: IOMMU_EXPECT,
+    },
 ];
 
 /// Never acceptable in any self-test log.
@@ -718,6 +829,8 @@ fn selftest(opts: &Opts) -> Result {
             selftest: Some(case.feature.to_owned()),
             memory: Some(case.memory.to_owned()),
             no_la57: case.no_la57,
+            smp: Some(case.smp.to_owned()),
+            qemu_extra: case.qemu.iter().map(OsString::from).collect(),
             ..Opts::default()
         };
         let iso = iso(&case_opts)?;
@@ -766,6 +879,10 @@ fn test() -> Result {
         "popcorn-cap",
         "-p",
         "popcorn-agent",
+        "-p",
+        "popcorn-hal",
+        "-p",
+        "popcorn-iommu",
     ]))
 }
 

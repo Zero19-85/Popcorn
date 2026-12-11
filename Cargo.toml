@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/popcorn-frame",
     "crates/popcorn-hal",
+    "crates/popcorn-iommu",
     "crates/popcorn-mm",
     "crates/popcorn-cap",
     "crates/popcorn-agent",
@@ -15,6 +16,7 @@ members = [
 default-members = [
     "crates/popcorn-frame",
     "crates/popcorn-hal",
+    "crates/popcorn-iommu",
     "crates/popcorn-mm",
     "crates/popcorn-cap",
     "crates/popcorn-agent",
@@ -31,6 +33,7 @@ publish = false
 [workspace.dependencies]
 popcorn-frame = { path = "crates/popcorn-frame" }
 popcorn-hal = { path = "crates/popcorn-hal" }
+popcorn-iommu = { path = "crates/popcorn-iommu" }
 popcorn-mm = { path = "crates/popcorn-mm" }
 popcorn-cap = { path = "crates/popcorn-cap" }
 popcorn-agent = { path = "crates/popcorn-agent" }

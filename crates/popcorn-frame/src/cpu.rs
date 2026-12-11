@@ -10,8 +10,78 @@ pub fn disable_interrupts() {
     unsafe { asm!("cli", options(nomem, nostack)) }
 }
 
-/// Stop this CPU forever (interrupts off, `hlt` loop).
+/// Enable maskable interrupts on the current CPU.
+///
+/// Sound as a safe function: every vector has a present gate whose stub
+/// saves the full register file, and every lock that an interrupt handler
+/// may take disables interrupts while held (see `sync::SpinLock`).
+#[inline]
+pub fn enable_interrupts() {
+    // SAFETY: see above; `sti` only sets RFLAGS.IF.
+    unsafe { asm!("sti", options(nomem, nostack)) }
+}
+
+/// Whether RFLAGS.IF is set on the current CPU.
+#[inline]
+pub fn interrupts_enabled() -> bool {
+    let flags: u64;
+    // SAFETY: `pushfq; pop` reads RFLAGS through the stack only.
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags)) }
+    flags & (1 << 9) != 0
+}
+
+/// Wait for the next interrupt with interrupts enabled (`sti; hlt`, which
+/// cannot lose a wake-up between the two), then return with them enabled.
+#[inline]
+pub fn wait_for_interrupt() {
+    // SAFETY: as for `enable_interrupts`; `hlt` only pauses the core.
+    unsafe { asm!("sti", "hlt", options(nomem, nostack)) }
+}
+
+/// Time-stamp counter.
+#[inline]
+pub fn rdtsc() -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: RDTSC only reads the counter (CR4.TSD is clear in ring 0).
+    unsafe { asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+/// Flush the cache line holding `va` to memory (for non-snooping IOMMU walks).
+pub(crate) fn clflush(va: u64) {
+    // SAFETY: CLFLUSH writes back/invalidates a line; it never changes the
+    // contents of memory as observed by any agent.
+    unsafe { asm!("clflush [{}]", in(reg) va, options(nostack, preserves_flags)) }
+}
+
+/// Full memory barrier, plus LFENCE so a following WRMSR (x2APIC ICR,
+/// which is not serializing) cannot overtake earlier stores.
+#[inline]
+pub(crate) fn store_fence_before_wrmsr() {
+    // SAFETY: fences only order memory operations.
+    unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) }
+}
+
+/// IA32_GS_BASE.
+pub(crate) const MSR_GS_BASE: u32 = 0xC000_0101;
+/// IA32_KERNEL_GS_BASE (swapped in by `swapgs`).
+pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+/// CPUID: x2APIC supported.
+pub fn has_x2apic() -> bool {
+    cpuid(1, 0).ecx & (1 << 21) != 0
+}
+
+/// CPUID: physical address width in bits (36 if not enumerated).
+pub fn phys_addr_bits() -> u32 {
+    if cpuid(0x8000_0000, 0).eax >= 0x8000_0008 { cpuid(0x8000_0008, 0).eax & 0xff } else { 36 }
+}
+
+/// Stop this CPU forever (interrupts off, `hlt` loop). The CPU first leaves
+/// the set of online CPUs, so nobody waits for it (e.g. TLB shootdowns).
 pub fn halt_forever() -> ! {
+    #[cfg(target_os = "none")]
+    crate::smp::go_offline();
     loop {
         // SAFETY: `cli; hlt` touches no memory; with IF clear only NMI/SMI can
         // wake the core, and the loop re-halts it.

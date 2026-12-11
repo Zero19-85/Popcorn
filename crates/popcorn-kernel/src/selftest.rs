@@ -89,6 +89,12 @@ pub fn run() {
     #[cfg(feature = "selftest-agents")]
     agents::run();
 
+    #[cfg(feature = "selftest-smp")]
+    crate::hwtest::smp();
+
+    #[cfg(feature = "selftest-iommu")]
+    crate::hwtest::iommu();
+
     #[cfg(feature = "selftest-thread-stack-overflow")]
     {
         let mut p = popcorn_agent::Process::kernel("overflow");
@@ -421,6 +427,8 @@ mod agents {
     pub fn run() {
         let kernel_root = paging::kernel_root().expect("paging active");
         let switches0 = task::switch_count();
+        // APs own their idle + IST stacks for good; only count ours.
+        let stacks0 = paging::region_stats().stacks;
         assert_eq!(
             task::raw_switch_round_trip(0xabcd << 32),
             Ok(true),
@@ -524,7 +532,7 @@ mod agents {
         for (_, _, top) in stacks {
             assert!(paging::translate(top - 8).is_none(), "selftest: exited thread's stack still mapped");
         }
-        assert_eq!(paging::region_stats().stacks, 0, "selftest: stack slots leaked");
+        assert_eq!(paging::region_stats().stacks, stacks0, "selftest: stack slots leaked");
         assert_eq!(sched::reap(), 2);
         let pt = mem::census().page_tables;
         drop((pa, pb));

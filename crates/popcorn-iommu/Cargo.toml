@@ -1,0 +1,13 @@
+[package]
+name = "popcorn-iommu"
+description = "Popcorn IOMMU DMA-firewall policy: default-deny assessment, IOVA allocation, DMA spaces, fault decoding."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+popcorn-frame.workspace = true
+
+[lints]
+workspace = true

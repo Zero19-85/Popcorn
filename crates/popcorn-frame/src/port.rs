@@ -23,6 +23,17 @@ pub(crate) unsafe fn inb(port: u16) -> u8 {
     value
 }
 
+/// Read a dword from an I/O port.
+///
+/// # Safety
+/// As for [`inb`].
+pub(crate) unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    // SAFETY: forwarded caller contract.
+    unsafe { asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags)) }
+    value
+}
+
 /// Mask every line of both legacy 8259 PICs. Their power-on vector bases
 /// (0x08/0x70) collide with CPU exception vectors, so a stray legacy IRQ could
 /// otherwise masquerade as a #DF or #GP. Popcorn uses the APIC exclusively.

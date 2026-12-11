@@ -10,7 +10,10 @@
 extern crate alloc;
 
 mod console;
+#[cfg(feature = "selftest")]
+mod hwtest;
 mod panic;
+mod platform;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod trap;
@@ -63,12 +66,17 @@ fn kmain(boot: &'static BootInfo) -> ! {
     init_memory();
     init_heap();
     init_agents();
+    platform::init_acpi();
+    platform::init_iommu();
+    platform::init_pci();
+    platform::init_apic();
+    platform::init_smp();
 
     #[cfg(feature = "selftest")]
     selftest::run();
 
     kprintln!();
-    kprintln!("\x1b[92mPhase 2.2 complete.\x1b[0m Halting BSP.");
+    kprintln!("\x1b[92mPhase 2.3 complete.\x1b[0m Halting BSP.");
     stop(Outcome::Finished)
 }
 

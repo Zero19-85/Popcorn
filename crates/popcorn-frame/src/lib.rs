@@ -25,20 +25,29 @@
 
 extern crate alloc;
 
+pub mod acpi;
 pub mod addr;
+pub mod apic;
 pub mod boot;
 pub mod cpu;
 pub mod framebuffer;
 pub mod gdt;
 pub mod heap;
 pub mod idt;
+pub mod ioapic;
+pub mod iommu;
+pub mod irq;
 pub mod mem;
+pub mod mmio;
 pub mod paging;
+pub mod pci;
+pub mod pmtimer;
 mod port;
 pub mod pte;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 pub mod serial;
+pub mod smp;
 pub mod stack;
 pub mod sync;
 pub mod task;

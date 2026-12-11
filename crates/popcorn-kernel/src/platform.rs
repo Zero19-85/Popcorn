@@ -1,0 +1,409 @@
+//! Platform bring-up: ACPI discovery, x2APIC + timer calibration, SMP and
+//! CPU/cache topology. Mechanism lives in popcorn-frame; this module only
+//! decides what to do with it and reports.
+
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use popcorn_frame::apic::{self, Divide};
+use popcorn_frame::pmtimer::PmTimer;
+use popcorn_frame::sync::{InitOnce, SpinLock};
+use popcorn_frame::{acpi, cpu, ioapic, pci, smp};
+use popcorn_hal::acpi::{self as tables, Dmar, EcamWindow, Fadt, Ivrs, Madt, Sig};
+use popcorn_hal::pci::{self as pcidev, PciDevice};
+use popcorn_hal::time::{self, Calibration};
+use popcorn_hal::topology::{self, CpuTopology, Regs, SystemTopology};
+use popcorn_iommu::Firewall;
+use popcorn_mm::Bytes;
+
+use crate::{kprint, kprintln};
+
+/// Periodic LAPIC timer rate on every CPU.
+pub const TICK_HZ: u64 = 100;
+const TICK_DIVIDE: Divide = Divide::By16;
+
+/// Parsed firmware tables.
+#[derive(Debug, Default)]
+pub struct Firmware {
+    /// MADT.
+    pub madt: Option<Madt>,
+    /// ECAM windows.
+    pub mcfg: Vec<EcamWindow>,
+    /// Intel VT-d.
+    pub dmar: Option<Dmar>,
+    /// AMD-Vi.
+    pub ivrs: Option<Ivrs>,
+    /// FADT.
+    pub fadt: Option<Fadt>,
+}
+
+static FIRMWARE: InitOnce<Firmware> =
+    InitOnce::new(Firmware { madt: None, mcfg: Vec::new(), dmar: None, ivrs: None, fadt: None });
+static CLOCK: InitOnce<Option<Calibration>> = InitOnce::new(None);
+static TICK_COUNT: InitOnce<u32> = InitOnce::new(0);
+static RAW_TOPOLOGY: SpinLock<Vec<CpuTopology>> = SpinLock::new(Vec::new());
+static TOPOLOGY: InitOnce<Option<SystemTopology>> = InitOnce::new(None);
+static FIREWALL: InitOnce<Firewall> = InitOnce::new(Firewall::Unavailable);
+static DEVICES: InitOnce<Vec<PciDevice>> = InitOnce::new(Vec::new());
+
+/// DMA firewall state.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))] // read by later phases + self-tests
+pub fn firewall() -> Firewall {
+    FIREWALL.get().copied().unwrap_or(Firewall::Unavailable)
+}
+
+/// PCI functions found at boot.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))] // read by later phases + self-tests
+pub fn devices() -> &'static [PciDevice] {
+    DEVICES.get().map_or(&[], Vec::as_slice)
+}
+
+/// Parsed firmware tables (empty before [`init_acpi`]).
+pub fn firmware() -> &'static Firmware {
+    FIRMWARE.get().unwrap_or_else(|| {
+        static EMPTY: Firmware = Firmware { madt: None, mcfg: Vec::new(), dmar: None, ivrs: None, fadt: None };
+        &EMPTY
+    })
+}
+
+/// Clock calibration, once done.
+pub fn clock() -> Option<Calibration> {
+    CLOCK.get().copied().flatten()
+}
+
+/// Machine topology, once every CPU reported.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))] // read by later phases + self-tests
+pub fn topology() -> Option<&'static SystemTopology> {
+    TOPOLOGY.get().and_then(Option::as_ref)
+}
+
+/// Nanoseconds since an arbitrary point (TSC based; 0 before calibration).
+pub fn now_ns() -> u64 {
+    clock().map_or(0, |c| (u128::from(cpu::rdtsc()) * 1_000_000_000 / u128::from(c.tsc_hz.max(1))) as u64)
+}
+
+fn frame_cpuid(leaf: u32, sub: u32) -> Regs {
+    let r = cpu::cpuid(leaf, sub);
+    Regs { eax: r.eax, ebx: r.ebx, ecx: r.ecx, edx: r.edx }
+}
+
+/// Walk + parse ACPI; report.
+pub fn init_acpi() {
+    let t = match acpi::tables() {
+        Ok(t) => t,
+        Err(e) => {
+            kprintln!("  acpi        \x1b[91munavailable ({:?})\x1b[0m", e);
+            return;
+        }
+    };
+    let mut line = crate::console::LineBuf::new();
+    let _ = write!(
+        line,
+        "  acpi        RSDP {:#x} rev {}, OEM '{}', {} tables:",
+        t.rsdp,
+        t.revision,
+        core::str::from_utf8(&t.oem).unwrap_or("?").trim(),
+        t.tables.len()
+    );
+    for table in &t.tables {
+        let _ = write!(line, " {}", Sig(table.signature()));
+    }
+    if t.rejected > 0 {
+        let _ = write!(line, " ({} rejected)", t.rejected);
+    }
+    let _ = writeln!(line);
+    line.flush();
+
+    let parse = |sig: &[u8; 4]| t.find(sig).map(|tbl| tbl.bytes());
+    let fw = Firmware {
+        madt: parse(b"APIC").and_then(|b| tables::parse_madt(b).ok()),
+        mcfg: parse(b"MCFG").and_then(|b| tables::parse_mcfg(b).ok()).unwrap_or_default(),
+        dmar: parse(b"DMAR").and_then(|b| tables::parse_dmar(b).ok()),
+        ivrs: parse(b"IVRS").and_then(|b| tables::parse_ivrs(b).ok()),
+        fadt: parse(b"FACP").and_then(|b| tables::parse_fadt(b).ok()),
+    };
+    if let Some(m) = &fw.madt {
+        kprintln!(
+            "  madt        {} CPUs ({} enabled, {} x2APIC entries), {} I/O APIC(s), {} overrides, {} NMI{}",
+            m.cpus.len(),
+            m.enabled_cpus().count(),
+            m.cpus.iter().filter(|c| c.x2apic_entry).count(),
+            m.ioapics.len(),
+            m.overrides.len(),
+            m.nmis.len(),
+            if m.pcat_compat { ", PCAT_COMPAT (8259 masked)" } else { "" }
+        );
+    }
+    for w in &fw.mcfg {
+        kprintln!(
+            "  mcfg        ECAM segment {} buses {:#04x}-{:#04x} at {:#x} ({})",
+            w.segment,
+            w.bus_start,
+            w.bus_end,
+            w.base,
+            Bytes(w.len())
+        );
+    }
+    if let Some(d) = &fw.dmar {
+        kprintln!(
+            "  dmar        Intel VT-d: {} unit(s), HAW {} bits, {} RMRR(s){}",
+            d.units.len(),
+            d.host_address_width,
+            d.rmrrs.len(),
+            if d.interrupt_remapping { ", IR capable" } else { "" }
+        );
+        for u in &d.units {
+            kprintln!(
+                "              DRHD {:#x} segment {}{}, {} scope(s)",
+                u.register_base,
+                u.segment,
+                if u.include_all { " INCLUDE_PCI_ALL" } else { "" },
+                u.scopes.len()
+            );
+        }
+    }
+    if let Some(v) = &fw.ivrs {
+        kprintln!("  ivrs        AMD-Vi: {} IOMMU(s)", v.units.len());
+        for u in &v.units {
+            kprintln!(
+                "              IVHD {:#x} type {:#x} at {:02x}:{:02x}.{} segment {}, {}",
+                u.base,
+                u.block_type,
+                u.device_id >> 8,
+                (u.device_id >> 3) & 0x1f,
+                u.device_id & 7,
+                u.segment,
+                if u.all_devices { "all devices".into() } else { alloc::format!("{} device range(s)", u.ranges.len()) }
+            );
+        }
+    }
+    if let Some(f) = &fw.fadt {
+        match f.pm_timer {
+            Some(p) => {
+                kprintln!("  fadt        PM timer port {:#x} ({}-bit)", p.port, if p.width32 { 32 } else { 24 })
+            }
+            None => kprintln!("  fadt        no PM timer"),
+        }
+    }
+    FIRMWARE.init(|f| *f = fw);
+}
+
+/// Default-deny DMA translation on every IOMMU firmware describes.
+pub fn init_iommu() {
+    let (state, units) = popcorn_iommu::init();
+    match state {
+        Firewall::Unavailable => {
+            kprintln!("  iommu       IOMMU: unavailable (no DMAR/IVRS); bus mastering stays off for every device")
+        }
+        _ => kprintln!("  iommu       IOMMU: {}", state),
+    }
+    for u in &units {
+        kprintln!(
+            "              unit {:#x} segment {}{}: {}{}",
+            u.base,
+            u.segment,
+            if u.covers_all { " (all devices)" } else { "" },
+            if u.enforcing { "\x1b[92menforcing\x1b[0m" } else { "\x1b[91mfailed\x1b[0m" },
+            match u.error {
+                Some(e) => alloc::format!(" ({:?})", e),
+                None if u.kind == popcorn_frame::iommu::Kind::IntelVtd => {
+                    alloc::format!(
+                        ", ver {}.{}, cap {:#x}, ecap {:#x}",
+                        (u.version >> 4) & 0xf,
+                        u.version & 0xf,
+                        u.cap,
+                        u.ecap
+                    )
+                }
+                None => alloc::format!(", efr {:#x}", u.cap),
+            }
+        );
+    }
+    FIREWALL.init(|f| *f = state);
+}
+
+/// Map ECAM, switch off stray bus mastering, enumerate.
+pub fn init_pci() {
+    let report = pci::init();
+    if report.windows == 0 {
+        kprintln!("  pci         no ECAM ({} window(s) refused)", report.refused);
+        return;
+    }
+    let devices = pcidev::enumerate();
+    kprintln!(
+        "  pci         {} ECAM window(s), {} function(s); bus mastering cleared on {} endpoint(s)",
+        report.windows,
+        devices.len(),
+        report.bus_master_cleared
+    );
+    for d in &devices {
+        kprintln!(
+            "              {} {:04x}:{:04x} {:<13}{}{}{}",
+            d.addr,
+            d.vendor,
+            d.device,
+            pcidev::class_name(d.class, d.subclass),
+            if d.msi.is_some() { " MSI" } else { "" },
+            match d.msix {
+                Some(n) => alloc::format!(" MSI-X({n})"),
+                None => alloc::string::String::new(),
+            },
+            if d.bus_master { " \x1b[93mbus-master\x1b[0m" } else { "" }
+        );
+    }
+    DEVICES.init(|v| *v = devices);
+}
+
+/// x2APIC on the BSP, I/O APICs masked, timer calibrated, periodic tick
+/// started, interrupts enabled.
+pub fn init_apic() {
+    let info = match apic::enable() {
+        Ok(i) => i,
+        Err(e) => {
+            kprintln!("  x2apic      \x1b[91munavailable ({:?}); no timers, no SMP\x1b[0m", e);
+            return;
+        }
+    };
+    kprintln!(
+        "  x2apic      BSP apic id {}, version {:#x} ({} LVT entries){}; legacy 8259 masked",
+        info.id,
+        info.version & 0xff,
+        ((info.version >> 16) & 0xff) + 1,
+        if info.was_x2apic { ", already x2APIC (bootloader)" } else { ", switched to x2APIC" }
+    );
+    if let Some(m) = &firmware().madt {
+        for io in &m.ioapics {
+            match ioapic::mask_all(u64::from(io.address)) {
+                Ok(r) => kprintln!(
+                    "  ioapic      id {} at {:#x}: {} pins all masked ({} were unmasked); no legacy IRQs",
+                    io.id,
+                    io.address,
+                    r.pins,
+                    r.were_unmasked
+                ),
+                Err(e) => kprintln!("  ioapic      id {} at {:#x}: \x1b[91m{:?}\x1b[0m", io.id, io.address, e),
+            }
+        }
+    }
+
+    let pm = firmware().fadt.and_then(|f| f.pm_timer).and_then(|p| PmTimer::probe(p.port, p.width32));
+    let Some(cal) = time::calibrate(pm.as_ref()) else {
+        kprintln!("  timer       \x1b[91mcalibration failed (no CPUID clock, no PM timer)\x1b[0m");
+        return;
+    };
+    CLOCK.init(|c| *c = Some(cal));
+    let count = time::periodic_count(cal.lapic_hz, TICK_DIVIDE.value(), TICK_HZ).expect("tick count");
+    TICK_COUNT.init(|c| *c = count);
+    apic::timer_start(count, TICK_DIVIDE, true).expect("BSP timer");
+    cpu::enable_interrupts();
+    kprintln!(
+        "  timer       x2APIC timer {}.{} MHz, TSC {}.{} MHz via {}{}; {} Hz tick",
+        cal.lapic_hz / 1_000_000,
+        cal.lapic_hz / 100_000 % 10,
+        cal.tsc_hz / 1_000_000,
+        cal.tsc_hz / 100_000 % 10,
+        cal.method,
+        match pm {
+            Some(p) => alloc::format!(" (PM timer port {:#x}, {}-bit)", p.port(), if p.is_32bit() { 32 } else { 24 }),
+            None => alloc::string::String::new(),
+        },
+        TICK_HZ
+    );
+}
+
+fn probe_topology(_: usize) {
+    let t = topology::probe(smp::cpu_index(), frame_cpuid);
+    RAW_TOPOLOGY.lock().push(t);
+}
+
+fn start_tick(_: usize) {
+    if let Some(&count) = TICK_COUNT.get() {
+        let _ = apic::timer_start(count, TICK_DIVIDE, true);
+    }
+}
+
+/// Wake the APs, start their ticks, gather topology.
+pub fn init_smp() {
+    if apic::id().is_none() {
+        return;
+    }
+    let report = match smp::start_aps() {
+        Ok(r) => r,
+        Err(e) => {
+            kprintln!("  smp         \x1b[91m{:?}\x1b[0m; BSP only", e);
+            finish_topology();
+            return;
+        }
+    };
+    let want = 1 + report.started;
+    let deadline = now_ns() + 5_000_000_000;
+    while smp::online_count() < want && now_ns() < deadline {
+        core::hint::spin_loop();
+    }
+    let online = smp::online_count();
+    for c in 1..smp::cpu_count() {
+        let _ = smp::run_on(c, start_tick, 0);
+    }
+    kprintln!(
+        "  smp         {}/{} CPUs online via Limine MP (x2APIC {}); per-CPU GDT/TSS (IST1-3, RSP0) + GS base",
+        online,
+        report.reported,
+        if report.bootloader_x2apic { "enabled by bootloader" } else { "enabled per CPU" }
+    );
+    if online < want {
+        kprintln!("              \x1b[91m{} AP(s) did not come online\x1b[0m", want - online);
+    }
+    finish_topology();
+}
+
+fn finish_topology() {
+    for c in 0..smp::cpu_count() {
+        let _ = smp::run_on(c, probe_topology, 0);
+    }
+    let mut raw = core::mem::take(&mut *RAW_TOPOLOGY.lock());
+    raw.sort_by_key(|t| t.cpu);
+    let t = topology::build(&raw);
+    report_topology(&raw, &t);
+    TOPOLOGY.init(|s| *s = Some(t));
+}
+
+fn report_topology(raw: &[CpuTopology], t: &SystemTopology) {
+    kprintln!(
+        "  topology    {} CPU(s): {} package(s), {} core(s), {} thread(s)/core (CPUID {:?}){}",
+        t.cpus.len(),
+        t.packages,
+        t.cores,
+        t.threads_per_core(),
+        raw.first().map(|r| r.source),
+        if t.hybrid { ", hybrid" } else { "" }
+    );
+    for (level, domains) in [(2, &t.l2), (3, &t.l3)] {
+        if domains.is_empty() {
+            continue;
+        }
+        kprint!("              L{} {} domain(s):", level, domains.len());
+        for d in domains {
+            kprint!(" {} {:?}{}", Bytes(d.size), d.cpus, if d.vcache { " V-Cache" } else { "" });
+        }
+        kprintln!();
+    }
+    kprint!("              SMT siblings:");
+    for c in t.cpus.iter().filter(|c| c.siblings.first().is_some_and(|&s| s > c.cpu)) {
+        kprint!(" ({},{})", c.cpu, c.siblings.iter().map(|s| alloc::format!("{s}")).collect::<Vec<_>>().join(","));
+    }
+    if t.threads_per_core() <= 1 {
+        kprint!(" none");
+    }
+    kprintln!();
+    let vcache = t.vcache_domains().count();
+    let core_types: Vec<_> = t.cpus.iter().map(|c| c.core_type).collect();
+    kprintln!(
+        "              3D V-Cache domains: {}; core types: {}",
+        vcache,
+        if core_types.iter().all(|&c| c == topology::CoreType::Unknown) {
+            "homogeneous".into()
+        } else {
+            alloc::format!("{:?}", core_types)
+        }
+    );
+}

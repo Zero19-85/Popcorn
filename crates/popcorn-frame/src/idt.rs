@@ -221,13 +221,21 @@ fn stub_address(vector: u8) -> u64 {
 #[cfg(target_os = "none")]
 static IDT: crate::sync::InitOnce<Idt> = crate::sync::InitOnce::new(Idt([Gate::MISSING; IDT_ENTRIES]));
 
-/// Build and load the IDT. Requires the GDT (kernel CS) and TSS (ISTs) loaded.
+/// Build the shared IDT and load it on the BSP. Requires the GDT (kernel CS)
+/// and TSS (ISTs) loaded.
 #[cfg(target_os = "none")]
 pub(crate) fn init() {
+    IDT.init(|idt| *idt = Idt::build(stub_address)).expect("IDT initialised twice");
+    load();
+}
+
+/// Load the (shared, immutable) IDT on the current CPU.
+#[cfg(target_os = "none")]
+pub(crate) fn load() {
     use crate::cpu::DescriptorTablePointer;
     use core::mem::size_of;
 
-    let idt = IDT.init(|idt| *idt = Idt::build(stub_address)).expect("IDT initialised twice");
+    let idt = IDT.get().expect("IDT not built");
     let idtr = DescriptorTablePointer { limit: (size_of::<Idt>() - 1) as u16, base: idt as *const Idt as u64 };
     // SAFETY: IDTR points at a 'static, immutable IDT whose every gate targets a
     // valid entry stub on the loaded kernel code selector, with IST indices

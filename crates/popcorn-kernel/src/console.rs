@@ -76,13 +76,13 @@ pub fn write_bytes(bytes: &[u8]) {
 }
 
 /// Fixed-size stack buffer so a whole message enters the ring atomically.
-struct LineBuf {
+pub struct LineBuf {
     buf: [u8; 512],
     len: usize,
 }
 
 impl LineBuf {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self { buf: [0; 512], len: 0 }
     }
 
@@ -90,7 +90,7 @@ impl LineBuf {
         &self.buf[..self.len]
     }
 
-    fn flush(&mut self) {
+    pub fn flush(&mut self) {
         write_bytes(self.as_bytes());
         self.len = 0;
     }
