@@ -1,0 +1,336 @@
+//! The Linux personality in the kernel: binds `popcorn-linux-abi` to the
+//! frame's user address spaces, popcorn-mm frames, the scheduler's Ring-3
+//! threads, the agent registry and the boot PopcornFS volume.
+//!
+//! * The personality runs as agent `linux` (a child of `init`) holding a
+//!   volume capability delegated by `init` (READ | WRITE | GRANT); every
+//!   Linux process is an agent below it holding its own attenuated copy.
+//! * Every Linux thread is a floating scheduler thread running
+//!   [`popcorn_agent::user::run_thread`] with a [`LinuxThread`] handler.
+//! * One lock, `LINUX`, guards the personality state. Lock order: `LINUX`
+//!   before `STORAGE` before the agent registry before the scheduler. It is
+//!   never held across a context switch: a blocking call returns
+//!   `Step::Block` and the thread sleeps after the lock is released (the
+//!   scheduler's `wake_pending` closes the gap).
+
+use alloc::boxed::Box;
+use alloc::format;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use popcorn_agent::sched::{self, Pid, Placement, Tid};
+use popcorn_agent::user::{self, Step, UserHandler};
+use popcorn_agent::{Budget, Registry, with_registry};
+use popcorn_cap::Rights;
+use popcorn_frame::addr::PageSize;
+use popcorn_frame::mem::PhysFrame;
+use popcorn_frame::paging::{AddressSpace, UserAccess};
+use popcorn_frame::sync::SpinLock;
+use popcorn_frame::user::{Refusal, UserContext};
+use popcorn_frame::{cpu, smp};
+use popcorn_fs::blake3;
+use popcorn_fs::service::Volume;
+use popcorn_linux_abi::errno::{self, Errno};
+use popcorn_linux_abi::{Config, ExitStatus, Host, Linux, Prot, SystemInfo, UserSpace};
+
+use crate::storage::{NvmeDisk, STORAGE};
+use crate::{console, ipc, kprintln, platform};
+
+/// Scheduler process ids of Linux processes (kept apart from native ones).
+const PID_BASE: u64 = 1 << 32;
+/// Wall clock at boot: there is no RTC driver yet, so time starts at
+/// 2026-01-01T00:00:00Z.
+const EPOCH_NS: u64 = 1_767_225_600 * 1_000_000_000;
+
+/// A user address space of the frame, filled with popcorn-mm frames.
+#[derive(Debug)]
+pub struct KSpace(AddressSpace);
+
+fn free(frame: PhysFrame) {
+    if let Some(a) = popcorn_mm::frames() {
+        a.free(frame);
+    }
+}
+
+impl UserSpace for KSpace {
+    type Page = PhysFrame;
+
+    fn alloc_page(&self, init: &[u8]) -> Result<PhysFrame, Errno> {
+        let f = popcorn_mm::frames().and_then(|a| a.alloc(PageSize::Size4K)).ok_or(errno::ENOMEM)?;
+        f.zero();
+        if !init.is_empty() && !f.write_bytes(0, init) {
+            free(f);
+            return Err(errno::EINVAL);
+        }
+        Ok(f)
+    }
+
+    fn free_page(&self, page: PhysFrame) {
+        free(page);
+    }
+
+    fn page_bytes(&self, page: &PhysFrame, out: &mut [u8]) {
+        page.read_bytes(0, out);
+    }
+
+    fn map(&self, va: u64, page: PhysFrame, prot: Prot) -> Result<(), Errno> {
+        let access = if prot.contains(Prot::EXEC) && !prot.contains(Prot::WRITE) {
+            UserAccess::ReadExecute
+        } else if prot.contains(Prot::WRITE) && !prot.contains(Prot::EXEC) {
+            UserAccess::ReadWrite
+        } else if prot == Prot::READ {
+            UserAccess::ReadOnly
+        } else {
+            free(page);
+            return Err(errno::EACCES);
+        };
+        self.0.map_user_frame(va, page, access).map_err(|(_, f)| {
+            free(f);
+            errno::ENOMEM
+        })
+    }
+
+    fn unmap(&self, va: u64) -> Option<PhysFrame> {
+        self.0.unmap_user(va).ok().flatten()
+    }
+
+    fn read(&self, va: u64, buf: &mut [u8]) -> Result<(), u64> {
+        self.0.read_user(va, buf).map_err(|f| f.addr)
+    }
+
+    fn write(&self, va: u64, data: &[u8]) -> Result<(), u64> {
+        self.0.write_user(va, data).map_err(|f| f.addr)
+    }
+}
+
+static ENTROPY: AtomicU64 = AtomicU64::new(0);
+
+/// Random bytes: BLAKE3 over RDRAND (when present), the TSC, the clock and
+/// a counter. Good enough for ASLR-free AT_RANDOM and hash seeds; not a
+/// vetted CSPRNG.
+fn random(buf: &mut [u8]) {
+    for chunk in buf.chunks_mut(32) {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&cpu::rdrand64().unwrap_or(0).to_le_bytes());
+        seed[8..16].copy_from_slice(&cpu::rdtsc().to_le_bytes());
+        seed[16..24].copy_from_slice(&platform::now_ns().to_le_bytes());
+        seed[24..].copy_from_slice(&ENTROPY.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        let d = blake3::derive_key("popcorn linux personality random bytes", &seed);
+        chunk.copy_from_slice(&d[..chunk.len()]);
+    }
+}
+
+/// The kernel side of the personality.
+struct KernelHost;
+
+impl Host for KernelHost {
+    type Space = KSpace;
+    type Disk = NvmeDisk;
+
+    fn new_space(&mut self) -> Result<KSpace, Errno> {
+        AddressSpace::new().map(KSpace).map_err(|_| errno::ENOMEM)
+    }
+
+    fn now_ns(&self) -> u64 {
+        platform::now_ns()
+    }
+
+    fn realtime_ns(&self) -> u64 {
+        EPOCH_NS + platform::now_ns()
+    }
+
+    fn random(&mut self, buf: &mut [u8]) {
+        random(buf);
+    }
+
+    fn console(&mut self, data: &[u8]) {
+        console::write_bytes(data);
+    }
+
+    fn log(&mut self, msg: core::fmt::Arguments<'_>) {
+        kprintln!("{}", msg);
+    }
+
+    fn fs<R>(&mut self, f: impl FnOnce(&mut Volume<NvmeDisk>, &mut Registry) -> R) -> Option<R> {
+        let mut st = STORAGE.lock();
+        let vol = st.volume.as_mut()?;
+        Some(with_registry(|r| f(vol, r)))
+    }
+
+    fn registry<R>(&mut self, f: impl FnOnce(&mut Registry) -> R) -> R {
+        with_registry(f)
+    }
+
+    fn system(&self) -> SystemInfo {
+        let (total, free) =
+            popcorn_mm::frames().map_or((0, 0), |a| (a.bitmap().capacity() * 4096, a.bitmap().free_frames() * 4096));
+        SystemInfo { cpus: smp::cpu_count().max(1), mem_total: total, mem_free: free, uptime_ns: platform::now_ns() }
+    }
+}
+
+static LINUX: SpinLock<Option<Linux<KSpace>>> = SpinLock::new(None);
+
+/// Run `f` on the personality, then start / wake the threads it asked for
+/// (still under the lock, so a new thread is attached before it can run).
+fn with_linux<R>(f: impl FnOnce(&mut Linux<KSpace>, &mut KernelHost) -> R) -> Option<R> {
+    let mut g = LINUX.lock();
+    let l = g.as_mut()?;
+    let mut host = KernelHost;
+    let r = f(l, &mut host);
+    loop {
+        let fx = l.take_effects();
+        if fx.spawn.is_empty() && fx.wake.is_empty() {
+            break;
+        }
+        for t in fx.spawn {
+            let handler = Box::new(LinuxThread { tid: t.tid });
+            let pid = Pid(PID_BASE + t.pid as u64);
+            match user::spawn_user(pid, &t.name, Some(t.agent), Placement::Any, t.ctx, handler) {
+                Ok(tid) => l.attach(t.tid, tid.0),
+                Err(e) => {
+                    kprintln!("linux: cannot start thread {} of pid {}: {:?}", t.tid, t.pid, e);
+                    l.thread_gone(&mut host, t.tid);
+                }
+            }
+        }
+        for w in fx.wake {
+            sched::wake(Tid(w));
+        }
+    }
+    Some(r)
+}
+
+/// One Linux thread.
+struct LinuxThread {
+    tid: i32,
+}
+
+impl UserHandler for LinuxThread {
+    fn space(&mut self) -> Option<AddressSpace> {
+        LINUX.lock().as_ref()?.space(self.tid).map(|s| s.0.clone())
+    }
+
+    fn syscall(&mut self, ctx: &mut UserContext) -> Step {
+        with_linux(|l, h| l.syscall(h, self.tid, ctx)).unwrap_or(Step::Exit)
+    }
+
+    fn fault(&mut self, ctx: &mut UserContext, vector: u8, error_code: u64, cr2: u64) -> Step {
+        with_linux(|l, h| l.fault(h, self.tid, ctx, vector, error_code, cr2)).unwrap_or(Step::Exit)
+    }
+
+    fn preempted(&mut self, _ctx: &mut UserContext) -> Step {
+        with_linux(|l, h| l.preempted(h, self.tid)).unwrap_or(Step::Exit)
+    }
+
+    fn refused(&mut self, ctx: &mut UserContext, why: Refusal) -> Step {
+        kprintln!("linux: thread {} cannot enter Ring 3 ({:?}, rip {:#x}); killed", self.tid, why, ctx.regs.rip);
+        Step::Exit
+    }
+
+    fn exited(&mut self) {
+        with_linux(|l, h| l.thread_gone(h, self.tid));
+    }
+}
+
+/// Personality counters and state, for reports and self-tests.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub struct Snapshot {
+    /// Counters.
+    pub stats: popcorn_linux_abi::Stats,
+    /// Processes (live and zombie).
+    pub processes: usize,
+    /// Threads.
+    pub threads: usize,
+    /// (open files, pipes, address spaces).
+    pub residue: (usize, usize, usize),
+}
+
+/// Current counters (`None`: no personality).
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub fn snapshot() -> Option<Snapshot> {
+    let g = LINUX.lock();
+    let l = g.as_ref()?;
+    Some(Snapshot {
+        stats: l.stats().clone(),
+        processes: l.processes().len(),
+        threads: l.thread_count(),
+        residue: l.residue(),
+    })
+}
+
+/// Start the personality if a volume is served: agent `linux` with a
+/// READ | WRITE | GRANT volume capability. Returns whether it is up.
+pub fn init() -> bool {
+    let Some(init_vol) = STORAGE.lock().volume_cap else {
+        kprintln!("  linux       no volume: personality not started");
+        return false;
+    };
+    let init = ipc::init_agent();
+    let cfg = with_registry(|r| {
+        let auth = r.agent(init).expect("init").self_cap();
+        let half = u64::MAX / 2;
+        let budget = Budget::new(half, half, half, half);
+        let (agent, to_linux) = r.spawn(init, auth, "linux", budget, Rights::SPAWN | Rights::BUDGET | Rights::READ)?;
+        let vol = r.delegate(init, init_vol, to_linux, Rights::READ | Rights::WRITE | Rights::GRANT)?;
+        let auth = r.agent(agent).expect("just spawned").self_cap();
+        Ok::<_, popcorn_agent::AgentError>(Config { agent, auth, vol: Some(vol) })
+    })
+    .unwrap_or_else(|e| panic!("linux personality agent: {e:?}"));
+    *LINUX.lock() = Some(Linux::new(cfg));
+    sched::install_idle_hook();
+    kprintln!(
+        "  linux       personality agent {} (volume cap READ|WRITE|GRANT); x86-64 syscall ABI, static ELF64 + static-pie",
+        cfg.agent
+    );
+    true
+}
+
+/// The personality's agent, once it is up.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub fn agent() -> Option<popcorn_agent::AgentId> {
+    LINUX.lock().as_ref().map(|l| l.config().agent)
+}
+
+/// Start `path` as a new process with volume rights `rights`; returns its pid.
+pub fn spawn(path: &str, argv: &[&str], envp: &[&str], rights: Rights) -> Result<i32, Errno> {
+    with_linux(|l, h| l.spawn(h, path, argv, envp, rights)).unwrap_or(Err(errno::ENOSYS))
+}
+
+/// Run kernel-launched process `pid` to completion (this CPU runs threads
+/// while waiting) and collect its status.
+pub fn wait(pid: i32) -> Option<ExitStatus> {
+    sched::wait_until(|| LINUX.lock().as_ref().is_none_or(|l| l.exit_status(pid).is_some()));
+    LINUX.lock().as_mut()?.reap(pid)
+}
+
+/// Boot path: run `/sbin/init` if the volume has one.
+#[cfg_attr(feature = "selftest", allow(dead_code))]
+pub fn run_init() {
+    if LINUX.lock().is_none() {
+        return;
+    }
+    let pid = match spawn(
+        "/sbin/init",
+        &["init"],
+        &["HOME=/", "PATH=/bin:/sbin", "TERM=linux"],
+        Rights::READ | Rights::WRITE,
+    ) {
+        Ok(p) => p,
+        Err(e) if e == errno::ENOENT => {
+            kprintln!("  linux       no /sbin/init on the volume");
+            return;
+        }
+        Err(e) => {
+            kprintln!("  linux       \x1b[91m/sbin/init failed to start: errno {}\x1b[0m", e);
+            return;
+        }
+    };
+    kprintln!("  linux       /sbin/init started as pid {}", pid);
+    let status = wait(pid);
+    let s = match status {
+        Some(ExitStatus::Code(c)) => format!("exit code {c}"),
+        Some(ExitStatus::Signal(s)) => format!("killed by signal {s}"),
+        None => "lost".into(),
+    };
+    kprintln!("  linux       /sbin/init (pid {}) finished: {}", pid, s);
+}

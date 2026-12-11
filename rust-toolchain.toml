@@ -3,5 +3,6 @@
 # Bump deliberately and in its own commit.
 channel = "nightly-2026-12-10"
 components = ["rust-src", "llvm-tools", "rustfmt", "clippy"]
-targets = ["x86_64-unknown-none"]
+# x86_64-unknown-linux-musl: user programs for the Linux personality (user/).
+targets = ["x86_64-unknown-none", "x86_64-unknown-linux-musl"]
 profile = "minimal"

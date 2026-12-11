@@ -1,6 +1,7 @@
 //! `cargo xtask <command>`: Popcorn's host-side build runner.
 //!
-//! Std-only on purpose: no crates.io dependencies in the build path.
+//! No crates.io dependencies in the build path: std, plus the workspace's own
+//! `popcorn-fs` to write PopcornFS disk images.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +11,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
+
+mod disk;
 
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 const KERNEL_BIN: &str = "popcorn-kernel";
@@ -28,6 +31,9 @@ commands:
   test           run host unit tests (descriptor encodings, ring buffer, memory map)
   selftest [N..] boot each self-test in QEMU and check dump + exit code
                  (default: all; `cargo xtask selftest --list` shows cases)
+  disk [PATH]    build user/linux-test (x86_64-unknown-linux-musl) and write a
+                 PopcornFS image with /sbin/init, /bin/sh, /etc/rc (default
+                 target/popcorn/linux.img)
   check-unsafe   verify framekernel unsafe-code guardrails
   fetch-limine   clone the Limine binary release into ./limine
 
@@ -40,6 +46,8 @@ options:
   --memory SIZE  (run) guest RAM, e.g. 4G (default 512M)
   --no-la57      (run) hide 5-level paging from the guest CPU (forces 4-level)
   --smp TOPOLOGY (run) QEMU -smp value, e.g. 8 or 4,cores=2,threads=2 (default 4)
+  --linux        (run) attach a fresh Linux userland disk (NVMe behind an Intel
+                 IOMMU); the kernel runs /sbin/init from it
   -- <args>      (run) extra arguments passed straight to QEMU
 
 environment overrides:
@@ -57,6 +65,7 @@ struct Opts {
     no_la57: bool,
     smp: Option<String>,
     list: bool,
+    linux: bool,
     positional: Vec<String>,
     qemu_extra: Vec<OsString>,
 }
@@ -75,6 +84,7 @@ fn main() -> ExitCode {
             Some("--no-kvm") => opts.no_kvm = true,
             Some("--no-la57") => opts.no_la57 = true,
             Some("--list") => opts.list = true,
+            Some("--linux") => opts.linux = true,
             Some("--memory") => match args.next().and_then(|a| a.into_string().ok()) {
                 Some(m) => opts.memory = Some(m),
                 None => {
@@ -97,7 +107,9 @@ fn main() -> ExitCode {
                 }
             },
             Some("--") => opts.qemu_extra.extend(args.by_ref()),
-            Some(p) if cmd == "selftest" && !p.starts_with('-') => opts.positional.push(p.to_owned()),
+            Some(p) if (cmd == "selftest" || cmd == "disk") && !p.starts_with('-') => {
+                opts.positional.push(p.to_owned())
+            }
             _ => {
                 eprintln!("unknown option {a:?}\n\n{USAGE}");
                 return ExitCode::FAILURE;
@@ -110,6 +122,10 @@ fn main() -> ExitCode {
         Some("run") => run(&opts),
         Some("test") => test(),
         Some("selftest") => selftest(&opts),
+        Some("disk") => {
+            let img = opts.positional.first().map_or_else(|| out_dir().join("linux.img"), PathBuf::from);
+            disk::make_linux_disk(&img, LINUX_DISK_MIB)
+        }
         Some("check-unsafe") => check_unsafe(),
         Some("fetch-limine") => fetch_limine(),
         Some("help" | "-h" | "--help") => {
@@ -225,8 +241,41 @@ fn check_unsafe() -> Result {
             }
         }
     }
+    // User programs (built for Linux, run by the personality) follow the
+    // same rule: safe Rust only.
+    let user = root().join("user");
+    for dir in
+        fs::read_dir(&user).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("Cargo.toml").exists())
+    {
+        let rel = dir.strip_prefix(root()).unwrap().display().to_string();
+        let manifest = fs::read_to_string(dir.join("Cargo.toml")).map_err(|e| format!("{rel}: {e}"))?;
+        if !manifest.contains("[lints.rust]\nunsafe_code = \"forbid\"") {
+            problems.push(format!("{rel}/Cargo.toml: missing `[lints.rust] unsafe_code = \"forbid\"`"));
+        }
+        let main = dir.join("src/main.rs");
+        let src = fs::read_to_string(&main).map_err(|e| format!("{rel}/src/main.rs: {e}"))?;
+        if !src.lines().any(|l| l.trim() == "#![forbid(unsafe_code)]") {
+            problems.push(format!("{rel}/src/main.rs: missing `#![forbid(unsafe_code)]`"));
+        }
+        let mut files = vec![];
+        rust_files(&dir.join("src"), &mut files);
+        for f in files {
+            let src = fs::read_to_string(&f).map_err(|e| e.to_string())?;
+            for (i, line) in src.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                for banned in ["unsafe ", "unsafe{", "allow(unsafe_code)", "global_asm!", "asm!("] {
+                    if code.contains(banned) {
+                        let rel = f.strip_prefix(root()).unwrap().display().to_string();
+                        problems.push(format!("{rel}:{}: `{banned}`: user programs are safe Rust only", i + 1));
+                    }
+                }
+            }
+        }
+    }
     if problems.is_empty() {
-        println!("xtask: unsafe guardrails ok (only {FRAME_CRATE} may contain unsafe code)");
+        println!(
+            "xtask: unsafe guardrails ok (only {FRAME_CRATE} may contain unsafe code; user/ programs are safe Rust)"
+        );
         Ok(())
     } else {
         Err(format!("framekernel guardrail violations:\n  {}", problems.join("\n  ")))
@@ -413,6 +462,11 @@ fn qemu_command(opts: &Opts, iso: &Path) -> Result<Command> {
 fn run(opts: &Opts) -> Result {
     let iso = iso(opts)?;
     let mut cmd = qemu_command(opts, &iso)?;
+    if opts.linux {
+        let img = out_dir().join("linux.img");
+        disk::make_linux_disk(&img, LINUX_DISK_MIB)?;
+        cmd.args(["-device", "intel-iommu"]).args(nvme_args(&img));
+    }
     println!("xtask: booting (close the QEMU window or press Ctrl-C to stop)");
     let st = cmd.status().map_err(|e| format!("failed to spawn QEMU: {e}"))?;
     match (opts.selftest.is_some(), st.code()) {
@@ -460,8 +514,10 @@ struct SelfTest {
     exit: i32,
     /// Substrings that must appear in the (ANSI-stripped) serial log.
     expect: &'static [&'static str],
-    /// Attach a fresh, zeroed NVMe disk image of this many MiB (0: none).
+    /// Attach a fresh NVMe disk image of this many MiB (0: none).
     disk_mib: u64,
+    /// The image holds the Linux userland (`cargo xtask disk`), not zeroes.
+    linux: bool,
     /// When not empty: boot a second time on the same disk image; that
     /// log must contain these.
     reboot_expect: &'static [&'static str],
@@ -478,6 +534,7 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
         exit,
         expect,
         disk_mib: 0,
+        linux: false,
         reboot_expect: &[],
     }
 }
@@ -499,7 +556,7 @@ const AGENTS_EXPECT: &[&str] = &[
     "revoked alpha's cap -> stale",
     "process roots freed",
     "selftest: agents OK",
-    "Phase 3.2 complete",
+    "Phase 3.3 complete",
 ];
 
 const SMP_EXPECT: &[&str] = &[
@@ -517,7 +574,7 @@ const SMP_EXPECT: &[&str] = &[
     "2 thread(s)/core",
     "SMT siblings: (0,1) (2,3)",
     "selftest: smp OK",
-    "Phase 3.2 complete",
+    "Phase 3.3 complete",
 ];
 
 const IOMMU_EXPECT: &[&str] = &[
@@ -533,7 +590,7 @@ const IOMMU_EXPECT: &[&str] = &[
     "edu MSI vector",
     "e1000e 0000:00:02.0 MSI-X entry 0",
     "selftest: iommu OK",
-    "Phase 3.2 complete",
+    "Phase 3.3 complete",
 ];
 
 const RING_EXPECT: &[&str] = &[
@@ -544,7 +601,7 @@ const RING_EXPECT: &[&str] = &[
     "selftest: ring MPSC 3 producers (cpu1-3) -> cpu0: 120000 entries",
     "per-producer FIFO kept",
     "selftest: ring OK",
-    "Phase 3.2 complete",
+    "Phase 3.3 complete",
 ];
 
 const BUS_EXPECT: &[&str] = &[
@@ -555,7 +612,7 @@ const BUS_EXPECT: &[&str] = &[
     "rogue 2 refusals audited",
     "selftest: bus sys.status -> 4 CPUs online",
     "selftest: bus OK",
-    "Phase 3.2 complete",
+    "Phase 3.3 complete",
 ];
 
 const USER_EXPECT: &[&str] = &[
@@ -567,7 +624,7 @@ const USER_EXPECT: &[&str] = &[
     "selftest: Ring 3 spin loop preempted 5x by the x2APIC timer and resumed",
     "selftest: address space dropped",
     "selftest: user OK",
-    "Phase 3.2 complete",
+    "Phase 3.3 complete",
 ];
 
 const fn smp_case(
@@ -586,6 +643,7 @@ const fn smp_case(
         exit: EXIT_FINISHED,
         expect,
         disk_mib: 0,
+        linux: false,
         reboot_expect: &[],
     }
 }
@@ -603,7 +661,7 @@ const NVME_EXPECT: &[&str] = &[
     "every file restored and verified",
     "and re-attached (new domain",
     "selftest: nvme boot 1 OK",
-    "Phase 3.2 complete",
+    "Phase 3.3 complete",
 ];
 
 const NVME_REBOOT_EXPECT: &[&str] = &[
@@ -611,8 +669,61 @@ const NVME_REBOOT_EXPECT: &[&str] = &[
     "served by agent 'popcorn-fs'",
     "selftest: persistence across reboot",
     "selftest: nvme boot 2 OK",
-    "Phase 3.2 complete",
+    "Phase 3.3 complete",
 ];
+
+/// Size of Linux userland images.
+const LINUX_DISK_MIB: u64 = 64;
+
+const LINUX_EXPECT: &[&str] = &[
+    "popcornfs   mounted ns1",
+    "linux       personality agent",
+    "selftest: linux refused: /etc/motd -> ENOEXEC (-8), W+X segment -> EACCES (-13), /bin/none -> ENOENT (-2), no volume rights -> EACCES (-13)",
+    "init: Popcorn Linux personality up",
+    "init: run 1 (counter persisted in /var/boot-count on PopcornFS)",
+    "rc: hello from /bin/sh, a static musl binary on PopcornFS",
+    "Welcome to Popcorn: unmodified Linux binaries on a framekernel.",
+    "suite: proc           ok",
+    "suite: futex-threads  ok",
+    "suite: preemption     ok",
+    "suite: spawn-exec     ok",
+    "suite: pipes          ok",
+    "suite: all 11 tests passed",
+    "1 4 30",
+    "init: /etc/rc finished: exit status: 0",
+    "selftest: linux run 1: /sbin/init exit code 0",
+    "init: run 2 (counter persisted",
+    "selftest: linux run 2: /sbin/init exit code 0",
+    "zero leaks",
+    "selftest: linux OK",
+    "Phase 3.3 complete",
+];
+
+const LINUX_REBOOT_EXPECT: &[&str] = &[
+    "init: run 3 (counter persisted",
+    "init: run 4 (counter persisted",
+    "suite: all 11 tests passed",
+    "selftest: linux OK",
+    "Phase 3.3 complete",
+];
+
+/// The Linux userland on NVMe behind the IOMMU `qemu` adds, booted twice
+/// (the boot counter on PopcornFS must survive).
+const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: bool) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "linux",
+        memory: "512M",
+        no_la57,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: LINUX_EXPECT,
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        reboot_expect: LINUX_REBOOT_EXPECT,
+    }
+}
 
 /// NVMe behind the IOMMU `qemu` adds, on a 64 MiB disk image, booted twice.
 const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
@@ -626,6 +737,7 @@ const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         exit: EXIT_FINISHED,
         expect: NVME_EXPECT,
         disk_mib: 64,
+        linux: false,
         reboot_expect: NVME_REBOOT_EXPECT,
     }
 }
@@ -634,7 +746,7 @@ const SELFTESTS: &[SelfTest] = &[
     case(
         "bp",
         EXIT_FINISHED,
-        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 3.2 complete"],
+        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 3.3 complete"],
     ),
     case("de", EXIT_TRAP_DUMPED, &["*** CPU EXCEPTION: #DE Divide Error (vector 0) ***"]),
     case(
@@ -682,6 +794,7 @@ const SELFTESTS: &[SelfTest] = &[
         exit: EXIT_FINISHED,
         expect: PAGING_EXPECT,
         disk_mib: 0,
+        linux: false,
         reboot_expect: &[],
     },
     SelfTest {
@@ -694,6 +807,7 @@ const SELFTESTS: &[SelfTest] = &[
         exit: EXIT_FINISHED,
         expect: PAGING_EXPECT,
         disk_mib: 0,
+        linux: false,
         reboot_expect: &[],
     },
     case(
@@ -720,7 +834,7 @@ const SELFTESTS: &[SelfTest] = &[
             "Box<align 4096>",
             "all frames returned",
             "selftest: heap OK",
-            "Phase 3.2 complete",
+            "Phase 3.3 complete",
         ],
     ),
     case("agents", EXIT_FINISHED, AGENTS_EXPECT),
@@ -734,6 +848,7 @@ const SELFTESTS: &[SelfTest] = &[
         exit: EXIT_FINISHED,
         expect: AGENTS_EXPECT,
         disk_mib: 0,
+        linux: false,
         reboot_expect: &[],
     },
     case(
@@ -751,6 +866,7 @@ const SELFTESTS: &[SelfTest] = &[
         exit: EXIT_FINISHED,
         expect: SMP_EXPECT,
         disk_mib: 0,
+        linux: false,
         reboot_expect: &[],
     },
     SelfTest {
@@ -763,6 +879,7 @@ const SELFTESTS: &[SelfTest] = &[
         exit: EXIT_FINISHED,
         expect: SMP_EXPECT,
         disk_mib: 0,
+        linux: false,
         reboot_expect: &[],
     },
     SelfTest {
@@ -782,6 +899,7 @@ const SELFTESTS: &[SelfTest] = &[
             "selftest: smp OK",
         ],
         disk_mib: 0,
+        linux: false,
         reboot_expect: &[],
     },
     SelfTest {
@@ -794,6 +912,7 @@ const SELFTESTS: &[SelfTest] = &[
         exit: EXIT_FINISHED,
         expect: IOMMU_EXPECT,
         disk_mib: 0,
+        linux: false,
         reboot_expect: &[],
     },
     SelfTest {
@@ -806,6 +925,7 @@ const SELFTESTS: &[SelfTest] = &[
         exit: EXIT_FINISHED,
         expect: IOMMU_EXPECT,
         disk_mib: 0,
+        linux: false,
         reboot_expect: &[],
     },
     nvme_case("nvme", &["-device", "intel-iommu"]),
@@ -814,7 +934,21 @@ const SELFTESTS: &[SelfTest] = &[
     smp_case("bus", "bus", false, BUS_EXPECT),
     smp_case("user", "user", false, USER_EXPECT),
     smp_case("user-4level", "user", true, USER_EXPECT),
+    linux_case("linux", &["-device", "intel-iommu"], false),
+    linux_case("linux-amd", &["-device", "amd-iommu,dma-remap=on"], false),
+    linux_case("linux-4level", &["-device", "intel-iommu"], true),
 ];
+
+/// QEMU arguments attaching `img` as an NVMe controller's namespace 1.
+fn nvme_args(img: &Path) -> [OsString; 4] {
+    [
+        "-drive".into(),
+        format!("file={},if=none,id=nvm,format=raw", img.display()),
+        "-device".into(),
+        "nvme,serial=popcorn0,drive=nvm".into(),
+    ]
+    .map(OsString::from)
+}
 
 /// Never acceptable in any self-test log.
 const FORBIDDEN: &[&str] =
@@ -959,17 +1093,13 @@ fn selftest(opts: &Opts) -> Result {
         if case.disk_mib > 0 {
             // A fresh sparse image every run; the IOMMU device (if any) comes first.
             let img = logs.join(format!("{}.img", case.name));
-            let file = fs::File::create(&img).map_err(|e| format!("{}: {e}", img.display()))?;
-            file.set_len(case.disk_mib << 20).map_err(|e| e.to_string())?;
-            qemu_extra.extend(
-                [
-                    "-drive".into(),
-                    format!("file={},if=none,id=nvm,format=raw", img.display()),
-                    "-device".into(),
-                    "nvme,serial=popcorn0,drive=nvm".into(),
-                ]
-                .map(OsString::from),
-            );
+            if case.linux {
+                disk::make_linux_disk(&img, case.disk_mib)?;
+            } else {
+                let file = fs::File::create(&img).map_err(|e| format!("{}: {e}", img.display()))?;
+                file.set_len(case.disk_mib << 20).map_err(|e| e.to_string())?;
+            }
+            qemu_extra.extend(nvme_args(&img));
         }
         let case_opts = Opts {
             release: opts.release,
@@ -1048,6 +1178,8 @@ fn test() -> Result {
         "popcorn-nvme",
         "-p",
         "popcorn-fs",
+        "-p",
+        "popcorn-linux-abi",
     ]))
 }
 

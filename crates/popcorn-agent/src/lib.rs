@@ -7,8 +7,10 @@
 //!   own capability table, budget and audit log, in a [`Registry`] where every
 //!   cross-agent operation is mediated by `popcorn-cap` capabilities.
 //! * [`sched`]: [`Process`] (address space), threads on guard-paged kernel
-//!   stacks, and a cooperative round-robin scheduler built on the frame's
-//!   context switch.
+//!   stacks, per-CPU run queues with blocking wait/wake-up and deadlines,
+//!   built on the frame's context switch.
+//! * [`user`]: preemptively scheduled Ring-3 threads driven by a pluggable
+//!   [`user::UserHandler`] (a system-call personality).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -19,11 +21,13 @@ pub mod agent;
 pub mod audit;
 pub mod budget;
 pub mod sched;
+pub mod user;
 
 pub use agent::{Agent, AgentCheckpoint, AgentError, AgentId, AgentState, Object, Registry};
 pub use audit::{AuditEntry, AuditKind, AuditLog};
 pub use budget::{Budget, BudgetExceeded, Resource};
-pub use sched::{Pid, Process, ThreadInfo, ThreadState, Tid};
+pub use sched::{Pid, Placement, Process, ThreadInfo, ThreadState, Tid};
+pub use user::{Step, UserHandler, UserStats};
 
 use popcorn_frame::sync::{SpinGuard, SpinLock};
 

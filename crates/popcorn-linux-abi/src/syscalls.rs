@@ -1,0 +1,1363 @@
+//! The Linux x86-64 system-call table.
+
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use popcorn_frame::user::UserContext;
+
+use crate::errno::*;
+use crate::files::{AT_FDCWD, DirOp, ev, o};
+use crate::linux::{ExitStatus, Fd, Host, Id, Linux, Obj, Pending, Proc, Ret, SysResult, Thread, Wait, comm_of};
+use crate::mm::{PAGE, Prot, UserSpace, VmaKind};
+use crate::procfs;
+use crate::stack::{MAX_ARG_BYTES, MAX_ARGS};
+use crate::vfs::{self, Route};
+
+/// System-call numbers.
+#[allow(missing_docs)]
+pub mod nr {
+    pub const READ: u64 = 0;
+    pub const WRITE: u64 = 1;
+    pub const OPEN: u64 = 2;
+    pub const CLOSE: u64 = 3;
+    pub const STAT: u64 = 4;
+    pub const FSTAT: u64 = 5;
+    pub const LSTAT: u64 = 6;
+    pub const POLL: u64 = 7;
+    pub const LSEEK: u64 = 8;
+    pub const MMAP: u64 = 9;
+    pub const MPROTECT: u64 = 10;
+    pub const MUNMAP: u64 = 11;
+    pub const BRK: u64 = 12;
+    pub const RT_SIGACTION: u64 = 13;
+    pub const RT_SIGPROCMASK: u64 = 14;
+    pub const IOCTL: u64 = 16;
+    pub const PREAD64: u64 = 17;
+    pub const PWRITE64: u64 = 18;
+    pub const READV: u64 = 19;
+    pub const WRITEV: u64 = 20;
+    pub const ACCESS: u64 = 21;
+    pub const PIPE: u64 = 22;
+    pub const SCHED_YIELD: u64 = 24;
+    pub const MREMAP: u64 = 25;
+    pub const MSYNC: u64 = 26;
+    pub const MADVISE: u64 = 28;
+    pub const DUP: u64 = 32;
+    pub const DUP2: u64 = 33;
+    pub const PAUSE: u64 = 34;
+    pub const NANOSLEEP: u64 = 35;
+    pub const GETPID: u64 = 39;
+    pub const CLONE: u64 = 56;
+    pub const FORK: u64 = 57;
+    pub const VFORK: u64 = 58;
+    pub const EXECVE: u64 = 59;
+    pub const EXIT: u64 = 60;
+    pub const WAIT4: u64 = 61;
+    pub const KILL: u64 = 62;
+    pub const UNAME: u64 = 63;
+    pub const FCNTL: u64 = 72;
+    pub const FSYNC: u64 = 74;
+    pub const FDATASYNC: u64 = 75;
+    pub const TRUNCATE: u64 = 76;
+    pub const FTRUNCATE: u64 = 77;
+    pub const GETCWD: u64 = 79;
+    pub const CHDIR: u64 = 80;
+    pub const FCHDIR: u64 = 81;
+    pub const RENAME: u64 = 82;
+    pub const MKDIR: u64 = 83;
+    pub const RMDIR: u64 = 84;
+    pub const CREAT: u64 = 85;
+    pub const UNLINK: u64 = 87;
+    pub const READLINK: u64 = 89;
+    pub const UMASK: u64 = 95;
+    pub const GETTIMEOFDAY: u64 = 96;
+    pub const GETRLIMIT: u64 = 97;
+    pub const GETRUSAGE: u64 = 98;
+    pub const SYSINFO: u64 = 99;
+    pub const TIMES: u64 = 100;
+    pub const GETUID: u64 = 102;
+    pub const GETGID: u64 = 104;
+    pub const SETUID: u64 = 105;
+    pub const SETGID: u64 = 106;
+    pub const GETEUID: u64 = 107;
+    pub const GETEGID: u64 = 108;
+    pub const SETPGID: u64 = 109;
+    pub const GETPPID: u64 = 110;
+    pub const GETPGRP: u64 = 111;
+    pub const SETSID: u64 = 112;
+    pub const GETGROUPS: u64 = 115;
+    pub const GETRESUID: u64 = 118;
+    pub const GETRESGID: u64 = 120;
+    pub const GETPGID: u64 = 121;
+    pub const GETSID: u64 = 124;
+    pub const SIGALTSTACK: u64 = 131;
+    pub const STATFS: u64 = 137;
+    pub const FSTATFS: u64 = 138;
+    pub const PRCTL: u64 = 157;
+    pub const ARCH_PRCTL: u64 = 158;
+    pub const SETRLIMIT: u64 = 160;
+    pub const SYNC: u64 = 162;
+    pub const GETTID: u64 = 186;
+    pub const TKILL: u64 = 200;
+    pub const TIME: u64 = 201;
+    pub const FUTEX: u64 = 202;
+    pub const SCHED_SETAFFINITY: u64 = 203;
+    pub const SCHED_GETAFFINITY: u64 = 204;
+    pub const EPOLL_CREATE: u64 = 213;
+    pub const GETDENTS64: u64 = 217;
+    pub const SET_TID_ADDRESS: u64 = 218;
+    pub const CLOCK_GETTIME: u64 = 228;
+    pub const CLOCK_GETRES: u64 = 229;
+    pub const CLOCK_NANOSLEEP: u64 = 230;
+    pub const EXIT_GROUP: u64 = 231;
+    pub const EPOLL_WAIT: u64 = 232;
+    pub const EPOLL_CTL: u64 = 233;
+    pub const TGKILL: u64 = 234;
+    pub const OPENAT: u64 = 257;
+    pub const MKDIRAT: u64 = 258;
+    pub const NEWFSTATAT: u64 = 262;
+    pub const UNLINKAT: u64 = 263;
+    pub const RENAMEAT: u64 = 264;
+    pub const READLINKAT: u64 = 267;
+    pub const FACCESSAT: u64 = 269;
+    pub const PPOLL: u64 = 271;
+    pub const SET_ROBUST_LIST: u64 = 273;
+    pub const EPOLL_PWAIT: u64 = 281;
+    pub const EPOLL_CREATE1: u64 = 291;
+    pub const DUP3: u64 = 292;
+    pub const PIPE2: u64 = 293;
+    pub const PRLIMIT64: u64 = 302;
+    pub const SYNCFS: u64 = 306;
+    pub const RENAMEAT2: u64 = 316;
+    pub const GETRANDOM: u64 = 318;
+    pub const CLONE3: u64 = 435;
+    pub const FACCESSAT2: u64 = 439;
+}
+
+mod clone_flags {
+    pub const VM: u64 = 0x100;
+    pub const FS: u64 = 0x200;
+    pub const FILES: u64 = 0x400;
+    pub const SIGHAND: u64 = 0x800;
+    pub const VFORK: u64 = 0x4000;
+    pub const PARENT: u64 = 0x8000;
+    pub const THREAD: u64 = 0x10000;
+    pub const SYSVSEM: u64 = 0x40000;
+    pub const SETTLS: u64 = 0x80000;
+    pub const PARENT_SETTID: u64 = 0x100000;
+    pub const CHILD_CLEARTID: u64 = 0x200000;
+    pub const DETACHED: u64 = 0x400000;
+    pub const CHILD_SETTID: u64 = 0x1000000;
+    /// Everything Popcorn implements (plus the exit signal byte).
+    pub const SUPPORTED: u64 = 0xff
+        | VM
+        | FS
+        | FILES
+        | SIGHAND
+        | VFORK
+        | PARENT
+        | THREAD
+        | SYSVSEM
+        | SETTLS
+        | PARENT_SETTID
+        | CHILD_CLEARTID
+        | DETACHED
+        | CHILD_SETTID;
+}
+
+mod futex_op {
+    pub const WAIT: u64 = 0;
+    pub const WAKE: u64 = 1;
+    pub const REQUEUE: u64 = 3;
+    pub const CMP_REQUEUE: u64 = 4;
+    pub const WAIT_BITSET: u64 = 9;
+    pub const WAKE_BITSET: u64 = 10;
+    pub const PRIVATE: u64 = 128;
+    pub const CLOCK_REALTIME: u64 = 256;
+}
+
+const NS: u64 = 1_000_000_000;
+
+fn io_block(nr: u64) -> Ret {
+    Ret::Block(Pending { nr, deadline: None, wait: Wait::Other })
+}
+
+fn timespec(b: [u8; 16]) -> Result<u64, Errno> {
+    let sec = i64::from_le_bytes(b[..8].try_into().expect("8"));
+    let nsec = i64::from_le_bytes(b[8..].try_into().expect("8"));
+    if sec < 0 || !(0..NS as i64).contains(&nsec) {
+        return Err(EINVAL);
+    }
+    Ok((sec as u64).saturating_mul(NS).saturating_add(nsec as u64))
+}
+
+fn ts_bytes(ns: u64) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&(ns / NS).to_le_bytes());
+    b[8..].copy_from_slice(&(ns % NS).to_le_bytes());
+    b
+}
+
+impl<S: UserSpace> Linux<S> {
+    fn user_str(&mut self, tid: Id, addr: u64) -> Result<String, Errno> {
+        let b = self.mm(tid)?.read_cstr(addr, vfs::PATH_MAX)?;
+        String::from_utf8(b).map_err(|_| EINVAL)
+    }
+
+    fn read_ts(&mut self, tid: Id, addr: u64) -> Result<u64, Errno> {
+        let mut b = [0u8; 16];
+        self.mm(tid)?.copy_in(addr, &mut b)?;
+        timespec(b)
+    }
+
+    fn put(&mut self, tid: Id, addr: u64, data: &[u8]) -> Result<(), Errno> {
+        self.mm(tid)?.copy_out(addr, data)
+    }
+
+    /// NULL-terminated array of string pointers (argv / envp).
+    fn string_array(&mut self, tid: Id, addr: u64) -> Result<Vec<Vec<u8>>, Errno> {
+        let mut out = Vec::new();
+        if addr == 0 {
+            return Ok(out);
+        }
+        let mut total = 0;
+        for i in 0..=MAX_ARGS as u64 {
+            let p = self.mm(tid)?.read_u64(addr + i * 8)?;
+            if p == 0 {
+                return Ok(out);
+            }
+            let s = self.mm(tid)?.read_cstr(p, MAX_ARG_BYTES)?;
+            total += s.len() + 1;
+            if total > MAX_ARG_BYTES {
+                return Err(E2BIG);
+            }
+            out.push(s);
+        }
+        Err(E2BIG)
+    }
+
+    pub(crate) fn dispatch<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        ctx: &mut UserContext,
+        n: u64,
+        a: [u64; 6],
+        pending: Option<Pending>,
+    ) -> SysResult {
+        let pid = self.pid_of(tid)?;
+        let fd0 = a[0] as i32;
+        let v = |x: i64| Ok(Ret::Val(x));
+        match n {
+            // ---- files -------------------------------------------------
+            nr::READ | nr::PREAD64 => {
+                let at = (n == nr::PREAD64).then_some(a[3]);
+                match self.read_fd(host, tid, fd0, a[1], a[2] as usize, at)? {
+                    Some(k) => v(k as i64),
+                    None => Ok(io_block(n)),
+                }
+            }
+            nr::WRITE | nr::PWRITE64 => {
+                let at = (n == nr::PWRITE64).then_some(a[3]);
+                match self.write_fd(host, tid, fd0, a[1], a[2] as usize, at)? {
+                    Some(k) => v(k as i64),
+                    None => Ok(io_block(n)),
+                }
+            }
+            nr::READV | nr::WRITEV => {
+                let cnt = a[2] as usize;
+                if cnt > 1024 {
+                    return Err(EINVAL);
+                }
+                let mut total = 0usize;
+                for i in 0..cnt as u64 {
+                    let base = self.mm(tid)?.read_u64(a[1] + i * 16)?;
+                    let len = self.mm(tid)?.read_u64(a[1] + i * 16 + 8)? as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    let r = if n == nr::READV {
+                        self.read_fd(host, tid, fd0, base, len, None)
+                    } else {
+                        self.write_fd(host, tid, fd0, base, len, None)
+                    };
+                    match r {
+                        Ok(Some(k)) => {
+                            total += k;
+                            if k < len {
+                                break;
+                            }
+                        }
+                        Ok(None) if total == 0 => return Ok(io_block(n)),
+                        Ok(None) => break,
+                        Err(e) if total == 0 => return Err(e),
+                        Err(_) => break,
+                    }
+                }
+                v(total as i64)
+            }
+            nr::OPEN | nr::OPENAT | nr::CREAT => {
+                let (dirfd, path, flags) = match n {
+                    nr::OPEN => (AT_FDCWD, a[0], a[1] as u32),
+                    nr::CREAT => (AT_FDCWD, a[0], o::CREAT | o::WRONLY | o::TRUNC),
+                    _ => (a[0] as i32, a[1], a[2] as u32),
+                };
+                let path = self.user_str(tid, path)?;
+                v(i64::from(self.open_path(host, pid, dirfd, &path, flags)?))
+            }
+            nr::CLOSE => self.close_fd(host, pid, fd0).map(|()| Ret::Val(0)),
+            nr::STAT | nr::LSTAT | nr::NEWFSTATAT => {
+                let (dirfd, path, buf, flags) =
+                    if n == nr::NEWFSTATAT { (a[0] as i32, a[1], a[2], a[3]) } else { (AT_FDCWD, a[0], a[1], 0) };
+                let path = self.user_str(tid, path)?;
+                let st = if path.is_empty() && flags & 0x1000 != 0 {
+                    self.fstat_file(host, pid, dirfd)?
+                } else {
+                    let abs = self.abs_path(pid, dirfd, &path)?;
+                    self.stat_path(host, pid, &abs)?
+                };
+                self.put(tid, buf, &st.encode())?;
+                v(0)
+            }
+            nr::FSTAT => {
+                let st = self.fstat_file(host, pid, fd0)?;
+                self.put(tid, a[1], &st.encode())?;
+                v(0)
+            }
+            nr::LSEEK => v(self.seek(host, pid, fd0, a[1] as i64, a[2] as u32)?),
+            nr::GETDENTS64 => v(self.getdents(host, tid, fd0, a[1], a[2] as usize)?),
+            nr::PIPE | nr::PIPE2 => {
+                let flags = if n == nr::PIPE2 { a[1] as u32 } else { 0 };
+                let fds = self.pipe(host, pid, flags)?;
+                let mut b = [0u8; 8];
+                b[..4].copy_from_slice(&fds[0].to_le_bytes());
+                b[4..].copy_from_slice(&fds[1].to_le_bytes());
+                if let Err(e) = self.put(tid, a[0], &b) {
+                    let _ = self.close_fd(host, pid, fds[0]);
+                    let _ = self.close_fd(host, pid, fds[1]);
+                    return Err(e);
+                }
+                v(0)
+            }
+            nr::DUP => v(i64::from(self.dup(host, pid, fd0, None, 0, false)?)),
+            nr::DUP2 => {
+                self.fd(pid, fd0)?;
+                v(i64::from(self.dup(host, pid, fd0, Some(a[1] as i32), 0, false)?))
+            }
+            nr::DUP3 => {
+                if fd0 == a[1] as i32 || a[2] as u32 & !o::CLOEXEC != 0 {
+                    return Err(EINVAL);
+                }
+                v(i64::from(self.dup(host, pid, fd0, Some(a[1] as i32), 0, a[2] as u32 & o::CLOEXEC != 0)?))
+            }
+            nr::FCNTL => self.fcntl(host, pid, fd0, a[1] as u32, a[2]),
+            nr::IOCTL => self.ioctl(tid, pid, fd0, a[1] as u32, a[2]),
+            nr::GETCWD => {
+                let cwd = self.procs[&pid].cwd.clone();
+                if (a[1] as usize) < cwd.len() + 1 {
+                    return Err(ERANGE);
+                }
+                let mut b = cwd.into_bytes();
+                b.push(0);
+                self.put(tid, a[0], &b)?;
+                v(b.len() as i64)
+            }
+            nr::CHDIR | nr::FCHDIR => {
+                let path = if n == nr::CHDIR {
+                    let p = self.user_str(tid, a[0])?;
+                    self.abs_path(pid, AT_FDCWD, &p)?
+                } else {
+                    self.base_dir(pid, fd0)?
+                };
+                let st = self.stat_path(host, pid, &path)?;
+                if st.mode & 0o170000 != 0o040000 {
+                    return Err(ENOTDIR);
+                }
+                self.procs.get_mut(&pid).ok_or(ESRCH)?.cwd = path;
+                v(0)
+            }
+            nr::MKDIR | nr::MKDIRAT | nr::RMDIR | nr::UNLINK | nr::UNLINKAT => {
+                let (dirfd, p) =
+                    if matches!(n, nr::MKDIRAT | nr::UNLINKAT) { (a[0] as i32, a[1]) } else { (AT_FDCWD, a[0]) };
+                let path = self.user_str(tid, p)?;
+                let path = self.abs_path(pid, dirfd, &path)?;
+                let op = match n {
+                    nr::MKDIR | nr::MKDIRAT => DirOp::Mkdir,
+                    nr::RMDIR => DirOp::Rmdir,
+                    nr::UNLINKAT if a[2] & 0x200 != 0 => DirOp::Rmdir,
+                    _ => DirOp::Unlink,
+                };
+                self.dir_op(host, pid, &path, op)?;
+                v(0)
+            }
+            nr::ACCESS | nr::FACCESSAT | nr::FACCESSAT2 => {
+                let (dirfd, p) = if n == nr::ACCESS { (AT_FDCWD, a[0]) } else { (a[0] as i32, a[1]) };
+                let path = self.user_str(tid, p)?;
+                let path = self.abs_path(pid, dirfd, &path)?;
+                self.stat_path(host, pid, &path)?;
+                v(0)
+            }
+            nr::READLINK | nr::READLINKAT => {
+                let (dirfd, p, buf, len) =
+                    if n == nr::READLINK { (AT_FDCWD, a[0], a[1], a[2]) } else { (a[0] as i32, a[1], a[2], a[3]) };
+                let path = self.user_str(tid, p)?;
+                let path = self.abs_path(pid, dirfd, &path)?;
+                let target = self.readlink_path(host, pid, &path)?;
+                let k = target.len().min(len as usize);
+                self.put(tid, buf, &target.as_bytes()[..k])?;
+                v(k as i64)
+            }
+            nr::RENAME | nr::RENAMEAT | nr::RENAMEAT2 => Err(EXDEV),
+            nr::FSYNC | nr::FDATASYNC => {
+                self.fd(pid, fd0)?;
+                self.commit(host)?;
+                v(0)
+            }
+            nr::SYNC | nr::SYNCFS => {
+                self.commit(host)?;
+                v(0)
+            }
+            nr::FTRUNCATE => {
+                self.truncate_fd(host, pid, fd0, a[1])?;
+                v(0)
+            }
+            nr::TRUNCATE => {
+                let path = self.user_str(tid, a[0])?;
+                let fd = self.open_path(host, pid, AT_FDCWD, &path, o::WRONLY)?;
+                let r = self.truncate_fd(host, pid, fd, a[1]);
+                let _ = self.close_fd(host, pid, fd);
+                r.map(|()| Ret::Val(0))
+            }
+            nr::UMASK => {
+                let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+                let old = p.umask;
+                p.umask = a[0] as u32 & 0o777;
+                v(i64::from(old))
+            }
+            nr::STATFS | nr::FSTATFS => {
+                if n == nr::FSTATFS {
+                    self.fd(pid, fd0)?;
+                }
+                let mut b = [0u8; 120];
+                b[0..8].copy_from_slice(&0x504f_5043u64.to_le_bytes());
+                b[8..16].copy_from_slice(&PAGE.to_le_bytes());
+                b[64..72].copy_from_slice(&255u64.to_le_bytes());
+                b[72..80].copy_from_slice(&PAGE.to_le_bytes());
+                self.put(tid, a[1], &b)?;
+                v(0)
+            }
+            nr::POLL | nr::PPOLL => {
+                let timeout = if n == nr::POLL {
+                    let t = a[2] as i32;
+                    (t >= 0).then(|| t as u64 * 1_000_000)
+                } else if a[2] == 0 {
+                    None
+                } else {
+                    Some(self.read_ts(tid, a[2])?)
+                };
+                self.poll(host, tid, n, a[0], a[1] as usize, timeout, pending)
+            }
+            nr::EPOLL_CREATE | nr::EPOLL_CREATE1 => {
+                if n == nr::EPOLL_CREATE && a[0] as i32 <= 0 || n == nr::EPOLL_CREATE1 && a[0] as u32 & !o::CLOEXEC != 0
+                {
+                    return Err(EINVAL);
+                }
+                let id = self.new_file(Obj::Epoll { interest: Default::default() }, o::RDWR);
+                let cloexec = n == nr::EPOLL_CREATE1 && a[0] as u32 & o::CLOEXEC != 0;
+                v(i64::from(self.install_new(host, pid, id, cloexec)?))
+            }
+            nr::EPOLL_CTL => self.epoll_ctl(tid, pid, fd0, a[1] as u32, a[2] as i32, a[3]),
+            nr::EPOLL_WAIT | nr::EPOLL_PWAIT => {
+                let t = a[3] as i32;
+                let timeout = (t >= 0).then(|| t as u64 * 1_000_000);
+                self.epoll_wait(host, tid, n, fd0, a[1], a[2] as i32, timeout, pending)
+            }
+            // ---- memory ------------------------------------------------
+            nr::BRK => v(self.mm(tid)?.set_brk(a[0]) as i64),
+            nr::MMAP => self.mmap(host, tid, a),
+            nr::MUNMAP => self.mm(tid)?.munmap(a[0], a[1]).map(|()| Ret::Val(0)),
+            nr::MPROTECT => {
+                let prot = Prot::from_linux(a[2])?;
+                self.mm(tid)?.mprotect(a[0], a[1], prot).map(|()| Ret::Val(0))
+            }
+            nr::MADVISE | nr::MSYNC => v(0),
+            // Never moves (MREMAP_MAYMOVE callers fall back to copying).
+            nr::MREMAP => {
+                if a[3] & !1 != 0 {
+                    return Err(EINVAL);
+                }
+                self.mm(tid)?.mremap(a[0], a[1], a[2]).map(|x| Ret::Val(x as i64))
+            }
+            // ---- processes and threads ----------------------------------
+            nr::GETPID => v(i64::from(pid)),
+            nr::GETTID => v(i64::from(tid)),
+            nr::GETPPID => v(i64::from(self.procs[&pid].ppid)),
+            nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID | nr::GETGROUPS => v(0),
+            nr::SETUID | nr::SETGID => {
+                if a[0] == 0 {
+                    v(0)
+                } else {
+                    Err(EPERM)
+                }
+            }
+            nr::GETRESUID | nr::GETRESGID => {
+                for p in &a[..3] {
+                    self.put(tid, *p, &0u32.to_le_bytes())?;
+                }
+                v(0)
+            }
+            nr::GETPGRP | nr::GETPGID | nr::GETSID | nr::SETSID => v(i64::from(pid)),
+            nr::SETPGID => v(0),
+            nr::SET_TID_ADDRESS => {
+                if let Some(t) = self.threads.get_mut(&tid) {
+                    t.clear_tid = a[0];
+                }
+                v(i64::from(tid))
+            }
+            nr::SET_ROBUST_LIST => v(0),
+            nr::ARCH_PRCTL => self.arch_prctl(tid, ctx, a[0], a[1]),
+            nr::PRCTL => self.prctl(tid, pid, a),
+            nr::EXIT => {
+                let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+                if p.threads.len() == 1 && p.exiting.is_none() {
+                    p.exiting = Some(ExitStatus::Code(a[0] as i32));
+                }
+                self.exit_thread(host, tid);
+                Ok(Ret::Exit)
+            }
+            nr::EXIT_GROUP => {
+                self.exit_group(host, pid, ExitStatus::Code(a[0] as i32), Some(tid));
+                Ok(Ret::Exit)
+            }
+            nr::CLONE => self.clone(host, tid, ctx, n, a[0], a[1], a[2], a[3], a[4], pending),
+            nr::FORK => self.clone(host, tid, ctx, n, 17, 0, 0, 0, 0, pending),
+            nr::VFORK => self.clone(host, tid, ctx, n, clone_flags::VM | clone_flags::VFORK | 17, 0, 0, 0, 0, pending),
+            nr::CLONE3 => {
+                if a[1] < 64 {
+                    return Err(EINVAL);
+                }
+                let mut b = [0u8; 64];
+                self.mm(tid)?.copy_in(a[0], &mut b)?;
+                let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8"));
+                let (flags, child_tid, parent_tid, exit_signal, stack, size, tls) =
+                    (w(0), w(2), w(3), w(4), w(5), w(6), w(7));
+                if exit_signal > 64 || (stack == 0) != (size == 0) {
+                    return Err(EINVAL);
+                }
+                let sp = if stack == 0 { 0 } else { stack.checked_add(size).ok_or(EINVAL)? };
+                self.clone(host, tid, ctx, n, flags | exit_signal, sp, parent_tid, child_tid, tls, pending)
+            }
+            nr::EXECVE => self.execve(host, tid, ctx, a[0], a[1], a[2]),
+            nr::WAIT4 => self.wait4(tid, pid, a[0] as i32, a[1], a[2] as u32, a[3]),
+            nr::KILL | nr::TKILL | nr::TGKILL => {
+                let (target, signo) = match n {
+                    nr::KILL => (a[0] as i32, a[1] as i32),
+                    nr::TKILL => (self.threads.get(&(a[0] as i32)).ok_or(ESRCH)?.pid, a[1] as i32),
+                    _ => {
+                        let t = self.threads.get(&(a[1] as i32)).ok_or(ESRCH)?;
+                        if t.pid != a[0] as i32 {
+                            return Err(ESRCH);
+                        }
+                        (t.pid, a[2] as i32)
+                    }
+                };
+                if target <= 0 {
+                    return Err(EPERM);
+                }
+                if !(0..=64).contains(&signo) {
+                    return Err(EINVAL);
+                }
+                if self.procs.get(&target).is_none_or(|p| p.zombie.is_some()) {
+                    return Err(ESRCH);
+                }
+                // No handlers: SIGCHLD/SIGURG/SIGWINCH/SIGCONT are ignored by
+                // default; everything else terminates.
+                if matches!(signo, 0 | 17 | 18 | 23 | 28) {
+                    return v(0);
+                }
+                self.stats.kills += 1;
+                if target == pid {
+                    self.exit_group(host, pid, ExitStatus::Signal(signo), Some(tid));
+                    return Ok(Ret::Exit);
+                }
+                self.exit_group(host, target, ExitStatus::Signal(signo), None);
+                v(0)
+            }
+            nr::RT_SIGACTION => {
+                if a[0] == 0 || a[0] > 64 || (matches!(a[0], 9 | 19) && a[1] != 0) {
+                    return Err(EINVAL);
+                }
+                if a[2] != 0 {
+                    self.put(tid, a[2], &[0u8; 32])?;
+                }
+                v(0)
+            }
+            nr::RT_SIGPROCMASK => {
+                if a[2] != 0 {
+                    self.put(tid, a[2], &[0u8; 8])?;
+                }
+                v(0)
+            }
+            nr::SIGALTSTACK => {
+                if a[1] != 0 {
+                    let mut b = [0u8; 24];
+                    b[8..12].copy_from_slice(&2u32.to_le_bytes()); // SS_DISABLE
+                    self.put(tid, a[1], &b)?;
+                }
+                v(0)
+            }
+            nr::PAUSE => Ok(io_block(n)),
+            nr::SCHED_YIELD => Ok(Ret::Yield),
+            nr::SCHED_GETAFFINITY => {
+                if (a[1] as usize) < 8 {
+                    return Err(EINVAL);
+                }
+                let cpus = host.system().cpus.clamp(1, 64);
+                let mask: u64 = if cpus == 64 { u64::MAX } else { (1 << cpus) - 1 };
+                self.put(tid, a[2], &mask.to_le_bytes())?;
+                v(8)
+            }
+            nr::SCHED_SETAFFINITY => v(0),
+            nr::UNAME => {
+                self.put(tid, a[0], &vfs::utsname("popcorn", procfs::RELEASE, procfs::VERSION))?;
+                v(0)
+            }
+            nr::SYSINFO => {
+                let sys = host.system();
+                let mut b = [0u8; 112];
+                b[0..8].copy_from_slice(&(sys.uptime_ns / NS).to_le_bytes());
+                b[32..40].copy_from_slice(&sys.mem_total.to_le_bytes());
+                b[40..48].copy_from_slice(&sys.mem_free.to_le_bytes());
+                b[80..82].copy_from_slice(&(self.procs.len() as u16).to_le_bytes());
+                b[104..108].copy_from_slice(&1u32.to_le_bytes());
+                self.put(tid, a[0], &b)?;
+                v(0)
+            }
+            nr::GETRLIMIT | nr::PRLIMIT64 | nr::SETRLIMIT => {
+                let (res, old) = match n {
+                    nr::GETRLIMIT => (a[0], a[1]),
+                    nr::SETRLIMIT => (a[0], 0),
+                    _ => (a[1], a[3]),
+                };
+                if res > 15 {
+                    return Err(EINVAL);
+                }
+                if old != 0 {
+                    let (cur, max) = match res {
+                        3 => (crate::mm::STACK_SIZE, u64::MAX),
+                        7 => (crate::files::MAX_FDS as u64, crate::files::MAX_FDS as u64),
+                        _ => (u64::MAX, u64::MAX),
+                    };
+                    let mut b = [0u8; 16];
+                    b[..8].copy_from_slice(&cur.to_le_bytes());
+                    b[8..].copy_from_slice(&max.to_le_bytes());
+                    self.put(tid, old, &b)?;
+                }
+                v(0)
+            }
+            nr::GETRUSAGE => {
+                self.put(tid, a[1], &[0u8; 144])?;
+                v(0)
+            }
+            nr::TIMES => {
+                if a[0] != 0 {
+                    self.put(tid, a[0], &[0u8; 32])?;
+                }
+                v((host.now_ns().saturating_sub(self.boot_ns) / 10_000_000) as i64)
+            }
+            // ---- time --------------------------------------------------
+            nr::CLOCK_GETTIME | nr::CLOCK_GETRES => {
+                let now = match a[0] {
+                    0 | 5 => host.realtime_ns(),
+                    1..=4 | 6 | 7 => host.now_ns(),
+                    _ => return Err(EINVAL),
+                };
+                if a[1] != 0 {
+                    let val = if n == nr::CLOCK_GETRES { 1 } else { now };
+                    self.put(tid, a[1], &ts_bytes(val))?;
+                }
+                v(0)
+            }
+            nr::GETTIMEOFDAY => {
+                if a[0] != 0 {
+                    let now = host.realtime_ns();
+                    let mut b = [0u8; 16];
+                    b[..8].copy_from_slice(&(now / NS).to_le_bytes());
+                    b[8..].copy_from_slice(&(now % NS / 1000).to_le_bytes());
+                    self.put(tid, a[0], &b)?;
+                }
+                v(0)
+            }
+            nr::TIME => {
+                let secs = host.realtime_ns() / NS;
+                if a[0] != 0 {
+                    self.put(tid, a[0], &secs.to_le_bytes())?;
+                }
+                v(secs as i64)
+            }
+            nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => {
+                let deadline = match pending.and_then(|p| p.deadline) {
+                    Some(d) => d,
+                    None => {
+                        let (req, abs) = if n == nr::NANOSLEEP {
+                            (a[0], false)
+                        } else {
+                            if !matches!(a[0], 0 | 1 | 7) {
+                                return Err(EINVAL);
+                            }
+                            (a[2], a[1] & 1 != 0)
+                        };
+                        let t = self.read_ts(tid, req)?;
+                        if abs {
+                            if a[0] == 0 { t.saturating_sub(host.realtime_ns() - host.now_ns()) } else { t }
+                        } else {
+                            host.now_ns().saturating_add(t)
+                        }
+                    }
+                };
+                if host.now_ns() >= deadline {
+                    return v(0);
+                }
+                Ok(Ret::Block(Pending { nr: n, deadline: Some(deadline), wait: Wait::Other }))
+            }
+            nr::GETRANDOM => {
+                let len = (a[1] as usize).min(1 << 20);
+                let mut b = alloc::vec![0u8; len];
+                host.random(&mut b);
+                self.put(tid, a[0], &b)?;
+                v(len as i64)
+            }
+            nr::FUTEX => self.futex(host, tid, n, a, pending),
+            _ => {
+                let first = !self.stats.unknown.contains_key(&n);
+                *self.stats.unknown.entry(n).or_default() += 1;
+                if first {
+                    let comm = self.procs[&pid].comm.clone();
+                    host.log(format_args!("linux: pid {pid} ({comm}): system call {n} not implemented (ENOSYS)"));
+                }
+                Err(ENOSYS)
+            }
+        }
+    }
+
+    fn fcntl<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id, fd: i32, cmd: u32, arg: u64) -> SysResult {
+        const F_DUPFD: u32 = 0;
+        const F_GETFD: u32 = 1;
+        const F_SETFD: u32 = 2;
+        const F_GETFL: u32 = 3;
+        const F_SETFL: u32 = 4;
+        const F_DUPFD_CLOEXEC: u32 = 1030;
+        let slot = *self.procs.get(&pid).and_then(|p| p.fds.get(&fd)).ok_or(EBADF)?;
+        let r = match cmd {
+            F_DUPFD | F_DUPFD_CLOEXEC => {
+                i64::from(self.dup(host, pid, fd, None, arg as i32, cmd == F_DUPFD_CLOEXEC)?)
+            }
+            F_GETFD => i64::from(slot.cloexec),
+            F_SETFD => {
+                self.procs.get_mut(&pid).ok_or(ESRCH)?.fds.insert(fd, Fd { file: slot.file, cloexec: arg & 1 != 0 });
+                0
+            }
+            F_GETFL => i64::from(self.file(pid, fd)?.flags),
+            F_SETFL => {
+                let f = self.file_mut(pid, fd)?;
+                f.flags = (f.flags & !(o::APPEND | o::NONBLOCK)) | (arg as u32 & (o::APPEND | o::NONBLOCK));
+                0
+            }
+            5..=7 | 36..=38 => 0, // record locks: no contention to arbitrate
+            1031 | 1032 => crate::linux::PIPE_BUF_BYTES as i64,
+            _ => return Err(EINVAL),
+        };
+        Ok(Ret::Val(r))
+    }
+
+    fn ioctl(&mut self, tid: Id, pid: Id, fd: i32, req: u32, arg: u64) -> SysResult {
+        let file = self.fd(pid, fd)?;
+        let console = matches!(self.files[&file].obj, Obj::Dev(crate::vfs::Dev::Console, _));
+        match req {
+            0x5401 if console => {
+                // TCGETS: a cooked 38400-8N1 terminal.
+                let mut t = [0u8; 60];
+                t[0..4].copy_from_slice(&0x0500u32.to_le_bytes()); // ICRNL | IXON
+                t[4..8].copy_from_slice(&0x0005u32.to_le_bytes()); // OPOST | ONLCR
+                t[8..12].copy_from_slice(&0x00bfu32.to_le_bytes()); // B38400 | CS8 | CREAD
+                t[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes()); // ISIG | ICANON | ECHO...
+                self.put(tid, arg, &t)?;
+                Ok(Ret::Val(0))
+            }
+            0x5402..=0x5404 if console => Ok(Ret::Val(0)),
+            0x5413 if console => {
+                let mut w = [0u8; 8];
+                w[0..2].copy_from_slice(&25u16.to_le_bytes());
+                w[2..4].copy_from_slice(&80u16.to_le_bytes());
+                self.put(tid, arg, &w)?;
+                Ok(Ret::Val(0))
+            }
+            0x540f if console => {
+                self.put(tid, arg, &pid.to_le_bytes())?;
+                Ok(Ret::Val(0))
+            }
+            0x541b => {
+                let n = match &self.files[&file].obj {
+                    Obj::PipeR(p) => self.pipes.get(p).map_or(0, |p| p.buf.len()),
+                    Obj::Synth { data, .. } => data.len().saturating_sub(self.files[&file].off as usize),
+                    _ => 0,
+                };
+                self.put(tid, arg, &(n as i32).to_le_bytes())?;
+                Ok(Ret::Val(0))
+            }
+            0x5421 => {
+                let on = self.mm(tid)?.read_u32(arg)? != 0;
+                let f = self.files.get_mut(&file).ok_or(EBADF)?;
+                f.flags = if on { f.flags | o::NONBLOCK } else { f.flags & !o::NONBLOCK };
+                Ok(Ret::Val(0))
+            }
+            0x5450 | 0x5451 => {
+                let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+                p.fds.insert(fd, Fd { file, cloexec: req == 0x5451 });
+                Ok(Ret::Val(0))
+            }
+            _ => Err(ENOTTY),
+        }
+    }
+
+    fn arch_prctl(&mut self, tid: Id, ctx: &mut UserContext, code: u64, addr: u64) -> SysResult {
+        const SET_GS: u64 = 0x1001;
+        const SET_FS: u64 = 0x1002;
+        const GET_FS: u64 = 0x1003;
+        const GET_GS: u64 = 0x1004;
+        match code {
+            SET_FS | SET_GS => {
+                if addr >= crate::elf::USER_TOP {
+                    return Err(EPERM);
+                }
+                if code == SET_FS {
+                    ctx.fs_base = addr;
+                } else {
+                    ctx.gs_base = addr;
+                }
+                Ok(Ret::Val(0))
+            }
+            GET_FS | GET_GS => {
+                let val = if code == GET_FS { ctx.fs_base } else { ctx.gs_base };
+                self.mm(tid)?.write_u64(addr, val)?;
+                Ok(Ret::Val(0))
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn prctl(&mut self, tid: Id, pid: Id, a: [u64; 6]) -> SysResult {
+        match a[0] {
+            15 => {
+                let mut b = self.mm(tid)?.read_cstr(a[1], 4096)?;
+                b.truncate(15);
+                self.procs.get_mut(&pid).ok_or(ESRCH)?.comm = String::from_utf8_lossy(&b).into();
+                Ok(Ret::Val(0))
+            }
+            16 => {
+                let mut b = [0u8; 16];
+                let c = self.procs[&pid].comm.as_bytes();
+                b[..c.len().min(15)].copy_from_slice(&c[..c.len().min(15)]);
+                self.put(tid, a[1], &b)?;
+                Ok(Ret::Val(0))
+            }
+            1 | 4 | 0x5356_4d41 => Ok(Ret::Val(0)),
+            3 => Ok(Ret::Val(1)),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn mmap<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, a: [u64; 6]) -> SysResult {
+        const SHARED: u64 = 1;
+        const FIXED: u64 = 0x10;
+        const ANON: u64 = 0x20;
+        const NOREPLACE: u64 = 0x10_0000;
+        let (addr, len, prot, flags, fd, off) = (a[0], a[1], Prot::from_linux(a[2])?, a[3], a[4] as i32, a[5]);
+        if off % PAGE != 0 || len == 0 || flags & 3 == 0 {
+            return Err(EINVAL);
+        }
+        let fixed = flags & FIXED != 0;
+        let noreplace = flags & NOREPLACE != 0;
+        if flags & ANON != 0 {
+            return self
+                .mm(tid)?
+                .map_anon(addr, len, prot, VmaKind::Anon, fixed, noreplace)
+                .map(|x| Ret::Val(x as i64));
+        }
+        // A private copy of a file (a shared writable mapping cannot be kept
+        // coherent with PopcornFS).
+        if flags & SHARED != 0 && prot.contains(Prot::WRITE) {
+            return Err(ENODEV);
+        }
+        let pid = self.pid_of(tid)?;
+        let f = self.file(pid, fd)?;
+        let Obj::Vol { cap, dir: false, .. } = f.obj else { return Err(ENODEV) };
+        if f.flags & o::ACCMODE == o::WRONLY {
+            return Err(EACCES);
+        }
+        let agent = self.cfg.agent;
+        let start = self.mm(tid)?.map_anon(addr, len, prot, VmaKind::File, fixed, noreplace)?;
+        let pages = crate::mm::page_up(len) / PAGE;
+        for i in 0..pages {
+            let mut b = alloc::vec![0u8; PAGE as usize];
+            let n = host
+                .fs(|v, r| v.read(r, agent, cap, off + i * PAGE, &mut b))
+                .ok_or(EIO)?
+                .map_err(crate::linux::from_service)?;
+            if n == 0 {
+                break;
+            }
+            b.truncate(n);
+            self.mm(tid)?.fill(start + i * PAGE, &b)?;
+        }
+        Ok(Ret::Val(start as i64))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clone<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        ctx: &UserContext,
+        n: u64,
+        flags: u64,
+        newsp: u64,
+        ptid: u64,
+        ctid: u64,
+        tls: u64,
+        pending: Option<Pending>,
+    ) -> SysResult {
+        use clone_flags as cf;
+        if let Some(Pending { wait: Wait::Vfork { child }, .. }) = pending {
+            return if self.procs.get(&child).is_some_and(|c| c.vfork_parent == Some(tid)) {
+                Ok(Ret::Block(pending.expect("matched")))
+            } else {
+                Ok(Ret::Val(i64::from(child)))
+            };
+        }
+        if flags & !cf::SUPPORTED != 0
+            || (flags & cf::THREAD != 0 && flags & (cf::VM | cf::SIGHAND) != (cf::VM | cf::SIGHAND))
+            || (flags & cf::SIGHAND != 0 && flags & cf::VM == 0)
+        {
+            return Err(EINVAL);
+        }
+        if flags & cf::SETTLS != 0 && tls >= crate::elf::USER_TOP {
+            return Err(EPERM);
+        }
+        let pid = self.pid_of(tid)?;
+        let mut c = ctx.clone();
+        c.set_return(0);
+        if newsp != 0 {
+            c.regs.rsp = newsp;
+        }
+        if flags & cf::SETTLS != 0 {
+            c.fs_base = tls;
+        }
+        let new = self.alloc_id();
+        let clear_tid = if flags & cf::CHILD_CLEARTID != 0 { ctid } else { 0 };
+        let new_thread = Thread { pid, host: None, clear_tid, killed: false, pending: None, futex_woken: false };
+
+        if flags & cf::THREAD != 0 {
+            if flags & cf::PARENT_SETTID != 0 {
+                self.mm(tid)?.write_u32(ptid, new as u32)?;
+            }
+            if flags & cf::CHILD_SETTID != 0 {
+                self.mm(tid)?.write_u32(ctid, new as u32)?;
+            }
+            let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+            p.threads.insert(new);
+            let (agent, name) = (p.agent, p.comm.clone());
+            self.threads.insert(new, new_thread);
+            self.effects.spawn.push(crate::linux::NewThread { tid: new, pid, agent, name, ctx: c });
+            self.stats.threads += 1;
+            return Ok(Ret::Val(i64::from(new)));
+        }
+
+        // A new process: shared memory (vfork / CLONE_VM) or a copy (fork).
+        let parent = &self.procs[&pid];
+        let (comm, rights, parent_mm) = (parent.comm.clone(), parent.rights, parent.mm);
+        let (agent, to_agent, vol) = self.new_agent(host, &comm, rights)?;
+        let mm = if flags & cf::VM != 0 {
+            self.mms.get_mut(&parent_mm).ok_or(EFAULT)?.users += 1;
+            parent_mm
+        } else {
+            let forked = host.new_space().and_then(|space| self.mms[&parent_mm].mm.fork(space));
+            match forked {
+                Ok(m) => self.install_mm(m),
+                Err(e) => {
+                    self.drop_agent(host, agent, to_agent);
+                    return Err(e);
+                }
+            }
+        };
+        let parent = &self.procs[&pid];
+        let fds = parent.fds.clone();
+        for f in fds.values() {
+            if let Some(of) = self.files.get_mut(&f.file) {
+                of.refs += 1;
+            }
+        }
+        let parent = &self.procs[&pid];
+        let ppid = if flags & cf::PARENT != 0 { parent.ppid } else { pid };
+        let child = Proc {
+            ppid,
+            mm,
+            fds,
+            cwd: parent.cwd.clone(),
+            exe: parent.exe.clone(),
+            cmdline: parent.cmdline.clone(),
+            comm: comm.clone(),
+            threads: BTreeSet::from([new]),
+            children: BTreeSet::new(),
+            waiters: BTreeSet::new(),
+            agent,
+            to_agent,
+            vol,
+            rights,
+            exiting: None,
+            zombie: None,
+            vfork_parent: (flags & cf::VFORK != 0).then_some(tid),
+            autoreap: ppid == 0,
+            start_ns: host.now_ns(),
+            umask: parent.umask,
+        };
+        self.procs.insert(new, child);
+        if let Some(pp) = self.procs.get_mut(&ppid) {
+            pp.children.insert(new);
+        }
+        self.threads.insert(new, Thread { pid: new, ..new_thread });
+        if flags & cf::PARENT_SETTID != 0 {
+            let _ = self.mm(tid).and_then(|m| m.write_u32(ptid, new as u32));
+        }
+        if flags & cf::CHILD_SETTID != 0 {
+            let _ = self.mm(new).and_then(|m| m.write_u32(ctid, new as u32));
+        }
+        self.effects.spawn.push(crate::linux::NewThread { tid: new, pid: new, agent, name: comm, ctx: c });
+        self.stats.processes += 1;
+        self.stats.threads += 1;
+        if flags & cf::VFORK != 0 {
+            return Ok(Ret::Block(Pending { nr: n, deadline: None, wait: Wait::Vfork { child: new } }));
+        }
+        Ok(Ret::Val(i64::from(new)))
+    }
+
+    fn execve<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        ctx: &mut UserContext,
+        path: u64,
+        argv: u64,
+        envp: u64,
+    ) -> SysResult {
+        let pid = self.pid_of(tid)?;
+        let path = self.user_str(tid, path)?;
+        let argv = self.string_array(tid, argv)?;
+        let envp = self.string_array(tid, envp)?;
+        let mut abs = self.abs_path(pid, AT_FDCWD, &path)?;
+        if let Route::Proc(rest) = vfs::route(&abs)? {
+            abs = procfs::readlink(self, pid, &rest).map_err(|_| EACCES)?;
+        }
+        let loaded = self.load_program(host, pid, &abs, argv, envp)?;
+        // Point of no return: the old image goes, other threads die.
+        self.kill_threads(pid, Some(tid));
+        let new_mm = self.install_mm(loaded.mm);
+        let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+        let old_mm = core::mem::replace(&mut p.mm, new_mm);
+        p.exe = loaded.exe;
+        p.comm = comm_of(&p.exe);
+        p.cmdline = loaded.cmdline;
+        let vfork_parent = p.vfork_parent.take();
+        let cloexec: Vec<i32> = p.fds.iter().filter(|(_, f)| f.cloexec).map(|(&fd, _)| fd).collect();
+        self.put_mm(old_mm);
+        for fd in cloexec {
+            let _ = self.close_fd(host, pid, fd);
+        }
+        if let Some(t) = self.threads.get_mut(&tid) {
+            t.clear_tid = 0;
+        }
+        if let Some(parent) = vfork_parent {
+            self.wake_tid(parent);
+        }
+        *ctx = loaded.ctx;
+        self.stats.execs += 1;
+        Ok(Ret::Exec)
+    }
+
+    fn wait4(&mut self, tid: Id, pid: Id, which: i32, status: u64, options: u32, rusage: u64) -> SysResult {
+        const WNOHANG: u32 = 1;
+        let me = self.procs.get(&pid).ok_or(ESRCH)?;
+        let matching: Vec<Id> = me.children.iter().copied().filter(|&c| which <= 0 || c == which).collect();
+        if matching.is_empty() {
+            return Err(ECHILD);
+        }
+        if let Some(&c) = matching.iter().find(|c| self.procs.get(c).is_some_and(|p| p.zombie.is_some())) {
+            let st = self.procs[&c].zombie.expect("zombie");
+            if status != 0 {
+                self.put(tid, status, &st.wstatus().to_le_bytes())?;
+            }
+            if rusage != 0 {
+                self.put(tid, rusage, &[0u8; 144])?;
+            }
+            self.procs.remove(&c);
+            if let Some(me) = self.procs.get_mut(&pid) {
+                me.children.remove(&c);
+            }
+            return Ok(Ret::Val(i64::from(c)));
+        }
+        if options & WNOHANG != 0 {
+            return Ok(Ret::Val(0));
+        }
+        self.procs.get_mut(&pid).ok_or(ESRCH)?.waiters.insert(tid);
+        Ok(io_block(nr::WAIT4))
+    }
+
+    fn futex<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        n: u64,
+        a: [u64; 6],
+        pending: Option<Pending>,
+    ) -> SysResult {
+        use futex_op as f;
+        let (uaddr, op, val) = (a[0], a[1], a[2] as u32);
+        let cmd = op & !(f::PRIVATE | f::CLOCK_REALTIME);
+        if uaddr % 4 != 0 {
+            return Err(EINVAL);
+        }
+        let mm = self.mm_id(tid)?;
+        match cmd {
+            f::WAIT | f::WAIT_BITSET => {
+                if let Some(p @ Pending { wait: Wait::Futex { key }, .. }) = pending {
+                    let t = self.threads.get_mut(&tid).ok_or(ESRCH)?;
+                    if core::mem::take(&mut t.futex_woken) {
+                        return Ok(Ret::Val(0));
+                    }
+                    if p.deadline.is_some_and(|d| host.now_ns() >= d) {
+                        if let Some(q) = self.futexes.get_mut(&key) {
+                            q.retain(|w| w.0 != tid);
+                            if q.is_empty() {
+                                self.futexes.remove(&key);
+                            }
+                        }
+                        return Err(ETIMEDOUT);
+                    }
+                    return Ok(Ret::Block(p));
+                }
+                let bitset = if cmd == f::WAIT_BITSET { a[5] as u32 } else { u32::MAX };
+                if bitset == 0 {
+                    return Err(EINVAL);
+                }
+                if self.mm(tid)?.read_u32(uaddr)? != val {
+                    return Err(EAGAIN);
+                }
+                let deadline = if a[3] == 0 {
+                    None
+                } else {
+                    let t = self.read_ts(tid, a[3])?;
+                    Some(if cmd == f::WAIT {
+                        host.now_ns().saturating_add(t)
+                    } else if op & f::CLOCK_REALTIME != 0 {
+                        t.saturating_sub(host.realtime_ns().saturating_sub(host.now_ns()))
+                    } else {
+                        t
+                    })
+                };
+                if deadline.is_some_and(|d| host.now_ns() >= d) {
+                    return Err(ETIMEDOUT);
+                }
+                if let Some(t) = self.threads.get_mut(&tid) {
+                    t.futex_woken = false;
+                }
+                self.futexes.entry((mm, uaddr)).or_default().push_back((tid, bitset));
+                Ok(Ret::Block(Pending { nr: n, deadline, wait: Wait::Futex { key: (mm, uaddr) } }))
+            }
+            f::WAKE | f::WAKE_BITSET => {
+                let mask = if cmd == f::WAKE_BITSET { a[5] as u32 } else { u32::MAX };
+                if mask == 0 {
+                    return Err(EINVAL);
+                }
+                Ok(Ret::Val(self.futex_wake(mm, uaddr, u64::from(val), mask) as i64))
+            }
+            f::REQUEUE | f::CMP_REQUEUE => {
+                if cmd == f::CMP_REQUEUE && self.mm(tid)?.read_u32(uaddr)? != a[5] as u32 {
+                    return Err(EAGAIN);
+                }
+                let woken = self.futex_wake(mm, uaddr, u64::from(val), u32::MAX);
+                let (from, to) = ((mm, uaddr), (mm, a[4]));
+                let mut moved = 0u64;
+                if from != to {
+                    let limit = a[3];
+                    let mut take = Vec::new();
+                    if let Some(q) = self.futexes.get_mut(&from) {
+                        while moved < limit {
+                            let Some(w) = q.pop_front() else { break };
+                            take.push(w);
+                            moved += 1;
+                        }
+                        if q.is_empty() {
+                            self.futexes.remove(&from);
+                        }
+                    }
+                    for w in take {
+                        if let Some(Pending { wait: Wait::Futex { key }, .. }) =
+                            self.threads.get_mut(&w.0).and_then(|t| t.pending.as_mut())
+                        {
+                            *key = to;
+                        }
+                        self.futexes.entry(to).or_default().push_back(w);
+                    }
+                }
+                Ok(Ret::Val((woken + moved) as i64))
+            }
+            _ => Err(ENOSYS),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        n: u64,
+        fds: u64,
+        nfds: usize,
+        timeout: Option<u64>,
+        pending: Option<Pending>,
+    ) -> SysResult {
+        if nfds > 1024 {
+            return Err(EINVAL);
+        }
+        let pid = self.pid_of(tid)?;
+        let mut b = alloc::vec![0u8; nfds * 8];
+        self.mm(tid)?.copy_in(fds, &mut b)?;
+        let mut ready = 0;
+        let mut files = Vec::new();
+        for e in b.as_chunks_mut::<8>().0 {
+            let fd = i32::from_le_bytes(e[..4].try_into().expect("4"));
+            let mut events = u32::from(u16::from_le_bytes([e[4], e[5]]));
+            if events & 0x40 != 0 {
+                events |= ev::IN; // POLLRDNORM
+            }
+            if events & 0x100 != 0 {
+                events |= ev::OUT; // POLLWRNORM
+            }
+            let r = if fd < 0 {
+                0
+            } else {
+                match self.fd(pid, fd) {
+                    Ok(f) => {
+                        files.push(f);
+                        let raw = self.readiness(f);
+                        let mut r = raw & (events | ev::ERR | ev::HUP | ev::NVAL);
+                        if r & ev::IN != 0 && events & 0x40 != 0 {
+                            r |= 0x40;
+                        }
+                        if r & ev::OUT != 0 && events & 0x100 != 0 {
+                            r |= 0x100;
+                        }
+                        r
+                    }
+                    Err(_) => ev::NVAL,
+                }
+            };
+            e[6..8].copy_from_slice(&(r as u16).to_le_bytes());
+            if r != 0 {
+                ready += 1;
+            }
+        }
+        let deadline = pending.and_then(|p| p.deadline).or_else(|| timeout.map(|t| host.now_ns().saturating_add(t)));
+        if ready > 0 || timeout == Some(0) || deadline.is_some_and(|d| host.now_ns() >= d) {
+            self.mm(tid)?.copy_out(fds, &b)?;
+            return Ok(Ret::Val(ready));
+        }
+        self.wait_on(tid, &files);
+        Ok(Ret::Block(Pending { nr: n, deadline, wait: Wait::Other }))
+    }
+
+    fn epoll_ctl(&mut self, tid: Id, pid: Id, epfd: i32, op: u32, fd: i32, event: u64) -> SysResult {
+        const ADD: u32 = 1;
+        const DEL: u32 = 2;
+        const MOD: u32 = 3;
+        self.fd(pid, fd)?;
+        if fd == epfd {
+            return Err(EINVAL);
+        }
+        let ev = if op == DEL {
+            None
+        } else {
+            let mut b = [0u8; 12];
+            self.mm(tid)?.copy_in(event, &mut b)?;
+            Some((u32::from_le_bytes(b[..4].try_into().expect("4")), u64::from_le_bytes(b[4..].try_into().expect("8"))))
+        };
+        let f = self.file_mut(pid, epfd)?;
+        let Obj::Epoll { interest } = &mut f.obj else { return Err(EINVAL) };
+        match (op, ev) {
+            (ADD, Some(e)) => {
+                if interest.contains_key(&fd) {
+                    return Err(EEXIST);
+                }
+                interest.insert(fd, e);
+            }
+            (MOD, Some(e)) => *interest.get_mut(&fd).ok_or(ENOENT)? = e,
+            (DEL, None) => {
+                interest.remove(&fd).ok_or(ENOENT)?;
+            }
+            _ => return Err(EINVAL),
+        }
+        Ok(Ret::Val(0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn epoll_wait<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        n: u64,
+        epfd: i32,
+        events: u64,
+        max: i32,
+        timeout: Option<u64>,
+        pending: Option<Pending>,
+    ) -> SysResult {
+        if max <= 0 || max > 4096 {
+            return Err(EINVAL);
+        }
+        let pid = self.pid_of(tid)?;
+        let Obj::Epoll { interest } = &self.file(pid, epfd)?.obj else { return Err(EINVAL) };
+        let interest: Vec<(i32, (u32, u64))> = interest.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut out = Vec::new();
+        let mut files = Vec::new();
+        let mut fired = Vec::new();
+        for (fd, (want, data)) in interest {
+            let Ok(file) = self.fd(pid, fd) else { continue };
+            files.push(file);
+            let r = self.readiness(file) & (want | ev::ERR | ev::HUP);
+            if r != 0 && out.len() < max as usize * 12 {
+                out.extend_from_slice(&r.to_le_bytes());
+                out.extend_from_slice(&data.to_le_bytes());
+                if want & ev::ONESHOT != 0 {
+                    fired.push(fd);
+                }
+            }
+        }
+        let deadline = pending.and_then(|p| p.deadline).or_else(|| timeout.map(|t| host.now_ns().saturating_add(t)));
+        if !out.is_empty() || timeout == Some(0) || deadline.is_some_and(|d| host.now_ns() >= d) {
+            self.mm(tid)?.copy_out(events, &out)?;
+            if let Ok(f) = self.file_mut(pid, epfd)
+                && let Obj::Epoll { interest } = &mut f.obj
+            {
+                for fd in fired {
+                    if let Some(e) = interest.get_mut(&fd) {
+                        e.0 = 0;
+                    }
+                }
+            }
+            return Ok(Ret::Val((out.len() / 12) as i64));
+        }
+        self.wait_on(tid, &files);
+        Ok(Ret::Block(Pending { nr: n, deadline, wait: Wait::Other }))
+    }
+}

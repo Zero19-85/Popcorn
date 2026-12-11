@@ -1065,7 +1065,18 @@ enum UserBacking {
 
 struct UserRegion {
     pages: usize,
+    access: UserAccess,
     backing: UserBacking,
+}
+
+/// A user-memory copy touched a page that is not mapped with the needed
+/// access ([`AddressSpace::read_user`] / [`AddressSpace::write_user`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserFault {
+    /// First faulting address.
+    pub addr: u64,
+    /// The copy wanted to write.
+    pub write: bool,
 }
 
 struct ProcessRoot {
@@ -1218,7 +1229,7 @@ impl AddressSpace {
             return Err((e, frame));
         }
         drop(vm);
-        regions.insert(va, UserRegion { pages: 1, backing: UserBacking::Private(frame) });
+        regions.insert(va, UserRegion { pages: 1, access, backing: UserBacking::Private(frame) });
         Ok(())
     }
 
@@ -1242,7 +1253,8 @@ impl AddressSpace {
             }
         }
         drop(vm);
-        regions.insert(va, UserRegion { pages: shm.pages(), backing: UserBacking::Shared(shm.clone()) });
+        let access = if writable { UserAccess::ReadWrite } else { UserAccess::ReadOnly };
+        regions.insert(va, UserRegion { pages: shm.pages(), access, backing: UserBacking::Shared(shm.clone()) });
         Ok(())
     }
 
@@ -1267,6 +1279,78 @@ impl AddressSpace {
             UserBacking::Private(f) => Some(f),
             UserBacking::Shared(_) => None,
         })
+    }
+
+    /// Copy user memory at `va` into `buf`, as user code would read it:
+    /// every byte must lie in a page mapped in this space (any access
+    /// allows reading). Copies nothing on failure. Private pages are read
+    /// through their owned frame; shared regions refuse (they are exposed
+    /// to the kernel as atomics only).
+    pub fn read_user(&self, va: u64, buf: &mut [u8]) -> Result<(), UserFault> {
+        self.copy_user(va, buf.len(), false, |frame, off, at, len| frame.read_bytes(off, &mut buf[at..at + len]))
+    }
+
+    /// Copy `data` into user memory at `va`, as user code would write it:
+    /// every byte must lie in a private page mapped rw-. Writes nothing on
+    /// failure.
+    pub fn write_user(&self, va: u64, data: &[u8]) -> Result<(), UserFault> {
+        self.copy_user(va, data.len(), true, |frame, off, at, len| frame.write_bytes(off, &data[at..at + len]))
+    }
+
+    /// Check every page of `[va, va + len)` first, then copy page by page
+    /// with the regions lock held (so no page can be unmapped and released
+    /// in between).
+    fn copy_user(
+        &self,
+        va: u64,
+        len: usize,
+        write: bool,
+        mut copy: impl FnMut(&PhysFrame, u64, usize, usize) -> bool,
+    ) -> Result<(), UserFault> {
+        let fault = |addr| UserFault { addr, write };
+        let p = self.0.as_deref().ok_or(fault(va))?;
+        if len == 0 {
+            return Ok(());
+        }
+        let end = va.checked_add(len as u64).filter(|&e| e <= user_limit()).ok_or(fault(va))?;
+        let regions = p.regions.lock();
+        let frame_at = |page: u64| -> Option<&PhysFrame> {
+            let (start, r) = regions.range(..=page).next_back()?;
+            let inside = page < start + r.pages as u64 * 4096;
+            let allowed = !write || r.access == UserAccess::ReadWrite;
+            match &r.backing {
+                UserBacking::Private(f) if inside && allowed => Some(f),
+                _ => None,
+            }
+        };
+        let mut page = va & !0xfff;
+        while page < end {
+            if frame_at(page).is_none() {
+                return Err(fault(page.max(va)));
+            }
+            page += 4096;
+        }
+        let mut at = 0usize;
+        let mut cur = va;
+        while cur < end {
+            let page = cur & !0xfff;
+            let n = ((page + 4096).min(end) - cur) as usize;
+            let frame = frame_at(page).ok_or(fault(cur))?;
+            if !copy(frame, cur - page, at, n) {
+                return Err(fault(cur));
+            }
+            at += n;
+            cur += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Access of the user page mapped at `va` (page-aligned), if any.
+    pub fn user_access(&self, va: u64) -> Option<UserAccess> {
+        let p = self.0.as_deref()?;
+        let regions = p.regions.lock();
+        let (start, r) = regions.range(..=va).next_back()?;
+        (va < start + r.pages as u64 * 4096).then_some(r.access)
     }
 
     /// Translate a user address through this space's tables.

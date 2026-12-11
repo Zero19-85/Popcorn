@@ -221,6 +221,7 @@ fn irq_safe_lock(n: usize) {
     wait_until(100, || TICK_LOCKS.load(Ordering::Relaxed) > ticks_seen + n as u64);
     irq::set_tick_handler(tick_idle);
     wait_until(50, || false);
+    crate::platform::install_tick_handler();
     let total = *COUNTER.lock();
     let ticks = TICK_LOCKS.load(Ordering::Relaxed);
     assert_eq!(total, HAMMER * n as u64 + ticks, "selftest: lost updates under contention");

@@ -69,9 +69,20 @@ dependencies = [
  "popcorn-fs",
  "popcorn-hal",
  "popcorn-iommu",
+ "popcorn-linux-abi",
  "popcorn-mm",
  "popcorn-nvme",
  "popcorn-ring",
+]
+
+[[package]]
+name = "popcorn-linux-abi"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-cap",
+ "popcorn-frame",
+ "popcorn-fs",
 ]
 
 [[package]]
@@ -101,3 +112,6 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "3.0.0"
+dependencies = [
+ "popcorn-fs",
+]

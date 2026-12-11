@@ -460,7 +460,8 @@ extern "C" fn ap_main(cpu: &'static PerCpu) -> ! {
     idle()
 }
 
-/// AP idle loop: run posted calls (interrupts enabled), otherwise `hlt`.
+/// AP idle loop: run posted calls (interrupts enabled), then the idle hook
+/// (the scheduler), otherwise `hlt`.
 #[cfg(target_os = "none")]
 fn idle() -> ! {
     let me = current();
@@ -473,11 +474,49 @@ fn idle() -> ! {
                 f(arg);
                 me.call_done.fetch_add(1, Ordering::AcqRel);
             }
-            // `sti; hlt`: a wake-up IPI that arrives after the check above is
-            // held pending until `sti`, then ends the `hlt`.
-            None => crate::cpu::wait_for_interrupt(),
+            None => {
+                // Interrupts are still off: anything the hook found nothing to
+                // do about and that is signalled later comes with a wake-up
+                // IPI, held pending until `sti` and ending the `hlt`.
+                if !idle_hook().is_some_and(|f| f()) {
+                    crate::cpu::wait_for_interrupt();
+                }
+            }
         }
     }
+}
+
+/// Idle hook: called by idle APs with interrupts disabled; returns whether
+/// it did any work (then the loop polls again instead of halting).
+pub type IdleHook = fn() -> bool;
+
+static IDLE_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+fn idle_hook() -> Option<IdleHook> {
+    let p = IDLE_HOOK.load(Ordering::Acquire);
+    // SAFETY: only `set_idle_hook` stores into IDLE_HOOK, and only values
+    // cast from an `IdleHook` (a non-null fn pointer, pointer-sized).
+    (!p.is_null()).then(|| unsafe { core::mem::transmute::<*mut (), IdleHook>(p) })
+}
+
+/// Install the function idle APs call before halting (the kernel's
+/// scheduler: it may switch to a ready context and return later). It runs
+/// with interrupts disabled; anything that makes work for an idle CPU must
+/// [`kick`] it.
+pub fn set_idle_hook(hook: IdleHook) {
+    IDLE_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
+/// Send CPU `index` a wake-up IPI: ends its `hlt`, or makes Ring-3 code
+/// running there exit `user::run` with `Exit::Interrupted` (a reschedule
+/// request). Returns `false` for the calling CPU or an offline one.
+pub fn kick(index: usize) -> bool {
+    let Some(c) = cpu(index).filter(|c| c.online.load(Ordering::Acquire)) else { return false };
+    if index == cpu_index() {
+        return false;
+    }
+    crate::apic::send_frame_ipi(c.apic_id.load(Ordering::Relaxed), crate::irq::WAKE_VECTOR);
+    true
 }
 
 // ---------------------------------------------------------------------------

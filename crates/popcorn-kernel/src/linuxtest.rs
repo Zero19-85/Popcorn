@@ -1,0 +1,179 @@
+//! Self-test: the Linux personality runs an unmodified static musl binary
+//! from PopcornFS (`cargo xtask disk`: `/sbin/init` -> `/bin/sh /etc/rc` ->
+//! the suite and a shell pipeline), twice, and must give everything back.
+//!
+//! What the user side proves is printed by the programs themselves (the
+//! suite's lines); this side checks how they ended, that bad executables
+//! and missing authority are refused, and that the second run leaves the
+//! machine exactly as the first did: same frames owned, same page tables,
+//! same agents and capabilities, no personality residue.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use popcorn_agent::{sched, with_registry};
+use popcorn_cap::Rights;
+use popcorn_frame::mem;
+use popcorn_linux_abi::{ExitStatus, errno};
+
+use crate::storage::STORAGE;
+use crate::{kprintln, linux, platform};
+
+const ENV: &[&str] = &["HOME=/", "PATH=/bin:/sbin", "TERM=linux"];
+
+/// Resource counts that must not drift from one run to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Usage {
+    owned_frames: u64,
+    page_tables: u64,
+    heap_blocks: u64,
+    agents: usize,
+    personality_caps: usize,
+    sched_threads: usize,
+}
+
+fn usage() -> Usage {
+    // Bring PopcornFS's own memory to a canonical state first: the dedup
+    // index rebuilt from live extents only, no cached tree nodes.
+    with_fs(|fs| {
+        fs.gc().expect("selftest: gc");
+        fs.drop_caches();
+    });
+    let c = mem::census();
+    let h = popcorn_mm::heap().map(|h| h.stats()).unwrap_or_default();
+    let cfg_agent = linux::agent().expect("personality");
+    let (agents, personality_caps) = with_registry(|r| {
+        let a = r.agent(cfg_agent).expect("linux agent");
+        (r.agents().count(), r.caps().len(a.caps()))
+    });
+    Usage {
+        owned_frames: c.owned,
+        page_tables: c.page_tables,
+        heap_blocks: h.allocs - h.frees,
+        agents,
+        personality_caps,
+        sched_threads: sched::live_threads(),
+    }
+}
+
+/// A minimal ELF64 executable whose only segment is writable and
+/// executable.
+fn wx_elf() -> Vec<u8> {
+    let mut f = vec![0u8; 0x1010];
+    f[0..4].copy_from_slice(b"\x7fELF");
+    f[4..7].copy_from_slice(&[2, 1, 1]);
+    f[16..18].copy_from_slice(&2u16.to_le_bytes());
+    f[18..20].copy_from_slice(&62u16.to_le_bytes());
+    f[20..24].copy_from_slice(&1u32.to_le_bytes());
+    f[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes());
+    f[32..40].copy_from_slice(&64u64.to_le_bytes());
+    f[52..54].copy_from_slice(&64u16.to_le_bytes());
+    f[54..56].copy_from_slice(&56u16.to_le_bytes());
+    f[56..58].copy_from_slice(&1u16.to_le_bytes());
+    let ph = &mut f[64..120];
+    ph[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    ph[4..8].copy_from_slice(&7u32.to_le_bytes()); // R | W | X
+    ph[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    ph[16..24].copy_from_slice(&0x40_1000u64.to_le_bytes());
+    ph[32..40].copy_from_slice(&16u64.to_le_bytes());
+    ph[40..48].copy_from_slice(&16u64.to_le_bytes());
+    ph[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+    f
+}
+
+fn with_fs<R>(f: impl FnOnce(&mut popcorn_fs::PopcornFs<crate::storage::NvmeDisk>) -> R) -> R {
+    let mut st = STORAGE.lock();
+    f(st.volume.as_mut().expect("selftest: volume").fs())
+}
+
+fn refusals() {
+    let rw = Rights::READ | Rights::WRITE;
+    let spawn = |path: &str, rights| linux::spawn(path, &["x"], ENV, rights).expect_err("selftest: must be refused");
+    let motd = spawn("/etc/motd", rw);
+    with_fs(|fs| {
+        fs.write_file("/tmp/wx", &wx_elf()).expect("write /tmp/wx");
+        fs.commit().expect("commit");
+    });
+    let wx = spawn("/tmp/wx", rw);
+    with_fs(|fs| {
+        fs.unlink("/tmp/wx").expect("unlink /tmp/wx");
+        fs.commit().expect("commit");
+    });
+    let none = spawn("/bin/none", rw);
+    let norights = spawn("/bin/lxtest", Rights::NONE);
+    assert_eq!((motd, wx, none, norights), (errno::ENOEXEC, errno::EACCES, errno::ENOENT, errno::EACCES));
+    kprintln!(
+        "selftest: linux refused: /etc/motd -> ENOEXEC ({}), W+X segment -> EACCES ({}), /bin/none -> ENOENT ({}), no volume rights -> EACCES ({})",
+        -motd,
+        -wx,
+        -none,
+        -norights
+    );
+}
+
+/// Run `/sbin/init` to completion; wait until its threads are gone too.
+fn run_init(run: u32) {
+    let before = linux::snapshot().expect("personality");
+    let sched0 = sched::stats();
+    let start = platform::now_ns();
+    let pid =
+        linux::spawn("/sbin/init", &["init"], ENV, Rights::READ | Rights::WRITE).expect("selftest: spawn /sbin/init");
+    let status = linux::wait(pid);
+    // The process is a zombie before its last kernel thread has unwound.
+    sched::wait_until(|| sched::live_threads() == 0);
+    let ms = (platform::now_ns() - start) / 1_000_000;
+    let after = linux::snapshot().expect("personality");
+    let sched1 = sched::stats();
+    let d = |f: fn(&popcorn_linux_abi::Stats) -> u64| f(&after.stats) - f(&before.stats);
+    assert_eq!(status, Some(ExitStatus::Code(0)), "selftest: /sbin/init run {run} failed");
+    kprintln!(
+        "selftest: linux run {}: /sbin/init exit code 0 in {} ms; {} syscalls, {} processes, {} threads, {} execs, {} demand faults, {} blocking waits, {} kills",
+        run,
+        ms,
+        d(|s| s.syscalls),
+        d(|s| s.processes),
+        d(|s| s.threads),
+        d(|s| s.execs),
+        d(|s| s.page_faults),
+        d(|s| s.blocks),
+        d(|s| s.kills),
+    );
+    kprintln!(
+        "selftest: linux scheduler: {} wake-ups, {} steals by idle CPUs",
+        sched1.wakeups - sched0.wakeups,
+        sched1.steals - sched0.steals
+    );
+    if !after.stats.unknown.is_empty() {
+        kprintln!("selftest: linux unimplemented system calls seen: {:?}", after.stats.unknown);
+    }
+}
+
+/// Boot-time self-test entry.
+pub fn run() {
+    assert!(linux::agent().is_some(), "selftest: no Linux personality (is a PopcornFS volume attached?)");
+    refusals();
+    run_init(1);
+    let first = usage();
+    run_init(2);
+    let second = usage();
+    let snap = linux::snapshot().expect("personality");
+    assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: personality residue");
+    kprintln!(
+        "selftest: linux teardown: 0 processes, 0 threads, 0 open files, 0 pipes, 0 address spaces; frames owned {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, personality caps {} -> {}, kernel threads {} -> {}",
+        first.owned_frames,
+        second.owned_frames,
+        first.page_tables,
+        second.page_tables,
+        first.heap_blocks,
+        second.heap_blocks,
+        first.agents,
+        second.agents,
+        first.personality_caps,
+        second.personality_caps,
+        first.sched_threads,
+        second.sched_threads,
+    );
+    assert_eq!(first, second, "selftest: resources leaked between runs");
+    kprintln!("selftest: linux second run left every count unchanged: zero leaks");
+    kprintln!("selftest: linux OK");
+}

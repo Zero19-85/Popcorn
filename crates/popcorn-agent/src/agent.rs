@@ -468,6 +468,12 @@ impl Registry {
         Ok(())
     }
 
+    /// Drop the record of an exited agent (its audit log included); for
+    /// short-lived agents such as user processes, once nobody needs it.
+    pub fn forget(&mut self, agent: AgentId) -> Option<ExitedAgent> {
+        self.exited.remove(&agent)
+    }
+
     /// `agent` exits: its table is destroyed, which revokes everything it
     /// derived to others. Its unused budget is not returned (by design: a
     /// parent reclaims budget explicitly via [`transfer`](Self::transfer)).

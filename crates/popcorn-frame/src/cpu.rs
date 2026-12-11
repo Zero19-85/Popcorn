@@ -47,6 +47,25 @@ pub fn rdtsc() -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
+/// A 64-bit value from the CPU's hardware random number generator
+/// (`RDRAND`, retried a few times), or `None` if the CPU has none or it
+/// keeps failing. Callers mix it with other sources; never trust it alone.
+pub fn rdrand64() -> Option<u64> {
+    if cpuid(1, 0).ecx & (1 << 30) == 0 {
+        return None;
+    }
+    for _ in 0..10 {
+        let (value, ok): (u64, u8);
+        // SAFETY: CPUID.1:ECX.RDRAND[bit 30] is set, so the instruction
+        // exists; it only writes the output register and CF.
+        unsafe { asm!("rdrand {v}", "setc {ok}", v = out(reg) value, ok = out(reg_byte) ok, options(nomem, nostack)) }
+        if ok != 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
 /// Flush the cache line holding `va` to memory (for non-snooping IOMMU walks).
 pub(crate) fn clflush(va: u64) {
     // SAFETY: CLFLUSH writes back/invalidates a line; it never changes the

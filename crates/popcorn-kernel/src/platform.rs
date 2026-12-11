@@ -294,6 +294,7 @@ pub fn init_apic() {
     CLOCK.init(|c| *c = Some(cal));
     let count = time::periodic_count(cal.lapic_hz, TICK_DIVIDE.value(), TICK_HZ).expect("tick count");
     TICK_COUNT.init(|c| *c = count);
+    install_tick_handler();
     apic::timer_start(count, TICK_DIVIDE, true).expect("BSP timer");
     cpu::enable_interrupts();
     kprintln!(
@@ -343,6 +344,16 @@ pub fn init_ring3() {
 fn probe_topology(_: usize) {
     let t = topology::probe(smp::cpu_index(), frame_cpuid);
     RAW_TOPOLOGY.lock().push(t);
+}
+
+/// The kernel's timer hook: wake sleeping threads whose deadline passed.
+fn on_tick(_cpu: usize, _ticks: u64) {
+    popcorn_agent::sched::tick(now_ns());
+}
+
+/// (Re)install the kernel's timer hook (self-tests replace it for a while).
+pub fn install_tick_handler() {
+    popcorn_frame::irq::set_tick_handler(on_tick);
 }
 
 fn start_tick(_: usize) {

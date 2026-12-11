@@ -1,0 +1,261 @@
+//! `/proc` and `/sys`: files generated from personality and kernel state
+//! when opened (a consistent snapshot per open).
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use crate::errno::*;
+use crate::linux::{Host, Id, Linux, Obj};
+use crate::mm::{PAGE, UserSpace};
+use crate::vfs::{Dirent, Kind, makedev};
+
+/// Kernel release reported by `uname` and `/proc/version`.
+pub const RELEASE: &str = "6.6.0-popcorn";
+/// Kernel version string.
+pub const VERSION: &str = "#1 SMP Popcorn framekernel (Linux x86-64 personality)";
+
+/// What opening a node yields.
+pub(crate) enum Opened {
+    File(Vec<u8>),
+    Dir(Vec<Dirent>),
+    /// A link to a PopcornFS path, followed.
+    Follow(String),
+}
+
+/// Metadata of a node.
+pub(crate) struct Node {
+    pub ino: u64,
+    pub kind: Kind,
+    pub size: u64,
+}
+
+/// Stable inode number for a virtual path (FNV-1a).
+pub(crate) fn ino(path: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    h | 1 << 40
+}
+
+const TOP_FILES: &[&str] = &["cpuinfo", "filesystems", "loadavg", "meminfo", "mounts", "stat", "uptime", "version"];
+const PID_FILES: &[&str] = &["cmdline", "comm", "maps", "stat", "status"];
+
+fn dir(path: &str, names: &[(&str, Kind)]) -> Opened {
+    Opened::Dir(
+        names.iter().map(|&(n, k)| Dirent { ino: ino(&format!("{path}/{n}")), kind: k, name: n.into() }).collect(),
+    )
+}
+
+/// Split `rest` into (pid, remainder) for `self` / `<pid>` paths.
+fn pid_path<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Option<(Id, String)> {
+    let (head, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let pid = if head == "self" { me } else { head.parse::<Id>().ok()? };
+    l.procs.contains_key(&pid).then(|| (pid, tail.to_string()))
+}
+
+/// Open `/proc/<rest>` for process `me`.
+pub(crate) fn open<S: UserSpace, H: Host<Space = S>>(
+    l: &Linux<S>,
+    host: &mut H,
+    me: Id,
+    rest: &str,
+) -> Result<Opened, Errno> {
+    let sys = host.system();
+    if rest.is_empty() {
+        let mut entries: Vec<Dirent> = TOP_FILES
+            .iter()
+            .map(|n| Dirent { ino: ino(&format!("/proc/{n}")), kind: Kind::File, name: (*n).into() })
+            .collect();
+        entries.push(Dirent { ino: ino("/proc/self"), kind: Kind::Link, name: "self".into() });
+        for &pid in l.procs.keys() {
+            entries.push(Dirent { ino: ino(&format!("/proc/{pid}")), kind: Kind::Dir, name: pid.to_string() });
+        }
+        return Ok(Opened::Dir(entries));
+    }
+    if let Some((pid, tail)) = pid_path(l, me, rest) {
+        return open_pid(l, host, pid, &tail);
+    }
+    let text = match rest {
+        "meminfo" => format!(
+            "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\nCached:                0 kB\n",
+            sys.mem_total / 1024,
+            sys.mem_free / 1024,
+            sys.mem_free / 1024
+        ),
+        "cpuinfo" => {
+            let mut s = String::new();
+            for i in 0..sys.cpus {
+                let _ = write!(
+                    s,
+                    "processor\t: {i}\nvendor_id\t: Popcorn\nmodel name\t: x86-64-v3\nflags\t\t: fpu sse sse2 popcnt lzcnt bmi1 bmi2 movbe\n\n"
+                );
+            }
+            s
+        }
+        "uptime" => {
+            let cs = sys.uptime_ns / 10_000_000;
+            format!("{}.{:02} 0.00\n", cs / 100, cs % 100)
+        }
+        "version" => format!("Linux version {RELEASE} (popcorn@popcorn) {VERSION}\n"),
+        "mounts" => "popcornfs / popcornfs rw 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n".into(),
+        "filesystems" => "\tpopcornfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\n".into(),
+        "loadavg" => format!("0.00 0.00 0.00 {}/{} {}\n", l.threads.len(), l.threads.len(), l.next_id - 1),
+        "stat" => format!(
+            "cpu  0 0 0 0 0 0 0 0 0 0\nbtime 0\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
+            l.stats.processes,
+            l.threads.len()
+        ),
+        _ => return Err(ENOENT),
+    };
+    Ok(Opened::File(text.into_bytes()))
+}
+
+fn open_pid<S: UserSpace, H: Host<Space = S>>(
+    l: &Linux<S>,
+    host: &mut H,
+    pid: Id,
+    tail: &str,
+) -> Result<Opened, Errno> {
+    let p = l.procs.get(&pid).ok_or(ENOENT)?;
+    let base = format!("/proc/{pid}");
+    if tail.is_empty() {
+        let mut names: Vec<(&str, Kind)> = PID_FILES.iter().map(|&n| (n, Kind::File)).collect();
+        names.extend([("cwd", Kind::Link), ("exe", Kind::Link), ("fd", Kind::Dir)]);
+        return Ok(dir(&base, &names));
+    }
+    let mm = l.mms.get(&p.mm).map(|m| &m.mm);
+    let (vsize, rss) = mm.map_or((0, 0), |m| (m.vsize(), m.pages() as u64));
+    let text = match tail {
+        "cmdline" => return Ok(Opened::File(p.cmdline.clone())),
+        "comm" => format!("{}\n", p.comm),
+        "maps" => mm.map(|m| m.maps(&p.exe)).unwrap_or_default(),
+        "stat" => {
+            let state = if p.zombie.is_some() { 'Z' } else { 'R' };
+            let start = p.start_ns.saturating_sub(l.boot_ns) / 10_000_000;
+            format!(
+                "{pid} ({}) {state} {} {pid} {pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {} 0 {start} {vsize} {rss} \
+                 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                p.comm,
+                p.ppid,
+                p.threads.len().max(1),
+            )
+        }
+        "status" => format!(
+            "Name:\t{}\nUmask:\t{:04o}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n\
+             Threads:\t{}\nVmSize:\t{:>8} kB\nVmRSS:\t{:>8} kB\nAgent:\t{}\n",
+            p.comm,
+            p.umask,
+            if p.zombie.is_some() { "Z (zombie)" } else { "R (running)" },
+            p.ppid,
+            p.threads.len(),
+            vsize / 1024,
+            rss * PAGE / 1024,
+            p.agent,
+        ),
+        "exe" => return Ok(Opened::Follow(p.exe.clone())),
+        "fd" => {
+            let fds: Vec<String> = p.fds.keys().map(|fd| fd.to_string()).collect();
+            let names: Vec<(&str, Kind)> = fds.iter().map(|s| (s.as_str(), Kind::Link)).collect();
+            return Ok(dir(&format!("{base}/fd"), &names));
+        }
+        "cwd" => return Err(EISDIR),
+        _ => {
+            let _ = host;
+            return Err(ENOENT);
+        }
+    };
+    Ok(Opened::File(text.into_bytes()))
+}
+
+/// Metadata of `/proc/<rest>`.
+pub(crate) fn lookup<S: UserSpace, H: Host<Space = S>>(
+    l: &mut Linux<S>,
+    host: &mut H,
+    me: Id,
+    rest: &str,
+) -> Result<Node, Errno> {
+    let path = format!("/proc/{rest}");
+    if let Some((pid, tail)) = pid_path(l, me, rest) {
+        if tail == "cwd" {
+            return Ok(Node { ino: ino(&path), kind: Kind::Dir, size: 0 });
+        }
+        if tail.starts_with("fd/") {
+            readlink(l, me, rest)?;
+            return Ok(Node { ino: ino(&path), kind: Kind::Link, size: 0 });
+        }
+        if tail == "exe" {
+            let exe = l.procs[&pid].exe.clone();
+            let st = l.stat_path(host, me, &exe)?;
+            return Ok(Node { ino: st.ino, kind: Kind::File, size: st.size });
+        }
+    }
+    match open(l, host, me, rest)? {
+        Opened::File(d) => Ok(Node { ino: ino(&path), kind: Kind::File, size: d.len() as u64 }),
+        Opened::Dir(_) => Ok(Node { ino: ino(&path), kind: Kind::Dir, size: 0 }),
+        Opened::Follow(_) => Ok(Node { ino: ino(&path), kind: Kind::Link, size: 0 }),
+    }
+}
+
+/// `readlink` under `/proc`.
+pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result<String, Errno> {
+    if rest == "self" {
+        return Ok(me.to_string());
+    }
+    let (pid, tail) = pid_path(l, me, rest).ok_or(ENOENT)?;
+    let p = &l.procs[&pid];
+    match tail.as_str() {
+        "exe" => Ok(p.exe.clone()),
+        "cwd" => Ok(p.cwd.clone()),
+        t => {
+            let fd: i32 = t.strip_prefix("fd/").and_then(|n| n.parse().ok()).ok_or(EINVAL)?;
+            let file = p.fds.get(&fd).ok_or(ENOENT)?.file;
+            Ok(match l.files.get(&file).map(|f| &f.obj) {
+                Some(Obj::Vol { path, .. } | Obj::Synth { path, .. } | Obj::SynthDir { path, .. }) => path.clone(),
+                Some(Obj::PipeR(id) | Obj::PipeW(id)) => format!("pipe:[{id}]"),
+                Some(Obj::Dev(d, rdev)) => {
+                    match crate::vfs::DEVICES.iter().find(|x| x.1 == *d && makedev(x.2, x.3) == *rdev) {
+                        Some(x) => format!("/dev/{}", x.0),
+                        None => format!("/dev/char/{}:{}", rdev >> 8, rdev & 0xff),
+                    }
+                }
+                Some(Obj::Epoll { .. }) => "anon_inode:[eventpoll]".into(),
+                None => return Err(ENOENT),
+            })
+        }
+    }
+}
+
+/// Open `/sys/<rest>`.
+pub(crate) fn sys_open<H: Host>(host: &mut H, rest: &str) -> Result<Opened, Errno> {
+    let cpus = host.system().cpus.max(1);
+    let path = format!("/sys/{rest}");
+    Ok(match rest {
+        "" => dir("/sys", &[("devices", Kind::Dir), ("kernel", Kind::Dir)]),
+        "devices" => dir(&path, &[("system", Kind::Dir)]),
+        "devices/system" => dir(&path, &[("cpu", Kind::Dir)]),
+        "devices/system/cpu" => dir(
+            &path,
+            &[("online", Kind::File), ("possible", Kind::File), ("present", Kind::File), ("kernel_max", Kind::File)],
+        ),
+        "devices/system/cpu/online" | "devices/system/cpu/possible" | "devices/system/cpu/present" => {
+            Opened::File(if cpus == 1 { "0\n".into() } else { format!("0-{}\n", cpus - 1) }.into_bytes())
+        }
+        "devices/system/cpu/kernel_max" => Opened::File(b"255\n".to_vec()),
+        "kernel" => dir(&path, &[("osrelease", Kind::File), ("personality", Kind::File)]),
+        "kernel/osrelease" => Opened::File(format!("{RELEASE}\n").into_bytes()),
+        "kernel/personality" => Opened::File(b"linux-x86_64\n".to_vec()),
+        _ => return Err(ENOENT),
+    })
+}
+
+/// Metadata of `/sys/<rest>`.
+pub(crate) fn sys_lookup<H: Host>(host: &mut H, rest: &str) -> Result<Node, Errno> {
+    let path = format!("/sys/{rest}");
+    match sys_open(host, rest)? {
+        Opened::File(d) => Ok(Node { ino: ino(&path), kind: Kind::File, size: d.len() as u64 }),
+        _ => Ok(Node { ino: ino(&path), kind: Kind::Dir, size: 0 }),
+    }
+}

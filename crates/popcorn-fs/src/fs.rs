@@ -1051,6 +1051,12 @@ impl<D: BlockDevice> PopcornFs<D> {
         Ok(GcReport { live, freed: before.saturating_sub(live), unreadable })
     }
 
+    /// Forget every cached tree node (they are re-read and re-verified on
+    /// demand). For memory pressure and exact memory accounting.
+    pub fn drop_caches(&mut self) {
+        self.cache.clear();
+    }
+
     /// Read and verify every node and extent reachable from any live root.
     pub fn scrub(&mut self) -> Result<ScrubReport, FsError> {
         let mut report = ScrubReport::default();

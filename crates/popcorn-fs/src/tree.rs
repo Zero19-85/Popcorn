@@ -97,6 +97,9 @@ impl NodeCache {
     fn get(&self, p: &Ptr) -> Option<Arc<Node<Ptr>>> {
         self.map.get(&p.block).filter(|(h, _)| *h == p.hash).map(|(_, n)| n.clone())
     }
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+    }
     fn put(&mut self, p: &Ptr, n: Arc<Node<Ptr>>) {
         if self.map.len() >= CACHE_NODES {
             self.map.clear();

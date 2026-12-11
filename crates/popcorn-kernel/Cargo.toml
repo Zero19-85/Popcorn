@@ -35,6 +35,7 @@ selftest-ring = ["selftest"]            # cross-CPU zero-copy SPSC/MPSC ring thr
 selftest-bus = ["selftest"]             # intent dispatch between two capability-scoped agents on two CPUs, audit
 selftest-user = ["selftest"]            # Ring 3: SYSCALL/SYSRET round trips (BSP + AP), user rings, faults, preemption
 selftest-nvme = ["selftest"]            # NVMe under the IOMMU: per-CPU queues + MSI-X, PopcornFS format/snapshot/corrupt/rollback/remount
+selftest-linux = ["selftest"]           # Linux personality: a static musl ELF from PopcornFS (execve, pipes, /proc, mmap, futex, threads), run twice, zero leaks
 
 [dependencies]
 popcorn-frame.workspace = true
@@ -47,6 +48,7 @@ popcorn-ring.workspace = true
 popcorn-bus.workspace = true
 popcorn-nvme.workspace = true
 popcorn-fs.workspace = true
+popcorn-linux-abi.workspace = true
 popcorn-console.workspace = true
 
 [lints]

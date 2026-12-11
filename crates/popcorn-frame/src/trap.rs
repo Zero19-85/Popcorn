@@ -287,8 +287,9 @@ pub(crate) extern "C" fn dispatch(frame: &TrapFrame) {
     if frame.vector >= 32 {
         let vector = frame.vector as u8;
         crate::irq::dispatch(vector);
-        // The timer preempts Ring 3: hand control back to the kernel.
-        if from_user && vector == crate::irq::TIMER_VECTOR {
+        // The timer and the wake-up IPI (a reschedule request, see
+        // `smp::kick`) preempt Ring 3: hand control back to the kernel.
+        if from_user && (vector == crate::irq::TIMER_VECTOR || vector == crate::irq::WAKE_VECTOR) {
             crate::user::exit_from_trap(frame, 0, true);
         }
         return;

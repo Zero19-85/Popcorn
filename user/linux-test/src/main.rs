@@ -1,0 +1,526 @@
+//! Popcorn's Linux-personality test program.
+//!
+//! An ordinary Rust std program, statically linked against musl for
+//! `x86_64-unknown-linux-musl` and run *unmodified* by Popcorn's Linux
+//! personality from PopcornFS. One multi-call binary (dispatched on the
+//! base name of `argv[0]`, or on its first argument when called as
+//! `lxtest`):
+//!
+//! * `init`: the first process: bumps `/var/boot-count`, runs `/etc/rc` with
+//!   `/bin/sh` and exits with its status.
+//! * `sh`: a tiny shell: one pipeline per line (`a | b | c`), stops at the
+//!   first failing line. Words name commands of this binary (run with
+//!   `argv[0]` set to the word) or absolute paths.
+//! * `suite`: the integration tests (processes, threads, futexes, pipes,
+//!   `/proc`, memory, files, preemption); prints one line per test.
+//! * tools: `echo`, `cat`, `wc`, `upper`, `ls`, `ps`, `sleep`, `exit`,
+//!   `true`, `false`.
+
+#![forbid(unsafe_code)]
+
+use std::io::{Read, Write};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::{self, Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+use std::{env, fs, thread};
+
+/// This binary on the volume.
+const SELF: &str = "/bin/lxtest";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    let base = args.first().map(|a| a.rsplit('/').next().unwrap_or(a).to_string()).unwrap_or_default();
+    let (cmd, rest) =
+        if base == "lxtest" && args.len() > 1 { (args[1].clone(), &args[2..]) } else { (base, &args[1..]) };
+    let code = match cmd.as_str() {
+        "init" => init(),
+        "sh" => sh(rest),
+        "suite" => suite(),
+        "echo" => {
+            println!("{}", rest.join(" "));
+            0
+        }
+        "cat" => cat(rest),
+        "wc" => wc(),
+        "upper" => upper(),
+        "ls" => ls(rest),
+        "ps" => ps(),
+        "sleep" => {
+            thread::sleep(Duration::from_millis(rest.first().and_then(|s| s.parse().ok()).unwrap_or(1000)));
+            0
+        }
+        "exit" => rest.first().and_then(|s| s.parse().ok()).unwrap_or(0),
+        "true" => 0,
+        "false" => 1,
+        other => {
+            eprintln!("lxtest: unknown command '{other}'");
+            127
+        }
+    };
+    ExitCode::from(code as u8)
+}
+
+/// Shell-style status: the exit code, or 128 + the signal.
+fn status_code(s: ExitStatus) -> i32 {
+    s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0))
+}
+
+// ---- init and sh ------------------------------------------------------------
+
+fn init() -> i32 {
+    let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+    println!("init: Popcorn Linux personality up: pid {}, {} CPUs", process::id(), cpus);
+    let runs = fs::read_to_string("/var/boot-count").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0) + 1;
+    match fs::write("/var/boot-count", format!("{runs}\n")) {
+        Ok(()) => println!("init: run {runs} (counter persisted in /var/boot-count on PopcornFS)"),
+        Err(e) => println!("init: cannot update /var/boot-count: {e}"),
+    }
+    if !Path::new("/etc/rc").exists() {
+        println!("init: no /etc/rc; done");
+        return 0;
+    }
+    match Command::new("/bin/sh").arg("/etc/rc").status() {
+        Ok(s) => {
+            println!("init: /etc/rc finished: {s}");
+            status_code(s)
+        }
+        Err(e) => {
+            println!("init: cannot run /etc/rc: {e}");
+            1
+        }
+    }
+}
+
+fn sh(args: &[String]) -> i32 {
+    let script = match args {
+        [c, cmd, ..] if c == "-c" => cmd.clone(),
+        [file, ..] => match fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("sh: {file}: {e}");
+                return 127;
+            }
+        },
+        [] => {
+            let mut s = String::new();
+            let _ = std::io::stdin().read_to_string(&mut s);
+            s
+        }
+    };
+    for line in script.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let status = pipeline(line);
+        if status != 0 {
+            eprintln!("sh: '{line}' failed with status {status}");
+            return status;
+        }
+    }
+    0
+}
+
+/// Run `a | b | c`; returns the status of the last command.
+fn pipeline(line: &str) -> i32 {
+    let stages: Vec<Vec<&str>> = line.split('|').map(|s| s.split_whitespace().collect()).collect();
+    if stages.iter().any(Vec::is_empty) {
+        eprintln!("sh: syntax error: {line}");
+        return 2;
+    }
+    let mut children: Vec<Child> = Vec::new();
+    let mut prev = None;
+    for (i, words) in stages.iter().enumerate() {
+        let mut c = if words[0].starts_with('/') {
+            Command::new(words[0])
+        } else {
+            let mut c = Command::new(SELF);
+            c.arg0(words[0]);
+            c
+        };
+        c.args(&words[1..]);
+        if let Some(out) = prev.take() {
+            c.stdin(Stdio::from(out));
+        }
+        if i + 1 < stages.len() {
+            c.stdout(Stdio::piped());
+        }
+        match c.spawn() {
+            Ok(mut child) => {
+                prev = child.stdout.take();
+                children.push(child);
+            }
+            Err(e) => {
+                eprintln!("sh: {}: {e}", words[0]);
+                return 127;
+            }
+        }
+    }
+    let mut status = 0;
+    for mut child in children {
+        status = child.wait().map_or(1, status_code);
+    }
+    status
+}
+
+// ---- tools -------------------------------------------------------------------
+
+fn cat(files: &[String]) -> i32 {
+    let mut out = std::io::stdout().lock();
+    if files.is_empty() {
+        let mut buf = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut buf);
+        let _ = out.write_all(&buf);
+        return 0;
+    }
+    for f in files {
+        match fs::read(f) {
+            Ok(b) => {
+                let _ = out.write_all(&b);
+            }
+            Err(e) => {
+                eprintln!("cat: {f}: {e}");
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+fn wc() -> i32 {
+    let mut s = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut s);
+    let text = String::from_utf8_lossy(&s);
+    println!("{} {} {}", s.iter().filter(|&&b| b == b'\n').count(), text.split_whitespace().count(), s.len());
+    0
+}
+
+fn upper() -> i32 {
+    let mut s = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut s);
+    let _ = std::io::stdout().write_all(&s.to_ascii_uppercase());
+    0
+}
+
+fn ls(dirs: &[String]) -> i32 {
+    let dir = dirs.first().map_or(".", String::as_str);
+    match fs::read_dir(dir) {
+        Ok(rd) => {
+            let mut names: Vec<String> =
+                rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            println!("{}", names.join("  "));
+            0
+        }
+        Err(e) => {
+            eprintln!("ls: {dir}: {e}");
+            1
+        }
+    }
+}
+
+fn ps() -> i32 {
+    let Ok(rd) = fs::read_dir("/proc") else { return 1 };
+    let mut pids: Vec<u32> = rd.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect();
+    pids.sort();
+    println!("  PID  PPID THR COMMAND");
+    for pid in pids {
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else { continue };
+        let field =
+            |k: &str| status.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string()).unwrap_or_default();
+        println!("{:>5} {:>5} {:>3} {}", pid, field("PPid:"), field("Threads:"), field("Name:"));
+    }
+    0
+}
+
+// ---- suite ---------------------------------------------------------------------
+
+type Outcome = Result<String, String>;
+/// A named test.
+type Test = (&'static str, fn() -> Outcome);
+
+macro_rules! check {
+    ($cond:expr, $($fmt:tt)+) => {
+        if !$cond {
+            return Err(format!($($fmt)+));
+        }
+    };
+}
+
+fn io<T>(what: &str, r: std::io::Result<T>) -> Result<T, String> {
+    r.map_err(|e| format!("{what}: {e}"))
+}
+
+fn suite() -> i32 {
+    let tests: &[Test] = &[
+        ("args-env", t_args_env),
+        ("proc", t_proc),
+        ("sys-dev", t_sys_dev),
+        ("files", t_files),
+        ("memory", t_memory),
+        ("futex-threads", t_threads),
+        ("preemption", t_preemption),
+        ("spawn-exec", t_spawn),
+        ("pipes", t_pipes),
+        ("signals", t_kill),
+        ("time", t_time),
+    ];
+    println!("suite: pid {}, {} tests", process::id(), tests.len());
+    let mut failed = 0;
+    for (name, t) in tests {
+        let start = Instant::now();
+        match t() {
+            Ok(detail) => println!("suite: {name:<14} ok   {detail} [{} ms]", start.elapsed().as_millis()),
+            Err(e) => {
+                failed += 1;
+                println!("suite: {name:<14} FAILED: {e}");
+            }
+        }
+    }
+    if failed == 0 {
+        println!("suite: all {} tests passed", tests.len());
+        0
+    } else {
+        println!("suite: {failed} of {} tests FAILED", tests.len());
+        1
+    }
+}
+
+fn t_args_env() -> Outcome {
+    let args: Vec<String> = env::args().collect();
+    check!(args.first().map(String::as_str) == Some("suite"), "argv[0] = {:?}", args.first());
+    check!(env::var("HOME").as_deref() == Ok("/"), "HOME = {:?}", env::var("HOME"));
+    let exe = io("current_exe", env::current_exe())?;
+    check!(exe == Path::new(SELF), "current_exe = {exe:?}");
+    io("chdir /tmp", env::set_current_dir("/tmp"))?;
+    let cwd = io("getcwd", env::current_dir())?;
+    io("chdir /", env::set_current_dir("/"))?;
+    check!(cwd == Path::new("/tmp"), "cwd = {cwd:?}");
+    Ok(format!("argv/envp/auxv ok, exe {}, {} env vars", exe.display(), env::vars().count()))
+}
+
+fn t_proc() -> Outcome {
+    let me = process::id();
+    let stat = io("/proc/self/stat", fs::read_to_string("/proc/self/stat"))?;
+    check!(stat.split(' ').next() == Some(&me.to_string()), "/proc/self/stat = {stat}");
+    let maps = io("/proc/self/maps", fs::read_to_string("/proc/self/maps"))?;
+    for line in maps.lines() {
+        let perms = line.split_whitespace().nth(1).unwrap_or("");
+        check!(!(perms.contains('w') && perms.contains('x')), "W+X mapping: {line}");
+    }
+    check!(maps.contains("[stack]"), "no [stack] in maps");
+    check!(maps.lines().any(|l| l.contains("r-xp") && l.ends_with(SELF)), "no r-x text of {SELF} in maps");
+    let meminfo = io("/proc/meminfo", fs::read_to_string("/proc/meminfo"))?;
+    check!(meminfo.starts_with("MemTotal:"), "meminfo = {meminfo}");
+    let cpus = thread::available_parallelism().map_or(0, |n| n.get());
+    let cpuinfo = io("/proc/cpuinfo", fs::read_to_string("/proc/cpuinfo"))?;
+    let listed = cpuinfo.lines().filter(|l| l.starts_with("processor")).count();
+    check!(listed == cpus, "{listed} processors in cpuinfo, sched_getaffinity says {cpus}");
+    let pids: Vec<String> = io("/proc", fs::read_dir("/proc"))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    check!(pids.contains(&me.to_string()), "pid {me} not in /proc");
+    let fd0 = io("/proc/self/fd/0", fs::read_link("/proc/self/fd/1"))?;
+    Ok(format!(
+        "stat/maps ({} areas, none W+X)/meminfo/cpuinfo ({cpus} CPUs), stdout -> {}",
+        maps.lines().count(),
+        fd0.display()
+    ))
+}
+
+fn t_sys_dev() -> Outcome {
+    let online = io("/sys/devices/system/cpu/online", fs::read_to_string("/sys/devices/system/cpu/online"))?;
+    check!(online.starts_with('0'), "online = {online:?}");
+    io("/dev/null", fs::write("/dev/null", b"discarded"))?;
+    let mut zero = [0xffu8; 4096];
+    io("/dev/zero", io("open /dev/zero", fs::File::open("/dev/zero"))?.read_exact(&mut zero))?;
+    check!(zero.iter().all(|&b| b == 0), "/dev/zero returned non-zero bytes");
+    let mut rnd = [0u8; 32];
+    io("/dev/urandom", io("open /dev/urandom", fs::File::open("/dev/urandom"))?.read_exact(&mut rnd))?;
+    check!(rnd.iter().any(|&b| b != 0), "/dev/urandom returned zeros");
+    Ok(format!("cpus online {}, /dev/null /dev/zero /dev/urandom ok", online.trim()))
+}
+
+fn t_files() -> Outcome {
+    let dir = format!("/tmp/suite-{}", process::id());
+    io("mkdir", fs::create_dir(&dir))?;
+    let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let a = format!("{dir}/a.bin");
+    io("write", fs::write(&a, &data))?;
+    check!(io("read", fs::read(&a))? == data, "read back differs");
+    check!(io("metadata", fs::metadata(&a))?.len() == data.len() as u64, "size mismatch");
+    let b = format!("{dir}/b.txt");
+    {
+        let mut f = io("create", fs::OpenOptions::new().create(true).append(true).open(&b))?;
+        io("append", f.write_all(b"one\n"))?;
+        io("append", f.write_all(b"two\n"))?;
+    }
+    check!(io("read b", fs::read_to_string(&b))? == "one\ntwo\n", "append failed");
+    let mut names: Vec<String> = io("read_dir", fs::read_dir(&dir))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    check!(names == ["a.bin", "b.txt"], "listing = {names:?}");
+    check!(fs::read("/no/such/file").is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound), "ENOENT expected");
+    io("unlink", fs::remove_file(&a))?;
+    io("unlink", fs::remove_file(&b))?;
+    io("rmdir", fs::remove_dir(&dir))?;
+    check!(!Path::new(&dir).exists(), "{dir} still exists");
+    Ok(format!("100000-byte file round trip, append, readdir, unlink, rmdir in {dir}"))
+}
+
+fn t_memory() -> Outcome {
+    const MB: usize = 32;
+    let mut v = vec![0u8; MB << 20];
+    for (i, page) in v.chunks_mut(4096).enumerate() {
+        page[0] = i as u8;
+        page[4095] = !(i as u8);
+    }
+    let sum: u64 = v.chunks(4096).enumerate().map(|(i, p)| u64::from(p[0] == i as u8 && p[4095] == !(i as u8))).sum();
+    check!(sum == (MB << 8) as u64, "lost writes: {sum}");
+    drop(v);
+    // Many small allocations (brk heap) and a realloc chain.
+    let mut boxes: Vec<Box<[u64; 8]>> = (0..20_000).map(|i| Box::new([i; 8])).collect();
+    boxes.retain(|b| b[0] % 3 == 0);
+    let mut grow = Vec::new();
+    for i in 0..1_000_000u32 {
+        grow.push(i);
+    }
+    check!(boxes.len() == 6667 && grow.iter().map(|&x| u64::from(x)).sum::<u64>() == 499_999_500_000, "heap corrupt");
+    Ok(format!("{MB} MiB anonymous mmap demand-paged + freed, 20000 small + 4 MiB growing allocations"))
+}
+
+fn t_threads() -> Outcome {
+    const THREADS: u64 = 8;
+    const ITERS: u64 = 20_000;
+    let state = Arc::new((Mutex::new((0u64, 0u64)), Condvar::new()));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let s = state.clone();
+            thread::spawn(move || {
+                for _ in 0..ITERS {
+                    s.0.lock().expect("lock").0 += 1;
+                }
+                let mut g = s.0.lock().expect("lock");
+                g.1 += 1;
+                s.1.notify_all();
+            })
+        })
+        .collect();
+    {
+        let (m, cv) = &*state;
+        let g = cv.wait_while(m.lock().expect("lock"), |g| g.1 < THREADS).expect("wait");
+        check!(g.0 == THREADS * ITERS, "counter = {}", g.0);
+    }
+    for h in handles {
+        check!(h.join().is_ok(), "thread panicked");
+    }
+    // Channel ping-pong: every message is a futex wake + wait.
+    let (to_peer, peer_rx) = mpsc::channel::<u32>();
+    let (to_main, main_rx) = mpsc::channel::<u32>();
+    let peer = thread::Builder::new()
+        .name("pong".into())
+        .spawn(move || {
+            while let Ok(x) = peer_rx.recv() {
+                if to_main.send(x + 1).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| format!("spawn: {e}"))?;
+    let mut x = 0;
+    for _ in 0..2000 {
+        to_peer.send(x).map_err(|e| e.to_string())?;
+        x = main_rx.recv().map_err(|e| e.to_string())?;
+    }
+    drop(to_peer);
+    check!(peer.join().is_ok() && x == 2000, "ping-pong ended at {x}");
+    Ok(format!("{THREADS} threads x {ITERS} mutex increments + condvar, 2000 channel round trips"))
+}
+
+fn t_preemption() -> Outcome {
+    // More spinners than CPUs, and none of them ever makes a system call:
+    // they can only all arrive if the kernel preempts them.
+    let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+    let n = 2 * cpus + 1;
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let start = Instant::now();
+    let handles: Vec<_> = (0..n)
+        .map(|_| {
+            let a = arrived.clone();
+            thread::spawn(move || {
+                a.fetch_add(1, Ordering::SeqCst);
+                let mut spins = 0u64;
+                while a.load(Ordering::SeqCst) < n {
+                    spins += 1;
+                    std::hint::spin_loop();
+                }
+                spins
+            })
+        })
+        .collect();
+    let mut total = 0;
+    for h in handles {
+        total += h.join().map_err(|_| "spinner panicked".to_string())?;
+    }
+    Ok(format!(
+        "{n} syscall-free spinners on {cpus} CPUs all met after {} ms ({total} spins)",
+        start.elapsed().as_millis()
+    ))
+}
+
+fn t_spawn() -> Outcome {
+    let st = io("spawn exit 7", Command::new(SELF).arg0("exit").arg("7").status())?;
+    check!(st.code() == Some(7), "exit status {st}");
+    let out = io("echo", Command::new(SELF).arg0("echo").args(["hello", "popcorn"]).output())?;
+    check!(out.status.success() && out.stdout == b"hello popcorn\n" && out.stderr.is_empty(), "echo output {out:?}");
+    let via_proc = io("/proc/self/exe", Command::new("/proc/self/exe").arg0("true").status())?;
+    check!(via_proc.success(), "/proc/self/exe true: {via_proc}");
+    let missing = Command::new("/bin/does-not-exist").status();
+    check!(missing.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound), "missing program: {missing:?}");
+    let not_elf = Command::new("/etc/motd").status();
+    check!(!not_elf.as_ref().is_ok_and(ExitStatus::success), "/etc/motd executed: {not_elf:?}");
+    Ok("posix_spawn (vfork + execve) status/output, exec via /proc/self/exe, ENOENT and ENOEXEC reported".into())
+}
+
+fn t_pipes() -> Outcome {
+    let mut child =
+        io("spawn upper", Command::new(SELF).arg0("upper").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn())?;
+    let mut input = child.stdin.take().ok_or("no stdin")?;
+    let text = "the popcorn kernel runs linux binaries\n".repeat(2000);
+    let writer = {
+        let text = text.clone();
+        thread::spawn(move || input.write_all(text.as_bytes()))
+    };
+    let out = io("wait", child.wait_with_output())?;
+    check!(matches!(writer.join(), Ok(Ok(()))), "writer failed");
+    check!(
+        out.status.success() && out.stdout == text.to_ascii_uppercase().as_bytes(),
+        "{} bytes back",
+        out.stdout.len()
+    );
+    let sh = io("sh -c", Command::new("/bin/sh").args(["-c", "echo one two three | upper | wc"]).output())?;
+    check!(sh.status.success() && sh.stdout == b"1 3 14\n", "pipeline gave {:?}", String::from_utf8_lossy(&sh.stdout));
+    Ok(format!("{} bytes through a child and back (> 64 KiB pipe buffer), 3-stage shell pipeline", text.len()))
+}
+
+fn t_kill() -> Outcome {
+    let mut child = io("spawn sleep", Command::new(SELF).arg0("sleep").arg("60000").spawn())?;
+    thread::sleep(Duration::from_millis(50));
+    check!(io("try_wait", child.try_wait())?.is_none(), "sleeper exited early");
+    io("kill", child.kill())?;
+    let st = io("wait", child.wait())?;
+    check!(st.signal() == Some(9), "status {st}");
+    Ok("SIGKILL ends a child sleeping in nanosleep; wait4 reports signal 9".into())
+}
+
+fn t_time() -> Outcome {
+    let t = Instant::now();
+    thread::sleep(Duration::from_millis(30));
+    let dt = t.elapsed();
+    check!(dt >= Duration::from_millis(30) && dt < Duration::from_secs(5), "slept {dt:?}");
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_err(|e| e.to_string())?;
+    check!(now.as_secs() > 1_700_000_000, "wall clock {now:?}");
+    Ok(format!("nanosleep 30 ms took {} ms; monotonic + realtime clocks", dt.as_millis()))
+}

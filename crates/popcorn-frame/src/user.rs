@@ -27,6 +27,14 @@
 //! SMEP/SMAP keep the kernel off user pages); RIP/RSP are checked to be
 //! canonical user addresses before entry (so `SYSRETQ`/`IRETQ` can never
 //! fault in Ring 0) and RFLAGS is sanitised (IF on, IOPL 0, no NT/AC/TF/VM).
+//!
+//! Per-context state beyond the GPRs: the FS and GS bases (Linux TLS;
+//! checked to be user addresses, loaded on every entry: user code cannot
+//! change them itself because CR4.FSGSBASE stays off) and the x87/SSE state
+//! (`FXSAVE64` area, restored before and saved after every Ring-3 stint; the
+//! kernel itself never touches x87/SSE). The area is private to the frame
+//! and starts in the architectural reset state, so `FXRSTOR64` can never
+//! fault: only `FXSAVE64` of user-chosen (CPU-validated) state writes it.
 
 use core::arch::naked_asm;
 use core::sync::atomic::Ordering;
@@ -49,6 +57,17 @@ const EFER_SCE: u64 = 1 << 0;
 /// CR4.SMEP / CR4.SMAP.
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
+/// CR4.OSFXSR (FXSAVE/FXRSTOR + SSE) / CR4.OSXMMEXCPT (#XM for SIMD faults).
+const CR4_OSFXSR: u64 = 1 << 9;
+const CR4_OSXMMEXCPT: u64 = 1 << 10;
+/// CR4.FSGSBASE: kept clear, so only the kernel sets FS/GS bases.
+const CR4_FSGSBASE: u64 = 1 << 16;
+/// CR0.MP / CR0.EM / CR0.TS.
+const CR0_MP: u64 = 1 << 1;
+const CR0_EM: u64 = 1 << 2;
+const CR0_TS: u64 = 1 << 3;
+/// IA32_FS_BASE.
+const MSR_FS_BASE: u32 = 0xC000_0100;
 
 /// RFLAGS bits.
 mod flags {
@@ -133,6 +152,29 @@ mod off {
     pub const RFLAGS: usize = offset_of!(UserRegs, rflags);
 }
 
+/// x87/SSE state in `FXSAVE64` layout (512 bytes, 16-byte aligned).
+#[derive(Clone)]
+#[repr(C, align(16))]
+struct FpuState([u8; 512]);
+
+impl Default for FpuState {
+    /// The `FNINIT` + default MXCSR state: FCW 0x037F, all exceptions
+    /// masked, empty x87 stack, MXCSR 0x1F80.
+    fn default() -> Self {
+        let mut a = [0u8; 512];
+        a[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        a[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        Self(a)
+    }
+}
+
+impl core::fmt::Debug for FpuState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mxcsr = u32::from_le_bytes([self.0[24], self.0[25], self.0[26], self.0[27]]);
+        write!(f, "FpuState {{ mxcsr: {mxcsr:#x}, .. }}")
+    }
+}
+
 /// A Ring-3 execution context (registers + why it last left Ring 3).
 #[derive(Clone, Debug, Default)]
 #[repr(C)]
@@ -140,6 +182,11 @@ pub struct UserContext {
     /// User registers. Safe code may set any value: [`run`] validates RIP
     /// and RSP and sanitises RFLAGS before entering.
     pub regs: UserRegs,
+    /// FS base (thread pointer for x86-64 TLS). Must be a user address.
+    pub fs_base: u64,
+    /// GS base seen by user code. Must be a user address.
+    pub gs_base: u64,
+    fpu: FpuState,
     fault_vector: u64,
     fault_error: u64,
     fault_cr2: u64,
@@ -184,6 +231,16 @@ impl UserContext {
     pub fn entries(&self) -> u64 {
         self.entries
     }
+
+    /// MXCSR of the saved SSE state (as user code last left it).
+    pub fn mxcsr(&self) -> u32 {
+        u32::from_le_bytes([self.fpu.0[24], self.fpu.0[25], self.fpu.0[26], self.fpu.0[27]])
+    }
+
+    /// Reset the x87/SSE state to its initial value (e.g. on exec).
+    pub fn reset_fpu(&mut self) {
+        self.fpu = FpuState::default();
+    }
 }
 
 /// Why user code stopped running.
@@ -200,7 +257,8 @@ pub enum Exit {
         /// CR2 (page-fault address; meaningful for vector 14).
         cr2: u64,
     },
-    /// The timer interrupted it (preemption point); [`run`] resumes it.
+    /// The timer or a wake-up IPI ([`crate::smp::kick`]) interrupted it
+    /// (preemption point); [`run`] resumes it.
     Interrupted {
         /// The interrupt vector.
         vector: u8,
@@ -218,6 +276,8 @@ pub enum Refusal {
     BadRip,
     /// RSP is not a canonical user address.
     BadRsp,
+    /// The FS or GS base is not a user address.
+    BadSegmentBase,
     /// SYSCALL/SYSRET is not set up on this CPU.
     NotReady,
 }
@@ -271,13 +331,20 @@ pub(crate) fn init_cpu() {
     if leaf7 & (1 << 20) != 0 {
         cr4 |= CR4_SMAP;
     }
+    // SSE for user code (x86-64 always has FXSR/SSE2); FS/GS bases stay
+    // kernel-controlled.
+    cr4 = (cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT) & !CR4_FSGSBASE;
+    let cr0 = (cpu::read_cr0() | CR0_MP) & !(CR0_EM | CR0_TS);
     // SAFETY: STAR selects the GDT's kernel/user selectors (fixed layout, see
     // `gdt`); LSTAR points at the frame's SYSCALL entry; FMASK clears IF etc.
     // on entry. SCE only enables the SYSCALL instruction, which can only be
     // executed meaningfully from Ring 3 (the kernel never executes it).
     // SMEP/SMAP: the kernel never executes or accesses user pages, and only
     // user-half leaves (made by `AddressSpace::map_user_*`) carry the USER bit.
+    // OSFXSR/OSXMMEXCPT/MP and clearing EM/TS only enable SSE instructions
+    // and FXSAVE/FXRSTOR; the soft-float kernel never executes them.
     unsafe {
+        cpu::write_cr0(cr0);
         cpu::write_msr(MSR_STAR, STAR_VALUE);
         cpu::write_msr(MSR_LSTAR, syscall_entry as *const () as u64);
         cpu::write_msr(MSR_CSTAR, 0);
@@ -301,6 +368,9 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
     if ctx.regs.rsp >= limit {
         return Exit::Refused(Refusal::BadRsp);
     }
+    if ctx.fs_base >= limit || ctx.gs_base >= limit {
+        return Exit::Refused(Refusal::BadSegmentBase);
+    }
     if !features().syscall {
         return Exit::Refused(Refusal::NotReady);
     }
@@ -321,11 +391,24 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
     let old_rsp0 = me.rsp0();
     let sysret = u64::from(ctx.after_syscall);
     ctx.entries += 1;
+    // SAFETY: both bases were checked to be user (lower-half, canonical)
+    // addresses, so the WRMSRs cannot fault and `common_entry`'s sign test
+    // still tells the user GS base from a kernel one. The kernel uses
+    // neither FS nor the swapped-out GS; KERNEL_GS_BASE is only read by
+    // SWAPGS.
+    unsafe {
+        cpu::write_msr(MSR_FS_BASE, ctx.fs_base);
+        cpu::write_msr(cpu::MSR_KERNEL_GS_BASE, ctx.gs_base);
+    }
+    let fpu = ctx.fpu.0.as_mut_ptr();
+    // SAFETY: `fpu` is the context's 16-byte aligned 512-byte area, which
+    // only ever holds the reset state or what FXSAVE64 stored (so its MXCSR
+    // has no reserved bits set and FXRSTOR64 cannot #GP); CR4.OSFXSR is set
+    // on every CPU by `init_cpu`. The kernel never uses x87/SSE, so loading
+    // the user's state here cannot disturb kernel code.
+    unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fpu, options(nostack, readonly, preserves_flags)) };
     let ptr: *mut UserContext = ctx;
     me.user_ctx.store(ptr as u64, Ordering::Relaxed);
-    // SAFETY: the user GS base is 0 on every entry (no state leaks between
-    // contexts through it); KERNEL_GS_BASE is only read by SWAPGS.
-    unsafe { cpu::write_msr(cpu::MSR_KERNEL_GS_BASE, 0) };
     // SAFETY: `ptr` is valid for reads and writes for the whole call (it comes
     // from `&mut UserContext`, which is not used until the call returns); RIP
     // and RSP were checked to be canonical user addresses and RFLAGS was
@@ -334,6 +417,9 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
     // touch. Every way out of Ring 3 returns here through `return_to_kernel`
     // with the callee-saved registers restored.
     let code = unsafe { enter_user(ptr, sysret) };
+    // SAFETY: as above; FXSAVE64 stores this CPU's x87/SSE state (what user
+    // code left) into the context's area. `ptr` is not used any more.
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) ctx.fpu.0.as_mut_ptr(), options(nostack, preserves_flags)) };
     me.user_ctx.store(0, Ordering::Relaxed);
     me.set_rsp0(old_rsp0);
     if old_cr3 & crate::pte::bits::ADDR != root {
@@ -567,6 +653,15 @@ mod tests {
         assert_ne!(SYSCALL_FMASK & flags::IF, 0);
         assert_ne!(SYSCALL_FMASK & flags::AC, 0);
         assert_ne!(SYSCALL_FMASK & flags::DF, 0);
+    }
+
+    #[test]
+    fn fpu_starts_in_reset_state() {
+        let ctx = UserContext::new(0x40_0000, 0x7000);
+        assert_eq!(ctx.mxcsr(), 0x1f80);
+        assert_eq!(&ctx.fpu.0[0..2], &[0x7f, 0x03]);
+        assert_eq!(core::mem::align_of::<UserContext>(), 16);
+        assert_eq!((ctx.fs_base, ctx.gs_base), (0, 0));
     }
 
     #[test]

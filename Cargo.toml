@@ -11,6 +11,7 @@ members = [
     "crates/popcorn-bus",
     "crates/popcorn-nvme",
     "crates/popcorn-fs",
+    "crates/popcorn-linux-abi",
     "crates/popcorn-console",
     "crates/popcorn-kernel",
     "xtask",
@@ -28,6 +29,7 @@ default-members = [
     "crates/popcorn-bus",
     "crates/popcorn-nvme",
     "crates/popcorn-fs",
+    "crates/popcorn-linux-abi",
     "crates/popcorn-console",
     "crates/popcorn-kernel",
 ]
@@ -49,6 +51,7 @@ popcorn-ring = { path = "crates/popcorn-ring" }
 popcorn-bus = { path = "crates/popcorn-bus" }
 popcorn-nvme = { path = "crates/popcorn-nvme" }
 popcorn-fs = { path = "crates/popcorn-fs" }
+popcorn-linux-abi = { path = "crates/popcorn-linux-abi" }
 popcorn-console = { path = "crates/popcorn-console" }
 
 # Framekernel rule: every crate except popcorn-frame inherits these lints.

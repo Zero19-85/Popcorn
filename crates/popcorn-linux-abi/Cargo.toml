@@ -1,0 +1,16 @@
+[package]
+name = "popcorn-linux-abi"
+description = "Linux x86-64 personality for Popcorn: static ELF64 loader, initial stack, and a syscall dispatcher over capabilities, popcorn-mm user memory and PopcornFS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+popcorn-frame.workspace = true
+popcorn-cap.workspace = true
+popcorn-agent.workspace = true
+popcorn-fs.workspace = true
+
+[lints]
+workspace = true

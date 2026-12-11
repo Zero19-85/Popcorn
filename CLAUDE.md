@@ -10,14 +10,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   pointers, inline/naked asm, port I/O, MSRs, control registers, `link_section`,
   `no_mangle`/`export_name`, `UnsafeCell` + `unsafe impl Sync`, etc.
 - **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
-  `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-fs`, `popcorn-console`, `xtask`,
-  and any new crate) MUST have:
+  `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-fs`, `popcorn-linux-abi`,
+  `popcorn-console`, `xtask`, and any new crate) MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
 - Never weaken this: no `#[allow(unsafe_code)]`, no `allow_internal_unsafe`, no
   `asm!`/`global_asm!` outside the frame. Do not move code into the frame just
   to get `unsafe`; first try to express it safely.
 - `popcorn-frame` itself does **not** inherit workspace lints; it sets its own.
+- User programs under `user/` (Linux binaries for the personality, outside the workspace) are
+  safe Rust too: `#![forbid(unsafe_code)]` + `[lints.rust] unsafe_code = "forbid"`.
 - `cargo xtask check-unsafe` enforces these rules and runs on every `build`/`iso`/`run`.
 
 ### 2. Rules inside `popcorn-frame`
@@ -78,7 +80,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   A suspended context is handed to safe code (`park`) only after it is fully saved, on
   the next context's stack. A dropped suspended `Task` **leaks** its stack (pinned data
   may live there); only a context whose entry function *returned* has its stack freed.
-  Run queues are per CPU (`smp::current().tasks`); interrupts stay off across a switch.
+  Interrupts stay off across a switch. Scheduling policy lives in `popcorn-agent::sched`.
 - **SMP:** every CPU has its own `PerCpu` block (GS base; `gs:[0]` self pointer), GDT,
   TSS (IST1-3 + RSP0) and idle stack; APs come up through Limine MP into `smp::ap_entry`.
   `SpinLock` is IRQ-safe (saves IF, `cli`, restores on drop) and services TLB shootdowns
@@ -95,14 +97,25 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   and returns on SYSCALL, a user exception (`Exit::Fault`, never routed to trap handlers) or
   the timer (`Exit::Interrupted`; the IRQ was handled first). It refuses kernel-half RIP/RSP
   and the kernel space, sanitises RFLAGS (only CF/PF/AF/ZF/SF/DF/OF from the context; IF on;
-  IOPL/NT/AC/TF/RF never), zeroes `KERNEL_GS_BASE`, writes the per-CPU TSS.RSP0 and switches
+  IOPL/NT/AC/TF/RF never), writes the per-CPU TSS.RSP0 and switches
   CR3 there and back. SYSCALL MSRs: STAR `(0x10<<48)|(0x08<<32)`, LSTAR `syscall_entry`,
   FMASK TF|IF|DF|IOPL|NT|AC|RF, CSTAR 0; SMEP/SMAP when CPUID has them (`user::init_cpu` on
-  every CPU). The kernel stays IRQ-off between `swapgs` points: `common_entry` decides
+  every CPU). `run` also loads the context's FS base (MSR) and user GS base (into
+  `KERNEL_GS_BASE`, which `swapgs` makes live in Ring 3), refusing kernel-half values, and restores / saves
+  its SSE state with FXRSTOR64 / FXSAVE64 (per-`UserContext` `FpuState`; `init_cpu` sets
+  CR4.OSFXSR|OSXMMEXCPT, CR0.MP, clears CR0.EM|TS, keeps CR4.FSGSBASE off so Ring 3 cannot
+  write its own bases). The timer *and* the wake IPI (0xF1) end a Ring-3 run as
+  `Exit::Interrupted`. The kernel stays IRQ-off between `swapgs` points: `common_entry` decides
   `swapgs` from the sign of the current GS base (kernel bases are higher-half, user ones
   never are), so it is right from user, kernel, and the SYSCALL/SYSRET windows. Keep all of
   that, and every SYSCALL/SYSRET/IRETQ-to-user path, inside `user.rs`/`idt.rs`. User ABI:
   `nr` in rax, args rdi, rsi, rdx, r10, r8, r9, result rax; rcx/r11 are clobbered.
+- **User memory copies** go only through `AddressSpace::read_user` / `write_user`: every page
+  of the range is checked under the regions lock first (any mapping for reads, a private rw-
+  page for writes; shared regions refused), then copied through the owned frames. Nothing is
+  copied on failure (`UserFault { addr, write }`). Never dereference a user pointer.
+- `smp::set_idle_hook` lets idle APs run scheduler work (called with interrupts off);
+  `smp::kick` sends the wake IPI. `cpu::rdrand64` is CPUID-gated and only ever mixed.
 - **DMA: frame validates, iommu decides.** `pci::init` clears bus mastering on every
   endpoint; `pci::set_bus_master(on)` is refused unless an enforcing IOMMU covers the
   device (`iommu::guards`). IOMMU units (found by the frame in its own DMAR/IVRS copies)
@@ -151,6 +164,11 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `file.snapshot.create`, `file.snapshot.rollback` in the `file` namespace; `init` holds
   the original `Object::Volume` capability).
   Lock order: `STORAGE` before `RINGS` / `BUS` before the agent registry (`with_registry`).
+- `linux::init` (after storage, if a volume is served) starts the Linux personality: agent
+  `linux` (child of `init`) with a delegated READ|WRITE|GRANT volume capability; the idle hook
+  is installed so APs run user threads. A normal boot then runs `/sbin/init` from the volume
+  and waits for it. Lock order: `LINUX` before `STORAGE` before the registry before `SCHED`
+  (the scheduler lock is a leaf; the tick handler takes it from IRQ context).
 - Linker script section symbols (`__text_start`, `__text_end`, `__rodata_end`,
   `__kernel_end`) are page-aligned and drive W^X; keep every output section inside them.
 - Ring-0 code uses the target's soft-float ABI: **no SSE/AVX in the kernel**.
@@ -176,7 +194,12 @@ crates/popcorn-mm       safe memory policy: memory-map validation, lock-free bit
 crates/popcorn-cap      safe object capabilities: generation-tagged CapIds, attenuating derivation,
                         cascading revocation across tables (host-tested)
 crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained audit ring, Registry
-                        (capability-mediated), cooperative round-robin scheduler
+                        (capability-mediated); scheduler (sched.rs): one IRQ-safe lock, per-CPU run
+                        queues + a never-queued home context per CPU, pinned or floating threads (idle
+                        CPUs steal floating ones), block/wake with no lost wake-ups, deadlines woken by
+                        the tick; user.rs: Ring-3 threads (UserHandler personality: syscall/fault/
+                        preempted -> Step::{Resume, Block, Yield, Exit}; a blocked call is dispatched
+                        again after the wake-up), preempted by the timer and the wake IPI
 crates/popcorn-ring     safe zero-copy rings over shared memory: cache-line-padded SPSC + Vyukov MPSC
                         queues (acquire/release, free-running u64 indices, peer indices validated ->
                         Corrupt), io_uring-style Sqe(4 words)/Cqe(2 words), IoRing (SQ + optional CQ)
@@ -196,12 +219,22 @@ crates/popcorn-fs       safe PopcornFS: pure-Rust BLAKE3 (hash/keyed/derive_key)
                         A/B superblocks, O(1) snapshots + rollback, mark-and-sweep GC, content-bound MAC'd
                         xattrs; service.rs = Object::Volume/Object::File capabilities + file.* intents;
                         MemDisk with write cache + power-loss model (host-tested)
+crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 loader (static + static-pie, strict
+                        W^X, no overlap), SysV initial stack (argc/argv/envp/auxv), VMAs over a UserSpace
+                        (demand paging, brk/mmap/munmap/mprotect/mremap, PROT_NONE parking, fork copy, exact
+                        page accounting), processes = agents holding an attenuated volume cap, threads,
+                        fds/pipes/epoll/poll, futexes, clone/fork/vfork/execve/wait4, /proc /sys /dev,
+                        ~120 syscalls; Linux<S>::syscall is the dispatcher, Host is the kernel side
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), storage (storage.rs:
                         NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
                         panic, selftests (selftest.rs; SMP/IOMMU in hwtest.rs, ring/bus in ipctest.rs,
-                        Ring 3 in usertest.rs, NVMe/PopcornFS in storagetest.rs), linker.ld
-xtask                   host build runner (std only, no crates.io deps)
+                        Ring 3 in usertest.rs, NVMe/PopcornFS in storagetest.rs, Linux in linuxtest.rs),
+                        linux.rs (KSpace = frame AddressSpace + mm frames, KernelHost, LINUX lock, one
+                        floating scheduler thread per Linux thread), linker.ld
+user/linux-test         static musl multi-call test program (init, sh, suite, tools); not a workspace member
+xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
+                        user/linux-test for x86_64-unknown-linux-musl and writes PopcornFS images
 boot/limine.conf        Limine config (copied into the ISO)
 limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fetch-limine`)
 ```
@@ -214,14 +247,19 @@ cargo xtask iso                # target/popcorn/popcorn.iso (UEFI-only, xorriso)
 cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--smp 4] [-- <qemu args>]
                                # QEMU q35 + OVMF pflash, serial on stdio
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
+cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland: boots /sbin/init
+cargo xtask disk [PATH]        # build user/linux-test, write target/popcorn/linux.img (PopcornFS:
+                               # /bin/lxtest = /sbin/init = /bin/sh, /etc/rc, /etc/motd, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
-                               # topology, PCI, IOMMU discovery/policy, NVMe driver, PopcornFS)
+                               # topology, PCI, IOMMU discovery/policy, NVMe driver, PopcornFS, Linux ABI)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
                                # bus (two scoped agents), user/user-4level (Ring 3 round trips),
                                # nvme/nvme-amd (64 MiB NVMe image under VT-d/AMD-Vi, booted twice:
-                               # queues + MSI-X, PopcornFS snapshot/corrupt/rollback/remount, persistence)
+                               # queues + MSI-X, PopcornFS snapshot/corrupt/rollback/remount, persistence),
+                               # linux/linux-amd/linux-4level (Linux userland image under VT-d/AMD-Vi:
+                               # /sbin/init run twice, refusals, zero-leak accounting, reboot persistence)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
@@ -249,6 +287,14 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   attributes against an attacker who can read the kernel image.
 - Hardware-independent logic goes in crates that are testable on the host
   (`#![cfg_attr(not(test), no_std)]`); add host tests to `cargo xtask test`.
+- **Linux personality** (`popcorn-linux-abi` + `kernel/linux.rs`): one big lock (`LINUX`, IRQ-safe)
+  around all personality state; blocking calls return `Step::Block` and record a `Pending`
+  (what they wait for) instead of sleeping under the lock. Wake-ups and new threads come back
+  as `Effects` and are applied before the lock is dropped (so a new thread is attached before
+  it can run). No signal handlers: default actions only (SIGCHLD/URG/WINCH/CONT ignored,
+  everything else kills); no shared file mappings, no `rename` (EXDEV). W^X is absolute: no
+  W+X segment, mmap or mprotect, ever. Wall clock starts at 2026-01-01 (no RTC driver).
+  Memory accounting in tests: run `PopcornFs::gc` + `drop_caches` before comparing heap counts.
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
   own source.
