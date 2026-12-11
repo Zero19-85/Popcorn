@@ -68,11 +68,17 @@ const TIMEOUT_MS: u64 = 5_000;
 /// Key material for attribute MACs. Phase 3.2: a constant compiled into the
 /// kernel (Ring 3 cannot read it, but anyone with the kernel image can);
 /// a sealed per-machine key replaces it once there is somewhere to keep one.
-const VOLUME_KEY_SEED: &str = "popcorn kernel volume attribute key, phase 3.2";
+const VOLUME_KEY_CONTEXT: &str = "popcorn volume attribute key v2 (machine key, volume uuid)";
 
-/// The MAC key for volume `uuid`.
+/// The MAC key for volume `uuid`: derived from the machine key
+/// ([`crate::attest::machine_key`]), so it is sealed in the TPM's NV storage
+/// when there is one and **per boot** otherwise (attributes MAC'd in an
+/// earlier boot then read as tampered). Never a constant in the image.
 pub fn volume_key(uuid: [u8; 16]) -> [u8; 32] {
-    blake3::derive_key(VOLUME_KEY_SEED, &uuid)
+    let mut m = [0u8; 48];
+    m[..32].copy_from_slice(&crate::attest::machine_key());
+    m[32..].copy_from_slice(&uuid);
+    blake3::derive_key(VOLUME_KEY_CONTEXT, &m)
 }
 
 /// NVMe namespace as a PopcornFS block device: 4 KiB blocks map to whole

@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 popcorn-frame.workspace = true
+# HID event type of the signed input-provenance batches.
+popcorn-attest = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

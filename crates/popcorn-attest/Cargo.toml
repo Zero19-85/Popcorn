@@ -1,0 +1,25 @@
+[package]
+name = "popcorn-attest"
+description = "Popcorn attestation: TPM 2.0 PCR banks (hardware CRB/FIFO or deterministic software), measurement log, ML-DSA-signed quotes, sealed game enclaves and signed HID input provenance."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["service"]
+# The attest.* intents (pulls in the agent registry and the bus). Ring-3
+# verifiers (user/linux-test) build without it.
+service = ["dep:popcorn-agent", "dep:popcorn-bus", "dep:popcorn-cap"]
+
+[dependencies]
+popcorn-crypto.workspace = true
+popcorn-agent = { workspace = true, optional = true }
+popcorn-bus = { workspace = true, optional = true }
+popcorn-cap = { workspace = true, optional = true }
+
+[dev-dependencies]
+popcorn-ring.workspace = true
+
+[lints]
+workspace = true

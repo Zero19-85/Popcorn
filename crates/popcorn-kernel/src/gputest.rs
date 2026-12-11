@@ -247,7 +247,7 @@ fn linux_run(run: u32, hold: &str) {
     let pid = linux::spawn("/bin/lxtest", &["lxtest", "drm", hold], ENV, Rights::READ | Rights::WRITE)
         .expect("selftest: spawn /bin/lxtest drm");
     let status = linux::wait(pid);
-    sched::wait_until(|| sched::live_threads() == 0);
+    crate::selftest::wait_threads_gone();
     let ms = (platform::now_ns() - start) / 1_000_000;
     assert_eq!(status, Some(ExitStatus::Code(0)), "selftest: lxtest drm run {run} failed");
     let (flushes, opened) =
@@ -266,7 +266,7 @@ fn linux_run(run: u32, hold: &str) {
 fn refusal() {
     let pid = linux::spawn("/bin/lxtest", &["lxtest", "drm"], ENV, Rights::READ).expect("selftest: spawn");
     let status = linux::wait(pid);
-    sched::wait_until(|| sched::live_threads() == 0);
+    crate::selftest::wait_threads_gone();
     // READ-only GPU authority may open and query but not create buffers.
     assert_eq!(status, Some(ExitStatus::Code(1)), "selftest: a read-only process drew on the GPU");
     kprintln!("selftest: gpu linux refused: process with READ-only rights cannot create dumb buffers (exit 1)");

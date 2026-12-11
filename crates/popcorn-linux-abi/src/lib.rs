@@ -45,6 +45,7 @@
 
 extern crate alloc;
 
+pub mod attest;
 pub mod drm;
 pub mod elf;
 pub mod errno;

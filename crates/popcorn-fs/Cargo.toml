@@ -11,6 +11,7 @@ popcorn-frame.workspace = true
 popcorn-cap.workspace = true
 popcorn-agent.workspace = true
 popcorn-bus.workspace = true
+popcorn-crypto.workspace = true
 
 [dev-dependencies]
 popcorn-ring.workspace = true

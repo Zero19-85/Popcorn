@@ -50,7 +50,7 @@ fn dir(path: &str, names: &[(&str, Kind)]) -> Opened {
 }
 
 /// Split `rest` into (pid, remainder) for `self` / `<pid>` paths.
-fn pid_path<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Option<(Id, String)> {
+pub(crate) fn pid_path<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Option<(Id, String)> {
     let (head, tail) = rest.split_once('/').unwrap_or((rest, ""));
     let pid = if head == "self" { me } else { head.parse::<Id>().ok()? };
     l.procs.contains_key(&pid).then(|| (pid, tail.to_string()))
@@ -230,6 +230,7 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
                 Some(Obj::NtObject { .. }) => "anon_inode:ntsync".into(),
                 Some(Obj::BlkLanes) => "/dev/nvme-lane".into(),
                 Some(Obj::Lane { .. }) => "anon_inode:popcorn-lane".into(),
+                Some(Obj::AttestDev { .. }) => "/dev/popcorn-attest".into(),
                 None => return Err(ENOENT),
             })
         }

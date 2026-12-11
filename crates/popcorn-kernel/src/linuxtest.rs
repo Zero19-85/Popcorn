@@ -120,7 +120,7 @@ fn run_init(run: u32) {
         linux::spawn("/sbin/init", &["init"], ENV, Rights::READ | Rights::WRITE).expect("selftest: spawn /sbin/init");
     let status = linux::wait(pid);
     // The process is a zombie before its last kernel thread has unwound.
-    sched::wait_until(|| sched::live_threads() == 0);
+    crate::selftest::wait_threads_gone();
     let ms = (platform::now_ns() - start) / 1_000_000;
     let after = linux::snapshot().expect("personality");
     let sched1 = sched::stats();

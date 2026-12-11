@@ -54,6 +54,14 @@ pub trait Host {
     /// only from jobs and deferred work (in the kernel this takes the GPU
     /// lock, a sleeping mutex, and may wait for the device).
     fn gpu<R>(&mut self, f: impl FnOnce(&mut Kms<Self::Gpu>) -> R) -> Option<R>;
+    /// Run `f` on the attestor (`None`: attestation is not running). Like
+    /// [`fs`](Self::fs), only from jobs and deferred work (in the kernel this
+    /// takes the attestation lock, a sleeping mutex: signing is slow).
+    fn attest<R>(&mut self, f: impl FnOnce(&mut popcorn_attest::Attestor) -> R) -> Option<R>;
+    /// The CPU's timestamp counter (quote / input timestamps).
+    fn tsc(&self) -> u64 {
+        0
+    }
     /// Run `f` on the block-lane device (`None`: none). Like
     /// [`fs`](Self::fs), only from jobs and deferred work (in the kernel this
     /// takes the storage lock).
@@ -96,6 +104,9 @@ pub struct Config {
     /// Block-lane capability (`Object::BlockLane`, READ | WRITE | GRANT)
     /// behind `/dev/popcorn/nvme-lane`, if the machine serves one.
     pub blk: Option<CapId>,
+    /// Attestation capability (`Object::Attest`, READ | EXECUTE | GRANT)
+    /// behind `/dev/popcorn-attest`, if attestation runs.
+    pub attest: Option<CapId>,
 }
 
 /// A thread the kernel must start.
@@ -198,6 +209,12 @@ pub struct Stats {
     pub lane_batches: u64,
     /// Lane entries completed.
     pub lane_entries: u64,
+    /// Processes sealed into a game enclave.
+    pub enclaves_sealed: u64,
+    /// Accesses to a sealed enclave blocked (memory, debugger, /proc).
+    pub enclave_denied: u64,
+    /// Attempts to inject input as hardware refused.
+    pub hid_spoof_denied: u64,
     /// Calls answered with ENOSYS, by number.
     pub unknown: BTreeMap<u64, u64>,
     /// Calls by number.
@@ -261,6 +278,11 @@ pub(crate) enum Obj {
     NtObject {
         obj: popcorn_agent::ntsync::ObjId,
         dev: u64,
+    },
+    /// An open `/dev/popcorn-attest`.
+    AttestDev {
+        /// The unread part of the last command's reply.
+        reply: Vec<u8>,
     },
 }
 
@@ -349,6 +371,12 @@ pub(crate) struct Proc {
     pub ntsync: Option<CapId>,
     /// Block-lane capability (`/dev/popcorn/nvme-lane`).
     pub blk: Option<CapId>,
+    /// Attestation capability (`/dev/popcorn-attest`).
+    pub attest: Option<CapId>,
+    /// SHA-256 of the running program (measured at load).
+    pub exe_digest: [u8; 32],
+    /// The sealed-enclave session this process holds (it sealed itself).
+    pub session: Option<u64>,
     /// Signal handlers.
     pub actions: crate::signals::Actions,
     pub rights: Rights,
@@ -373,6 +401,9 @@ pub(crate) struct MmSlot<S: UserSpace> {
     pub waiters: BTreeSet<Id>,
     /// `clear_child_tid` words of threads that exited while it was out.
     pub clears: Vec<u64>,
+    /// Sealed into a game enclave by this session: no other process may
+    /// read, write or debug it (fork copies inherit the seal; exec leaves it).
+    pub sealed: Option<u64>,
 }
 
 /// Result of a system-call handler.
@@ -595,7 +626,11 @@ impl<S: UserSpace> Linux<S> {
             };
             let mut device = |cap| give(cap, rw).ok().flatten();
             let (gpu, ntsync, blk) = (device(cfg.gpu), device(cfg.ntsync), device(cfg.blk));
-            Ok(NewAgent { agent: a, to, vol, gpu, ntsync, blk })
+            // Attestation: READ (quotes, input) and EXECUTE (seal oneself)
+            // for every process that may read at all.
+            let att = if rights.contains(Rights::READ) { Rights::READ | Rights::EXECUTE } else { Rights::NONE };
+            let attest = give(cfg.attest, att).ok().flatten();
+            Ok(NewAgent { agent: a, to, vol, gpu, ntsync, blk, attest })
         })
     }
 
@@ -714,7 +749,8 @@ impl<S: UserSpace> Linux<S> {
         let loaded = self.load_job(job)?;
         let pid = self.alloc_id();
         let comm = comm_of(path);
-        let NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk } = match self.new_agent(host, &comm, rights) {
+        let NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest } = match self.new_agent(host, &comm, rights)
+        {
             Ok(a) => a,
             Err(e) => {
                 self.deferred.release.push(loaded.mm);
@@ -738,6 +774,9 @@ impl<S: UserSpace> Linux<S> {
             gpu,
             ntsync,
             blk,
+            attest,
+            exe_digest: [0; 32],
+            session: None,
             actions: Default::default(),
             rights,
             exiting: None,
@@ -758,6 +797,7 @@ impl<S: UserSpace> Linux<S> {
         let p = self.procs.get_mut(&pid).expect("inserted");
         p.mm = mm;
         p.exe = loaded.exe;
+        p.exe_digest = loaded.digest;
         p.cmdline = loaded.cmdline;
         p.threads.insert(pid);
         self.threads.insert(pid, Thread::new(pid, 0));
@@ -771,7 +811,10 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn install_mm(&mut self, mm: Mm<S>) -> u64 {
         let id = self.alloc_obj();
         let space = mm.space().clone();
-        self.mms.insert(id, MmSlot { mm: Some(mm), space, users: 1, waiters: BTreeSet::new(), clears: Vec::new() });
+        self.mms.insert(
+            id,
+            MmSlot { mm: Some(mm), space, users: 1, waiters: BTreeSet::new(), clears: Vec::new(), sealed: None },
+        );
         id
     }
 
@@ -882,6 +925,10 @@ impl<S: UserSpace> Linux<S> {
         let Some(p) = self.procs.get_mut(&pid) else { return };
         let status = p.exiting.unwrap_or(ExitStatus::Code(0));
         let (mm, agent, to, ppid) = (p.mm, p.agent, p.to_agent, p.ppid);
+        if let Some(session) = p.session.take() {
+            self.deferred.close.push(crate::jobs::Close::Unseal { session });
+        }
+        let p = self.procs.get_mut(&pid).expect("still here");
         let vfork = p.vfork_parent.take();
         let children: Vec<Id> = core::mem::take(&mut p.children).into_iter().collect();
         p.zombie = Some(status);
@@ -1125,6 +1172,8 @@ pub(crate) struct Loaded<S: UserSpace> {
     pub ctx: UserContext,
     pub exe: String,
     pub cmdline: Vec<u8>,
+    /// SHA-256 of the program file.
+    pub digest: [u8; 32],
 }
 
 /// `comm` (at most 15 bytes of the base name).
@@ -1145,6 +1194,7 @@ pub(crate) struct NewAgent {
     pub gpu: Option<CapId>,
     pub ntsync: Option<CapId>,
     pub blk: Option<CapId>,
+    pub attest: Option<CapId>,
 }
 
 /// Queue the close of a volume file capability (committed first if it was

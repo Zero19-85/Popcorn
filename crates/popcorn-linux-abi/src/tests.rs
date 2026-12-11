@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use popcorn_agent::{AgentId, Budget, Object, Registry, Step};
+use popcorn_agent::{AgentId, AuditKind, Budget, Object, Registry, Step};
 use popcorn_cap::{CapId, Rights};
 use popcorn_frame::user::UserContext;
 use popcorn_fs::service::{Volume, open};
@@ -32,6 +32,9 @@ struct TestHost {
     spaces: Vec<MockSpace>,
     kms: Option<Kms<SoftGpu>>,
     blk: Option<SoftBlk>,
+    /// The attestor, when a test starts one ([`World::start_attest`]).
+    attest: Option<popcorn_attest::Attestor>,
+    tsc: u64,
 }
 
 /// A memory-only block-lane device: "DMA" is a copy between its disk and
@@ -128,6 +131,12 @@ impl Host for TestHost {
     fn system(&self) -> SystemInfo {
         SystemInfo { cpus: 4, mem_total: 1 << 30, mem_free: 1 << 29, uptime_ns: self.now }
     }
+    fn attest<R>(&mut self, f: impl FnOnce(&mut popcorn_attest::Attestor) -> R) -> Option<R> {
+        self.attest.as_mut().map(f)
+    }
+    fn tsc(&self) -> u64 {
+        self.tsc
+    }
 }
 
 // ---- programs -------------------------------------------------------------
@@ -221,7 +230,16 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
     let nt_rights = Rights::READ | Rights::WRITE | Rights::GRANT | Rights::REVOKE;
     let nt_cap = ntsync.then(|| reg.grant_original(me, Object::NtSync(1), nt_rights).unwrap());
     let blk_cap = reg.grant_original(me, Object::BlockLane(2), nt_rights).unwrap();
-    let l = Linux::new(Config { agent: me, auth, vol: Some(root), gpu: gpu_cap, ntsync: nt_cap, blk: Some(blk_cap) });
+    let att_cap = reg.grant_original(me, Object::Attest(1), nt_rights | Rights::EXECUTE).unwrap();
+    let l = Linux::new(Config {
+        agent: me,
+        auth,
+        vol: Some(root),
+        gpu: gpu_cap,
+        ntsync: nt_cap,
+        blk: Some(blk_cap),
+        attest: Some(att_cap),
+    });
     let agents0 = reg.agents().count();
     let caps0 = reg.caps().len(reg.agent(me).unwrap().caps());
     let h = TestHost {
@@ -234,6 +252,8 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         spaces: Vec::new(),
         kms,
         blk: Some(SoftBlk { disk: std::vec![0; 1 << 20], ..SoftBlk::default() }),
+        attest: None,
+        tsc: 1_000,
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }
@@ -2306,5 +2326,306 @@ fn gpu_lanes_batch_flushes_into_one_job() {
 
     // Exit closes everything: lanes, clients, mappings.
     w.exit(pid, 0);
+    w.assert_no_leaks();
+}
+
+// ---- /dev/popcorn-attest and sealed enclaves -------------------------------
+
+mod att {
+    pub use crate::attest::cmd::*;
+}
+
+impl World {
+    /// Start the attestor (deterministic keys).
+    fn start_attest(&mut self) {
+        self.h.attest = Some(popcorn_attest::Attestor::new(popcorn_attest::AttestConfig {
+            seed: [3; 32],
+            ak_seed: [4; 32],
+            boot_id: [5; 16],
+            tsc_hz: 1_000_000_000,
+            tpm: None,
+        }));
+    }
+
+    fn attestor(&mut self) -> &mut popcorn_attest::Attestor {
+        self.h.attest.as_mut().expect("attestation runs")
+    }
+
+    /// Write command `op` with `arg`; then read the whole reply.
+    fn att(&mut self, tid: Id, fd: i64, op: u32, arg: &[u8]) -> Result<Vec<u8>, i64> {
+        let mut b = op.to_le_bytes().to_vec();
+        b.extend_from_slice(arg);
+        let buf = self.scratch(tid, 16384);
+        self.poke(tid, buf, &b);
+        let r = self.call(tid, nr::WRITE, &[fd as u64, buf, b.len() as u64]);
+        if r < 0 {
+            self.call(tid, nr::MUNMAP, &[buf, 16384]);
+            return Err(r);
+        }
+        assert_eq!(r, b.len() as i64);
+        let mut out = Vec::new();
+        loop {
+            // Small reads: the reply is consumed piece by piece.
+            let n = self.call(tid, nr::READ, &[fd as u64, buf, 1000]);
+            assert!(n >= 0, "read: {n}");
+            if n == 0 {
+                break;
+            }
+            out.extend(self.peek(tid, buf, n as usize));
+        }
+        self.call(tid, nr::MUNMAP, &[buf, 16384]);
+        Ok(out)
+    }
+
+    /// `INFO`: (AK, session key, flags, session id).
+    fn att_info(&mut self, tid: Id, fd: i64) -> (Vec<u8>, Vec<u8>, u64, u64) {
+        use popcorn_crypto::mldsa::PK_BYTES;
+        let r = self.att(tid, fd, att::INFO, &[]).expect("INFO");
+        let ak = r[16..16 + PK_BYTES].to_vec();
+        (ak, r[16 + PK_BYTES..].to_vec(), g64(&r, 0), g64(&r, 8))
+    }
+
+    fn att_seal(&mut self, tid: Id, fd: i64) -> Result<u64, i64> {
+        self.att(tid, fd, att::SEAL, &[]).map(|r| g64(&r, 0))
+    }
+
+    /// `QUOTE` for `nonce` (with a verifier KEM key if `ek`): (quote, sig, secret).
+    fn att_quote(
+        &mut self,
+        tid: Id,
+        fd: i64,
+        nonce: &[u8; 32],
+        ek: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), i64> {
+        let mut a = nonce.to_vec();
+        a.extend_from_slice(ek.unwrap_or(&[]));
+        let r = self.att(tid, fd, att::QUOTE, &a)?;
+        let (q, s, k) = (g32(&r, 0) as usize, g32(&r, 4) as usize, g32(&r, 8) as usize);
+        assert_eq!(r.len(), 12 + q + s + k);
+        Ok((r[12..12 + q].to_vec(), r[12 + q..12 + q + s].to_vec(), r[12 + q + s..].to_vec()))
+    }
+
+    fn att_verify(&mut self, tid: Id, fd: i64, nonce: &[u8; 32], quote: &[u8], sig: &[u8]) -> i64 {
+        let mut a = nonce.to_vec();
+        a.extend_from_slice(&(quote.len() as u32).to_le_bytes());
+        a.extend_from_slice(quote);
+        a.extend_from_slice(sig);
+        match self.att(tid, fd, att::VERIFY, &a) {
+            Ok(r) => {
+                assert!(r.is_empty());
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn att_hid(&mut self, tid: Id, fd: i64, max: u32) -> Result<(Vec<u8>, Vec<u8>, u32), i64> {
+        let r = self.att(tid, fd, att::HID_BATCH, &max.to_le_bytes())?;
+        let (count, b) = (g32(&r, 0), g32(&r, 4) as usize);
+        Ok((r[12..12 + b].to_vec(), r[12 + b..].to_vec(), count))
+    }
+
+    /// `process_vm_readv` of `len` bytes at `addr` in `target`.
+    fn vm_rw(&mut self, tid: Id, target: Id, addr: u64, len: u64, write: bool) -> (i64, u64) {
+        let buf = self.scratch(tid, 4096);
+        let iov = self.scratch(tid, 4096);
+        self.poke(tid, iov, &[buf.to_le_bytes(), len.to_le_bytes(), addr.to_le_bytes(), len.to_le_bytes()].concat());
+        let n = if write { nr::PROCESS_VM_WRITEV } else { nr::PROCESS_VM_READV };
+        (self.call(tid, n, &[target as u64, iov, 1, iov + 16, 1, 0]), buf)
+    }
+
+    fn audits(&self, agent: AgentId, kind: AuditKind) -> usize {
+        self.h.reg.agent(agent).map_or(0, |a| a.audit().count(kind))
+    }
+}
+
+#[test]
+fn a_sealed_game_gets_nonce_bound_quotes_and_signed_input() {
+    use popcorn_attest::hid::{Device, HidEvent, HidVerifier, Kind};
+    use popcorn_attest::quote;
+    use popcorn_crypto::mldsa::PublicKey;
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let fd = w.open(pid, "/dev/popcorn-attest", O_RDWR);
+    assert!(fd >= 0, "open: {fd}");
+    assert_eq!(w.att_seal(pid, fd), Err(-ENODEV), "attestation is not running");
+    w.start_attest();
+    let (ak, _, _, session0) = w.att_info(pid, fd);
+    assert_eq!(ak, w.attestor().ak_public().as_bytes().to_vec());
+    assert_eq!(session0, 0, "not sealed yet");
+    let ak = PublicKey::from_bytes(&ak).unwrap();
+    // An unsealed process can quote, but gets no KEM secret.
+    let nonce = [0x5a; 32];
+    let (dk_seed, z) = ([9u8; 32], [10u8; 32]);
+    let dk = popcorn_crypto::mlkem::keygen(&dk_seed, &z);
+    let ek = dk.encaps_key();
+    assert_eq!(w.att_quote(pid, fd, &nonce, Some(ek.as_bytes())).unwrap_err(), -EPERM);
+    let (q, s, _) = w.att_quote(pid, fd, &nonce, None).unwrap();
+    assert!(quote::verify(&q, &s, &ak, &nonce).unwrap().session.is_none());
+
+    // Seal: a session with its own key; the address space is sealed.
+    let session = w.att_seal(pid, fd).unwrap();
+    assert!(session > 0);
+    assert_eq!(w.att_seal(pid, fd), Err(-EEXIST), "sealed once");
+    assert_eq!(w.l.stats().enclaves_sealed, 1);
+    assert_eq!(w.audits(w.me, AuditKind::EnclaveSealed), 1);
+    let (_, skey, flags, s2) = w.att_info(pid, fd);
+    assert_eq!(s2, session);
+    let _ = flags;
+    let skey = PublicKey::from_bytes(&skey).unwrap();
+
+    // A nonce-bound quote naming the session, with a KEM secret only the
+    // enclave and the verifier share.
+    let (q, s, secret) = w.att_quote(pid, fd, &nonce, Some(ek.as_bytes())).unwrap();
+    let got = quote::verify(&q, &s, &ak, &nonce).unwrap();
+    let claim = got.session.unwrap();
+    assert_eq!((claim.id, claim.pid), (session, pid as u64));
+    assert_eq!(claim.key, skey.fingerprint());
+    assert_eq!(claim.exe_digest, popcorn_crypto::sha2::sha256(&[&prog()]), "bound to the program");
+    let (_, ct) = got.kem.clone().unwrap();
+    assert_eq!(dk.decapsulate(&ct).to_vec(), secret, "the verifier derives the same secret");
+    // The program's measurement is in the log the quote commits to.
+    assert!(got.check_log(w.attestor().log()).is_ok());
+    // VERIFY: the real one passes; a tampered quote, a wrong nonce or a
+    // forged signature do not.
+    assert_eq!(w.att_verify(pid, fd, &nonce, &q, &s), 0);
+    let mut bad = q.clone();
+    bad[100] ^= 1; // a PCR value
+    assert_eq!(w.att_verify(pid, fd, &nonce, &bad, &s), -EBADMSG);
+    let mut bad_sig = s.clone();
+    bad_sig[100] ^= 0x80;
+    assert_eq!(w.att_verify(pid, fd, &nonce, &q, &bad_sig), -EBADMSG);
+    assert_eq!(w.att_verify(pid, fd, &[0x5b; 32], &q, &s), -ESTALE, "another nonce");
+
+    // Hardware input goes to the focused session, signed in batches.
+    assert_eq!(w.att_hid(pid, fd, 64), Err(-EAGAIN), "no input yet");
+    for i in 0..5u16 {
+        let e =
+            HidEvent { tsc: 2_000 + u64::from(i), device: Device::Keyboard, kind: Kind::Key, code: 30 + i, value: 1 };
+        w.attestor().hid_input(e);
+    }
+    let (bytes, sig, count) = w.att_hid(pid, fd, 64).unwrap();
+    assert_eq!(count, 5);
+    let mut v = HidVerifier::new(session, skey.clone());
+    let batch = v.check(&bytes, &sig).unwrap();
+    assert_eq!(batch.events.len(), 5);
+    assert_eq!(batch.events[4].code, 34);
+    let mut forged = bytes.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    assert!(HidVerifier::new(session, skey).check(&forged, &sig).is_err(), "edited input is rejected");
+    // There is no way to inject input as hardware.
+    assert_eq!(w.att(pid, fd, att::HID_INJECT, &[0; 16]), Err(-EPERM));
+    assert_eq!(w.att(pid, fd, att::HID_INJECT, &[]), Err(-EPERM));
+    assert_eq!(w.l.stats().hid_spoof_denied, 2);
+    assert_eq!(w.audits(w.me, AuditKind::HidSpoofDenied), 2);
+    // The log for verifiers to replay.
+    let log = popcorn_attest::pcr::MeasurementLog::decode(&w.att(pid, fd, att::LOG, &[]).unwrap()).unwrap();
+    assert!(!log.events().iter().any(|e| e.data.ends_with(b"/bin/prog")), "loaded before attestation started");
+    let other = w.start("/bin/prog", &["other"], rw());
+    let measured =
+        |w: &mut World| w.attestor().log().events().iter().filter(|e| e.data.ends_with(b"/bin/prog")).count();
+    assert_eq!(measured(&mut w), 1, "programs are measured as they load");
+    let again = w.start("/bin/prog", &["again"], rw());
+    assert_eq!(measured(&mut w), 1, "once per distinct program");
+    for p in [other, again] {
+        w.exit(p, 0);
+        w.l.reap(p);
+    }
+    // Malformed commands and other system calls.
+    assert_eq!(w.att(pid, fd, 99, &[]), Err(-EINVAL));
+    assert_eq!(w.att(pid, fd, att::QUOTE, &[0; 31]), Err(-EINVAL));
+    assert_eq!(w.write_str(pid, fd, b"ab"), -EINVAL);
+    assert_eq!(w.call(pid, nr::IOCTL, &[fd as u64, 0xB701, 0]), -ENOTTY);
+    // A new command replaces an unread reply.
+    let buf = w.scratch(pid, 4096);
+    w.poke(pid, buf + 8, &att::INFO.to_le_bytes());
+    assert_eq!(w.call(pid, nr::WRITE, &[fd as u64, buf + 8, 4]), 4);
+    assert_eq!(w.call(pid, nr::WRITE, &[fd as u64, buf + 8, 4]), 4);
+    let total = w.call(pid, nr::READ, &[fd as u64, buf, 4096]);
+    assert_eq!(total as usize, 16 + 2 * popcorn_crypto::mldsa::PK_BYTES, "one reply");
+    assert_eq!(w.call(pid, nr::READ, &[fd as u64, buf, 4096]), 0);
+    // Exit ends the session.
+    assert_eq!(w.attestor().sessions(), 1);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    assert_eq!(w.attestor().sessions(), 0, "exit unseals");
+    w.assert_no_leaks();
+}
+
+#[test]
+fn intruders_cannot_read_write_debug_or_inspect_a_sealed_enclave() {
+    let mut w = world();
+    w.start_attest();
+    let game = w.start("/bin/prog", &["game"], rw());
+    let spy = w.start("/bin/prog", &["spy"], rw());
+    let secret = w.scratch(game, 4096);
+    w.poke(game, secret, b"wallhack target");
+    // Before sealing, another process may read it (as on Linux).
+    let (n, buf) = w.vm_rw(spy, game, secret, 15, false);
+    assert_eq!(n, 15);
+    assert_eq!(w.peek(spy, buf, 15), b"wallhack target");
+    let fd = w.open(game, "/dev/popcorn-attest", O_RDWR);
+    let session = w.att_seal(game, fd).unwrap();
+
+    let path = |p: Id, f: &str| std::format!("/proc/{p}/{f}");
+    assert_eq!(w.vm_rw(spy, game, secret, 15, false).0, -EPERM, "read");
+    let (n, _) = w.vm_rw(spy, game, secret, 15, true);
+    assert_eq!(n, -EPERM, "write");
+    assert_eq!(w.peek(game, secret, 15), b"wallhack target", "untouched");
+    assert_eq!(w.call(spy, nr::PTRACE, &[16, game as u64, 0, 0]), -EPERM, "PTRACE_ATTACH");
+    for f in ["mem", "maps", "environ"] {
+        let p = path(game, f);
+        assert_eq!(w.open(spy, &p, 0), -EACCES, "{p}");
+    }
+    assert_eq!(w.open(spy, &path(game, "mem"), O_RDWR), -EACCES, "tampering through /proc");
+    assert_eq!(w.l.stats().enclave_denied, 7);
+    assert_eq!(w.audits(w.me, AuditKind::EnclaveDenied), 7, "in the personality's chain");
+    let spy_agent = w.l.procs[&spy].agent;
+    assert_eq!(w.audits(spy_agent, AuditKind::EnclaveDenied), 7, "and the intruder's own");
+    assert!(w.h.logs.iter().any(|l| l.contains("ReadMemory of sealed enclave")));
+    // Nor can the spy forge input into the game's session.
+    let sfd = w.open(spy, "/dev/popcorn-attest", O_RDWR);
+    assert_eq!(w.att(spy, sfd, att::HID_INJECT, &[0; 16]), Err(-EPERM));
+    assert_eq!(w.att_hid(spy, sfd, 8), Err(-ESRCH), "not its session");
+    assert_eq!(w.call(spy, nr::CLOSE, &[sfd as u64]), 0);
+    // The game itself still sees its own memory and /proc.
+    assert_eq!(w.vm_rw(game, game, secret, 15, false).0, 15);
+    assert!(!w.slurp(game, "/proc/self/maps").is_empty());
+
+    // A fork copy stays sealed; exec leaves the seal with the old image.
+    let child = w.call(game, nr::FORK, &[]) as Id;
+    assert_eq!(w.vm_rw(spy, child, secret, 15, false).0, -EPERM, "the copy is sealed too");
+    let p = w.cstr(game, "/bin/prog");
+    let argv = w.scratch(game, 4096);
+    w.poke(game, argv, &[0; 8]);
+    w.sys(game, nr::EXECVE, &[p, argv, argv]);
+    assert_eq!(w.attestor().sessions(), 0, "exec ended session {session}");
+    let fresh = w.scratch(game, 4096);
+    w.poke(game, fresh, b"public");
+    assert_eq!(w.vm_rw(spy, game, fresh, 6, false).0, 6, "the new image is not sealed");
+    assert_eq!(w.vm_rw(spy, child, secret, 15, false).0, -EPERM, "the fork copy still is");
+    for p in [child, game, spy] {
+        w.exit(p, 0);
+        w.l.reap(p);
+    }
+    w.assert_no_leaks();
+}
+
+#[test]
+fn attestation_is_bounded_by_its_capability() {
+    let mut w = world();
+    w.start_attest();
+    // Revoked: no new descriptor, and every ioctl on an open one is refused.
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let fd = w.open(pid, "/dev/popcorn-attest", O_RDWR);
+    assert!(fd >= 0);
+    let (agent, cap) = (w.l.procs[&pid].agent, w.l.procs[&pid].attest.unwrap());
+    w.h.reg.delete(agent, cap).unwrap();
+    assert_eq!(w.open(pid, "/dev/popcorn-attest", O_RDWR), -EACCES);
+    assert_eq!(w.att_seal(pid, fd), Err(-EACCES));
+    assert_eq!(w.att_quote(pid, fd, &[1; 32], None).unwrap_err(), -EACCES);
+    assert_eq!(w.attestor().sessions(), 0);
+    w.exit(pid, 0);
+    w.l.reap(pid);
     w.assert_no_leaks();
 }

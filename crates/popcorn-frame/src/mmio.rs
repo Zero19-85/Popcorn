@@ -36,6 +36,8 @@ pub enum Owner {
     Bar,
     /// Firmware tables read through a temporary mapping.
     Firmware,
+    /// The TPM's locality-0 register window.
+    Tpm,
 }
 
 /// Why a claim was refused.

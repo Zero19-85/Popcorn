@@ -11,7 +11,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `no_mangle`/`export_name`, `UnsafeCell` + `unsafe impl Sync`, etc.
 - **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
   `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-gpu`, `popcorn-fs`,
-  `popcorn-linux-abi`, `popcorn-console`, `popcorn-npu`, `popcorn-kv`, `xtask`, and any new crate)
+  `popcorn-linux-abi`, `popcorn-console`, `popcorn-npu`, `popcorn-kv`, `popcorn-crypto`, `popcorn-attest`,
+  `xtask`, and any new crate)
   MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
@@ -170,6 +171,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   its BAR (mapped once through `pci::map_bar`, so MSI-X tables stay holes) and exposes only
   bounds-checked `read*/write*(Window, offset)` and `notify`. Virtqueue rings and command
   buffers are ordinary DMA pages (`DmaSpace`), so the driver crate stays safe.
+- **TPM / measurement primitives (mechanism only).** `tpm::probe` finds a TPM 2.0 through the
+  ACPI `TPM2` table (start method 6 = FIFO/TIS or 7 = CRB with the PC-client control area
+  `0xFED40040`; anything needing ACPI methods is refused) and claims only the locality-0 window
+  `0xFED40000 + 4 KiB` as `MmioRegion` (`Owner::Tpm`); the command protocol is the safe
+  `popcorn_attest::tpm` driver. `cpu::confidential()` reads CPUID 0x8000001F / leaf 0x21 and the
+  `SEV_STATUS` MSR (only when CPUID reports SEV) and enables nothing; `cpu::protections()` reads
+  CR4.SMEP/SMAP + EFER.NXE. `paging::audit_kernel_wx()` walks the live kernel half under `VM`
+  (read-only, allocation-free) counting W+X and USER leaves; `paging::kernel_image()` is a
+  `'static` view of text..rodata_end (never writable, so never aliased by a writer). Keep these
+  read-only: no safe API may write a PCR-relevant register, MSR or page-table entry here.
 
 ### 3. Boot / execution model
 - Ring 0 is **64-bit long mode only**, entered via **UEFI + Limine Boot Protocol**.
@@ -201,6 +212,13 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - `kmain` then brings up Ring 3 on every CPU (`platform::init_ring3`) and IPC (`ipc::init`):
   the `RINGS` table and the intent `BUS`, root namespace owned by `init`, top-level namespaces
   `file`, `window`, `agent`, `sys` and the kernel intents `sys.status` and `agent.query`.
+  Then `attest::init` (before storage: the volume key derives from the machine key): TPM probe,
+  entropy (RDRAND, TSC jitter, TPM `GetRandom`), the **machine key** (TPM NV index
+  `attest::NV_MACHINE_SEED`, created once; without persistent NV a per-boot key), the ML-DSA-65
+  attestation key (from the machine seed: persistent with a TPM), measurements (kernel image ->
+  PCR 8, AK + key source -> PCR 11, security invariants -> PCR 10), agent `attest` (child of
+  `init`) serving `attest.quote` / `attest.verify` / `attest.hid_batch` in a new `attest`
+  namespace, thread `attestd`; `init` holds the original `Object::Attest(1)` capability.
   Then `storage::init`: the first NVMe controller (class 01:08:02) is attached behind the
   IOMMU (one I/O queue + MSI-X vector per CPU) and a PopcornFS volume on namespace 1 is
   mounted if present (boot never formats), served by agent `popcorn-fs` (`file.open`,
@@ -224,21 +242,24 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `linux` (child of `init`) with a delegated READ|WRITE|GRANT volume capability (and, if a GPU is
   up, a READ|WRITE|EXECUTE|GRANT GPU capability). It also gets a READ|WRITE|GRANT
   `Object::NtSync(1)` capability (minted for `init` here) and, if lanes are served, a
-  READ|WRITE|GRANT block-lane capability. Processes get attenuated copies at spawn. Only the
+  READ|WRITE|GRANT block-lane capability, and if attestation runs a READ|EXECUTE|GRANT
+  `Object::Attest` capability (`/dev/popcorn-attest`). Processes get attenuated copies at spawn. Only the
   volume capability is required: a device capability that `init` has revoked is skipped, not
   fatal. The idle hook
   is installed so APs run user threads. A normal boot then runs `/sbin/init` from the volume
   and waits for it.
 - **Lock order** (kernel; also in `kernel/linux.rs`):
   - Sleeping mutexes (`popcorn_agent::sync::Mutex`: may block, held with interrupts on):
-    `KV`, `ACCEL`, `STORAGE`, `GPU`. Never taken under any spinlock, never from IRQ context, and
-    never held together with `LINUX`. `STORAGE` and `GPU` are never nested in each other.
+    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`. Never taken under any spinlock, never from IRQ
+    context, and never held together with `LINUX`. `ATTEST` is never held with any other sleeping
+    mutex (the personality reaches it only from jobs and deferred work, `Host::attest`; signing runs
+    under it with no spinlock held). `STORAGE` and `GPU` are never nested in each other.
     `KV` is the only one taken *before* another: `KV` before `GPU` or `STORAGE` (one at a time,
     never both: a tier move takes exactly one for one device call). Nothing takes `KV` while
     holding `GPU`, `STORAGE`, `ACCEL` or a spinlock, so the DRM path (which runs under `GPU`)
     reports pressure with atomics + a wake-up only (`kv::gpu_pressure`). `ACCEL` is never held
     with `KV`, `GPU` or `STORAGE` (operands are pinned `KvMem` handles, not the pool).
-  - `KV` / `ACCEL` before the registry and `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
+  - `KV` / `ACCEL` / `ATTEST` before the registry, `BUS` and `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
     dropping its mutex, then wakes).
   - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
@@ -271,7 +292,8 @@ crates/popcorn-frame    unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IS
                         test program)
 crates/popcorn-hal      safe device services: framebuffer console + font, ACPI parsers (MADT, MCFG,
                         DMAR, IVRS, FADT, HPET), CPUID topology + cache domains, timer calibration,
-                        PCI enumeration (host-tested)
+                        PCI enumeration, hid.rs (HidSource trait, monotonic TSC Stamper, SimulatedHid:
+                        the deterministic keyboard/mouse/controller player under QEMU) (host-tested)
 crates/popcorn-iommu    safe DMA-firewall policy: firewall state, IOVA allocator, DmaSpace, fault text
 crates/popcorn-mm       safe memory policy: memory-map validation, lock-free bitmap frame allocator
                         (4K/2M/1G aligned, FrameSource), kernel heap policy (slabs + page runs)
@@ -348,6 +370,21 @@ crates/popcorn-kv       safe KV-cache page pool (host-tested): pool.rs = KvManag
                         keyed BLAKE3 per cold page (bound to alloc, epoch, page), rebalance (vacate hot LRU
                         first, flush warm overflow to cold, restore MRU first), pins, parking; service.rs =
                         kv.status / kv.evict / kv.restore intents (capability-gated, audited)
+crates/popcorn-crypto   safe no_std crypto, zero dependencies (host-tested, OpenSSL 3.5 interop vectors in
+                        testdata/): BLAKE3 (moved from popcorn-fs, re-exported there), Keccak/SHA3/SHAKE,
+                        SHA-256, ML-KEM-768 (FIPS 203: keygen/encaps/decaps, implicit rejection), ML-DSA-65
+                        (FIPS 204: keygen/sign/verify, contexts, hedged signing), EntropyPool (RDRAND/jitter/
+                        TPM, SHAKE256) + Drbg (ratcheting), ct_eq/ct_select
+crates/popcorn-attest   safe attestation (host-tested): pcr.rs = software PCR bank (SHA-256, PCRs 8-11) +
+                        measurement log (IMA-style templates, PCL1 encoding, replay); quote.rs = PCQ1 quotes
+                        (nonce, boot id, AK fingerprint, PCRs + digest, log length/digest, SecurityState, TSC,
+                        session claim, optional ML-KEM ciphertext) signed with ML-DSA-65, verify order
+                        WrongKey/BadSignature/WrongNonce/Inconsistent; hid.rs = PHB1 signed input batches
+                        (hash chain, sequence numbers, monotonic TSC) + HidVerifier; tpm.rs = TPM 2.0 command
+                        driver over TpmRegs (CRB + FIFO/TIS, Startup, GetRandom, PCR_Extend/Read, NV define/
+                        read/write, machine_seed) + sim::SimTpm; attestor.rs = Attestor (measure, quote,
+                        verify, sessions = sealed enclaves with their own ML-DSA keys, HID routing to the
+                        focused session); service.rs = attest.* intents (feature `service`, default on)
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), storage (storage.rs:
                         NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
@@ -359,11 +396,16 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects 
                         MSI-X wake-ups; selftest gputest.rs), kv.rs (KV sleeping mutex: KvManager on the
                         GPU window / DDR / NVMe ns3 tiers, kv.* intents, the gaming pressure governor, the
                         agent API), accel.rs (ACCEL sleeping mutex: Unified scheduler + executor thread;
-                        selftest kvtest.rs), linker.ld
-user/linux-test         static musl multi-call test program (init, sh, suite, drm, game, tools); not a
-                        workspace member; depends on Smithay's `drm` crate (safe DRM/KMS bindings) for
-                        `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers, render + logic
-                        threads: the foreground workload of the kv self-test)
+                        selftest kvtest.rs), attest.rs (ATTEST sleeping mutex: TPM over MmioRegion, entropy,
+                        machine key, boot measurements, attest.* intents + outbox, attestd thread: intents +
+                        HID polling; selftest attesttest.rs), linker.ld
+user/linux-test         static musl multi-call test program (init, sh, suite, drm, game, enclave, intruder,
+                        tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
+                        bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
+                        render + logic threads: the foreground workload of the kv self-test), and on the
+                        workspace's popcorn-attest (no `service`) + popcorn-crypto by path for `lxtest
+                        enclave` (seals itself, verifies its quote, KEM secret and signed input in Ring 3)
+                        and `lxtest intruder PID` (every attempt on the enclave must be refused)
 user/nt-test            static musl Ring-3 test of the Windows primitives (ntsync stress, SUD -> SIGSYS ->
                         rt_sigreturn, per-thread GS TEBs, block + GPU lanes); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -391,13 +433,16 @@ cargo xtask disk [PATH]        # build user/linux-test + user/nt-test, write tar
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
                                # PopcornFS, Linux ABI incl. DRM ioctls, ntsync, signals/SUD, lanes, gaming
-                               # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF)
+                               # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF,
+                               # SHA3/SHA-256/ML-KEM/ML-DSA incl. OpenSSL interop, PCRs/log/quotes/HID batches,
+                               # TPM driver vs. SimTpm, attest.* intents, /dev/popcorn-attest + sealed enclaves)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
                                # bus (two scoped agents), user/user-4level (Ring 3 round trips),
                                # nvme/nvme-amd (64 MiB NVMe image under VT-d/AMD-Vi, booted twice:
-                               # queues + MSI-X, PopcornFS snapshot/corrupt/rollback/remount, persistence),
+                               # queues + MSI-X, PopcornFS snapshot/corrupt/rollback/remount, persistence;
+                               # boot 2 sees boot 1's xattr as Tampered: no TPM, per-boot volume key),
                                # gpu/gpu-amd (Linux image + virtio-gpu-pci,iommu_platform=on under VT-d/
                                # AMD-Vi: MSI-X controlq, rogue DMA blocked + logged, `lxtest drm` from Ring 3
                                # 3x with zero leaks, QMP screendump of gpu0 checked pixel for pixel),
@@ -411,7 +456,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # AMD-Vi, -smp 4 on one L3: agent llm's 6 MiB of KV caches in the VRAM window,
                                # NPU/CPU GEMV, `lxtest game 600` as DRM master -> VRAM -> DDR -> NVMe and gaming
                                # cores, background threads kept off them, lossless BLAKE3-verified restore,
-                               # kv.* intents incl. corrupted cold copy -> -74; 3 runs with zero leaks)
+                               # kv.* intents incl. corrupted cold copy -> -74; 3 runs with zero leaks),
+                               # attest/attest-amd (Linux image under VT-d/AMD-Vi: boot measurements, attest.*
+                               # quotes verified independently, tampered -> -74, wrong nonce -> -116, rogue ->
+                               # -13; signed HID batch; `lxtest enclave` seals itself + `lxtest intruder` blocked
+                               # and audited; 3 runs with zero leaks)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
@@ -438,9 +487,10 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   bounce-buffered).
   QEMU's NVMe completes a command *successfully* when the IOMMU dropped its DMA (bounce
   buffer, write-back error ignored): prove confinement by checking memory + the fault log.
-- PopcornFS volume key (xattr MACs) is `storage::volume_key(uuid)`, derived from a constant
-  in the kernel image for now; a sealed per-machine key must replace it before relying on
-  attributes against an attacker who can read the kernel image.
+- PopcornFS volume key (xattr MACs) is `storage::volume_key(uuid)` = keyed derivation of
+  (`attest::machine_key()`, uuid): sealed in TPM NV when a TPM is present, **per boot** otherwise
+  (QEMU has no TPM here: attributes MAC'd in an earlier boot read as `Tampered` and must be
+  re-attested). Never reintroduce a key constant in the image.
 - Hardware-independent logic goes in crates that are testable on the host
   (`#![cfg_attr(not(test), no_std)]`); add host tests to `cargo xtask test`.
 - **Linux personality** (`popcorn-linux-abi` + `kernel/linux.rs`): `LINUX` (IRQ-safe spinlock)
@@ -534,10 +584,43 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   unless that CPU has two or more queued (`cores::keeps`). `GamingStats::bg_reserved` must stay 0.
   Kernel threads are cooperative: a background kernel thread must block, not only yield, or it
   starves its CPU's home context.
+- **Measured boot + attestation (`popcorn-attest` + `kernel/attest.rs`):**
+  - PCR 8 = kernel image, 9 = Ring-3 programs (each distinct (path, SHA-256) once, measured by the
+    personality's load job *before* the program runs), 10 = security invariants (fixed statement
+    order: IOMMU, kernel W^X walk, NX/SMEP/SMAP, framekernel, confidential computing), 11 = AK + key
+    source. Every event is in the log; measurements are deduplicated so steady-state runs do not
+    grow it. With a TPM the bank mirrors every extend into the hardware PCRs; without one it is a
+    deterministic software bank (flag `SOFT_PCR`). A verifier must be able to replay the log to
+    the quoted PCRs (`Quote::check_log`).
+  - Quotes are signed with the ML-DSA-65 AK under context `popcorn-attest/quote/v1` and bind the
+    verifier's nonce, the PCRs, the log length/digest and the `SecurityState`. Verification order
+    is fixed: wrong key (`-EKEYREJECTED`), bad signature (`-EBADMSG`), wrong nonce (`-ESTALE`),
+    then inconsistency. Never sign anything else with the AK; never expose a signing oracle.
+  - `attest.*` intents: READ on `Object::Attest` (by handle); refusals audited `AttestDenied`.
+    Quotes for bus clients wait in the `Outbox` (a few per agent) and are handed out once.
+  - Machine key, AK seed and DRBG seed are never logged, quoted or written anywhere but TPM NV.
+- **Sealed game enclaves (`linux-abi/attest.rs`):** `/dev/popcorn-attest` (misc 10,241) is a
+  `/dev/tpm0`-style command/response file (write a command, read its reply), so safe Ring-3 code
+  needs no `ioctl`; every command re-checks the process's `Object::Attest` capability (READ;
+  `SEAL` needs EXECUTE) and runs as a job. `SEAL` gives the process a session (its own ML-DSA key,
+  claimed in its quotes with its pid and program digest) and marks its **address space** sealed:
+  `fork` copies stay sealed, `execve` and exit end the session (`Close::Unseal`, deferred). Another
+  address space can never read, write, debug or inspect a sealed one: `process_vm_readv/writev`
+  and `ptrace` -> `EPERM`, `/proc/<pid>/{mem,maps,environ}` -> `EACCES` (writing `mem` included),
+  each audited `EnclaveDenied` in the caller's chain *and* the personality's (which outlives
+  processes). The ML-KEM secret of a quote goes only to a sealed caller. Hardware backing
+  (SEV-SNP / TDX) is detected and flagged (`ENCLAVE_HW`), never assumed.
+- **HID provenance:** input is stamped with the TSC by `attestd` as the source delivers it
+  (monotonic `Stamper`) and routed only to the *focused* sealed session (the latest seal); it
+  leaves the kernel only in batches signed with that session's key, hash-chained and sequence
+  numbered. There is no path to inject input as hardware: `HID_INJECT` (and any forged batch)
+  -> `EPERM` / `-EBADMSG`, audited `HidSpoofDenied`. Without a session, input is dropped.
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
   own source. (`user/linux-test` is not in the workspace: it uses Smithay's `drm` crate so
-  its own source stays `forbid(unsafe_code)` while it issues DRM ioctls and mmaps.)
+  its own source stays `forbid(unsafe_code)` while it issues DRM ioctls and mmaps; it also uses
+  popcorn-attest/popcorn-crypto by path.) Crypto is in-tree (`popcorn-crypto`): never add a
+  crates.io crypto crate.
 - Toolchain is pinned in `rust-toolchain.toml`; bump it deliberately in its own change.
 
 ## Dev environment (current)

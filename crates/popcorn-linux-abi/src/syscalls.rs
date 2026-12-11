@@ -104,6 +104,9 @@ pub mod nr {
     pub const TKILL: u64 = 200;
     pub const TIME: u64 = 201;
     pub const FUTEX: u64 = 202;
+    pub const PTRACE: u64 = 101;
+    pub const PROCESS_VM_READV: u64 = 310;
+    pub const PROCESS_VM_WRITEV: u64 = 311;
     pub const SCHED_SETAFFINITY: u64 = 203;
     pub const SCHED_GETAFFINITY: u64 = 204;
     pub const EPOLL_CREATE: u64 = 213;
@@ -710,6 +713,11 @@ impl<S: UserSpace> Linux<S> {
                 v(len as i64)
             }
             nr::FUTEX => self.futex(host, tid, n, a, pending),
+            nr::PTRACE => self.ptrace(host, pid, a[0], a[1] as Id),
+            nr::PROCESS_VM_READV | nr::PROCESS_VM_WRITEV => {
+                let write = n == nr::PROCESS_VM_WRITEV;
+                self.process_vm(host, tid, pid, a[0] as Id, (a[1], a[2]), (a[3], a[4]), a[5], write)
+            }
             _ => {
                 let first = !self.stats.unknown.contains_key(&n);
                 *self.stats.unknown.entry(n).or_default() += 1;
@@ -1006,7 +1014,7 @@ impl<S: UserSpace> Linux<S> {
         // A new process: shared memory (vfork / CLONE_VM) or a copy (fork).
         let parent = &self.procs[&pid];
         let (comm, rights, parent_mm) = (parent.comm.clone(), parent.rights, parent.mm);
-        let crate::linux::NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk } =
+        let crate::linux::NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest } =
             match self.new_agent(host, &comm, rights) {
                 Ok(a) => a,
                 Err(e) => {
@@ -1016,8 +1024,14 @@ impl<S: UserSpace> Linux<S> {
                     return Err(e);
                 }
             };
+        let sealed = self.mms.get(&parent_mm).and_then(|m| m.sealed);
         let mm = match forked {
-            Some(m) => self.install_mm(m),
+            Some(m) => {
+                // A copy of sealed memory stays sealed.
+                let id = self.install_mm(m);
+                self.mms.get_mut(&id).expect("installed").sealed = sealed;
+                id
+            }
             None => {
                 self.mms.get_mut(&parent_mm).ok_or(EFAULT)?.users += 1;
                 parent_mm
@@ -1049,6 +1063,9 @@ impl<S: UserSpace> Linux<S> {
             gpu,
             ntsync,
             blk,
+            attest,
+            exe_digest: parent.exe_digest,
+            session: None,
             actions: parent.actions.clone(),
             rights,
             exiting: None,
@@ -1105,12 +1122,18 @@ impl<S: UserSpace> Linux<S> {
         let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
         let old_mm = core::mem::replace(&mut p.mm, new_mm);
         p.exe = loaded.exe;
+        p.exe_digest = loaded.digest;
+        // A new program leaves the enclave (the session was the old image's).
+        let ended = p.session.take();
         p.comm = comm_of(&p.exe);
         p.cmdline = loaded.cmdline;
         p.actions.reset_for_exec();
         let vfork_parent = p.vfork_parent.take();
         let cloexec: Vec<i32> = p.fds.iter().filter(|(_, f)| f.cloexec).map(|(&fd, _)| fd).collect();
         self.put_mm(old_mm);
+        if let Some(session) = ended {
+            self.deferred.close.push(crate::jobs::Close::Unseal { session });
+        }
         for fd in cloexec {
             let _ = self.close_fd(host, pid, fd);
         }

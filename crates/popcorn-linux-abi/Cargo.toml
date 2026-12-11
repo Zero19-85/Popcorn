@@ -13,6 +13,9 @@ popcorn-agent.workspace = true
 popcorn-fs.workspace = true
 popcorn-gpu.workspace = true
 popcorn-ring.workspace = true
+# Sealed enclaves, quotes, signed HID batches (/dev/popcorn-attest).
+popcorn-attest = { workspace = true, default-features = false }
+popcorn-crypto.workspace = true
 
 [lints]
 workspace = true

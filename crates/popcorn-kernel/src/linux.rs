@@ -23,7 +23,9 @@
 //!   - a fork's copy checks the parent's address space out of `LINUX`:
 //!     siblings that need it sleep in the scheduler until it is back.
 //! * Lock order. Sleeping mutexes (may block, interrupts on, never taken
-//!   under a spinlock and never nested in each other): `STORAGE`, `GPU`.
+//!   under a spinlock and never nested in each other): `STORAGE`, `GPU`,
+//!   `ATTEST` (attestation work, program measurement and session teardown
+//!   are jobs / deferred work, see [`popcorn_linux_abi::Host::attest`]).
 //!   Spinlocks (short, interrupts off): `LINUX` before the agent registry
 //!   before `SCHED`; `STORAGE` before `BUS` before the registry. `LINUX` and
 //!   the sleeping mutexes are never held together. Nothing is held across
@@ -218,6 +220,14 @@ impl Host for KernelHost {
             popcorn_mm::frames().map_or((0, 0), |a| (a.bitmap().capacity() * 4096, a.bitmap().free_frames() * 4096));
         SystemInfo { cpus: smp::cpu_count().max(1), mem_total: total, mem_free: free, uptime_ns: platform::now_ns() }
     }
+
+    fn attest<R>(&mut self, f: impl FnOnce(&mut popcorn_attest::Attestor) -> R) -> Option<R> {
+        crate::attest::with(f)
+    }
+
+    fn tsc(&self) -> u64 {
+        cpu::rdtsc()
+    }
 }
 
 static LINUX: SpinLock<Option<Linux<KSpace>>> = SpinLock::new(None);
@@ -384,17 +394,24 @@ pub fn init() -> bool {
             Some(c) => Some(r.delegate(init, c, to_linux, rwg)?),
             None => None,
         };
+        // Attestation: READ (quotes, input batches) | EXECUTE (sealing) for
+        // `/dev/popcorn-attest`; `init` keeps the original.
+        let attest = match crate::attest::init_cap() {
+            Some(c) => Some(r.delegate(init, c, to_linux, Rights::READ | Rights::EXECUTE | Rights::GRANT)?),
+            None => None,
+        };
         let auth = r.agent(agent).expect("just spawned").self_cap();
-        Ok::<_, popcorn_agent::AgentError>(Config { agent, auth, vol: Some(vol), gpu, ntsync, blk })
+        Ok::<_, popcorn_agent::AgentError>(Config { agent, auth, vol: Some(vol), gpu, ntsync, blk, attest })
     })
     .unwrap_or_else(|e| panic!("linux personality agent: {e:?}"));
     *LINUX.lock() = Some(Linux::new(cfg));
     sched::install_idle_hook();
     kprintln!(
-        "  linux       personality agent {} (volume cap READ|WRITE|GRANT{}, NT-sync cap -> /dev/ntsync{}); x86-64 syscall ABI, static ELF64 + static-pie",
+        "  linux       personality agent {} (volume cap READ|WRITE|GRANT{}, NT-sync cap -> /dev/ntsync{}{}); x86-64 syscall ABI, static ELF64 + static-pie",
         cfg.agent,
         if cfg.gpu.is_some() { ", GPU cap -> /dev/dri" } else { "" },
         if cfg.blk.is_some() { ", block-lane cap -> /dev/nvme-lane" } else { "" },
+        if cfg.attest.is_some() { ", attest cap -> /dev/popcorn-attest" } else { "" },
     );
     true
 }

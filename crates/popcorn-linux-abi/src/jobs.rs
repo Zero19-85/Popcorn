@@ -14,6 +14,8 @@
 //!   (a system call or page fault of a sibling) sleep until it is checked
 //!   back in; nothing spins;
 //! * GPU work (DRM ioctls: device commands under the GPU lock);
+//! * attestation (`/dev/popcorn-attest`: key generation and ML-DSA
+//!   signing under the attestation lock);
 //! * bypass-lane batches (block lanes under the storage lock, GPU lanes
 //!   under the GPU lock): the job itself takes the ring entries, runs them
 //!   and posts the completions, so the handler changes nothing before it.
@@ -63,6 +65,7 @@ use popcorn_gpu::kms::{
 };
 use popcorn_gpu::{DeviceInfo, Rect};
 
+use crate::attest::AttestVal;
 use crate::linux::{Host, Id, Linux, Loaded, from_service};
 use crate::mm::{Mm, PAGE, STACK_TOP, UserSpace};
 use crate::stack::{self, at};
@@ -239,6 +242,7 @@ pub(crate) enum GpuVal<M> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
     Fs(FsJob),
+    Attest(crate::attest::AttestJob),
     Load(LoadJob),
     /// Copy address space `mm` (checked out while it runs).
     Fork(u64),
@@ -265,6 +269,7 @@ type GpuResult<S> = Result<GpuVal<<S as UserSpace>::Shared>, Errno>;
 /// A logged result.
 enum Out<S: UserSpace> {
     Fs(Result<FsVal, Errno>),
+    Attest(Result<AttestVal, Errno>),
     /// Served once (it owns an address space).
     Load(Option<Result<Box<Loaded<S>>, Errno>>),
     Fork(Option<Result<Mm<S>, Errno>>),
@@ -275,6 +280,7 @@ enum Out<S: UserSpace> {
 /// A result served to a handler.
 pub(crate) enum Served<S: UserSpace> {
     Fs(Result<FsVal, Errno>),
+    Attest(Result<AttestVal, Errno>),
     Load(Result<Box<Loaded<S>>, Errno>),
     Fork(Result<Mm<S>, Errno>),
     Gpu(GpuResult<S>),
@@ -297,6 +303,7 @@ impl<S: UserSpace> Default for JobLog<S> {
 
 enum Work<S: UserSpace> {
     Fs(FsJob),
+    Attest(crate::attest::AttestJob),
     Load(LoadJob),
     Fork { mm: u64, parent: Mm<S> },
     Gpu(GpuJob),
@@ -305,6 +312,7 @@ enum Work<S: UserSpace> {
 }
 
 enum Done<S: UserSpace> {
+    Attest(Result<AttestVal, Errno>),
     Fs(Result<FsVal, Errno>),
     Load(Result<Box<Loaded<S>>, Errno>),
     Fork { mm: u64, parent: Mm<S>, child: Result<Mm<S>, Errno> },
@@ -329,6 +337,7 @@ impl<S: UserSpace> core::fmt::Debug for JobOut<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let k = match &self.0 {
             Done::Fs(_) => "fs",
+            Done::Attest(_) => "attest",
             Done::Load(_) => "load",
             Done::Fork { .. } => "fork",
             Done::Gpu(_) => "gpu",
@@ -353,6 +362,7 @@ impl<S: UserSpace> Job<S> {
     pub fn kind(&self) -> &'static str {
         match &self.0 {
             Work::Fs(_) => "fs",
+            Work::Attest(_) => "attest",
             Work::Load(_) => "load",
             Work::Fork { .. } => "fork",
             Work::Gpu(_) => "gpu",
@@ -365,6 +375,7 @@ impl<S: UserSpace> Job<S> {
     pub fn run<H: Host<Space = S>>(self, host: &mut H) -> JobOut<S> {
         JobOut(match self.0 {
             Work::Fs(j) => Done::Fs(run_fs(host, j)),
+            Work::Attest(j) => Done::Attest(crate::attest::run(host, j)),
             Work::Load(j) => Done::Load(load(host, &j).map(Box::new)),
             Work::Fork { mm, parent } => {
                 let child = host.new_space().and_then(|space| parent.fork(space));
@@ -388,6 +399,8 @@ pub(crate) enum Close {
     /// Close a `/dev/dri` client of the KMS core (its framebuffers, buffers
     /// and scanouts go with it).
     Gpu { client: ClientId },
+    /// End a sealed-enclave session (its keys and queued input are dropped).
+    Unseal { session: u64 },
 }
 
 /// Teardown to run after the personality lock is dropped.
@@ -430,6 +443,9 @@ impl<S: UserSpace> Deferred<S> {
                 }
                 Close::Gpu { client } => {
                     host.gpu(|k| k.close(client));
+                }
+                Close::Unseal { session } => {
+                    host.attest(|a| a.unseal(session));
                 }
             }
         }
@@ -678,6 +694,10 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<L
         file = read_program(host, j.agent, j.vol, &path)?;
     }
     let img = elf::parse(&file).map_err(|e| e.errno())?;
+    // Measured boot for Ring 3: every distinct program goes into PCR 9 the
+    // first time it is loaded (before any of it runs).
+    let digest = popcorn_crypto::sha2::sha256(&[&file]);
+    host.attest(|a| a.measure_program(&path, &digest));
     let space = host.new_space()?;
     let mut mm = Mm::new(space);
     let built = (|| {
@@ -718,7 +738,7 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<L
         cmdline.extend_from_slice(a);
         cmdline.push(0);
     }
-    Ok(Loaded { mm, ctx: UserContext::new(img.entry, sp), exe: path, cmdline })
+    Ok(Loaded { mm, ctx: UserContext::new(img.entry, sp), exe: path, cmdline, digest })
 }
 
 // ---- the log ------------------------------------------------------------------
@@ -736,6 +756,7 @@ impl<S: UserSpace> Linux<S> {
         {
             let served = match out {
                 Out::Fs(r) => Some(Served::Fs(r.clone())),
+                Out::Attest(r) => Some(Served::Attest(r.clone())),
                 Out::Load(o) => o.take().map(Served::Load),
                 Out::Fork(o) => o.take().map(Served::Fork),
                 Out::Gpu(r) => Some(Served::Gpu(r.clone())),
@@ -758,6 +779,14 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn fs(&mut self, j: FsJob) -> Result<FsVal, Errno> {
         match self.job(Key::Fs(j))? {
             Served::Fs(r) => r,
+            _ => Err(EIO),
+        }
+    }
+
+    /// Attestation work for the current caller.
+    pub(crate) fn attest_job(&mut self, j: crate::attest::AttestJob) -> Result<AttestVal, Errno> {
+        match self.job(Key::Attest(j))? {
+            Served::Attest(r) => r,
             _ => Err(EIO),
         }
     }
@@ -813,6 +842,8 @@ impl<S: UserSpace> Linux<S> {
             Out::Load(Some(Ok(l))) => self.deferred.release.push(l.mm),
             Out::Fork(Some(Ok(m))) => self.deferred.release.push(m),
             Out::Gpu(Ok(GpuVal::Client(client))) => self.deferred.close.push(Close::Gpu { client }),
+            // A session sealed for a call that did not commit it.
+            Out::Attest(Ok(AttestVal::Sealed { session, .. })) => self.deferred.close.push(Close::Unseal { session }),
             _ => {}
         }
     }
@@ -848,6 +879,7 @@ impl<S: UserSpace> Linux<S> {
         let Some(key) = self.logs.get_mut(&who).and_then(|l| l.want.take()) else { return Ok(None) };
         let work = match &key {
             Key::Fs(j) => Work::Fs(j.clone()),
+            Key::Attest(j) => Work::Attest(j.clone()),
             Key::Load(j) => Work::Load(j.clone()),
             Key::Gpu(j) => Work::Gpu(j.clone()),
             // A lane closed or revoked meanwhile is served as EACCES.
@@ -882,6 +914,7 @@ impl<S: UserSpace> Linux<S> {
                 Out::Fork(Some(child))
             }
             Done::Fs(r) => Out::Fs(r),
+            Done::Attest(r) => Out::Attest(r),
             Done::Load(r) => Out::Load(Some(r)),
             Done::Gpu(r) => Out::Gpu(r),
             Done::Lane(r) => Out::Lane(r),

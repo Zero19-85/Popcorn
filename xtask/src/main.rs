@@ -755,6 +755,8 @@ const NVME_REBOOT_EXPECT: &[&str] = &[
     "popcornfs   mounted ns1",
     "served by agent 'popcorn-fs'",
     "selftest: persistence across reboot",
+    // No TPM under QEMU: the machine key (and so the volume key) is per boot.
+    "refused as Tampered, re-attested under this boot's key",
     "selftest: nvme boot 2 OK",
     "Phase 3.3 complete",
 ];
@@ -809,6 +811,50 @@ const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: 
         disk_mib: LINUX_DISK_MIB,
         linux: true,
         reboot_expect: LINUX_REBOOT_EXPECT,
+        screenshot: false,
+        lane_mib: 0,
+        kv_mib: 0,
+    }
+}
+
+const ATTEST_EXPECT: &[&str] = &[
+    "attest      PCRs: software bank (no TPM); machine key: per boot",
+    "security: iommu ",
+    "serves attest.quote/attest.verify/attest.hid_batch",
+    "attest cap -> /dev/popcorn-attest",
+    "verified independently: nonce, AK, PCR 8",
+    "attest.verify: genuine 0, tampered -74 (EBADMSG), wrong nonce -116 (ESTALE); rogue without capability -13",
+    "selftest: attest input:",
+    "lxtest-enclave: tampered quote -> EBADMSG, wrong nonce -> ESTALE",
+    "lxtest-intruder: read its memory: refused",
+    "lxtest-intruder: patch its memory: refused",
+    "lxtest-intruder: inject keyboard input: refused",
+    "lxtest-intruder: 0 attempt(s) got through",
+    "signed, chained batches verified; secret intact; ok",
+    "selftest: attest run 1: sealed Ring-3 game",
+    "selftest: attest run 2: sealed Ring-3 game",
+    "selftest: attest run 3: sealed Ring-3 game",
+    "selftest: attest third run left every count as the second: zero leaks",
+    "selftest: attest OK",
+    "Phase 3.3 complete",
+];
+
+/// Measured boot + attestation: the Linux userland on NVMe behind the IOMMU
+/// `qemu` adds; a sealed Ring-3 game and an intruder (no TPM under QEMU:
+/// software PCR bank, per-boot machine key).
+const fn attest_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "attest",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: ATTEST_EXPECT,
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
@@ -1202,6 +1248,8 @@ const SELFTESTS: &[SelfTest] = &[
     win_case("win-amd", &["-device", "amd-iommu,dma-remap=on", "-device", GPU_DEVICE]),
     kv_case("kv", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
     kv_case("kv-amd", &["-device", "amd-iommu,dma-remap=on", "-device", GPU_DEVICE]),
+    attest_case("attest", &["-device", "intel-iommu"]),
+    attest_case("attest-amd", &["-device", "amd-iommu,dma-remap=on"]),
 ];
 
 /// QEMU arguments attaching `img` as an NVMe controller's namespace 1 (and
@@ -1546,6 +1594,10 @@ fn test() -> Result {
         "popcorn-npu",
         "-p",
         "popcorn-kv",
+        "-p",
+        "popcorn-crypto",
+        "-p",
+        "popcorn-attest",
     ]))
 }
 

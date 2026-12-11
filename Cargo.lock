@@ -11,6 +11,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "popcorn-attest"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-bus",
+ "popcorn-cap",
+ "popcorn-crypto",
+ "popcorn-ring",
+]
+
+[[package]]
 name = "popcorn-bus"
 version = "3.0.0"
 dependencies = [
@@ -29,6 +40,10 @@ name = "popcorn-console"
 version = "3.0.0"
 
 [[package]]
+name = "popcorn-crypto"
+version = "3.0.0"
+
+[[package]]
 name = "popcorn-frame"
 version = "3.0.0"
 
@@ -39,6 +54,7 @@ dependencies = [
  "popcorn-agent",
  "popcorn-bus",
  "popcorn-cap",
+ "popcorn-crypto",
  "popcorn-frame",
  "popcorn-ring",
 ]
@@ -56,6 +72,7 @@ dependencies = [
 name = "popcorn-hal"
 version = "3.0.0"
 dependencies = [
+ "popcorn-attest",
  "popcorn-frame",
 ]
 
@@ -71,9 +88,11 @@ name = "popcorn-kernel"
 version = "3.0.0"
 dependencies = [
  "popcorn-agent",
+ "popcorn-attest",
  "popcorn-bus",
  "popcorn-cap",
  "popcorn-console",
+ "popcorn-crypto",
  "popcorn-frame",
  "popcorn-fs",
  "popcorn-gpu",
@@ -103,7 +122,9 @@ name = "popcorn-linux-abi"
 version = "3.0.0"
 dependencies = [
  "popcorn-agent",
+ "popcorn-attest",
  "popcorn-cap",
+ "popcorn-crypto",
  "popcorn-frame",
  "popcorn-fs",
  "popcorn-gpu",

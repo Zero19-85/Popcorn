@@ -102,7 +102,20 @@ name = "lxtest"
 version = "0.1.0"
 dependencies = [
  "drm",
+ "popcorn-attest",
+ "popcorn-crypto",
 ]
+
+[[package]]
+name = "popcorn-attest"
+version = "3.0.0"
+dependencies = [
+ "popcorn-crypto",
+]
+
+[[package]]
+name = "popcorn-crypto"
+version = "3.0.0"
 
 [[package]]
 name = "proc-macro2"

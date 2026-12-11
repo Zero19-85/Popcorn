@@ -39,6 +39,12 @@ pub const ENOTEMPTY: Errno = 39;
 pub const ELOOP: Errno = 40;
 pub const ENODATA: Errno = 61;
 pub const ETIME: Errno = 62;
+pub const ESTALE: Errno = 116;
+/// Key rejected.
+pub const EKEYREJECTED: Errno = 129;
+/// Protocol error.
+pub const EPROTO: Errno = 71;
+/// Bad message.
 pub const EBADMSG: Errno = 74;
 pub const EOVERFLOW: Errno = 75;
 pub const ENOTSOCK: Errno = 88;

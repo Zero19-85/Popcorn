@@ -79,6 +79,11 @@ pub enum Object {
     /// (READ = query; EXECUTE = submit jobs, charged to the agent's
     /// `AccelMicros` budget).
     Accel(u64),
+    /// Attestation and sealed game enclaves (popcorn-attest; READ = quotes,
+    /// verification, session keys and signed HID batches; EXECUTE = seal a
+    /// process into an enclave). No right lets anything inject hardware
+    /// input.
+    Attest(u64),
     /// An open file or directory of a volume (popcorn-fs; READ = read,
     /// WRITE = write/truncate). Minted as a child of the volume capability
     /// it was opened through, so it dies with it.

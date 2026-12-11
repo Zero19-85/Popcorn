@@ -10,8 +10,21 @@ use popcorn_mm::Bytes;
 
 use crate::kprintln;
 
+/// Threads alive when the self-tests start: boot-lifetime kernel services
+/// (`attestd`, and `kv-governor` / `accel` when they run).
+static SERVICE_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Wait until every thread started since the self-tests began has exited
+/// (Ring-3 threads unwind after their process became a zombie).
+#[allow(dead_code)] // used by the Ring-3 self-tests only
+pub fn wait_threads_gone() {
+    let base = SERVICE_THREADS.load(core::sync::atomic::Ordering::Acquire);
+    popcorn_agent::sched::wait_until(|| popcorn_agent::sched::live_threads() <= base);
+}
+
 #[allow(unreachable_code)]
 pub fn run() {
+    SERVICE_THREADS.store(popcorn_agent::sched::live_threads(), core::sync::atomic::Ordering::Release);
     kprintln!();
     kprintln!("\x1b[96mselftest: begin\x1b[0m");
 
@@ -118,6 +131,9 @@ pub fn run() {
 
     #[cfg(feature = "selftest-kv")]
     crate::kvtest::run();
+
+    #[cfg(feature = "selftest-attest")]
+    crate::attesttest::run();
 
     #[cfg(feature = "selftest-thread-stack-overflow")]
     {

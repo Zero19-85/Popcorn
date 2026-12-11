@@ -399,7 +399,7 @@ fn first_boot() {
     let new_domain = nvme.domain();
     let mut fs = storage::mount(nvme).unwrap_or_else(|(e, _)| panic!("selftest: remount: {e:?}"));
     assert_eq!(fs.info().generation, generation);
-    verify_volume(&mut fs, digest);
+    verify_volume(&mut fs, digest, true);
     storage::serve(fs);
     kprintln!(
         "selftest: controller detached (domain {} dropped) and re-attached (new domain {}); remounted at generation {}, contents verified",
@@ -410,14 +410,23 @@ fn first_boot() {
     kprintln!("selftest: nvme boot 1 OK");
 }
 
-/// What boot 1 leaves on the volume.
-fn verify_volume(fs: &mut PopcornFs<NvmeDisk>, digest: popcorn_fs::Digest) {
+/// What boot 1 leaves on the volume. `same_key`: the volume key is the one
+/// boot 1 MAC'd the attribute with (always within a boot; across a reboot
+/// only if the machine key is persistent, i.e. sealed in TPM NV).
+fn verify_volume(fs: &mut PopcornFs<NvmeDisk>, digest: popcorn_fs::Digest, same_key: bool) {
     assert_eq!(fs.read_file(MARKER).expect("selftest: marker"), MARKER_DATA);
     assert_eq!(fs.read_file(DATA).expect("selftest: data"), pattern(1, DATA_LEN));
     assert_eq!(fs.read_file(ROLLED).expect("selftest: rolled-back marker"), b"yes");
     assert_eq!(fs.stat(EVIL), Err(FsError::NotFound));
     let obj = fs.lookup(DATA).expect("selftest: lookup");
     assert_eq!(fs.stat_obj(obj).expect("stat").digest, digest);
+    if !same_key {
+        // A per-boot machine key: boot 1's MAC cannot verify under this
+        // boot's volume key. The attribute is refused, never trusted.
+        assert_eq!(fs.get_xattr(obj, ATTR).map(|_| ()), Err(FsError::Tampered), "selftest: old-key attribute");
+        fs.set_xattr(obj, ATTR, b"selftest: content attested by the kernel").expect("selftest: re-attest");
+        fs.commit().expect("selftest: commit");
+    }
     let x = fs.get_xattr(obj, ATTR).expect("selftest: attribute");
     assert!(x.current && x.bound == digest, "selftest: attribute not bound to the current content");
     let snaps = fs.snapshots().expect("selftest: snapshots");
@@ -433,16 +442,22 @@ fn verify_volume(fs: &mut PopcornFs<NvmeDisk>, digest: popcorn_fs::Digest) {
 
 fn second_boot() {
     let expected = expected_digest();
+    let same_key = matches!(crate::attest::key_source(), crate::attest::KeySource::TpmNv { created: false });
     let (generation, verified) = with_volume(|vol, _| {
         let fs = vol.fs();
-        verify_volume(fs, expected);
+        verify_volume(fs, expected, same_key);
         (fs.info().generation, fs.stats().verified_reads)
     });
     kprintln!(
-        "selftest: persistence across reboot: generation {}, {} and {} intact, attribute current, snapshot '{}' kept, scrub clean ({} verified reads)",
+        "selftest: persistence across reboot: generation {}, {} and {} intact, attribute {}, snapshot '{}' kept, scrub clean ({} verified reads)",
         generation,
         MARKER,
         DATA,
+        if same_key {
+            "current (sealed machine key)"
+        } else {
+            "MAC'd under boot 1's per-boot key refused as Tampered, re-attested under this boot's key"
+        },
         SNAP,
         verified
     );

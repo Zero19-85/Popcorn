@@ -34,7 +34,8 @@
 
 extern crate alloc;
 
-pub mod blake3;
+/// BLAKE3 lives in `popcorn-crypto`; re-exported so `popcorn_fs::blake3` keeps working.
+pub use popcorn_crypto::blake3;
 pub mod block;
 pub mod format;
 mod fs;

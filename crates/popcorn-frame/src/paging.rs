@@ -706,6 +706,71 @@ pub(crate) fn free_stack_slot(base: u64) {
     vm.stacks.free(slot as usize);
 }
 
+/// Result of [`audit_kernel_wx`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WxAudit {
+    /// Kernel-half leaf mappings visited.
+    pub leaves: u64,
+    /// Leaves both writable and executable (W^X violations; must be 0).
+    pub writable_executable: u64,
+    /// Kernel-half leaves with the USER bit (must be 0).
+    pub user: u64,
+}
+
+impl Tables {
+    /// Visit every present leaf under `table` (level `level`), with the
+    /// effective permissions of the path. Read-only.
+    fn audit(&self, table: u64, level: u8, range: core::ops::Range<usize>, wx: (bool, bool), out: &mut WxAudit) {
+        for i in range {
+            let e = self.read(table, i);
+            if e & bits::PRESENT == 0 {
+                continue;
+            }
+            let w = wx.0 && e & bits::WRITABLE != 0;
+            let x = wx.1 && e & bits::NO_EXECUTE == 0;
+            if level == 1 || (level <= 3 && e & bits::HUGE != 0) {
+                out.leaves += 1;
+                out.writable_executable += u64::from(w && x);
+                out.user += u64::from(e & bits::USER != 0);
+            } else {
+                self.audit(e & bits::ADDR, level - 1, 0..512, (w, x), out);
+            }
+        }
+    }
+}
+
+/// Walk the kernel half of Popcorn's live page tables and count leaf
+/// mappings that are writable *and* executable (W^X holds by construction;
+/// this checks it at run time, for the attestation measurement). Holds the
+/// paging lock for the walk; allocates nothing. `None` before
+/// [`init_kernel_space`].
+pub fn audit_kernel_wx() -> Option<WxAudit> {
+    let vm = VM.lock();
+    let t = vm.tables.as_ref()?;
+    let mut out = WxAudit::default();
+    t.audit(t.root, t.mode.levels(), 256..512, (true, true), &mut out);
+    Some(out)
+}
+
+/// The kernel image's text and read-only data as loaded (what PCR 8
+/// measures). Empty on the host.
+pub fn kernel_image() -> &'static [u8] {
+    #[cfg(target_os = "none")]
+    {
+        let l = layout::kernel_layout();
+        let len = (l.rodata_end - l.text_start) as usize;
+        // SAFETY: [__text_start, __rodata_end) is the kernel's own text and
+        // rodata, mapped r-x / r-- for the kernel's whole lifetime (never
+        // unmapped, never writable: W^X), so a shared 'static view of it is
+        // never aliased by a writer.
+        unsafe { core::slice::from_raw_parts(l.text_start as *const u8, len) }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        &[]
+    }
+}
+
 /// Translate `va` through the page tables currently loaded in CR3.
 pub fn translate(va: u64) -> Option<Translation> {
     let hhdm = crate::boot::info()?.hhdm_offset();

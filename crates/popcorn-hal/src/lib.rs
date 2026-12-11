@@ -5,7 +5,9 @@
 //! * `acpi`: ACPI table parsers over the frame's validated copies;
 //! * `topology`: CPUID cache/core topology and grouping;
 //! * `time`: clock calibration policy (CPUID, TSC, ACPI PM timer);
-//! * `pci`: PCI bus enumeration over the frame's ECAM access.
+//! * `pci`: PCI bus enumeration over the frame's ECAM access;
+//! * `hid`: hardware input sources (simulated under QEMU) and their TSC
+//!   timestamping for signed input provenance.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -16,6 +18,7 @@ pub mod acpi;
 pub mod fbcon;
 #[rustfmt::skip]
 pub mod font;
+pub mod hid;
 pub mod pci;
 pub mod time;
 pub mod topology;

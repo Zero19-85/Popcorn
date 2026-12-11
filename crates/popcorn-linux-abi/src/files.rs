@@ -223,6 +223,18 @@ impl<S: UserSpace> Linux<S> {
         let obj = match vfs::route(&path)? {
             Route::Volume => return self.open_volume(host, pid, path, flags),
             Route::Proc(rest) => {
+                // A sealed enclave's memory, layout and environment are not
+                // for other processes to see (or to write: `/proc/<pid>/mem`
+                // opened for writing is a tampering attempt).
+                if let Some((target, file)) = procfs::pid_path(self, pid, &rest)
+                    && matches!(file.as_str(), "mem" | "maps" | "environ")
+                    && self.sealed_against(pid, target)
+                {
+                    use crate::attest::EnclaveOp;
+                    let op = if wants_write && file == "mem" { EnclaveOp::WriteMemory } else { EnclaveOp::Introspect };
+                    self.enclave_denied(host, pid, target, op);
+                    return Err(EACCES);
+                }
                 if wants_write {
                     return Err(EACCES);
                 }
@@ -287,6 +299,8 @@ impl<S: UserSpace> Linux<S> {
                     self.open_ntsync(host, pid)?
                 } else if d == Dev::NvmeLane {
                     self.open_blk_lanes(host, pid)?
+                } else if d == Dev::Attest {
+                    self.open_attest(host, pid)?
                 } else {
                     Obj::Dev(d, rdev)
                 }
@@ -358,6 +372,8 @@ impl<S: UserSpace> Linux<S> {
             Obj::Drm { .. } => return Err(EAGAIN),
             Obj::NtSyncDev { .. } | Obj::NtObject { .. } | Obj::Dev(Dev::NtSync, _) => return Err(EINVAL),
             Obj::BlkLanes | Obj::Lane { .. } | Obj::Dev(Dev::NvmeLane, _) => return Err(EINVAL),
+            Obj::Dev(Dev::Attest, _) => return Err(EINVAL),
+            Obj::AttestDev { .. } => self.attest_reply(id, len),
             Obj::Vol { cap, .. } => {
                 let (agent, cap) = (self.cfg.agent, *cap);
                 let FsVal::Data(b) = self.fs(FsJob::Read { agent, cap, off, len })? else { return Err(EIO) };
@@ -492,6 +508,12 @@ impl<S: UserSpace> Linux<S> {
         }
         let data = self.gather(tid, iov, len)?;
         let f = self.files.get(&id).ok_or(EBADF)?;
+        if matches!(f.obj, Obj::AttestDev { .. }) {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            return self.attest_command(host, pid, id, &data).map(Some);
+        }
         let append = f.flags & o::APPEND != 0;
         let n = match &f.obj {
             Obj::Vol { dir: true, .. } => return Err(EISDIR),
@@ -558,6 +580,12 @@ impl<S: UserSpace> Linux<S> {
                 st
             }
             Obj::Lane { lane } => StatBuf::new(DEV_PROC + 6, *lane, Kind::File, 0),
+            Obj::AttestDev { .. } => {
+                let rdev = vfs::makedev(10, 241);
+                let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+                st.rdev = rdev;
+                st
+            }
         })
     }
 

@@ -53,6 +53,7 @@ pub mod smp;
 pub mod stack;
 pub mod sync;
 pub mod task;
+pub mod tpm;
 pub mod trap;
 pub mod user;
 pub mod virtio;

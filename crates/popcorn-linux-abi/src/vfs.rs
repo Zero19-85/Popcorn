@@ -72,6 +72,8 @@ pub enum Dev {
     NtSync,
     /// `/dev/nvme-lane` (zero-copy block lanes; opened as its own object).
     NvmeLane,
+    /// `/dev/popcorn-attest` (quotes, sealed enclaves, signed input).
+    Attest,
 }
 
 /// Device names and their (major, minor) numbers.
@@ -85,6 +87,7 @@ pub const DEVICES: &[(&str, Dev, u32, u32)] = &[
     ("console", Dev::Console, 5, 1),
     ("ntsync", Dev::NtSync, 10, 125),
     ("nvme-lane", Dev::NvmeLane, 10, 240),
+    ("popcorn-attest", Dev::Attest, 10, 241),
 ];
 
 /// DRM nodes under `/dev/dri`: (name, node, major, minor).

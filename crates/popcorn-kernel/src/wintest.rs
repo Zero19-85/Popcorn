@@ -101,7 +101,7 @@ fn nt(args: &[&str], rights: Rights) -> Option<ExitStatus> {
     argv.extend_from_slice(args);
     let pid = linux::spawn(NT, &argv, ENV, rights).expect("selftest: spawn /bin/nt-test");
     let status = linux::wait(pid);
-    sched::wait_until(|| sched::live_threads() == 0);
+    crate::selftest::wait_threads_gone();
     status
 }
 

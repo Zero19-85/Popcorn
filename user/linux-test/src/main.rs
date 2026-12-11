@@ -18,12 +18,18 @@
 //!   it on the first CRTC, flushes, prints `lxtest-drm: ready` and holds the
 //!   picture for `HOLD_MS` (the self-test screenshots it), then tears
 //!   everything down.
+//! * `game MS`: a foreground game (DRM master, render + logic threads).
+//! * `enclave`: a game that seals itself into a Popcorn game enclave
+//!   (`/dev/popcorn-attest`), verifies its nonce-bound quote and signed
+//!   input in Ring 3 and sets `intruder` on itself; `intruder PID`: a cheat
+//!   whose every attempt on the enclave must be refused.
 //! * tools: `echo`, `cat`, `wc`, `upper`, `ls`, `ps`, `sleep`, `exit`,
 //!   `true`, `false`.
 
 #![forbid(unsafe_code)]
 
 mod drm;
+mod enclave;
 mod game;
 
 use std::io::{Read, Write};
@@ -65,6 +71,8 @@ fn main() -> ExitCode {
         "false" => 1,
         "drm" => drm::run(rest),
         "game" => game::run(rest),
+        "enclave" => enclave::enclave(rest),
+        "intruder" => enclave::intruder(rest),
         other => {
             eprintln!("lxtest: unknown command '{other}'");
             127

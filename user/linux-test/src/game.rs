@@ -77,7 +77,13 @@ pub fn run(args: &[String]) -> i32 {
         fbs.push(step!("MODE_ADDFB", card.add_framebuffer(b, 24, 32)));
     }
     step!("MODE_SETCRTC", card.set_crtc(crtc, Some(fbs[0]), (0, 0), &[con.handle()], Some(mode)));
-    println!("game: master, {} KiB of buffers claimed ({}x{} x3), rendering {} ms on 2 threads", claimed / 1024, w, h, ms);
+    println!(
+        "game: master, {} KiB of buffers claimed ({}x{} x3), rendering {} ms on 2 threads",
+        claimed / 1024,
+        w,
+        h,
+        ms
+    );
     let _ = std::io::stdout().flush();
 
     let stop = Arc::new(AtomicBool::new(false));

@@ -372,6 +372,54 @@ pub fn has_1g_pages() -> bool {
     cpuid(0x8000_0000, 0).eax >= 0x8000_0001 && cpuid(0x8000_0001, 0).edx & (1 << 26) != 0
 }
 
+/// Confidential-computing state of this guest (AMD SEV family, Intel TDX).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Confidential {
+    /// AMD SEV memory encryption is active.
+    pub sev: bool,
+    /// SEV-ES (encrypted register state) is active.
+    pub sev_es: bool,
+    /// SEV-SNP (secure nested paging, memory integrity) is active.
+    pub sev_snp: bool,
+    /// Running as an Intel TDX trust domain.
+    pub tdx: bool,
+    /// Raw `SEV_STATUS` MSR (0 if not read).
+    pub sev_status: u64,
+}
+
+/// MSR_AMD64_SEV (`SEV_STATUS`).
+const MSR_SEV_STATUS: u32 = 0xC001_0131;
+
+/// Detect AMD SEV / SEV-ES / SEV-SNP (CPUID 0x8000001F, then the
+/// `SEV_STATUS` MSR, which exists whenever that leaf reports SEV) and Intel
+/// TDX (CPUID leaf 0x21 vendor "IntelTDX    "). Read-only; nothing is
+/// enabled.
+pub fn confidential() -> Confidential {
+    let mut c = Confidential::default();
+    let v = cpuid(0, 0);
+    let amd = (v.ebx, v.edx, v.ecx) == (0x6874_7541, 0x6974_6e65, 0x444d_4163); // "AuthenticAMD"
+    if amd && cpuid(0x8000_0000, 0).eax >= 0x8000_001F && cpuid(0x8000_001F, 0).eax & (1 << 1) != 0 {
+        // SAFETY: CPUID 0x8000001F.EAX[1] (SEV) is set, so SEV_STATUS exists;
+        // reading it has no side effects.
+        let st = unsafe { read_msr(MSR_SEV_STATUS) };
+        c.sev_status = st;
+        c.sev = st & 1 != 0;
+        c.sev_es = st & 2 != 0;
+        c.sev_snp = st & 4 != 0;
+    }
+    if v.eax >= 0x21 {
+        let t = cpuid(0x21, 0);
+        c.tdx = (t.ebx, t.edx, t.ecx) == (0x6574_6e49, 0x5844_546c, 0x2020_2020); // "IntelTDX    "
+    }
+    c
+}
+
+/// CR4.SMEP / CR4.SMAP / EFER.NXE as they are on this CPU.
+pub fn protections() -> (bool, bool, bool) {
+    let cr4 = read_cr4();
+    (cr4 & (1 << 20) != 0, cr4 & (1 << 21) != 0, read_efer() & EFER_NXE != 0)
+}
+
 /// CPUID: 5-level paging supported.
 pub fn has_la57() -> bool {
     cpuid(0, 0).eax >= 7 && cpuid(7, 0).ecx & (1 << 16) != 0

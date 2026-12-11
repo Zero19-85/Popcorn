@@ -10,6 +10,9 @@
 extern crate alloc;
 
 mod accel;
+mod attest;
+#[cfg(feature = "selftest-attest")]
+mod attesttest;
 mod console;
 mod gpu;
 #[cfg(feature = "selftest-gpu")]
@@ -93,6 +96,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
     platform::init_smp();
     platform::init_ring3();
     ipc::init();
+    attest::init();
     storage::init();
     gpu::init();
     kv::init();

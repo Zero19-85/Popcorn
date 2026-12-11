@@ -73,6 +73,20 @@ pub enum AuditKind {
     AccelDenied,
     /// An accelerator job finished after its deadline (a = job, b = lateness in us).
     AccelMissed,
+    /// The agent obtained a signed attestation quote (a = quote serial, b = session or 0).
+    AttestQuoted,
+    /// The agent had a quote verified (a = 0 accepted / errno, b = quote serial or 0).
+    AttestVerified,
+    /// An attestation request was refused (a = 0, b = errno).
+    AttestDenied,
+    /// The agent's process entered a sealed game enclave (a = session, b = pid).
+    EnclaveSealed,
+    /// An access to a sealed enclave was blocked (a = target pid, b = operation code).
+    EnclaveDenied,
+    /// A batch of hardware input was signed for the agent's enclave (a = session, b = events).
+    HidSigned,
+    /// An attempt to inject input as hardware was refused (a = target session or 0, b = errno).
+    HidSpoofDenied,
 }
 
 /// One immutable log record.
