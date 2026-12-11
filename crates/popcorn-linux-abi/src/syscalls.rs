@@ -1047,6 +1047,7 @@ impl<S: UserSpace> Linux<S> {
         let parent = &self.procs[&pid];
         let ppid = if flags & cf::PARENT != 0 { parent.ppid } else { pid };
         let child = Proc {
+            frozen: false,
             ppid,
             mm,
             fds,

@@ -422,6 +422,7 @@ impl World {
         assert_eq!(self.l.lane_residue(), (0, 0), "lanes, rings");
         assert_eq!(self.h.blk.as_ref().map_or(0, |b| b.attached.len()), 0, "lane memory still device-visible");
         assert_eq!(self.l.thread_count(), 0);
+        assert_eq!(self.l.checkpoint_holds(), 0, "checkpoints still hold file descriptions");
         assert!(self.l.futexes.is_empty());
         for (i, s) in self.h.spaces.iter().enumerate() {
             assert_eq!(s.live(), 0, "pages still allocated in space {i}");
@@ -1915,7 +1916,7 @@ fn sigaction_sigprocmask_sigaltstack_round_trip() {
     let set = w.scratch(pid, 4096);
     w.poke(pid, set, &u64::MAX.to_le_bytes());
     assert_eq!(w.call(pid, nr::RT_SIGPROCMASK, &[2, set, 0, 8]), 0);
-    assert_eq!(w.sigmask(pid), u64::MAX & !(1 << 8) & !(1 << 18));
+    assert_eq!(w.sigmask(pid), !((1 << 8) | (1 << 18)));
     w.poke(pid, set, &(1u64 << 1).to_le_bytes());
     assert_eq!(w.call(pid, nr::RT_SIGPROCMASK, &[1, set, 0, 8]), 0);
     assert_eq!(w.sigmask(pid) & 2, 0);
@@ -2133,17 +2134,8 @@ fn block_lanes_are_zero_copy_batched_and_bounded_by_the_capability() {
     assert_eq!(w.enter(pid, fd, 0), 8);
     assert_eq!(w.jobs - jobs, 1, "the batch is one job");
     let done = ring.drain();
-    let want: BTreeMap<u64, i64> = [
-        (1, 8192),
-        (2, 4096),
-        (3, 0),
-        (4, -i64::from(EFAULT)),
-        (5, -i64::from(EINVAL)),
-        (6, -i64::from(EFAULT)),
-        (7, -i64::from(EFAULT)),
-        (8, -i64::from(EOPNOTSUPP)),
-    ]
-    .into();
+    let want: BTreeMap<u64, i64> =
+        [(1, 8192), (2, 4096), (3, 0), (4, -EFAULT), (5, -EINVAL), (6, -EFAULT), (7, -EFAULT), (8, -EOPNOTSUPP)].into();
     assert_eq!(done, want);
     {
         let b = w.h.blk.as_ref().unwrap();
@@ -2190,7 +2182,7 @@ fn block_lanes_are_zero_copy_batched_and_bounded_by_the_capability() {
     assert!(rring.push(sqe(lane::WRITE, 1, 0, 4096, 0)));
     assert!(rring.push(sqe(lane::READ, 2, 0, 4096, 0)));
     assert_eq!(w.enter(ro, rfd, 0), 2);
-    assert_eq!(rring.drain(), [(1, -i64::from(EACCES)), (2, 4096)].into());
+    assert_eq!(rring.drain(), [(1, -EACCES), (2, 4096)].into());
     w.exit(ro, 0);
     assert_eq!(w.l.lane_residue(), (1, 1), "the exited process's lane is gone");
     assert_eq!(w.h.blk.as_ref().unwrap().attached.len(), 1);
@@ -2301,7 +2293,7 @@ fn gpu_lanes_batch_flushes_into_one_job() {
     assert_eq!(w.kms().stats().flushes - flushes, 10);
     let done = ring.drain();
     assert!((0..=10).all(|i| done[&i] == 0), "{done:?}");
-    assert_eq!((done[&11], done[&12], done[&13]), (-i64::from(ENOENT), -i64::from(EINVAL), -i64::from(EOPNOTSUPP)));
+    assert_eq!((done[&11], done[&12], done[&13]), (-ENOENT, -EINVAL, -EOPNOTSUPP));
     let shown = w.kms().device().scanned_out(0).expect("scanout set");
     for i in 0..10u32 {
         let (x, y) = (i * 4 + 3, 3);
@@ -2315,7 +2307,7 @@ fn gpu_lanes_batch_flushes_into_one_job() {
     let (_, mut ring2) = w.user_ring(pid, lfd2, &info2);
     assert!(ring2.push(sqe(lane::GPU_FLUSH, 1, rect(0, 0, 4, 4), 0, u64::from(fb))));
     assert_eq!(w.enter(pid, lfd2, 0), 1);
-    assert_eq!(ring2.drain(), [(1, -i64::from(EACCES))].into());
+    assert_eq!(ring2.drain(), [(1, -EACCES)].into());
 
     // A process whose GPU capability lacks WRITE cannot create one.
     let ro = w.start("/bin/prog", &["prog"], Rights::READ);
@@ -2334,6 +2326,9 @@ fn gpu_lanes_batch_flushes_into_one_job() {
 mod att {
     pub use crate::attest::cmd::*;
 }
+
+/// A `QUOTE` reply split into (quote, signature, KEM secret).
+type QuoteParts = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 impl World {
     /// Start the attestor (deterministic keys).
@@ -2390,13 +2385,7 @@ impl World {
     }
 
     /// `QUOTE` for `nonce` (with a verifier KEM key if `ek`): (quote, sig, secret).
-    fn att_quote(
-        &mut self,
-        tid: Id,
-        fd: i64,
-        nonce: &[u8; 32],
-        ek: Option<&[u8]>,
-    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), i64> {
+    fn att_quote(&mut self, tid: Id, fd: i64, nonce: &[u8; 32], ek: Option<&[u8]>) -> Result<QuoteParts, i64> {
         let mut a = nonce.to_vec();
         a.extend_from_slice(ek.unwrap_or(&[]));
         let r = self.att(tid, fd, att::QUOTE, &a)?;
@@ -2628,4 +2617,221 @@ fn attestation_is_bounded_by_its_capability() {
     w.exit(pid, 0);
     w.l.reap(pid);
     w.assert_no_leaks();
+}
+
+// ---- checkpoints (popcorn-snap) -------------------------------------------
+
+mod checkpoints {
+    use super::*;
+    use popcorn_snap::{Checkpoint, Meta, PAGE, PageStore, VecStore};
+
+    const KEY: [u8; 32] = [3; 32];
+    type Ck = Checkpoint<Box<[u8; PAGE]>>;
+
+    /// Park every thread of `pid`: blocked ones re-enter their call, the
+    /// others are "preempted".
+    fn park_all(w: &mut World, pid: Id, blocked: &[Id]) {
+        w.l.freeze(pid).unwrap();
+        w.pump();
+        assert_eq!(w.l.all_parked(pid), Some(false));
+        let tids: Vec<Id> = w.l.procs[&pid].threads.iter().copied().collect();
+        for t in tids {
+            if blocked.contains(&t) {
+                assert_eq!(w.resume(t), Out::Blocked(None), "parks in its call");
+            } else {
+                let c = w.ctx[&t].clone();
+                assert_eq!(w.l.preempted(&mut w.h, t, &c), Step::Wait { deadline: None });
+                assert_eq!(w.l.resume_parked(&mut w.h, t), None, "stays parked while frozen");
+            }
+        }
+        assert_eq!(w.l.all_parked(pid), Some(true));
+    }
+
+    /// What the kernel does: capture, copy every page into a sealed image.
+    fn checkpoint(w: &mut World, pid: Id, id: u64, store: &mut VecStore) -> Ck {
+        let c = w.l.capture(pid, id).unwrap();
+        let mut cp = Ck::new(Meta { id, pid: c.pid, comm: c.comm.clone(), created_ns: 0, generation: 0 });
+        cp.threads = c.threads.clone();
+        cp.regions = c.regions.clone();
+        cp.handles = c.handles.clone();
+        cp.process = c.process.clone();
+        c.mm.for_each_page(|va, prot, data| cp.add_page(store, &KEY, va, prot.bits(), data).map_err(|_| va), |va| va)
+            .unwrap();
+        w.l.finish_capture(c);
+        cp.seal(&KEY).unwrap();
+        cp
+    }
+
+    /// What the kernel does before a restore / fork: verify, rebuild.
+    fn rebuild(w: &mut World, cp: &Ck, store: &VecStore) -> crate::mm::Mm<MockSpace> {
+        cp.verify(store, &KEY).unwrap();
+        let space = w.h.new_space().unwrap();
+        let mut mm = crate::build_mm(space, &cp.regions, &cp.process).unwrap();
+        let mut buf = [0u8; PAGE];
+        for p in &cp.pages {
+            store.load(&p.page, &mut buf);
+            mm.restore_page(p.va, Prot::from_bits(p.prot), &buf).unwrap();
+        }
+        mm
+    }
+
+    use crate::Prot;
+
+    #[test]
+    fn a_frozen_process_is_captured_rewound_and_forked() {
+        let mut w = world();
+        let pid = w.start("/bin/prog", &["prog"], rw());
+        let mem = w.scratch(pid, 8 * 4096);
+        let (word, stack) = (mem, mem + 8 * 4096);
+        w.poke(pid, mem + 4096, b"state A: the world before");
+        w.poke(pid, word, &5u32.to_le_bytes());
+        // A second thread blocked in a futex wait, a file open at an offset,
+        // a handler and a mask.
+        let t = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, stack, mem + 8, 0, 0x7000_2000]) as Id;
+        assert_eq!(w.sys(t, nr::FUTEX, &[word, 128, 5, 0]), Out::Blocked(None));
+        let fd = w.open(pid, "/tmp/save", O_RDWR | O_CREAT);
+        assert_eq!(w.write_str(pid, fd, b"slot-A"), 6);
+        let act = w.scratch(pid, 4096);
+        w.poke(
+            pid,
+            act,
+            &[0x40_1100u64.to_le_bytes(), 0x0400_0000u64.to_le_bytes(), 0x40_1200u64.to_le_bytes(), 0u64.to_le_bytes()]
+                .concat(),
+        );
+        assert_eq!(w.call(pid, nr::RT_SIGACTION, &[31, act, 0, 8]), 0);
+        assert_eq!(w.call(pid, nr::UMASK, &[0o077]), 0o022);
+        let pages_before = w.l.mm(pid).unwrap().pages();
+
+        // Not frozen / not parked yet: refused.
+        assert_eq!(w.l.capture(pid, 1).unwrap_err(), EBUSY);
+        park_all(&mut w, pid, &[t]);
+        let parks = w.l.stats().parks;
+        assert_eq!(w.resume(t), Out::Blocked(None), "a spurious wake-up parks again");
+        assert_eq!(w.l.stats().parks, parks, "same image");
+        let mut store = VecStore::default();
+        let cp = checkpoint(&mut w, pid, 1, &mut store);
+        assert_eq!(cp.threads.len(), 2);
+        let tt = cp.threads.iter().find(|x| x.tid == t).unwrap();
+        assert_eq!(tt.restart, Some(nr::FUTEX), "the blocked call restarts");
+        assert_eq!(store.live, pages_before);
+        w.l.thaw(pid);
+        w.pump();
+        // Thawed: the futex waiter is still waiting, the main thread runs.
+        assert_eq!(w.resume(t), Out::Blocked(None));
+        let c = w.ctx[&pid].clone();
+        assert_eq!(w.l.resume_parked(&mut w.h, pid), Some(Step::Resume));
+        assert_eq!(w.l.preempted(&mut w.h, pid, &c), Step::Resume);
+
+        // Mutate: memory, the file offset, umask, a new descriptor, a thread.
+        w.poke(pid, mem + 4096, b"state B: everything changed");
+        assert_eq!(w.write_str(pid, fd, b"-and-B"), 6);
+        let extra = w.open(pid, "/etc/motd", 0);
+        assert_eq!(w.call(pid, nr::UMASK, &[0o002]), 0o077);
+        let more = w.scratch(pid, 4096 * 4);
+        w.poke(pid, more, b"new memory");
+        let t3 = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, stack - 4096, mem + 8, 0, 0]) as Id;
+        let zero = w.scratch(pid, 4096);
+        assert_eq!(w.sys(t3, nr::NANOSLEEP, &[zero, 0]), Out::Val(0));
+
+        // Rewind.
+        park_all(&mut w, pid, &[t]);
+        let mm = rebuild(&mut w, &cp, &store);
+        w.l.restore(&mut w.h, pid, 1, &cp.threads, &cp.handles, &cp.process, mm).unwrap();
+        w.pump();
+        assert_eq!(w.l.stats().restores, 1);
+        assert_eq!(w.peek(pid, mem + 4096, 25), b"state A: the world before");
+        assert_eq!(w.l.mm(pid).unwrap().pages(), pages_before, "the new mapping is gone");
+        let tids: Vec<Id> = w.l.procs[&pid].threads.iter().copied().collect();
+        assert_eq!(tids, [pid, t], "the same threads, the extra one gone");
+        assert!(!w.l.threads.contains_key(&t3));
+        assert_eq!(w.l.procs[&pid].fds.get(&(extra as i32)).map(|f| f.file), None, "opened later: closed");
+        assert_eq!(w.call(pid, nr::UMASK, &[0o022]), 0o077, "umask rewound");
+        assert_eq!(w.call(pid, nr::LSEEK, &[fd as u64, 0, 1]), 6, "offset rewound");
+        // The waiter's context was rewound to its SYSCALL: issue it again.
+        assert_eq!(w.ctx[&t].regs.rax, nr::FUTEX);
+        assert_eq!(w.ctx[&t].fs_base, 0x7000_2000);
+        assert_eq!(w.resume(t), Out::Blocked(None), "waiting on the futex again");
+        assert_eq!(w.call(pid, nr::FUTEX, &[word, 128 | 1, 1]), 1);
+        assert_eq!(w.resume(t), Out::Val(0));
+        // Kernel threads of the replaced threads: host ids no longer match.
+        assert!(w.l.owns(pid, pid as u64), "re-attached by the test pump");
+
+        // Branch: a new process from the same checkpoint.
+        let mm = rebuild(&mut w, &cp, &store);
+        let child = w.l.fork_checkpoint(&mut w.h, 1, pid, &cp.threads, &cp.handles, &cp.process, mm).unwrap();
+        w.pump();
+        assert_ne!(child, pid);
+        assert_eq!(w.l.procs[&child].threads.len(), 2);
+        assert_eq!(w.peek(child, mem + 4096, 25), b"state A: the world before");
+        assert_eq!(w.call(child, nr::GETPID, &[]), i64::from(child));
+        assert_eq!(w.call(child, nr::LSEEK, &[fd as u64, 0, 1]), 6, "same description");
+        assert_eq!(w.call(child, nr::UMASK, &[0o022]), 0o077);
+        let kids: Vec<Id> = w.l.procs[&child].threads.iter().copied().filter(|&x| x != child).collect();
+        assert_eq!(w.ctx[&kids[0]].regs.rax, nr::FUTEX);
+
+        // Tampered images are refused with nothing changed.
+        let mut bad = cp.threads.clone();
+        bad[0].context[8 + 15 * 8 + 7] = 0xff; // RIP in the kernel half
+        let mm = rebuild(&mut w, &cp, &store);
+        park_all(&mut w, pid, &[]);
+        assert_eq!(w.l.restore(&mut w.h, pid, 1, &bad, &cp.handles, &cp.process, mm).unwrap_err(), EINVAL);
+        let mm = rebuild(&mut w, &cp, &store);
+        let mut forged = cp.handles.clone();
+        forged[0].file = 999_999;
+        assert_eq!(w.l.restore(&mut w.h, pid, 1, &cp.threads, &forged, &cp.process, mm).unwrap_err(), EBADF);
+        let mm = rebuild(&mut w, &cp, &store);
+        assert_eq!(w.l.restore(&mut w.h, pid, 2, &cp.threads, &cp.handles, &cp.process, mm).unwrap_err(), ENOENT);
+        w.pump();
+        assert_eq!(w.peek(pid, mem + 4096, 25), b"state A: the world before");
+        w.l.thaw(pid);
+        w.pump();
+
+        // Teardown: every process, then the checkpoint.
+        for p in [child, pid] {
+            let others: Vec<Id> = w.l.procs[&p].threads.iter().copied().filter(|&x| x != p).collect();
+            w.exit(p, 0);
+            for o in others {
+                assert_eq!(w.resume(o), Out::Exit);
+            }
+            w.l.reap(p);
+        }
+        assert_eq!(w.l.checkpoint_holds(), 1);
+        w.l.release_checkpoint(&mut w.h, 1);
+        w.pump();
+        cp.release(&mut store);
+        assert_eq!(store.live, 0);
+        w.assert_no_leaks();
+    }
+
+    #[test]
+    fn capture_refuses_what_it_cannot_own() {
+        let mut w = world();
+        let pid = w.start("/bin/prog", &["prog"], rw());
+        // A vfork child shares its parent's space.
+        let Out::Blocked(None) = w.sys(pid, nr::VFORK, &[]) else { panic!("vfork") };
+        let child = *w.l.procs[&pid].children.iter().next().unwrap();
+        park_all(&mut w, child, &[]);
+        assert_eq!(w.l.capture(child, 1).unwrap_err(), EOPNOTSUPP);
+        w.l.thaw(child);
+        w.exit(child, 0);
+        w.pump();
+        assert_eq!(w.resume(pid), Out::Val(i64::from(child)));
+        // A GPU session is not the process's to copy.
+        let gpu = w.open(pid, "/dev/dri/card0", O_RDWR);
+        assert!(gpu >= 0);
+        park_all(&mut w, pid, &[]);
+        assert_eq!(w.l.capture(pid, 1).unwrap_err(), EOPNOTSUPP);
+        assert_eq!(w.l.checkpoint_holds(), 0, "a refused capture holds nothing");
+        w.l.thaw(pid);
+        assert_eq!(w.call(pid, nr::CLOSE, &[gpu as u64]), 0);
+        // A kill while parked ends the thread.
+        park_all(&mut w, pid, &[]);
+        w.l.kill(&mut w.h, pid, 9);
+        assert_eq!(w.l.resume_parked(&mut w.h, pid), Some(Step::Exit));
+        w.pump();
+        assert!(w.l.exit_status(pid).is_some());
+        w.l.reap(pid);
+        let _ = w.l.reap(child);
+        w.assert_no_leaks();
+    }
 }

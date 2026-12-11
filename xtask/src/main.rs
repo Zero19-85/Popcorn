@@ -640,7 +640,7 @@ const AGENTS_EXPECT: &[&str] = &[
     "revoked alpha's cap -> stale",
     "process roots freed",
     "selftest: agents OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 const SMP_EXPECT: &[&str] = &[
@@ -658,7 +658,7 @@ const SMP_EXPECT: &[&str] = &[
     "2 thread(s)/core",
     "SMT siblings: (0,1) (2,3)",
     "selftest: smp OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 const IOMMU_EXPECT: &[&str] = &[
@@ -674,7 +674,7 @@ const IOMMU_EXPECT: &[&str] = &[
     "edu MSI vector",
     "e1000e 0000:00:02.0 MSI-X entry 0",
     "selftest: iommu OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 const RING_EXPECT: &[&str] = &[
@@ -685,7 +685,7 @@ const RING_EXPECT: &[&str] = &[
     "selftest: ring MPSC 3 producers (cpu1-3) -> cpu0: 120000 entries",
     "per-producer FIFO kept",
     "selftest: ring OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 const BUS_EXPECT: &[&str] = &[
@@ -696,7 +696,7 @@ const BUS_EXPECT: &[&str] = &[
     "rogue 2 refusals audited",
     "selftest: bus sys.status -> 4 CPUs online",
     "selftest: bus OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 const USER_EXPECT: &[&str] = &[
@@ -708,7 +708,7 @@ const USER_EXPECT: &[&str] = &[
     "selftest: Ring 3 spin loop preempted 5x by the x2APIC timer and resumed",
     "selftest: address space dropped",
     "selftest: user OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 const fn smp_case(
@@ -748,7 +748,7 @@ const NVME_EXPECT: &[&str] = &[
     "every file restored and verified",
     "and re-attached (new domain",
     "selftest: nvme boot 1 OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 const NVME_REBOOT_EXPECT: &[&str] = &[
@@ -758,7 +758,7 @@ const NVME_REBOOT_EXPECT: &[&str] = &[
     // No TPM under QEMU: the machine key (and so the volume key) is per boot.
     "refused as Tampered, re-attested under this boot's key",
     "selftest: nvme boot 2 OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 /// Size of Linux userland images.
@@ -785,7 +785,7 @@ const LINUX_EXPECT: &[&str] = &[
     "selftest: linux run 2: /sbin/init exit code 0",
     "zero leaks",
     "selftest: linux OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 const LINUX_REBOOT_EXPECT: &[&str] = &[
@@ -793,7 +793,7 @@ const LINUX_REBOOT_EXPECT: &[&str] = &[
     "init: run 4 (counter persisted",
     "suite: all 11 tests passed",
     "selftest: linux OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 /// The Linux userland on NVMe behind the IOMMU `qemu` adds, booted twice
@@ -836,7 +836,7 @@ const ATTEST_EXPECT: &[&str] = &[
     "selftest: attest run 3: sealed Ring-3 game",
     "selftest: attest third run left every count as the second: zero leaks",
     "selftest: attest OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 /// Measured boot + attestation: the Linux userland on NVMe behind the IOMMU
@@ -852,6 +852,81 @@ const fn attest_case(name: &'static str, qemu: &'static [&'static str]) -> SelfT
         qemu,
         exit: EXIT_FINISHED,
         expect: ATTEST_EXPECT,
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 0,
+        kv_mib: 0,
+    }
+}
+
+const EXT_EXPECT: &[&str] = &[
+    "serves ext.load/ext.invoke/ext.unload: Wasm MVP integer subset verified before load",
+    "selftest: ext packet filter loaded over ext.load (verified, handle",
+    "2 passed, 4 dropped (blocked ports, magic, runt)",
+    "ext.invoke count -> 4",
+    "trapped -62 (ETIME, ExtTrapped audited); heartbeat ticked",
+    "no CPU stalled",
+    "next host call trapped (fail open), ExtDenied audited",
+    "selftest: ext refusals: rogue ext.load -13 (ExtDenied audited)",
+    "corrupted / wrong-version modules refused before running",
+    "selftest: ext run 1: OK",
+    "selftest: ext run 2: OK",
+    "selftest: ext run 3: OK",
+    "selftest: ext third run left every count as the second: zero leaks",
+    "selftest: ext OK",
+    BOOT_COMPLETE,
+];
+
+/// Wasm extensions in Ring 0 under the IOMMU `qemu` adds: a packet filter,
+/// an infinite loop trapped on fuel, gated host calls, refused loads.
+const fn ext_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "ext",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: EXT_EXPECT,
+        disk_mib: 0,
+        linux: false,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 0,
+        kv_mib: 0,
+    }
+}
+
+const SNAP_EXPECT: &[&str] = &[
+    "serves snap.create/snap.restore/snap.fork/snap.drop",
+    "selftest: snap checkpoint of pid",
+    "one flipped bit -> snap.fork -74 (SnapTampered, section pages)",
+    "selftest: snap restore in",
+    "the process verified itself, so did pid",
+    "selftest: snap run 1: OK",
+    "selftest: snap run 2: OK",
+    "selftest: snap run 3: OK",
+    "checkpoints 0, file holds 0",
+    "selftest: snap third run left every count as the second: zero leaks",
+    "selftest: snap OK",
+    BOOT_COMPLETE,
+];
+
+/// Live checkpoints: the Linux userland on NVMe behind the IOMMU `qemu`
+/// adds; `lxtest snap` frozen, captured, mutated, rewound and forked.
+const fn snap_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "snap",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: SNAP_EXPECT,
         disk_mib: LINUX_DISK_MIB,
         linux: true,
         reboot_expect: &[],
@@ -886,7 +961,7 @@ const GPU_EXPECT: &[&str] = &[
     "selftest: gpu third Ring-3 run left every count as the second: zero leaks",
     "and re-attached (new domain",
     "selftest: gpu OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 /// The Linux userland plus a VirtIO-GPU behind the IOMMU `qemu` adds; the
@@ -935,7 +1010,7 @@ const WIN_EXPECT: &[&str] = &[
     "selftest: win run 3: ntsync + sud + lanes exit code 0",
     "selftest: win third run left every count as the second: zero leaks",
     "selftest: win OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 /// Windows execution primitives: the Linux userland plus a raw NVMe lane
@@ -978,7 +1053,7 @@ const KV_EXPECT: &[&str] = &[
     "selftest: kv run 3:",
     "selftest: kv third run left every count as the second: zero leaks",
     "selftest: kv OK",
-    "Phase 3.3 complete",
+    BOOT_COMPLETE,
 ];
 
 /// AI memory + scheduling: the Linux userland (for `lxtest game`), a lane
@@ -1027,7 +1102,7 @@ const SELFTESTS: &[SelfTest] = &[
     case(
         "bp",
         EXIT_FINISHED,
-        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 3.3 complete"],
+        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", BOOT_COMPLETE],
     ),
     case("de", EXIT_TRAP_DUMPED, &["*** CPU EXCEPTION: #DE Divide Error (vector 0) ***"]),
     case(
@@ -1121,7 +1196,7 @@ const SELFTESTS: &[SelfTest] = &[
             "Box<align 4096>",
             "all frames returned",
             "selftest: heap OK",
-            "Phase 3.3 complete",
+            BOOT_COMPLETE,
         ],
     ),
     case("agents", EXIT_FINISHED, AGENTS_EXPECT),
@@ -1250,6 +1325,10 @@ const SELFTESTS: &[SelfTest] = &[
     kv_case("kv-amd", &["-device", "amd-iommu,dma-remap=on", "-device", GPU_DEVICE]),
     attest_case("attest", &["-device", "intel-iommu"]),
     attest_case("attest-amd", &["-device", "amd-iommu,dma-remap=on"]),
+    ext_case("ext", &["-device", "intel-iommu"]),
+    ext_case("ext-amd", &["-device", "amd-iommu,dma-remap=on"]),
+    snap_case("snap", &["-device", "intel-iommu"]),
+    snap_case("snap-amd", &["-device", "amd-iommu,dma-remap=on"]),
 ];
 
 /// QEMU arguments attaching `img` as an NVMe controller's namespace 1 (and
@@ -1287,6 +1366,10 @@ fn nvme_args(img: &Path, lane: Option<&Path>, kv: Option<&Path>) -> Vec<OsString
 const FORBIDDEN: &[&str] =
     &["nested CPU exception", "DOUBLE PANIC", "popcorn-frame: unhandled", "handler returned from"];
 const BANNER: &str = "Popcorn v3.0 Framekernel: Ring 0 Online";
+/// What the kernel prints when it finished booting (and any self-test) and
+/// halts: the kernel's `BOOT_COMPLETE`, matched verbatim. Phase-neutral, so
+/// it never needs to change with a new phase.
+const BOOT_COMPLETE: &str = "Popcorn v3.0 Framekernel: Boot complete";
 const SELFTEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn selftest_names() -> String {
@@ -1598,6 +1681,10 @@ fn test() -> Result {
         "popcorn-crypto",
         "-p",
         "popcorn-attest",
+        "-p",
+        "popcorn-ext",
+        "-p",
+        "popcorn-snap",
     ]))
 }
 

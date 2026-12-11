@@ -53,9 +53,20 @@ pub(crate) struct ThreadSignals {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Actions(alloc::collections::BTreeMap<i32, SigAction>);
 
+impl FromIterator<(i32, SigAction)> for Actions {
+    fn from_iter<I: IntoIterator<Item = (i32, SigAction)>>(it: I) -> Self {
+        Self(it.into_iter().collect())
+    }
+}
+
 impl Actions {
     pub fn get(&self, signo: i32) -> SigAction {
         self.0.get(&signo).copied().unwrap_or_default()
+    }
+
+    /// Handlers that are not `SIG_DFL`, by signal.
+    pub fn iter(&self) -> impl Iterator<Item = (i32, SigAction)> + '_ {
+        self.0.iter().map(|(&s, &a)| (s, a))
     }
 
     fn set(&mut self, signo: i32, act: SigAction) {
@@ -290,7 +301,7 @@ impl<S: UserSpace> Linux<S> {
 }
 
 /// Check a `stack_t` the way `sigaltstack` does.
-fn validate_altstack(sp: u64, flags: u32, size: u64) -> Result<AltStack, Errno> {
+pub(crate) fn validate_altstack(sp: u64, flags: u32, size: u64) -> Result<AltStack, Errno> {
     let mode = flags & !ss::AUTODISARM;
     match mode {
         ss::DISABLE => Ok(AltStack::default()),

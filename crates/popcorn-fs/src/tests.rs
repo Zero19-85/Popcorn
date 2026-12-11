@@ -471,6 +471,86 @@ fn snapshots_are_constant_time_and_rollback_restores_everything() {
 }
 
 #[test]
+fn a_subtree_restore_rewinds_one_directory_only() {
+    let mut fs = fresh(8192);
+    fs.mkdir("/save").unwrap();
+    fs.mkdir("/save/slots").unwrap();
+    fs.mkdir("/other").unwrap();
+    let keep = fs.write_file("/save/slots/one", &data(1, 9_000)).unwrap();
+    fs.write_file("/save/gone-later", b"bye").unwrap();
+    fs.write_file("/other/log", b"before").unwrap();
+    fs.set_xattr(keep, "user.sig", b"v1").unwrap();
+    let before = fs.tree_digest(None, "/save").unwrap();
+    let other_before = fs.tree_digest(None, "/other").unwrap();
+    fs.snapshot("ck").unwrap();
+    assert_eq!(fs.tree_digest(Some("ck"), "/save").unwrap(), before);
+    // Mutate inside and outside the scope (some of it uncommitted).
+    fs.write_file("/save/slots/one", b"overwritten").unwrap();
+    fs.write_file("/save/slots/new", b"new").unwrap();
+    fs.mkdir("/save/newdir").unwrap();
+    fs.write_file("/save/newdir/deep", &data(3, 20_000)).unwrap();
+    fs.unlink("/save/gone-later").unwrap();
+    fs.commit().unwrap();
+    fs.write_file("/other/log", b"after").unwrap();
+    fs.write_file("/save/slots/uncommitted", b"u").unwrap();
+    let after = fs.tree_digest(None, "/save").unwrap();
+    assert_ne!(after, before);
+    let created = fs.lookup("/save/newdir/deep").unwrap();
+
+    fs.restore_subtree("ck", "/save").unwrap();
+    assert_eq!(fs.tree_digest(None, "/save").unwrap(), before);
+    assert_eq!(fs.read_file("/save/slots/one").unwrap(), data(1, 9_000));
+    assert_eq!(fs.read_file("/save/gone-later").unwrap(), b"bye");
+    assert_eq!(fs.lookup("/save/slots/one").unwrap(), keep, "same object");
+    assert_eq!(fs.get_xattr(keep, "user.sig").unwrap().value, b"v1", "attribute still verifies");
+    assert_eq!(fs.lookup("/save/newdir"), Err(FsError::NotFound));
+    assert_eq!(fs.stat_obj(created), Err(FsError::NotFound), "objects created since are gone");
+    // Outside the scope, nothing went back (the uncommitted write included).
+    assert_eq!(fs.read_file("/other/log").unwrap(), b"after");
+    assert_ne!(fs.tree_digest(None, "/other").unwrap(), other_before);
+    // Durable, consistent, and the freed data is collectable.
+    let mut fs = remount(fs);
+    assert_eq!(fs.tree_digest(None, "/save").unwrap(), before);
+    assert_eq!(fs.stat("/save/slots/one").unwrap().digest, fs.tree_digest(None, "/save/slots/one").unwrap());
+    assert!(fs.scrub().unwrap().corrupt.is_empty());
+    fs.delete_snapshot("ck").unwrap();
+    fs.gc().unwrap();
+    assert_eq!(fs.read_file("/save/slots/one").unwrap(), data(1, 9_000));
+    assert!(fs.scrub().unwrap().corrupt.is_empty());
+
+    // Refusals: no snapshot, not a directory, recreated directory, missing.
+    fs.snapshot("ck2").unwrap();
+    assert_eq!(fs.restore_subtree("nope", "/save"), Err(FsError::NoSuchSnapshot));
+    assert_eq!(fs.restore_subtree("ck2", "/save/slots/one"), Err(FsError::NotDir));
+    fs.unlink("/other/log").unwrap();
+    fs.unlink("/other").unwrap();
+    fs.mkdir("/other").unwrap();
+    assert_eq!(fs.restore_subtree("ck2", "/other"), Err(FsError::NotFound), "another object now");
+    assert_eq!(fs.restore_subtree("ck2", "/missing"), Err(FsError::NotFound));
+    // Digests ignore object numbers: an identical tree elsewhere matches.
+    fs.mkdir("/a").unwrap();
+    fs.mkdir("/b").unwrap();
+    for d in ["/a", "/b"] {
+        fs.write_file(&format!("{d}/x"), b"same").unwrap();
+    }
+    assert_eq!(fs.tree_digest(None, "/a").unwrap(), fs.tree_digest(None, "/b").unwrap());
+    fs.write_file("/b/x", b"diff").unwrap();
+    assert_ne!(fs.tree_digest(None, "/a").unwrap(), fs.tree_digest(None, "/b").unwrap());
+}
+
+#[test]
+fn tree_digests_refuse_absurd_nesting() {
+    let mut fs = fresh(8192);
+    let mut path = String::new();
+    for _ in 0..crate::MAX_TREE_DEPTH {
+        path.push_str("/d");
+        fs.mkdir(&path).unwrap();
+    }
+    assert!(fs.tree_digest(None, "/d").is_ok());
+    assert_eq!(fs.tree_digest(None, "/"), Err(FsError::TooLarge));
+}
+
+#[test]
 fn snapshots_keep_their_blocks_until_deleted() {
     let mut fs = fresh(2048);
     fs.write_file("/big", &data(4, 1 << 20)).unwrap();

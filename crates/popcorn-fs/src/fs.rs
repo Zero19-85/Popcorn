@@ -17,6 +17,10 @@ use crate::tree::{Allocator, Arena, Child, Loaded, NodeCache, TreeId};
 const FILE_DIGEST: &str = "popcorn-fs 2026-12 file content digest";
 const DIR_DIGEST: &str = "popcorn-fs 2026-12 directory digest";
 const XATTR_MAC: &str = "popcorn-fs 2026-12 xattr binding";
+const TREE_DIGEST: &str = "popcorn-fs 2026-12 subtree digest";
+
+/// Deepest directory nesting [`PopcornFs::tree_digest`] descends.
+pub const MAX_TREE_DEPTH: usize = 64;
 /// Longest snapshot name.
 pub const MAX_SNAPSHOT_NAME: usize = 64;
 
@@ -757,17 +761,7 @@ impl<D: BlockDevice> PopcornFs<D> {
             Err(e) => return Err(e),
         };
         let digest = match ino.kind {
-            ObjectKind::File => {
-                let mut h = Hasher::new_derive_key(FILE_DIGEST);
-                h.update(&ino.size.to_le_bytes());
-                for (k, v) in
-                    self.tree_range(self.fs_root, Key::new(obj, kind::EXTENT, 0), Key::new(obj, kind::EXTENT + 1, 0))?
-                {
-                    let p = Ptr::decode(&mut format::Reader::new(&v, 0))?;
-                    h.update(&k.off.to_le_bytes()).update(&p.len.to_le_bytes()).update(&p.hash.0);
-                }
-                h.finalize()
-            }
+            ObjectKind::File => self.file_digest_in(self.fs_root, obj, ino.size)?,
             ObjectKind::Dir => {
                 let mut h = Hasher::new_derive_key(DIR_DIGEST);
                 for e in self.list_in(self.fs_root, obj)? {
@@ -783,6 +777,18 @@ impl<D: BlockDevice> PopcornFs<D> {
         }
         self.stale_digests.remove(&obj);
         Ok(())
+    }
+
+    /// A file's content digest in `root`: over its size and each extent's
+    /// index, length and digest (what `refresh_digest` stores).
+    fn file_digest_in(&mut self, root: Option<Child>, obj: u64, size: u64) -> Result<Digest, FsError> {
+        let mut h = Hasher::new_derive_key(FILE_DIGEST);
+        h.update(&size.to_le_bytes());
+        for (k, v) in self.tree_range(root, Key::new(obj, kind::EXTENT, 0), Key::new(obj, kind::EXTENT + 1, 0))? {
+            let p = Ptr::decode(&mut format::Reader::new(&v, 0))?;
+            h.update(&k.off.to_le_bytes()).update(&p.len.to_le_bytes()).update(&p.hash.0);
+        }
+        Ok(h.finalize())
     }
 
     // ------------------------------------------------------------------
@@ -940,6 +946,103 @@ impl<D: BlockDevice> PopcornFs<D> {
             return Err(FsError::NotDir);
         }
         self.list_in(root, obj)
+    }
+
+    /// Objects of the subtree under directory `dir` in `root`, `dir` first.
+    fn subtree_in(&mut self, root: Option<Child>, dir: u64) -> Result<Vec<u64>, FsError> {
+        let mut out = alloc::vec![dir];
+        let mut seen = BTreeSet::from([dir]);
+        let mut stack = alloc::vec![dir];
+        while let Some(d) = stack.pop() {
+            for e in self.list_in(root, d)? {
+                if !seen.insert(e.obj) {
+                    return Err(FsError::Corrupt { block: 0 });
+                }
+                out.push(e.obj);
+                if e.kind == ObjectKind::Dir {
+                    stack.push(e.obj);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Make directory `path` and everything under it what snapshot
+    /// `snapshot` holds, leaving the rest of the volume (and uncommitted
+    /// changes outside it) alone; durably, in one commit. The directory must
+    /// be the same object in both (object numbers are never reused, so it
+    /// was not removed and recreated since): objects created under it since
+    /// are removed with their data and attributes, objects it held then come
+    /// back as they were (same numbers, contents, attributes and digests).
+    /// Returns the new generation.
+    pub fn restore_subtree(&mut self, snapshot: &str, path: &str) -> Result<u64, FsError> {
+        let snap = Child::from_ptr(self.find_snapshot(snapshot)?.root);
+        let (dir, then) = self.resolve_in(snap, path)?;
+        let (live, now) = self.resolve_in(self.fs_root, path)?;
+        if then.kind != ObjectKind::Dir || now.kind != ObjectKind::Dir {
+            return Err(FsError::NotDir);
+        }
+        if live != dir {
+            return Err(FsError::NotFound);
+        }
+        let old = self.subtree_in(self.fs_root, dir)?;
+        let mut records = Vec::new();
+        for o in self.subtree_in(snap, dir)? {
+            records.extend(self.tree_range(snap, Key::new(o, 0, 0), Key::new(o + 1, 0, 0))?);
+        }
+        self.change(|fs| {
+            for o in old {
+                let keys: Vec<Key> = fs
+                    .tree_range(fs.fs_root, Key::new(o, 0, 0), Key::new(o + 1, 0, 0))?
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect();
+                for k in keys {
+                    fs.tree_remove(TreeId::Fs, k)?;
+                }
+                fs.stale_digests.remove(&o);
+            }
+            for (k, v) in records {
+                fs.tree_insert(TreeId::Fs, k, v)?;
+            }
+            fs.dirty = true;
+            Ok(())
+        })?;
+        self.commit()
+    }
+
+    /// Content digest of the subtree at `path`, live (`None`) or in a
+    /// snapshot: over every entry's name and kind, each file's content
+    /// digest and each directory's subtree digest. Object numbers and
+    /// timestamps are left out, so equal trees have equal digests wherever
+    /// they live. Nesting deeper than [`MAX_TREE_DEPTH`] -> `TooLarge`.
+    pub fn tree_digest(&mut self, snapshot: Option<&str>, path: &str) -> Result<Digest, FsError> {
+        let root = match snapshot {
+            Some(s) => Child::from_ptr(self.find_snapshot(s)?.root),
+            None => self.fs_root,
+        };
+        let (obj, ino) = self.resolve_in(root, path)?;
+        self.digest_in(root, obj, &ino, 0)
+    }
+
+    fn digest_in(&mut self, root: Option<Child>, obj: u64, ino: &Inode, depth: usize) -> Result<Digest, FsError> {
+        if ino.kind == ObjectKind::File {
+            return self.file_digest_in(root, obj, ino.size);
+        }
+        if depth >= MAX_TREE_DEPTH {
+            return Err(FsError::TooLarge);
+        }
+        let mut h = Hasher::new_derive_key(TREE_DIGEST);
+        for e in self.list_in(root, obj)? {
+            let child = self.inode_in(root, e.obj)?;
+            if child.kind != e.kind {
+                return Err(FsError::Corrupt { block: 0 });
+            }
+            let d = self.digest_in(root, e.obj, &child, depth + 1)?;
+            h.update(&[e.name.len() as u8]).update(e.name.as_bytes());
+            h.update(&[if e.kind == ObjectKind::Dir { 2 } else { 1 }]).update(&d.0);
+        }
+        Ok(h.finalize())
     }
 
     // ------------------------------------------------------------------

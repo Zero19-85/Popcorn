@@ -47,7 +47,7 @@ mod tree;
 pub use blake3::Digest;
 pub use block::{BLOCK_SIZE, BlockDevice, IoError, MemDisk};
 pub use format::{DirEntry, ObjectKind};
-pub use fs::{FsInfo, FsStats, GcReport, PopcornFs, ScrubReport, SnapshotInfo, Stat, TreeShape, Xattr};
+pub use fs::{FsInfo, FsStats, GcReport, MAX_TREE_DEPTH, PopcornFs, ScrubReport, SnapshotInfo, Stat, TreeShape, Xattr};
 
 /// Filesystem failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

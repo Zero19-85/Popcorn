@@ -16,6 +16,8 @@ popcorn-ring.workspace = true
 # Sealed enclaves, quotes, signed HID batches (/dev/popcorn-attest).
 popcorn-attest = { workspace = true, default-features = false }
 popcorn-crypto.workspace = true
+# Checkpoint images (process / thread state encoding, image types).
+popcorn-snap.workspace = true
 
 [lints]
 workspace = true

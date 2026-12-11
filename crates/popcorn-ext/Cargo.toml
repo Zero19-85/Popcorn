@@ -1,0 +1,20 @@
+[package]
+name = "popcorn-ext"
+description = "Popcorn sandboxed kernel extensions: a pure-Rust WebAssembly (integer subset) verifier and fuel-metered, resumable interpreter with capability-gated host functions, event hooks and the ext.* intents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+popcorn-agent.workspace = true
+popcorn-bus.workspace = true
+popcorn-cap.workspace = true
+# BLAKE3 digests of loaded modules (audit + status).
+popcorn-crypto.workspace = true
+
+[dev-dependencies]
+popcorn-ring.workspace = true
+
+[lints]
+workspace = true

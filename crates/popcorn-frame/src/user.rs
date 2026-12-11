@@ -346,6 +346,165 @@ impl UserContext {
     pub(crate) fn resume_with_iret(&mut self) {
         self.after_syscall = false;
     }
+
+    /// The context as a checkpoint image (see [`ContextImage`]): registers,
+    /// FS/GS bases, Syscall User Dispatch and the `FXSAVE64` state. Nothing
+    /// CPU-local (shadow token, fault record, entry count) is included.
+    pub fn save_image(&self) -> ContextImage {
+        let mut b = [0u8; CONTEXT_IMAGE_BYTES];
+        let mut put = |at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        put(img::HEAD, img::VERSION | (u64::from(self.dispatch.is_some()) << 32));
+        let r = &self.regs;
+        let regs = [
+            r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15,
+            r.rip, r.rsp, r.rflags,
+        ];
+        for (i, v) in regs.into_iter().enumerate() {
+            put(img::REGS + 8 * i, v);
+        }
+        put(img::FS, self.fs_base);
+        put(img::GS, self.gs_base);
+        if let Some(d) = self.dispatch {
+            put(img::SUD, d.offset());
+            put(img::SUD + 8, d.len());
+            put(img::SUD + 16, d.selector());
+        }
+        b[img::FPU..].copy_from_slice(&self.fpu.0);
+        ContextImage(b)
+    }
+
+    /// Rebuild a context from a checkpoint image (restore / fork from a
+    /// checkpoint). Validated like every other way in: RIP, RSP and the
+    /// FS/GS bases must be user addresses, the SUD configuration must be one
+    /// `prctl` would accept, and the `FXSAVE64` MXCSR must pass this CPU's
+    /// MXCSR_MASK; RFLAGS is sanitised. The context resumes with `IRETQ`
+    /// (every register exact, RCX/R11 included) and writes the FS/GS MSRs
+    /// on its first entry. `limit` is the first address the caller's user
+    /// half does not use (e.g. the personality's top of user memory); it is
+    /// clamped to `1 << 47`, which is inside the user half in both paging
+    /// modes (and [`run`] re-checks RIP/RSP and the bases on every entry).
+    pub fn from_image(image: &ContextImage, limit: u64) -> Result<Self, ImageError> {
+        let limit = limit.min(1 << 47);
+        let b = &image.0;
+        let get = |at: usize| {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&b[at..at + 8]);
+            u64::from_le_bytes(w)
+        };
+        let head = get(img::HEAD);
+        if head as u32 != img::VERSION as u32 {
+            return Err(ImageError::Version);
+        }
+        let sud = match head >> 32 {
+            0 => false,
+            1 => true,
+            _ => return Err(ImageError::Flags),
+        };
+        let r: [u64; 18] = core::array::from_fn(|i| get(img::REGS + 8 * i));
+        let regs = UserRegs {
+            rax: r[0],
+            rbx: r[1],
+            rcx: r[2],
+            rdx: r[3],
+            rsi: r[4],
+            rdi: r[5],
+            rbp: r[6],
+            r8: r[7],
+            r9: r[8],
+            r10: r[9],
+            r11: r[10],
+            r12: r[11],
+            r13: r[12],
+            r14: r[13],
+            r15: r[14],
+            rip: r[15],
+            rsp: r[16],
+            rflags: sanitize_rflags(r[17]),
+        };
+        let (fs, gs) = (get(img::FS), get(img::GS));
+        if regs.rip < crate::paging::USER_MIN || regs.rip >= limit || regs.rsp >= limit || fs >= limit || gs >= limit {
+            return Err(ImageError::Address);
+        }
+        let (offset, len, selector) = (get(img::SUD), get(img::SUD + 8), get(img::SUD + 16));
+        let dispatch = if sud {
+            crate::signal::SyscallDispatch::configure(crate::signal::dispatch::ON, offset, len, selector, limit)
+                .map_err(|_| ImageError::Dispatch)?
+        } else {
+            if offset | len | selector != 0 {
+                return Err(ImageError::Dispatch);
+            }
+            None
+        };
+        let mut ctx = Self { regs, fs_base: fs, gs_base: gs, dispatch, ..Self::default() };
+        let mut fpu = [0u8; 512];
+        fpu.copy_from_slice(&b[img::FPU..]);
+        if !ctx.load_fpu_image(&fpu) {
+            return Err(ImageError::Fpu);
+        }
+        ctx.resume_with_iret();
+        Ok(ctx)
+    }
+}
+
+/// Bytes of a [`ContextImage`].
+pub const CONTEXT_IMAGE_BYTES: usize = img::FPU + 512;
+
+/// Layout of a context image (little-endian).
+mod img {
+    /// Version (low 32 bits) | flags (bit 32: SUD enabled).
+    pub const HEAD: usize = 0;
+    pub const VERSION: u64 = 1;
+    /// RAX..R15, RIP, RSP, RFLAGS.
+    pub const REGS: usize = 8;
+    pub const FS: usize = REGS + 18 * 8;
+    pub const GS: usize = FS + 8;
+    /// SUD offset, length, selector (all 0 when disabled).
+    pub const SUD: usize = GS + 8;
+    /// `FXSAVE64` image.
+    pub const FPU: usize = SUD + 24;
+}
+
+/// A [`UserContext`] as plain bytes, for checkpoints (`popcorn-snap`).
+/// Saving is total; [`UserContext::from_image`] validates everything.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ContextImage(pub [u8; CONTEXT_IMAGE_BYTES]);
+
+impl ContextImage {
+    /// The image bytes.
+    pub fn bytes(&self) -> &[u8; CONTEXT_IMAGE_BYTES] {
+        &self.0
+    }
+
+    /// An image from bytes (validated only by [`UserContext::from_image`]).
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        Some(Self(bytes.try_into().ok()?))
+    }
+
+    /// The saved RIP (to rewind a thread parked in a system call).
+    pub fn rip(&self) -> u64 {
+        u64::from_le_bytes(self.0[img::REGS + 15 * 8..img::REGS + 16 * 8].try_into().unwrap_or([0; 8]))
+    }
+}
+
+impl core::fmt::Debug for ContextImage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ContextImage {{ rip: {:#x}, .. }}", self.rip())
+    }
+}
+
+/// Why [`UserContext::from_image`] refused an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageError {
+    /// Unknown image version.
+    Version,
+    /// Unknown flag bits.
+    Flags,
+    /// RIP, RSP or an FS/GS base outside the user half.
+    Address,
+    /// A Syscall User Dispatch configuration `prctl` would refuse.
+    Dispatch,
+    /// An MXCSR this CPU's MXCSR_MASK does not allow.
+    Fpu,
 }
 
 /// Why user code stopped running.
@@ -796,6 +955,67 @@ mod tests {
         assert_eq!(&ctx.fpu.0[0..2], &[0x7f, 0x03]);
         assert_eq!(core::mem::align_of::<UserContext>(), 16);
         assert_eq!((ctx.fs_base, ctx.gs_base), (0, 0));
+    }
+
+    #[test]
+    fn context_images_round_trip_and_are_validated() {
+        const LIMIT: u64 = 1 << 47;
+        let mut ctx = UserContext::new(0x40_1000, 0x7fff_0000);
+        ctx.regs.rax = 1;
+        ctx.regs.rcx = 0xdead;
+        ctx.regs.r11 = 0x246;
+        ctx.regs.r15 = u64::MAX;
+        ctx.regs.rflags = flags::CF | flags::IF | flags::RESERVED1;
+        ctx.set_fs_base(0x7000_0000);
+        ctx.set_gs_base(0x7000_1000);
+        ctx.fpu.0[160] = 0x5a; // an XMM register byte
+        ctx.fpu.0[24..28].copy_from_slice(&0x1fa0u32.to_le_bytes());
+        ctx.after_syscall = true;
+        ctx.entries = 9;
+        ctx.seg_token = 3;
+        ctx.set_syscall_dispatch(
+            crate::signal::SyscallDispatch::configure(signal_on(), 0x40_0000, 0x1000, 0x60_0000, LIMIT).unwrap(),
+        );
+        let image = ctx.save_image();
+        assert_eq!(image.rip(), 0x40_1000);
+        let back = UserContext::from_image(&image, LIMIT).unwrap();
+        assert_eq!(back.regs, ctx.regs);
+        assert_eq!((back.fs_base, back.gs_base, back.dispatch), (ctx.fs_base, ctx.gs_base, ctx.dispatch));
+        assert_eq!(&back.fpu.0[..28], &ctx.fpu.0[..28]);
+        assert_eq!(&back.fpu.0[32..], &ctx.fpu.0[32..]);
+        assert!(!back.after_syscall, "IRETQ: RCX/R11 exact");
+        assert_eq!((back.entries, back.seg_token), (0, 0));
+        assert_eq!(back.save_image().0[..img::FPU + 28], image.0[..img::FPU + 28]);
+        // Validation: each bad field alone is refused.
+        let bad = |at: usize, v: u64| {
+            let mut i = image.clone();
+            i.0[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            UserContext::from_image(&i, LIMIT).map(|_| ())
+        };
+        assert_eq!(bad(img::HEAD, 2), Err(ImageError::Version));
+        assert_eq!(bad(img::HEAD, 1 | (2 << 32)), Err(ImageError::Flags));
+        assert_eq!(bad(img::REGS + 15 * 8, 0xffff_8000_0000_0000), Err(ImageError::Address));
+        assert_eq!(bad(img::REGS + 15 * 8, 0), Err(ImageError::Address));
+        assert_eq!(bad(img::REGS + 16 * 8, LIMIT), Err(ImageError::Address));
+        assert_eq!(bad(img::FS, u64::MAX), Err(ImageError::Address));
+        assert_eq!(bad(img::GS, LIMIT), Err(ImageError::Address));
+        assert_eq!(bad(img::SUD + 16, LIMIT), Err(ImageError::Dispatch));
+        assert_eq!(bad(img::HEAD, 1), Err(ImageError::Dispatch), "disabled SUD with a range");
+        let mut i = image.clone();
+        i.0[img::FPU + 24..img::FPU + 28].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        assert_eq!(UserContext::from_image(&i, LIMIT).map(|_| ()), Err(ImageError::Fpu));
+        // Privileged RFLAGS bits never survive.
+        let evil = bad(img::REGS + 17 * 8, flags::IOPL | flags::TF | flags::AC);
+        assert!(evil.is_ok());
+        let mut i = image.clone();
+        i.0[img::REGS + 17 * 8..img::REGS + 18 * 8].copy_from_slice(&(flags::IOPL | flags::TF).to_le_bytes());
+        assert_eq!(UserContext::from_image(&i, LIMIT).unwrap().regs.rflags, 0x202);
+        assert!(ContextImage::from_slice(&[0; 10]).is_none());
+        assert_eq!(ContextImage::from_slice(&image.0).unwrap(), image);
+    }
+
+    fn signal_on() -> u64 {
+        crate::signal::dispatch::ON
     }
 
     #[test]

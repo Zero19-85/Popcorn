@@ -215,6 +215,14 @@ pub struct Stats {
     pub enclave_denied: u64,
     /// Attempts to inject input as hardware refused.
     pub hid_spoof_denied: u64,
+    /// Threads parked for a checkpoint.
+    pub parks: u64,
+    /// Processes captured into checkpoints.
+    pub checkpoints: u64,
+    /// Processes rewound to a checkpoint.
+    pub restores: u64,
+    /// Processes started from a checkpoint.
+    pub checkpoint_forks: u64,
     /// Calls answered with ENOSYS, by number.
     pub unknown: BTreeMap<u64, u64>,
     /// Calls by number.
@@ -340,12 +348,23 @@ pub(crate) struct Thread {
     pub futex_woken: bool,
     /// Signal mask and alternate stack.
     pub sig: crate::signals::ThreadSignals,
+    /// Stopped for a checkpoint (its process is frozen).
+    pub parked: Option<crate::snap::Parked>,
 }
 
 impl Thread {
     /// A thread of `pid` with default signal state.
     pub(crate) fn new(pid: Id, clear_tid: u64) -> Self {
-        Self { pid, host: None, clear_tid, killed: false, pending: None, futex_woken: false, sig: Default::default() }
+        Self {
+            pid,
+            host: None,
+            clear_tid,
+            killed: false,
+            pending: None,
+            futex_woken: false,
+            sig: Default::default(),
+            parked: None,
+        }
     }
 }
 
@@ -388,6 +407,8 @@ pub(crate) struct Proc {
     pub autoreap: bool,
     pub start_ns: u64,
     pub umask: u32,
+    /// Frozen for a checkpoint: its threads park ([`crate::snap`]).
+    pub frozen: bool,
 }
 
 /// An address space shared by `users` processes (vfork / `CLONE_VM`).
@@ -443,6 +464,8 @@ pub struct Linux<S: UserSpace> {
     /// Bypass lanes by id, and the rings they serve.
     pub(crate) lanes: BTreeMap<u64, alloc::sync::Arc<crate::lanes::LaneCore<S::Shared>>>,
     pub(crate) rings: popcorn_ring::Rings,
+    /// Open file descriptions held by checkpoints, by checkpoint id.
+    pub(crate) holds: BTreeMap<u64, Vec<u64>>,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Linux<S> {
@@ -483,6 +506,7 @@ impl<S: UserSpace> Linux<S> {
             ntsync: popcorn_agent::ntsync::NtSync::new(),
             lanes: BTreeMap::new(),
             rings: popcorn_ring::Rings::new(),
+            holds: BTreeMap::new(),
         }
     }
 
@@ -785,6 +809,7 @@ impl<S: UserSpace> Linux<S> {
             autoreap: false,
             start_ns: host.now_ns(),
             umask: 0o022,
+            frozen: false,
         };
         // stdin/stdout/stderr: the console.
         let console = self.new_file(Obj::Dev(Dev::Console, crate::vfs::makedev(5, 1)), 2);
@@ -988,6 +1013,9 @@ impl<S: UserSpace> Linux<S> {
             self.exit_thread(host, tid);
             return Step::Exit;
         }
+        if let Some(step) = self.park_in_user(tid, ctx) {
+            return step;
+        }
         let Ok(pid) = self.pid_of(tid) else { return Step::Exit };
         if vector == 14 && self.mm_busy(tid).is_some() {
             // A fork is copying this space: retry the access once it is back.
@@ -1025,13 +1053,15 @@ impl<S: UserSpace> Linux<S> {
         Step::Exit
     }
 
-    /// Thread `tid` was preempted: exit if its process is dying.
-    pub fn preempted<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id) -> Step {
+    /// Thread `tid` was preempted: exit if its process is dying, park if it
+    /// is frozen (`Step::Wait`: then ask [`Linux::resume_parked`] after
+    /// every wake-up).
+    pub fn preempted<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, ctx: &UserContext) -> Step {
         if self.threads.get(&tid).is_none_or(|t| t.killed) {
             self.exit_thread(host, tid);
             return Step::Exit;
         }
-        Step::Resume
+        self.park_in_user(tid, ctx).unwrap_or(Step::Resume)
     }
 
     /// The kernel thread for `tid` is ending (whatever the reason).
@@ -1083,6 +1113,11 @@ impl<S: UserSpace> Linux<S> {
             self.exit_thread(host, tid);
             return Dispatch::Step(Step::Exit);
         }
+        // Frozen for a checkpoint: park before anything of the call happens.
+        if let Some(step) = self.park_in_call(tid, ctx) {
+            return Dispatch::Step(step);
+        }
+        let Some(t) = self.threads.get_mut(&tid) else { return Dispatch::Step(Step::Exit) };
         let pending = t.pending.take();
         let sc = ctx.syscall();
         let (pending, stale) = match pending {

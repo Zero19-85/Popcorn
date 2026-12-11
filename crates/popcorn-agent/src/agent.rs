@@ -84,6 +84,24 @@ pub enum Object {
     /// process into an enclave). No right lets anything inject hardware
     /// input.
     Attest(u64),
+    /// The sandboxed kernel-extension runtime of popcorn-ext (WRITE = load
+    /// extensions: each loaded one is minted as an [`Object::Extension`]
+    /// child of this capability carrying its EXECUTE / WRITE / GRANT).
+    ExtRuntime(u64),
+    /// The host functions an extension may call: a bit set of
+    /// `popcorn_ext::host::Class` bits (EXECUTE = let an extension loaded
+    /// with this capability call them). Re-checked on every host call, so
+    /// revoking it stops the calls at once.
+    ExtHost(u64),
+    /// One loaded extension (EXECUTE = invoke it, WRITE = unload it).
+    Extension(u64),
+    /// The process checkpoint service of popcorn-snap (READ = status,
+    /// WRITE = checkpoint a process: each checkpoint is minted as an
+    /// [`Object::Checkpoint`] child of this capability).
+    Snap(u64),
+    /// One process checkpoint (READ = status, EXECUTE = restore the process
+    /// to it or fork a new process from it, WRITE = drop it).
+    Checkpoint(u64),
     /// An open file or directory of a volume (popcorn-fs; READ = read,
     /// WRITE = write/truncate). Minted as a child of the volume capability
     /// it was opened through, so it dies with it.

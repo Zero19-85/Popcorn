@@ -44,6 +44,17 @@ name = "popcorn-crypto"
 version = "3.0.0"
 
 [[package]]
+name = "popcorn-ext"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-bus",
+ "popcorn-cap",
+ "popcorn-crypto",
+ "popcorn-ring",
+]
+
+[[package]]
 name = "popcorn-frame"
 version = "3.0.0"
 
@@ -93,6 +104,7 @@ dependencies = [
  "popcorn-cap",
  "popcorn-console",
  "popcorn-crypto",
+ "popcorn-ext",
  "popcorn-frame",
  "popcorn-fs",
  "popcorn-gpu",
@@ -104,6 +116,7 @@ dependencies = [
  "popcorn-npu",
  "popcorn-nvme",
  "popcorn-ring",
+ "popcorn-snap",
 ]
 
 [[package]]
@@ -129,6 +142,7 @@ dependencies = [
  "popcorn-fs",
  "popcorn-gpu",
  "popcorn-ring",
+ "popcorn-snap",
 ]
 
 [[package]]
@@ -161,6 +175,17 @@ dependencies = [
  "popcorn-agent",
  "popcorn-cap",
  "popcorn-frame",
+]
+
+[[package]]
+name = "popcorn-snap"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-bus",
+ "popcorn-cap",
+ "popcorn-crypto",
+ "popcorn-ring",
 ]
 
 [[package]]

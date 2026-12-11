@@ -134,6 +134,10 @@ pub fn run() {
 
     #[cfg(feature = "selftest-attest")]
     crate::attesttest::run();
+    #[cfg(feature = "selftest-ext")]
+    crate::exttest::run();
+    #[cfg(feature = "selftest-snap")]
+    crate::snaptest::run();
 
     #[cfg(feature = "selftest-thread-stack-overflow")]
     {

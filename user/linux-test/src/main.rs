@@ -23,6 +23,9 @@
 //!   (`/dev/popcorn-attest`), verifies its nonce-bound quote and signed
 //!   input in Ring 3 and sets `intruder` on itself; `intruder PID`: a cheat
 //!   whose every attempt on the enclave must be refused.
+//! * `snap DIR CTL`: the subject of the live-checkpoint self-test (memory,
+//!   a sleeping helper thread, files and an open descriptor; mutated and
+//!   verified on command, reports in `CTL/state.<pid>`).
 //! * tools: `echo`, `cat`, `wc`, `upper`, `ls`, `ps`, `sleep`, `exit`,
 //!   `true`, `false`.
 
@@ -31,6 +34,7 @@
 mod drm;
 mod enclave;
 mod game;
+mod snap;
 
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -73,6 +77,7 @@ fn main() -> ExitCode {
         "game" => game::run(rest),
         "enclave" => enclave::enclave(rest),
         "intruder" => enclave::intruder(rest),
+        "snap" => snap::run(rest),
         other => {
             eprintln!("lxtest: unknown command '{other}'");
             127

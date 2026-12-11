@@ -1096,7 +1096,7 @@ mod tests {
         assert_eq!(k.mmap(c, off, d.size + 4096).err(), Some(KmsError::Invalid));
         assert_eq!(k.mmap(c, off + 4096, 4096).err(), Some(KmsError::Invalid));
         // Draw through the "mapping": pixel (x, y) = 0x00RRGGBB.
-        let px = |x: u32, y: u32| 0x0000_0000 | (x & 0xff) << 16 | (y & 0xff) << 8 | 0x40;
+        let px = |x: u32, y: u32| (x & 0xff) << 16 | (y & 0xff) << 8 | 0x40;
         for y in 0..800u32 {
             for x in (0..1280u32).step_by(7) {
                 crate::soft::write_pixel(&mem, u64::from(y * 5120 + x * 4), px(x, y));

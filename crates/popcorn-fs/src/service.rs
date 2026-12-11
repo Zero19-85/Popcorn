@@ -409,6 +409,52 @@ impl<D: BlockDevice> Volume<D> {
         Ok(g)
     }
 
+    /// Make directory `path` what snapshot `name` holds, leaving the rest of
+    /// the volume alone (WRITE + EXECUTE, like a rollback): see
+    /// [`PopcornFs::restore_subtree`]. Audited `SnapshotRolledBack`
+    /// (b = snapshot id). Returns the new generation.
+    pub fn restore_subtree(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        name: &str,
+        path: &str,
+    ) -> Result<u64, ServiceError> {
+        self.authorize(reg, agent, vol, Rights::WRITE | Rights::EXECUTE)?;
+        let id = self.fs.snapshots()?.into_iter().find(|s| s.name == name).map_or(0, |s| s.id);
+        let g = self.fs.restore_subtree(name, path)?;
+        let _ = reg.record(agent, AuditKind::SnapshotRolledBack, self.id, id);
+        Ok(g)
+    }
+
+    /// Delete snapshot `name` (WRITE + EXECUTE: it un-pins old data).
+    pub fn delete_snapshot(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        name: &str,
+    ) -> Result<(), ServiceError> {
+        self.authorize(reg, agent, vol, Rights::WRITE | Rights::EXECUTE)?;
+        self.fs.delete_snapshot(name)?;
+        Ok(())
+    }
+
+    /// Content digest of the subtree at `path`, live or in snapshot `name`
+    /// (READ); see [`PopcornFs::tree_digest`].
+    pub fn tree_digest(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        snapshot: Option<&str>,
+        path: &str,
+    ) -> Result<crate::Digest, ServiceError> {
+        self.authorize(reg, agent, vol, Rights::READ)?;
+        Ok(self.fs.tree_digest(snapshot, path)?)
+    }
+
     fn dispatch(&mut self, reg: &mut Registry, d: &Delivery<'_>) -> Result<i64, ServiceError> {
         let m = &d.message;
         let handle = m.u64("volume").ok_or(ServiceError::BadMessage)?;

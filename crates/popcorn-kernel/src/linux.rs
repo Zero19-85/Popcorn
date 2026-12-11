@@ -25,7 +25,10 @@
 //! * Lock order. Sleeping mutexes (may block, interrupts on, never taken
 //!   under a spinlock and never nested in each other): `STORAGE`, `GPU`,
 //!   `ATTEST` (attestation work, program measurement and session teardown
-//!   are jobs / deferred work, see [`popcorn_linux_abi::Host::attest`]).
+//!   are jobs / deferred work, see [`popcorn_linux_abi::Host::attest`]),
+//!   `EXT` (never held with another lock but a registry lookup), `SNAP`
+//!   (table operations only; `snapd` takes `LINUX` and `STORAGE` one at a
+//!   time, never under `SNAP`).
 //!   Spinlocks (short, interrupts off): `LINUX` before the agent registry
 //!   before `SCHED`; `STORAGE` before `BUS` before the registry. `LINUX` and
 //!   the sleeping mutexes are never held together. Nothing is held across
@@ -283,14 +286,54 @@ struct LinuxThread {
     tid: i32,
 }
 
+/// This kernel thread's scheduler id.
+fn me() -> u64 {
+    sched::current().0
+}
+
+impl LinuxThread {
+    /// Run `f` on the personality if this kernel thread is still thread
+    /// `tid` (a checkpoint restore replaces a process's threads with new ones
+    /// under the same tids: the old kernel threads must then exit without
+    /// touching them). `None`: exit.
+    fn with<R>(&self, f: impl FnOnce(&mut Linux<KSpace>, &mut KernelHost) -> R) -> Option<R> {
+        let tid = self.tid;
+        with_linux(|l, h| l.owns(tid, me()).then(|| f(l, h))).flatten()
+    }
+
+    /// A preemption or fault parked this thread for a checkpoint
+    /// (`Step::Wait` while its process is frozen): sleep until it is thawed
+    /// (`Resume`), killed or replaced (`Exit`). Spurious wake-ups sleep again,
+    /// so a frozen thread never re-enters Ring 3.
+    fn hold(&self, step: Step) -> Step {
+        let tid = self.tid;
+        if !matches!(step, Step::Wait { .. }) || !self.with(|l, _| l.is_parked(tid)).unwrap_or(false) {
+            return step;
+        }
+        loop {
+            sched::block(None);
+            match self.with(|l, h| l.resume_parked(h, tid)) {
+                None => return Step::Exit,
+                Some(None) => {}
+                Some(Some(s)) => return s,
+            }
+        }
+    }
+}
+
 impl UserHandler for LinuxThread {
     fn space(&mut self) -> Option<AddressSpace> {
-        LINUX.lock().as_ref()?.space(self.tid).map(|s| s.0.clone())
+        let g = LINUX.lock();
+        let l = g.as_ref()?;
+        if !l.owns(self.tid, me()) {
+            return None;
+        }
+        l.space(self.tid).map(|s| s.0.clone())
     }
 
     fn syscall(&mut self, ctx: &mut UserContext) -> Step {
         let tid = self.tid;
-        let mut next = with_linux(|l, h| l.syscall(h, tid, ctx));
+        let mut next = self.with(|l, h| l.syscall(h, tid, ctx));
         loop {
             match next {
                 None => return Step::Exit,
@@ -299,20 +342,26 @@ impl UserHandler for LinuxThread {
                     // The slow part, with `LINUX` dropped and interrupts on.
                     let out = job.run(&mut KernelHost);
                     next = with_linux(|l, h| {
+                        // A replaced thread's job result is released unread.
                         l.job_done(tid, out);
-                        l.syscall(h, tid, ctx)
-                    });
+                        l.owns(tid, me()).then(|| l.syscall(h, tid, ctx))
+                    })
+                    .flatten();
                 }
             }
         }
     }
 
     fn fault(&mut self, ctx: &mut UserContext, vector: u8, error_code: u64, cr2: u64) -> Step {
-        with_linux(|l, h| l.fault(h, self.tid, ctx, vector, error_code, cr2)).unwrap_or(Step::Exit)
+        let tid = self.tid;
+        let step = self.with(|l, h| l.fault(h, tid, ctx, vector, error_code, cr2)).unwrap_or(Step::Exit);
+        self.hold(step)
     }
 
-    fn preempted(&mut self, _ctx: &mut UserContext) -> Step {
-        with_linux(|l, h| l.preempted(h, self.tid)).unwrap_or(Step::Exit)
+    fn preempted(&mut self, ctx: &mut UserContext) -> Step {
+        let tid = self.tid;
+        let step = self.with(|l, h| l.preempted(h, tid, ctx)).unwrap_or(Step::Exit);
+        self.hold(step)
     }
 
     fn refused(&mut self, ctx: &mut UserContext, why: Refusal) -> Step {
@@ -321,7 +370,8 @@ impl UserHandler for LinuxThread {
     }
 
     fn exited(&mut self) {
-        with_linux(|l, h| l.thread_gone(h, self.tid));
+        let tid = self.tid;
+        self.with(|l, h| l.thread_gone(h, tid));
     }
 }
 
@@ -474,4 +524,88 @@ pub fn run_init() {
         None => "lost".into(),
     };
     kprintln!("  linux       /sbin/init (pid {}) finished: {}", pid, s);
+}
+
+// ---- checkpoints (kernel/snap.rs) ---------------------------------------------
+
+/// Freeze Linux process `pid` and wait (up to `timeout_ns`) until every
+/// thread is parked. On timeout it is thawed again and `EBUSY` returned.
+pub fn freeze(pid: i32, timeout_ns: u64) -> Result<(), Errno> {
+    with_linux(|l, _| l.freeze(pid)).ok_or(errno::ENOSYS)??;
+    let deadline = platform::now_ns() + timeout_ns;
+    loop {
+        match with_linux(|l, _| l.all_parked(pid)).flatten() {
+            Some(true) => return Ok(()),
+            None => return Err(errno::ESRCH),
+            Some(false) if platform::now_ns() > deadline => {
+                thaw(pid);
+                return Err(errno::EBUSY);
+            }
+            // Running threads park at their next tick.
+            Some(false) => sched::block(Some(platform::now_ns() + 1_000_000)),
+        }
+    }
+}
+
+/// Let a frozen process run again.
+pub fn thaw(pid: i32) {
+    with_linux(|l, _| l.thaw(pid));
+}
+
+/// Capture frozen process `pid` as checkpoint `ckpt`: `copy` sees its state
+/// and every page with the personality lock dropped (its address space is
+/// checked out meanwhile), then it is checked back in.
+pub fn capture<R>(
+    pid: i32,
+    ckpt: u64,
+    copy: impl FnOnce(&popcorn_linux_abi::Captured<KSpace>) -> R,
+) -> Result<R, Errno> {
+    let c = with_linux(|l, _| l.capture(pid, ckpt)).ok_or(errno::ENOSYS)??;
+    let r = copy(&c);
+    with_linux(|l, _| l.finish_capture(c));
+    Ok(r)
+}
+
+/// A fresh address space for a checkpoint's rebuilt memory.
+pub fn new_space() -> Result<KSpace, Errno> {
+    KernelHost.new_space()
+}
+
+/// Replace frozen process `pid`'s image with checkpoint `ckpt` (`mm` its
+/// rebuilt memory).
+pub fn restore(
+    pid: i32,
+    ckpt: u64,
+    cp: &popcorn_snap::Checkpoint<PhysFrame>,
+    mm: popcorn_linux_abi::mm::Mm<KSpace>,
+) -> Result<(), Errno> {
+    with_linux(|l, h| l.restore(h, pid, ckpt, &cp.threads, &cp.handles, &cp.process, mm)).ok_or(errno::ENOSYS)?
+}
+
+/// Start a new process from checkpoint `ckpt`; its pid. It is reaped by the
+/// personality when it exits (nobody waits for it).
+pub fn fork_checkpoint(
+    ckpt: u64,
+    cp: &popcorn_snap::Checkpoint<PhysFrame>,
+    mm: popcorn_linux_abi::mm::Mm<KSpace>,
+) -> Result<i32, Errno> {
+    with_linux(|l, h| l.fork_checkpoint(h, ckpt, cp.meta.pid, &cp.threads, &cp.handles, &cp.process, mm))
+        .ok_or(errno::ENOSYS)?
+}
+
+/// Drop checkpoint `ckpt`'s references to open file descriptions.
+pub fn release_checkpoint(ckpt: u64) {
+    with_linux(|l, h| l.release_checkpoint(h, ckpt));
+}
+
+/// Whether process `pid` exists and has not exited.
+#[cfg_attr(not(feature = "selftest-snap"), allow(dead_code))]
+pub fn alive(pid: i32) -> bool {
+    LINUX.lock().as_ref().is_some_and(|l| l.processes().iter().any(|p| p.pid == pid && p.exit.is_none()))
+}
+
+/// Checkpoints holding file descriptions.
+#[cfg_attr(not(feature = "selftest-snap"), allow(dead_code))]
+pub fn checkpoint_holds() -> usize {
+    LINUX.lock().as_ref().map_or(0, |l| l.checkpoint_holds())
 }

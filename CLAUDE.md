@@ -12,7 +12,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
   `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-gpu`, `popcorn-fs`,
   `popcorn-linux-abi`, `popcorn-console`, `popcorn-npu`, `popcorn-kv`, `popcorn-crypto`, `popcorn-attest`,
-  `xtask`, and any new crate)
+  `popcorn-ext`, `popcorn-snap`, `xtask`, and any new crate)
   MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
@@ -142,6 +142,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   context, so a Wine thread resumed on the same CPU pays no MSR write. Any new path that writes
   `MSR_FS_BASE` / `KERNEL_GS_BASE` must update or clear that shadow. Counters:
   `smp::segment_base_stats() -> (written, skipped)`.
+- **Context images (checkpoints).** `UserContext::save_image` serializes a context into a
+  `ContextImage` (`CONTEXT_IMAGE_BYTES` = 704: version + SUD flag, GPRs/RIP/RSP/RFLAGS, FS/GS
+  bases, SUD range + selector, the FXSAVE64 image). `UserContext::from_image(image, limit)` is
+  the **only** other sanctioned way to build a context with a chosen RIP: it refuses a bad
+  version or flags, RIP outside `[USER_MIN, limit)`, RSP/FS/GS at or above `limit` (clamped to
+  2^47), a SUD configuration `SyscallDispatch` refuses, and an MXCSR this CPU's MXCSR_MASK
+  refuses; RFLAGS are sanitised, the segment token is fresh and the context resumes with
+  IRETQ. Images are opaque bytes outside the frame (`popcorn-snap` stores and MACs them). Keep
+  every page-copy and register helper for checkpoints in the frame; `popcorn-ext` and
+  `popcorn-snap` stay `forbid(unsafe_code)`.
 - **User memory copies** go only through `AddressSpace::read_user` / `write_user`: every page
   of the range is checked under the regions lock first (any mapping for reads, a private rw-
   page for writes; shared regions refused), then copied through the owned frames. Nothing is
@@ -248,10 +258,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   fatal. The idle hook
   is installed so APs run user threads. A normal boot then runs `/sbin/init` from the volume
   and waits for it.
+- `ext::init` (after `linux::init`): agent `ext` (child of `init`) with a new top-level `ext`
+  namespace serving `ext.load` / `ext.invoke` / `ext.unload`, thread `extd`; `init` holds the
+  originals `Object::ExtRuntime(1)` and `Object::ExtHost(Class::ALL)`. Then `snap::init`: agent
+  `snap` (child of `init`), a top-level `snap` namespace serving `snap.create` / `snap.restore` /
+  `snap.fork` / `snap.drop`, thread `snapd`, a per-boot random MAC key; `init` holds the original
+  `Object::Snap(1)`.
 - **Lock order** (kernel; also in `kernel/linux.rs`):
   - Sleeping mutexes (`popcorn_agent::sync::Mutex`: may block, held with interrupts on):
-    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`. Never taken under any spinlock, never from IRQ
-    context, and never held together with `LINUX`. `ATTEST` is never held with any other sleeping
+    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`. Never taken under any spinlock,
+    never from IRQ context, and never held together with `LINUX`. `ATTEST` is never held with any other sleeping
     mutex (the personality reaches it only from jobs and deferred work, `Host::attest`; signing runs
     under it with no spinlock held). `STORAGE` and `GPU` are never nested in each other.
     `KV` is the only one taken *before* another: `KV` before `GPU` or `STORAGE` (one at a time,
@@ -259,7 +275,12 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     holding `GPU`, `STORAGE`, `ACCEL` or a spinlock, so the DRM path (which runs under `GPU`)
     reports pressure with atomics + a wake-up only (`kv::gpu_pressure`). `ACCEL` is never held
     with `KV`, `GPU` or `STORAGE` (operands are pinned `KvMem` handles, not the pool).
-  - `KV` / `ACCEL` / `ATTEST` before the registry, `BUS` and `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
+    `EXT` is never held with another sleeping mutex; `extd` drops it between fuel slices (and
+    blocks), and host calls under it take the registry for one lookup. `SNAP` guards only the
+    checkpoint table and is never held with `STORAGE`, `LINUX` or any other lock but the
+    registry (an entry is taken out while it is worked on); `snapd` takes `LINUX` (freeze,
+    capture, restore) and `STORAGE` (snapshots, subtree restore) one at a time, never both.
+  - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` before the registry, `BUS` and `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
     dropping its mutex, then wakes).
   - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
@@ -310,7 +331,8 @@ crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained aud
                         Object::Volume/File/Ring/Namespace/Intent and Object::Gpu (READ open/query,
                         WRITE buffers/framebuffers/mode set/flush lanes, EXECUTE 3D), Object::NtSync,
                         Object::BlockLane, Object::KvPool (READ status/read, WRITE alloc/write/free,
-                        EXECUTE evict/restore) and Object::Accel (READ results, EXECUTE submit);
+                        EXECUTE evict/restore), Object::Accel (READ results, EXECUTE submit),
+                        Object::ExtRuntime/ExtHost/Extension and Object::Snap/Checkpoint;
                         budgets: CPU slices, tokens, RAM, spawns, VramBytes, AccelMicros (Budget::new
                         leaves the last two at 0; Budget::with sets them); ntsync.rs: NT semaphores/
                         mutexes (owner, abandonment)/events with atomic wait-any/wait-all queues;
@@ -347,8 +369,10 @@ crates/popcorn-nvme     safe NVMe driver: spec encoding, admin + per-CPU I/O que
 crates/popcorn-fs       safe PopcornFS: pure-Rust BLAKE3 (hash/keyed/derive_key), CoW Merkle B+tree (digest-
                         carrying pointers, verify on every read), content-addressed deduplicated extents,
                         A/B superblocks, O(1) snapshots + rollback, mark-and-sweep GC, content-bound MAC'd
-                        xattrs; service.rs = Object::Volume/Object::File capabilities + file.* intents;
-                        MemDisk with write cache + power-loss model (host-tested)
+                        xattrs; restore_subtree (rewind one directory from a snapshot) + tree_digest
+                        (content digest of a directory, depth <= MAX_TREE_DEPTH); service.rs =
+                        Object::Volume/Object::File capabilities + file.* intents; MemDisk with write cache +
+                        power-loss model (host-tested)
 crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 loader (static + static-pie, strict
                         W^X, no overlap), SysV initial stack (argc/argv/envp/auxv), VMAs over a UserSpace
                         (demand paging, brk/mmap/munmap/mprotect/mremap, PROT_NONE parking, fork copy, exact
@@ -356,7 +380,8 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         fds/pipes/epoll/poll, futexes, clone/fork/vfork/execve/wait4, /proc /sys /dev,
                         ~130 syscalls; signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
                         prctl), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
-                        popcorn-ring); Linux<S>::syscall is the dispatcher, Host is the kernel side
+                        popcorn-ring), snap.rs (freeze/park threads, capture, restore, fork from a
+                        checkpoint); Linux<S>::syscall is the dispatcher, Host is the kernel side
 crates/popcorn-npu      safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
                         (kind NPU/GPU/CPU, cost model, engines, start/poll/next_event), Op::{Gemv, Present},
                         TensorMemory operands, software int8 GEMV; soft.rs = SoftDevice (modelled clock: the
@@ -385,6 +410,21 @@ crates/popcorn-attest   safe attestation (host-tested): pcr.rs = software PCR ba
                         read/write, machine_seed) + sim::SimTpm; attestor.rs = Attestor (measure, quote,
                         verify, sessions = sealed enclaves with their own ML-DSA keys, HID routing to the
                         focused session); service.rs = attest.* intents (feature `service`, default on)
+crates/popcorn-ext      safe Wasm extensions in Ring 0 (host-tested): reader/module/validate = binary parser +
+                        verifier of the MVP integer subset (no floats, tables, SIMD; operand/control stack
+                        type checking, limits) lowering bodies to flat ops; exec.rs = resumable fuel-metered
+                        interpreter (explicit value/call stacks, bounds-checked linear memory, deterministic
+                        OutOfFuel); host.rs = Host trait + import classes (LOG, CLOCK, TELEMETRY, RANDOM),
+                        re-authorized per call; runtime.rs = Runtime (load with start function, begin/step
+                        slices, busy while paused, hooks: filter fail closed, telemetry fail open);
+                        build.rs = ModuleBuilder + samples; service.rs = ext.* intents (ExtRuntime / ExtHost /
+                        Extension capabilities, audited)
+crates/popcorn-snap     safe process checkpoints (host-tested): image.rs = Checkpoint (thread context images,
+                        restart syscall, areas, private pages in a PageStore, handles, personality state,
+                        PopcornFS snapshot + scope digest), keyed BLAKE3 seal/verify (per-page digests bound to
+                        id/address/protection + a manifest MAC), bounds-checked to_bytes/from_bytes; wire.rs =
+                        Writer/Reader; service.rs = snap.* intents (Snap / Checkpoint capabilities, audited) +
+                        the Table of live checkpoints (budget charge, sweep on revocation)
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), storage (storage.rs:
                         NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
@@ -398,14 +438,19 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects 
                         agent API), accel.rs (ACCEL sleeping mutex: Unified scheduler + executor thread;
                         selftest kvtest.rs), attest.rs (ATTEST sleeping mutex: TPM over MmioRegion, entropy,
                         machine key, boot measurements, attest.* intents + outbox, attestd thread: intents +
-                        HID polling; selftest attesttest.rs), linker.ld
+                        HID polling; selftest attesttest.rs), ext.rs (EXT sleeping mutex: Wasm runtime, ext.*
+                        intents, extd thread running invocations in blocking fuel slices, filter/observe
+                        hooks; selftest exttest.rs), snap.rs (SNAP sleeping mutex: checkpoint table, snap.*
+                        intents, snapd thread, frame-backed PageStore; selftest snaptest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, suite, drm, game, enclave, intruder,
                         tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
                         workspace's popcorn-attest (no `service`) + popcorn-crypto by path for `lxtest
                         enclave` (seals itself, verifies its quote, KEM secret and signed input in Ring 3)
-                        and `lxtest intruder PID` (every attempt on the enclave must be refused)
+                        and `lxtest intruder PID` (every attempt on the enclave must be refused); `lxtest snap
+                        DIR CTL` is the live-checkpoint subject (memory, a sleeping TLS thread, files, an
+                        open descriptor; mutate/verify on command)
 user/nt-test            static musl Ring-3 test of the Windows primitives (ntsync stress, SUD -> SIGSYS ->
                         rt_sigreturn, per-thread GS TEBs, block + GPU lanes); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -435,7 +480,10 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # PopcornFS, Linux ABI incl. DRM ioctls, ntsync, signals/SUD, lanes, gaming
                                # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF,
                                # SHA3/SHA-256/ML-KEM/ML-DSA incl. OpenSSL interop, PCRs/log/quotes/HID batches,
-                               # TPM driver vs. SimTpm, attest.* intents, /dev/popcorn-attest + sealed enclaves)
+                               # TPM driver vs. SimTpm, attest.* intents, /dev/popcorn-attest + sealed enclaves,
+                               # Wasm verifier/interpreter/fuel/host gating + ext.* intents, checkpoint seal/
+                               # serialization/tamper rejection + snap.* intents, freeze/capture/restore/fork,
+                               # context images, PopcornFS subtree restore + tree digests)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
@@ -460,16 +508,30 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # attest/attest-amd (Linux image under VT-d/AMD-Vi: boot measurements, attest.*
                                # quotes verified independently, tampered -> -74, wrong nonce -> -116, rogue ->
                                # -13; signed HID batch; `lxtest enclave` seals itself + `lxtest intruder` blocked
-                               # and audited; 3 runs with zero leaks)
+                               # and audited; 3 runs with zero leaks),
+                               # ext/ext-amd (VT-d/AMD-Vi: a Wasm packet filter on the Ring-0 filter hook,
+                               # an infinite loop trapped on fuel -62 in blocking slices while a heartbeat
+                               # thread keeps ticking, host capability dropped -> trap + ExtDenied, rogue and
+                               # malformed loads refused; 3 runs with zero leaks),
+                               # snap/snap-amd (Linux image under VT-d/AMD-Vi: `lxtest snap` frozen and
+                               # checkpointed with a PopcornFS scope, mutated, a flipped page bit -> -74,
+                               # restored (RAM, threads, fd offset, files rewound; the process verifies itself),
+                               # forked from the checkpoint; 3 runs with zero frame/page-table/heap/cap leaks)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
 cargo xtask check-unsafe       # framekernel guardrails only
 cargo clippy --workspace --exclude xtask && cargo fmt --all
 ```
-Before declaring kernel work done: `cargo xtask check-unsafe`, `cargo xtask test`,
-clippy clean (also with all `popcorn-kernel/selftest-*` features), `cargo xtask selftest`
-all PASS, and `cargo xtask run --headless` boots to the banner without panic.
+Before declaring kernel work done: `cargo xtask check-unsafe`, `cargo fmt --all --check`,
+clippy clean (workspace, all `popcorn-kernel/selftest-*` features together, xtask, and the host
+crates with `--tests`), `cargo xtask test`, `cargo xtask selftest` all PASS, and `cargo xtask run
+--headless` boots to `Popcorn v3.0 Framekernel: Boot complete` without panic.
+**Boot messages are phase-neutral:** the kernel prints `BANNER` (`... Ring 0 Online`) at entry and
+`BOOT_COMPLETE` (`... Boot complete. Halting BSP.`) at the end; xtask matches both through its
+own `BANNER` / `BOOT_COMPLETE` constants (every finishing self-test expects `BOOT_COMPLETE`).
+Never put a phase number in a boot message or a self-test expectation; change the kernel and
+xtask constants together.
 Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-reboot.log`; disk images
 `<case>.img`). QEMU exit codes: 33 finished,
 35 trap dumped, 37 panic, 0 = VM reset (triple fault).
@@ -615,6 +677,53 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   leaves the kernel only in batches signed with that session's key, hash-chained and sequence
   numbered. There is no path to inject input as hardware: `HID_INJECT` (and any forged batch)
   -> `EPERM` / `-EBADMSG`, audited `HidSpoofDenied`. Without a session, input is dropped.
+- **Kernel extensions (`popcorn-ext` + `kernel/ext.rs`):**
+  - Extensions are WebAssembly, never native code: nothing runs before the whole module is
+    verified, and the supported subset is the integer core (no floats, tables, SIMD, threads).
+    Interpretation only (no JIT, nothing executable is ever produced).
+  - Every invocation has fuel (the extension's load-time limit caps any request); running out
+    traps (`-ETIME`, `ExtTrapped`) deterministically. `extd` runs invocations in `SLICE` fuel
+    slices and **blocks** between slices with `EXT` dropped, so an infinite loop never hangs a
+    CPU or starves its home context. A paused invocation owns its extension (`busy`): nothing
+    else runs it until it finishes, traps or is abandoned.
+  - Linear memory is a bounds-checked byte vector (`u64` arithmetic); host functions copy in
+    and out of it through checked accessors, never by pointer.
+  - Authority: `ext.load` needs WRITE on `Object::ExtRuntime`; host imports need an
+    `Object::ExtHost(classes)` capability with EXECUTE, checked at load *and* on every host call
+    (revoking it stops calls at once: the call traps, `ExtDenied` in the loader's chain); an
+    `Object::Extension` capability (EXECUTE invoke, WRITE unload) is a child of the runtime
+    capability, so revoking that unloads everything loaded through it (`extd` sweeps). Every
+    outcome is audited in the sender's chain.
+  - Hooks run synchronously in the caller's context, each extension bounded by its own fuel:
+    `filter` fails closed (a trap or a busy extension drops the event), `observe` fails open.
+- **Checkpoints (`popcorn-snap` + `linux-abi/snap.rs` + `kernel/snap.rs`):**
+  - **Freeze** parks every thread of the process at a precise point: at syscall entry (the
+    call is rewound, RIP - 2, and re-issued on resume: `Parked::restart`) or at a preemption /
+    fault exit (the kernel thread holds in `Step::Wait`). Nothing of a frozen process runs; a
+    freeze that does not complete in time thaws and answers `-EBUSY`.
+  - Capture refuses what it cannot own: a sealed (enclave) address space (`-EPERM`; an enclave
+    is never inspected), an address space shared with another process (vfork) and DRM / lane /
+    ntsync / attest descriptors (`-EOPNOTSUPP`). Held open file
+    descriptions are reference-counted by the checkpoint (`checkpoint_holds()` is 0 when none
+    exist). Pages are copied into kernel-only frames (never mapped into Ring 3) and charged to the
+    creator's `MemoryBytes` budget (refunded on drop).
+  - **Integrity:** every page's keyed BLAKE3 digest is bound to (checkpoint id, address,
+    protection) and a manifest MAC covers everything else, under a per-boot random key (a
+    checkpoint never outlives the boot). Restore and fork verify *everything* first; any
+    mismatch is `-EBADMSG`, audited `SnapTampered` with the section, and changes nothing.
+  - Registers come back only through `UserContext::from_image` (frame-validated). Restore
+    keeps the tids, replaces the threads, address space, descriptors and process state; stale
+    kernel threads of the old image notice they no longer own their tid and exit. Fork creates
+    a new, auto-reaped process from the image without touching the volume.
+  - A scoped checkpoint takes an O(1) PopcornFS snapshot (`snap-<id>`) and a `tree_digest` of
+    the scope; restore rewinds only that directory (`restore_subtree`, one commit, the directory
+    must be the same object in snapshot and live tree) and checks the digest (mismatch ->
+    `SnapTampered`, section `fs`). Snapshot needs EXECUTE on the volume capability, rollback
+    WRITE | EXECUTE; files outside the scope are never touched.
+  - Authority: `snap.create` needs WRITE on `Object::Snap`; a checkpoint is an
+    `Object::Checkpoint` (EXECUTE restore/fork, WRITE drop) derived from it, so
+    revocation drops every checkpoint (`snapd` sweeps: frames, holds and the volume snapshot are
+    released).
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
   own source. (`user/linux-test` is not in the workspace: it uses Smithay's `drm` crate so

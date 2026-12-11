@@ -14,6 +14,9 @@ mod attest;
 #[cfg(feature = "selftest-attest")]
 mod attesttest;
 mod console;
+mod ext;
+#[cfg(feature = "selftest-ext")]
+mod exttest;
 mod gpu;
 #[cfg(feature = "selftest-gpu")]
 mod gputest;
@@ -32,6 +35,9 @@ mod panic;
 mod platform;
 #[cfg(feature = "selftest")]
 mod selftest;
+mod snap;
+#[cfg(feature = "selftest-snap")]
+mod snaptest;
 mod storage;
 #[cfg(feature = "selftest-nvme")]
 mod storagetest;
@@ -50,6 +56,10 @@ use popcorn_mm::{Bytes, MemoryStats};
 popcorn_frame::entry_point!(kmain);
 
 const BANNER: &str = "Popcorn v3.0 Framekernel: Ring 0 Online";
+/// Printed once the boot sequence (and, in self-test builds, the self-test)
+/// has finished. Phase-neutral on purpose; `xtask` matches it verbatim
+/// (`BOOT_COMPLETE` there), so change both together.
+const BOOT_COMPLETE: &str = "Popcorn v3.0 Framekernel: Boot complete";
 
 fn kmain(boot: &'static BootInfo) -> ! {
     console::init(boot.framebuffer());
@@ -102,6 +112,8 @@ fn kmain(boot: &'static BootInfo) -> ! {
     kv::init();
     accel::init();
     linux::init();
+    ext::init();
+    snap::init();
 
     #[cfg(feature = "selftest")]
     selftest::run();
@@ -109,7 +121,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
     linux::run_init();
 
     kprintln!();
-    kprintln!("\x1b[92mPhase 3.3 complete.\x1b[0m Halting BSP.");
+    kprintln!("\x1b[92m{}.\x1b[0m Halting BSP.", BOOT_COMPLETE);
     stop(Outcome::Finished)
 }
 

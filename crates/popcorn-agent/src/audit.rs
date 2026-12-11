@@ -87,6 +87,30 @@ pub enum AuditKind {
     HidSigned,
     /// An attempt to inject input as hardware was refused (a = target session or 0, b = errno).
     HidSpoofDenied,
+    /// The agent loaded a sandboxed kernel extension (a = extension id, b = first 8 bytes of the
+    /// module's BLAKE3 digest).
+    ExtLoaded,
+    /// The agent invoked an extension (a = extension id, b = fuel used).
+    ExtInvoked,
+    /// An extension trapped (a = extension id, b = trap code); the extension stays loaded.
+    ExtTrapped,
+    /// The agent unloaded an extension (a = extension id).
+    ExtUnloaded,
+    /// An extension request or host call was refused (a = extension id or 0, b = errno, or the
+    /// host-function class for a host call).
+    ExtDenied,
+    /// The agent took a process checkpoint (a = checkpoint id, b = pid).
+    SnapCreated,
+    /// The agent rewound a process to a checkpoint (a = checkpoint id, b = pid).
+    SnapRestored,
+    /// The agent started a process from a checkpoint (a = checkpoint id, b = new pid).
+    SnapForked,
+    /// The agent dropped a checkpoint (a = checkpoint id).
+    SnapDropped,
+    /// A checkpoint request was refused (a = checkpoint id or 0, b = errno).
+    SnapDenied,
+    /// A checkpoint image failed its BLAKE3 verification (a = checkpoint id, b = section code).
+    SnapTampered,
 }
 
 /// One immutable log record.

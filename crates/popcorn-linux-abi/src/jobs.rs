@@ -927,7 +927,7 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// Put a checked-out address space back.
-    fn check_in(&mut self, id: u64, mm: Mm<S>) {
+    pub(crate) fn check_in(&mut self, id: u64, mm: Mm<S>) {
         let Some(slot) = self.mms.get_mut(&id) else {
             self.deferred.release.push(mm);
             return;

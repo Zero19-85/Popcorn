@@ -792,6 +792,90 @@ impl<S: UserSpace> Mm<S> {
         Ok(m)
     }
 
+    /// Whether any device memory is mapped (such a space cannot be
+    /// checkpointed: device memory is not the process's to copy).
+    pub fn has_devices(&self) -> bool {
+        !self.devices.is_empty()
+    }
+
+    /// Visit every private page in address order with its permissions and
+    /// contents (parked pages as `Prot::NONE`): a checkpoint's copy. Stops at
+    /// the first error `f` returns.
+    pub fn for_each_page<E>(
+        &self,
+        mut f: impl FnMut(u64, Prot, &[u8; PAGE as usize]) -> Result<(), E>,
+        unreadable: impl Fn(u64) -> E,
+    ) -> Result<(), E> {
+        let mut buf = [0u8; PAGE as usize];
+        let mut parked = self.parked.iter().peekable();
+        let mut mapped = self.mapped.iter().peekable();
+        loop {
+            let take_mapped = match (mapped.peek(), parked.peek()) {
+                (Some((m, _)), Some((p, _))) => m < p,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => return Ok(()),
+            };
+            if take_mapped {
+                let (&va, &prot) = mapped.next().expect("peeked");
+                self.space.read(va, &mut buf).map_err(|_| unreadable(va))?;
+                f(va, prot, &buf)?;
+            } else {
+                let (&va, p) = parked.next().expect("peeked");
+                self.space.page_bytes(p, &mut buf);
+                f(va, Prot::NONE, &buf)?;
+            }
+        }
+    }
+
+    /// Memory rebuilt from a checkpoint: `areas` (start, end, prot, kind)
+    /// in address order, page aligned, inside the user range, never W+X and
+    /// never device memory, then the heap bounds. Pages follow with
+    /// [`restore_page`](Self::restore_page). On error nothing is kept.
+    pub fn rebuild(
+        space: S,
+        areas: impl IntoIterator<Item = (u64, u64, Prot, VmaKind)>,
+        brk_start: u64,
+        brk: u64,
+    ) -> Result<Self, Errno> {
+        let mut m = Mm::new(space);
+        let mut last = USER_BOTTOM;
+        for (start, end, prot, kind) in areas {
+            let ok = start >= last
+                && start < end
+                && end <= USER_TOP
+                && start.is_multiple_of(PAGE)
+                && end.is_multiple_of(PAGE)
+                && !prot.is_wx()
+                && kind != VmaKind::Device;
+            if !ok {
+                return Err(EINVAL);
+            }
+            m.vmas.insert(start, Vma { end, prot, kind });
+            last = end;
+        }
+        if brk < brk_start || brk > USER_TOP {
+            return Err(EINVAL);
+        }
+        m.brk_start = brk_start;
+        m.brk = brk;
+        Ok(m)
+    }
+
+    /// Put a checkpointed page back: inside an area, with exactly the
+    /// area's permissions (`Prot::NONE` for a parked page of a `PROT_NONE`
+    /// area), not populated yet, pages in increasing order.
+    pub fn restore_page(&mut self, va: u64, prot: Prot, data: &[u8; PAGE as usize]) -> Result<(), Errno> {
+        let (_, v) = self.vma(va).ok_or(EINVAL)?;
+        if !va.is_multiple_of(PAGE) || v.prot != prot || prot.is_wx() {
+            return Err(EINVAL);
+        }
+        if self.mapped.contains_key(&va) || self.parked.contains_key(&va) {
+            return Err(EEXIST);
+        }
+        self.populate(va, prot, data)
+    }
+
     /// Give every page back; returns the space (now empty).
     pub fn release(mut self) -> S {
         let pages: Vec<u64> = self.mapped.keys().chain(self.parked.keys()).copied().collect();

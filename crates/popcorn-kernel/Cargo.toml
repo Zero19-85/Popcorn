@@ -39,6 +39,8 @@ selftest-gpu = ["selftest"]             # VirtIO-GPU under the IOMMU: MSI-X cont
 selftest-kv = ["selftest"]              # AI memory + scheduling: KV pool VRAM -> DDR -> NVMe under a Ring-3 game and back (BLAKE3-verified, lossless), NPU/CPU deadline jobs, gaming cores, kv.* intents, zero leaks
 selftest-win = ["selftest"]             # Windows primitives from Ring 3: ntsync stress, SUD -> SIGSYS -> rt_sigreturn, FS/GS, zero-copy NVMe/GPU lanes, zero leaks, revocation
 selftest-attest = ["selftest"]           # Measured boot + attestation: ML-DSA quotes over the bus and /dev/popcorn-attest, a sealed Ring-3 game (nonce-bound quote, tampered/wrong-nonce rejected, signed HID), an intruder blocked + audited, zero leaks
+selftest-ext = ["selftest"]              # Wasm extensions in Ring 0: ext.* intents, a packet-filter hook, an infinite loop trapped on fuel without stalling the kernel, unauthorized loads/host calls refused + audited, zero leaks
+selftest-snap = ["selftest"]             # Live checkpoints: freeze a Ring-3 process, capture registers/pages/fds + a PopcornFS scope, mutate, rewind, fork, BLAKE3 tamper rejection, zero leaks
 selftest-linux = ["selftest"]           # Linux personality: a static musl ELF from PopcornFS (execve, pipes, /proc, mmap, futex, threads), run twice, zero leaks
 
 [dependencies]
@@ -59,6 +61,8 @@ popcorn-npu.workspace = true
 popcorn-console.workspace = true
 popcorn-attest.workspace = true
 popcorn-crypto.workspace = true
+popcorn-ext.workspace = true
+popcorn-snap.workspace = true
 
 [lints]
 workspace = true

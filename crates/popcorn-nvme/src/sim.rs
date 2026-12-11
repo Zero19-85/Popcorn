@@ -613,5 +613,5 @@ fn direct_regions_check_their_shape() {
     );
     assert_eq!(r.prps(510 * 4096, 3 * 4096), Err(NvmeError::BadLength));
     assert_eq!(r.prps(0, 0), Err(NvmeError::BadLength));
-    assert_eq!(r.prps(u64::MAX & !0xfff, 4096), Err(NvmeError::BadLength));
+    assert_eq!(r.prps(!0xfff_u64, 4096), Err(NvmeError::BadLength));
 }
