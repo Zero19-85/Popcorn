@@ -92,6 +92,16 @@ pub fn find(devices: &[PciDevice], vendor: u16, device: u16) -> Option<PciDevice
     devices.iter().copied().find(|d| d.vendor == vendor && d.device == device)
 }
 
+/// NVM Express controllers: class 01 (mass storage), subclass 08 (NVM),
+/// programming interface 02 (NVMe I/O controller).
+pub const NVME_CLASS: (u8, u8, u8) = (0x01, 0x08, 0x02);
+
+/// Every function with class/subclass/programming interface `class`, in
+/// address order.
+pub fn find_class(devices: &[PciDevice], class: (u8, u8, u8)) -> impl Iterator<Item = PciDevice> + '_ {
+    devices.iter().copied().filter(move |d| (d.class, d.subclass, d.prog_if) == class)
+}
+
 /// Short class description.
 pub fn class_name(class: u8, subclass: u8) -> &'static str {
     match (class, subclass) {
@@ -164,6 +174,21 @@ mod tests {
         assert_eq!(d.msix, Some(5));
         assert!(d.bus_master);
         assert_eq!(class_name(d.class, d.subclass), "network");
+    }
+
+    #[test]
+    fn nvme_found_by_class_code() {
+        // QEMU nvme: 1b36:0010, class 010802, MSI-X with 65 vectors.
+        let nvme =
+            space(&[(0, 0x0010_1b36), (4, (1 << 20) | 0x0002), (8, 0x0108_0202), (0x34, 0x40), (0x40, 0x0040_0011)]);
+        let edu = space(&[(0, 0x11e8_1234), (8, 0x00ff_0010)]);
+        let sata = space(&[(0, 0x2922_8086), (8, 0x0106_0102)]);
+        let at = |d| PciAddress::new(0, 0, d, 0).unwrap();
+        let devices = [describe(at(3), edu).unwrap(), describe(at(4), nvme).unwrap(), describe(at(5), sata).unwrap()];
+        let found: std::vec::Vec<_> = find_class(&devices, NVME_CLASS).collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].addr, found[0].msix), (at(4), Some(65)));
+        assert_eq!(class_name(found[0].class, found[0].subclass), "NVMe");
     }
 
     #[test]

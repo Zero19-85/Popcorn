@@ -45,6 +45,16 @@ pub enum AuditKind {
     Deleted,
     /// The agent destroyed a ring it owned (a = ring id).
     RingDestroyed,
+    /// The agent opened a file (a = volume id, b = object number).
+    FileOpened,
+    /// A filesystem operation was refused (a = volume id or 0, b = reason code).
+    FsDenied,
+    /// The agent modified a volume (a = volume id, b = operation code).
+    FsModified,
+    /// The agent took a snapshot (a = volume id, b = snapshot id).
+    SnapshotCreated,
+    /// The agent rolled a volume back (a = volume id, b = snapshot id).
+    SnapshotRolledBack,
 }
 
 /// One immutable log record.

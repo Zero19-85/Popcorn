@@ -10,7 +10,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   pointers, inline/naked asm, port I/O, MSRs, control registers, `link_section`,
   `no_mangle`/`export_name`, `UnsafeCell` + `unsafe impl Sync`, etc.
 - **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
-  `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-console`, `xtask`, and any new crate) MUST have:
+  `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-fs`, `popcorn-console`, `xtask`,
+  and any new crate) MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
 - Never weaken this: no `#[allow(unsafe_code)]`, no `allow_internal_unsafe`, no
@@ -41,8 +42,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   RAM is owned only through an unforgeable `PhysFrame` from `mem::claim` (atomic
   FREE→OWNED). Allocation *policy* (which frame, alignment search, per-CPU hints) lives
   in `popcorn-mm`; never make soundness depend on mm being correct.
-- Owned RAM is accessed by copy (`read_u64`/`write_u64`/`zero`, volatile via the HHDM),
-  never as `&`/`&mut` handed to safe code, so double-mapped frames can't create UB.
+- Owned RAM is accessed by copy (`read_u64`/`write_u64`/`read_bytes`/`write_bytes`/`zero`, volatile
+  via the HHDM, bounds-checked), never as `&`/`&mut` handed to safe code, so double-mapped frames
+  can't create UB. `DmaSpace::read_bytes`/`write_bytes` build on these for driver DMA buffers.
 - All page-table writes, CR3/CR0/CR4/EFER/PAT writes and `invlpg` stay in
   `frame::paging`/`frame::cpu`. The only safe mapping API is `paging::map_frame`
   (an owned `PhysFrame`, RO or RW, **never executable**, only into the dynamic window
@@ -108,6 +110,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   4 KiB `PhysFrame`s (below 2^39, never the MSI range) and returns a frame from `unmap`
   only after the IOTLB invalidation completed; dropping a domain detaches its devices
   first. Interrupt remapping is not enabled yet (MSIs pass through untranslated).
+  Drivers follow the order in `popcorn_nvme::hw::attach`: refuse unless `iommu::guards`,
+  attach to a fresh domain, *then* bus mastering on, *then* show the device queue memory;
+  detach in reverse (device shut down, MSI-X masked + vectors freed, bus mastering off,
+  domain dropped last).
 
 ### 3. Boot / execution model
 - Ring 0 is **64-bit long mode only**, entered via **UEFI + Limine Boot Protocol**.
@@ -139,7 +145,12 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - `kmain` then brings up Ring 3 on every CPU (`platform::init_ring3`) and IPC (`ipc::init`):
   the `RINGS` table and the intent `BUS`, root namespace owned by `init`, top-level namespaces
   `file`, `window`, `agent`, `sys` and the kernel intents `sys.status` and `agent.query`.
-  Lock order: `RINGS` / `BUS` before the agent registry (`with_registry`).
+  Then `storage::init`: the first NVMe controller (class 01:08:02) is attached behind the
+  IOMMU (one I/O queue + MSI-X vector per CPU) and a PopcornFS volume on namespace 1 is
+  mounted if present (boot never formats), served by agent `popcorn-fs` (`file.open`,
+  `file.snapshot.create`, `file.snapshot.rollback` in the `file` namespace; `init` holds
+  the original `Object::Volume` capability).
+  Lock order: `STORAGE` before `RINGS` / `BUS` before the agent registry (`with_registry`).
 - Linker script section symbols (`__text_start`, `__text_end`, `__rodata_end`,
   `__kernel_end`) are page-aligned and drive W^X; keep every output section inside them.
 - Ring-0 code uses the target's soft-float ABI: **no SSE/AVX in the kernel**.
@@ -176,11 +187,20 @@ crates/popcorn-bus      safe typed intent bus: dotted schemas (<=16 typed fields
                         (Object::Namespace, WRITE registers), intents (Object::Intent: EXECUTE invokes,
                         READ listens), in-place validated wire format, one SPSC ring pair + arena per
                         connection, audit of every send/refusal/handling (host-tested)
+crates/popcorn-nvme     safe NVMe driver: spec encoding, admin + per-CPU I/O queue pairs (phase tags, PRP
+                        lists, timeouts), Identify/Read/Write/Flush, shutdown; generic over Registers/
+                        DmaMemory/InterruptRouter (host-tested against a simulated controller); hw.rs binds
+                        BAR0 MmioRegion + IOMMU DmaSpace + frame MSI-X
+crates/popcorn-fs       safe PopcornFS: pure-Rust BLAKE3 (hash/keyed/derive_key), CoW Merkle B+tree (digest-
+                        carrying pointers, verify on every read), content-addressed deduplicated extents,
+                        A/B superblocks, O(1) snapshots + rollback, mark-and-sweep GC, content-bound MAC'd
+                        xattrs; service.rs = Object::Volume/Object::File capabilities + file.* intents;
+                        MemDisk with write cache + power-loss model (host-tested)
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
-crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), trap policy
-                        (red register dump), panic,
-                        selftests (selftest.rs; SMP/IOMMU in hwtest.rs, ring/bus in ipctest.rs,
-                        Ring 3 in usertest.rs), linker.ld
+crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), storage (storage.rs:
+                        NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
+                        panic, selftests (selftest.rs; SMP/IOMMU in hwtest.rs, ring/bus in ipctest.rs,
+                        Ring 3 in usertest.rs, NVMe/PopcornFS in storagetest.rs), linker.ld
 xtask                   host build runner (std only, no crates.io deps)
 boot/limine.conf        Limine config (copied into the ISO)
 limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fetch-limine`)
@@ -195,19 +215,24 @@ cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--smp 4] [-- 
                                # QEMU q35 + OVMF pflash, serial on stdio
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
-                               # topology, PCI, IOMMU discovery/policy)
+                               # topology, PCI, IOMMU discovery/policy, NVMe driver, PopcornFS)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
-                               # bus (two scoped agents), user/user-4level (Ring 3 round trips)
+                               # bus (two scoped agents), user/user-4level (Ring 3 round trips),
+                               # nvme/nvme-amd (64 MiB NVMe image under VT-d/AMD-Vi, booted twice:
+                               # queues + MSI-X, PopcornFS snapshot/corrupt/rollback/remount, persistence)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
+cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
+    -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
 cargo xtask check-unsafe       # framekernel guardrails only
 cargo clippy --workspace --exclude xtask && cargo fmt --all
 ```
 Before declaring kernel work done: `cargo xtask check-unsafe`, `cargo xtask test`,
 clippy clean (also with all `popcorn-kernel/selftest-*` features), `cargo xtask selftest`
 all PASS, and `cargo xtask run --headless` boots to the banner without panic.
-Self-test logs: `target/popcorn/selftest/<case>.log`. QEMU exit codes: 33 finished,
+Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-reboot.log`; disk images
+`<case>.img`). QEMU exit codes: 33 finished,
 35 trap dumped, 37 panic, 0 = VM reset (triple fault).
 
 ## Conventions
@@ -217,6 +242,11 @@ Self-test logs: `target/popcorn/selftest/<case>.log`. QEMU exit codes: 33 finish
   a per-device INVALIDATE_DEVTAB_ENTRY; its IO_PAGE_FAULT events carry devfn (not BDF)
   and put the access direction in non-spec bits. VT-d serves cached translations without
   logging permission faults. Same-vector IPIs coalesce while pending (one IRR bit).
+  QEMU's NVMe completes a command *successfully* when the IOMMU dropped its DMA (bounce
+  buffer, write-back error ignored): prove confinement by checking memory + the fault log.
+- PopcornFS volume key (xattr MACs) is `storage::volume_key(uuid)`, derived from a constant
+  in the kernel image for now; a sealed per-machine key must replace it before relying on
+  attributes against an attacker who can read the kernel image.
 - Hardware-independent logic goes in crates that are testable on the host
   (`#![cfg_attr(not(test), no_std)]`); add host tests to `cargo xtask test`.
 - Workspace has **zero external dependencies**. Adding one needs justification

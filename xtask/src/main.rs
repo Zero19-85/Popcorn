@@ -444,6 +444,7 @@ fn describe_exit(code: i32) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
 struct SelfTest {
     name: &'static str,
     /// Kernel feature `selftest-<feature>`.
@@ -459,10 +460,26 @@ struct SelfTest {
     exit: i32,
     /// Substrings that must appear in the (ANSI-stripped) serial log.
     expect: &'static [&'static str],
+    /// Attach a fresh, zeroed NVMe disk image of this many MiB (0: none).
+    disk_mib: u64,
+    /// When not empty: boot a second time on the same disk image; that
+    /// log must contain these.
+    reboot_expect: &'static [&'static str],
 }
 
 const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
-    SelfTest { name, feature: name, memory: "512M", no_la57: false, smp: "4", qemu: &[], exit, expect }
+    SelfTest {
+        name,
+        feature: name,
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu: &[],
+        exit,
+        expect,
+        disk_mib: 0,
+        reboot_expect: &[],
+    }
 }
 
 const PAGING_EXPECT: &[&str] = &[
@@ -482,7 +499,7 @@ const AGENTS_EXPECT: &[&str] = &[
     "revoked alpha's cap -> stale",
     "process roots freed",
     "selftest: agents OK",
-    "Phase 3.1 complete",
+    "Phase 3.2 complete",
 ];
 
 const SMP_EXPECT: &[&str] = &[
@@ -500,7 +517,7 @@ const SMP_EXPECT: &[&str] = &[
     "2 thread(s)/core",
     "SMT siblings: (0,1) (2,3)",
     "selftest: smp OK",
-    "Phase 3.1 complete",
+    "Phase 3.2 complete",
 ];
 
 const IOMMU_EXPECT: &[&str] = &[
@@ -516,7 +533,7 @@ const IOMMU_EXPECT: &[&str] = &[
     "edu MSI vector",
     "e1000e 0000:00:02.0 MSI-X entry 0",
     "selftest: iommu OK",
-    "Phase 3.1 complete",
+    "Phase 3.2 complete",
 ];
 
 const RING_EXPECT: &[&str] = &[
@@ -527,7 +544,7 @@ const RING_EXPECT: &[&str] = &[
     "selftest: ring MPSC 3 producers (cpu1-3) -> cpu0: 120000 entries",
     "per-producer FIFO kept",
     "selftest: ring OK",
-    "Phase 3.1 complete",
+    "Phase 3.2 complete",
 ];
 
 const BUS_EXPECT: &[&str] = &[
@@ -538,7 +555,7 @@ const BUS_EXPECT: &[&str] = &[
     "rogue 2 refusals audited",
     "selftest: bus sys.status -> 4 CPUs online",
     "selftest: bus OK",
-    "Phase 3.1 complete",
+    "Phase 3.2 complete",
 ];
 
 const USER_EXPECT: &[&str] = &[
@@ -550,7 +567,7 @@ const USER_EXPECT: &[&str] = &[
     "selftest: Ring 3 spin loop preempted 5x by the x2APIC timer and resumed",
     "selftest: address space dropped",
     "selftest: user OK",
-    "Phase 3.1 complete",
+    "Phase 3.2 complete",
 ];
 
 const fn smp_case(
@@ -559,14 +576,65 @@ const fn smp_case(
     no_la57: bool,
     expect: &'static [&'static str],
 ) -> SelfTest {
-    SelfTest { name, feature, memory: "512M", no_la57, smp: "4", qemu: &[], exit: EXIT_FINISHED, expect }
+    SelfTest {
+        name,
+        feature,
+        memory: "512M",
+        no_la57,
+        smp: "4",
+        qemu: &[],
+        exit: EXIT_FINISHED,
+        expect,
+        disk_mib: 0,
+        reboot_expect: &[],
+    }
+}
+
+const NVME_EXPECT: &[&str] = &[
+    "ns1 holds no PopcornFS volume (not formatting)",
+    "confined to IOMMU domain",
+    "blocked by the IOMMU, page unchanged",
+    "selftest: multi-queue I/O: 4 CPUs",
+    "MSI-X landed on each queue's CPU",
+    "selftest: PopcornFS formatted on ns1",
+    "selftest: wrote /selftest/marker and /selftest/data.bin",
+    "open(WRITE) -13, snapshot 'pre-agent' #1, rollback -13, forged handle -13; 3 refusals audited",
+    "read -> Corrupt (BLAKE3 mismatch), scrub found it",
+    "every file restored and verified",
+    "and re-attached (new domain",
+    "selftest: nvme boot 1 OK",
+    "Phase 3.2 complete",
+];
+
+const NVME_REBOOT_EXPECT: &[&str] = &[
+    "popcornfs   mounted ns1",
+    "served by agent 'popcorn-fs'",
+    "selftest: persistence across reboot",
+    "selftest: nvme boot 2 OK",
+    "Phase 3.2 complete",
+];
+
+/// NVMe behind the IOMMU `qemu` adds, on a 64 MiB disk image, booted twice.
+const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "nvme",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: NVME_EXPECT,
+        disk_mib: 64,
+        reboot_expect: NVME_REBOOT_EXPECT,
+    }
 }
 
 const SELFTESTS: &[SelfTest] = &[
     case(
         "bp",
         EXIT_FINISHED,
-        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 3.1 complete"],
+        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 3.2 complete"],
     ),
     case("de", EXIT_TRAP_DUMPED, &["*** CPU EXCEPTION: #DE Divide Error (vector 0) ***"]),
     case(
@@ -613,6 +681,8 @@ const SELFTESTS: &[SelfTest] = &[
         qemu: &[],
         exit: EXIT_FINISHED,
         expect: PAGING_EXPECT,
+        disk_mib: 0,
+        reboot_expect: &[],
     },
     SelfTest {
         name: "paging-4level",
@@ -623,6 +693,8 @@ const SELFTESTS: &[SelfTest] = &[
         qemu: &[],
         exit: EXIT_FINISHED,
         expect: PAGING_EXPECT,
+        disk_mib: 0,
+        reboot_expect: &[],
     },
     case(
         "wx-rodata",
@@ -648,7 +720,7 @@ const SELFTESTS: &[SelfTest] = &[
             "Box<align 4096>",
             "all frames returned",
             "selftest: heap OK",
-            "Phase 3.1 complete",
+            "Phase 3.2 complete",
         ],
     ),
     case("agents", EXIT_FINISHED, AGENTS_EXPECT),
@@ -661,6 +733,8 @@ const SELFTESTS: &[SelfTest] = &[
         qemu: &[],
         exit: EXIT_FINISHED,
         expect: AGENTS_EXPECT,
+        disk_mib: 0,
+        reboot_expect: &[],
     },
     case(
         "thread-stack-overflow",
@@ -676,6 +750,8 @@ const SELFTESTS: &[SelfTest] = &[
         qemu: &["-device", "edu"],
         exit: EXIT_FINISHED,
         expect: SMP_EXPECT,
+        disk_mib: 0,
+        reboot_expect: &[],
     },
     SelfTest {
         name: "smp-4level",
@@ -686,6 +762,8 @@ const SELFTESTS: &[SelfTest] = &[
         qemu: &["-device", "edu"],
         exit: EXIT_FINISHED,
         expect: SMP_EXPECT,
+        disk_mib: 0,
+        reboot_expect: &[],
     },
     SelfTest {
         name: "smp-topology",
@@ -703,6 +781,8 @@ const SELFTESTS: &[SelfTest] = &[
             "IRQ-safe spinlock: 8 CPUs",
             "selftest: smp OK",
         ],
+        disk_mib: 0,
+        reboot_expect: &[],
     },
     SelfTest {
         name: "iommu",
@@ -713,6 +793,8 @@ const SELFTESTS: &[SelfTest] = &[
         qemu: &["-device", "intel-iommu", "-device", "edu"],
         exit: EXIT_FINISHED,
         expect: IOMMU_EXPECT,
+        disk_mib: 0,
+        reboot_expect: &[],
     },
     SelfTest {
         name: "iommu-amd",
@@ -723,7 +805,11 @@ const SELFTESTS: &[SelfTest] = &[
         qemu: &["-device", "amd-iommu,dma-remap=on", "-device", "edu"],
         exit: EXIT_FINISHED,
         expect: IOMMU_EXPECT,
+        disk_mib: 0,
+        reboot_expect: &[],
     },
+    nvme_case("nvme", &["-device", "intel-iommu"]),
+    nvme_case("nvme-amd", &["-device", "amd-iommu,dma-remap=on"]),
     smp_case("ring", "ring", false, RING_EXPECT),
     smp_case("bus", "bus", false, BUS_EXPECT),
     smp_case("user", "user", false, USER_EXPECT),
@@ -869,6 +955,22 @@ fn selftest(opts: &Opts) -> Result {
     fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     let mut failed = Vec::new();
     for case in &cases {
+        let mut qemu_extra: Vec<OsString> = case.qemu.iter().map(OsString::from).collect();
+        if case.disk_mib > 0 {
+            // A fresh sparse image every run; the IOMMU device (if any) comes first.
+            let img = logs.join(format!("{}.img", case.name));
+            let file = fs::File::create(&img).map_err(|e| format!("{}: {e}", img.display()))?;
+            file.set_len(case.disk_mib << 20).map_err(|e| e.to_string())?;
+            qemu_extra.extend(
+                [
+                    "-drive".into(),
+                    format!("file={},if=none,id=nvm,format=raw", img.display()),
+                    "-device".into(),
+                    "nvme,serial=popcorn0,drive=nvm".into(),
+                ]
+                .map(OsString::from),
+            );
+        }
         let case_opts = Opts {
             release: opts.release,
             headless: true,
@@ -877,7 +979,7 @@ fn selftest(opts: &Opts) -> Result {
             memory: Some(case.memory.to_owned()),
             no_la57: case.no_la57,
             smp: Some(case.smp.to_owned()),
-            qemu_extra: case.qemu.iter().map(OsString::from).collect(),
+            qemu_extra,
             ..Opts::default()
         };
         let iso = iso(&case_opts)?;
@@ -886,7 +988,15 @@ fn selftest(opts: &Opts) -> Result {
         let log = strip_ansi(&raw);
         let log_path = logs.join(format!("{}.log", case.name));
         fs::write(&log_path, &log).map_err(|e| e.to_string())?;
-        let problems = check_selftest(case, code, &log);
+        let mut problems = check_selftest(case, code, &log);
+        if problems.is_empty() && !case.reboot_expect.is_empty() {
+            // Same image, same kernel: what the first boot left must be found.
+            let again = SelfTest { expect: case.reboot_expect, reboot_expect: &[], ..**case };
+            let (code, raw) = run_captured(qemu_command(&case_opts, &iso)?, SELFTEST_TIMEOUT)?;
+            let log = strip_ansi(&raw);
+            fs::write(logs.join(format!("{}-reboot.log", case.name)), &log).map_err(|e| e.to_string())?;
+            problems.extend(check_selftest(&again, code, &log).into_iter().map(|p| format!("second boot: {p}")));
+        }
         let secs = started.elapsed().as_secs_f32();
         if problems.is_empty() {
             println!("selftest {:<15} PASS  ({:.1}s, {})", case.name, secs, describe_exit(code.unwrap_or(-1)));
@@ -934,6 +1044,10 @@ fn test() -> Result {
         "popcorn-ring",
         "-p",
         "popcorn-bus",
+        "-p",
+        "popcorn-nvme",
+        "-p",
+        "popcorn-fs",
     ]))
 }
 

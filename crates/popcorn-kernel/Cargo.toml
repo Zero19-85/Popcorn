@@ -34,6 +34,7 @@ selftest-iommu = ["selftest"]           # IOMMU default deny, domains, read-only
 selftest-ring = ["selftest"]            # cross-CPU zero-copy SPSC/MPSC ring throughput, capability-gated endpoints
 selftest-bus = ["selftest"]             # intent dispatch between two capability-scoped agents on two CPUs, audit
 selftest-user = ["selftest"]            # Ring 3: SYSCALL/SYSRET round trips (BSP + AP), user rings, faults, preemption
+selftest-nvme = ["selftest"]            # NVMe under the IOMMU: per-CPU queues + MSI-X, PopcornFS format/snapshot/corrupt/rollback/remount
 
 [dependencies]
 popcorn-frame.workspace = true
@@ -44,6 +45,8 @@ popcorn-cap.workspace = true
 popcorn-agent.workspace = true
 popcorn-ring.workspace = true
 popcorn-bus.workspace = true
+popcorn-nvme.workspace = true
+popcorn-fs.workspace = true
 popcorn-console.workspace = true
 
 [lints]

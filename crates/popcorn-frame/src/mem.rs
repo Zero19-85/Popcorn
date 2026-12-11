@@ -154,6 +154,58 @@ impl PhysFrame {
         true
     }
 
+    /// Copy `out.len()` bytes starting at byte `offset` of the block into
+    /// `out`. Returns `false` (copying nothing) if the range is out of
+    /// bounds. Volatile loads, by copy, so a device writing the frame by DMA
+    /// at the same time cannot create a Rust-level data race.
+    pub fn read_bytes(&self, offset: u64, out: &mut [u8]) -> bool {
+        let Some(base) = self.byte_range(offset, out.len()) else { return false };
+        let mut i = 0;
+        while i < out.len() {
+            let p = base + i as u64;
+            if p.is_multiple_of(8) && out.len() - i >= 8 {
+                // SAFETY: owned RAM inside this block (checked by `byte_range`),
+                // mapped through the HHDM, 8-byte aligned; volatile, no reference made.
+                let w = unsafe { ptr::read_volatile(p as *const u64) };
+                out[i..i + 8].copy_from_slice(&w.to_le_bytes());
+                i += 8;
+            } else {
+                // SAFETY: as above, one byte.
+                out[i] = unsafe { ptr::read_volatile(p as *const u8) };
+                i += 1;
+            }
+        }
+        true
+    }
+
+    /// Copy `data` into the block at byte `offset`. Returns `false` (writing
+    /// nothing) if the range is out of bounds.
+    pub fn write_bytes(&self, offset: u64, data: &[u8]) -> bool {
+        let Some(base) = self.byte_range(offset, data.len()) else { return false };
+        let mut i = 0;
+        while i < data.len() {
+            let p = base + i as u64;
+            if p.is_multiple_of(8) && data.len() - i >= 8 {
+                let w = u64::from_le_bytes(data[i..i + 8].try_into().expect("8 bytes"));
+                // SAFETY: owned RAM inside this block, not used by any Rust
+                // object (see `write_u64`); aligned; volatile.
+                unsafe { ptr::write_volatile(p as *mut u64, w) };
+                i += 8;
+            } else {
+                // SAFETY: as above, one byte.
+                unsafe { ptr::write_volatile(p as *mut u8, data[i]) };
+                i += 1;
+            }
+        }
+        true
+    }
+
+    /// HHDM address of byte `offset` if `[offset, offset + len)` lies in the block.
+    fn byte_range(&self, offset: u64, len: usize) -> Option<u64> {
+        let end = offset.checked_add(len as u64)?;
+        (end <= self.size.bytes()).then(|| hhdm() + self.start() + offset)
+    }
+
     /// Zero the whole block.
     pub fn zero(&self) {
         let p = (hhdm() + self.start()) as *mut u8;

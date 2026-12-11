@@ -155,6 +155,16 @@ impl CapId {
     pub fn table(&self) -> TableId {
         self.table
     }
+
+    /// A compact name for this capability inside its own table:
+    /// `slot << 32 | generation`. Handles can travel in messages (e.g. an
+    /// intent naming the caller's volume capability); they confer nothing by
+    /// themselves and are re-resolved against the *sender's* table with
+    /// [`CapSpace::from_handle`], so a handle copied from another table or
+    /// kept after revocation is useless.
+    pub fn handle(&self) -> u64 {
+        (u64::from(self.slot) << 32) | u64::from(self.generation)
+    }
 }
 
 impl fmt::Debug for CapId {
@@ -433,6 +443,49 @@ impl<T: Clone> CapSpace<T> {
         Ok(id)
     }
 
+    /// Mint a capability to a *different* object `object` (a sub-object of
+    /// what `cap` names, e.g. an open file of a volume) into the same table,
+    /// as a child of `cap`, with `rights` (a subset of `cap`'s). Needs no
+    /// GRANT: nothing leaves the table. Deleting or revoking `cap`'s
+    /// ancestors deletes the child too, so access derived from a capability
+    /// never outlives it. Kernel use: the service owning both objects decides
+    /// that `object` really lies under `cap`'s object.
+    pub fn derive_object(
+        &mut self,
+        table: &CapTable,
+        cap: CapId,
+        object: T,
+        rights: Rights,
+    ) -> Result<CapId, CapError> {
+        let node = self.resolve(table, cap)?;
+        let src = self.require(node, Rights::NONE)?;
+        let excess = rights.without(src.rights);
+        if excess != Rights::NONE {
+            return Err(CapError::Amplification { excess });
+        }
+        let id = self.insert(table.id, Cap { object, rights, parent: Some(node), children: Vec::new() });
+        let child = NodeRef {
+            table: table.id.index,
+            table_generation: table.id.generation,
+            slot: id.slot,
+            generation: id.generation,
+        };
+        self.node_mut(node).expect("resolved above").children.push(child);
+        Ok(id)
+    }
+
+    /// Re-resolve a [`CapId::handle`] in `table`: the live capability in
+    /// that slot, if its generation still matches.
+    pub fn from_handle(&self, table: &CapTable, handle: u64) -> Result<CapId, CapError> {
+        let (slot, generation) = ((handle >> 32) as u32, handle as u32);
+        let t = self.table(table)?;
+        let s = t.slots.get(slot as usize).ok_or(CapError::InvalidSlot)?;
+        match &s.cap {
+            Some(c) if s.generation == generation => Ok(CapId { table: table.id, slot, generation, rights: c.rights }),
+            _ => Err(CapError::Stale),
+        }
+    }
+
     /// Delete everything derived from `cap` (any table, transitively); `cap`
     /// itself stays. Needs REVOKE. Returns capabilities removed.
     pub fn revoke(&mut self, table: &CapTable, cap: CapId) -> Result<usize, CapError> {
@@ -599,6 +652,42 @@ mod tests {
         assert_eq!(reused.id().index, b_id.index);
         assert_ne!(reused.id(), b_id, "table generation bumped");
         assert_eq!(s.lookup(&reused, in_b, Rights::NONE), Err(CapError::WrongTable));
+    }
+
+    #[test]
+    fn derived_sub_objects_attenuate_and_die_with_their_parent() {
+        let (mut s, a, b, _) = space();
+        let vol = s.insert_original(&a, "volume", Rights::ALL).unwrap();
+        let ro_vol = s.derive(&a, vol, &b, Rights::READ | Rights::GRANT).unwrap();
+        // b opens a file under its read-only volume capability.
+        let file = s.derive_object(&b, ro_vol, "file", Rights::READ).unwrap();
+        assert_eq!(s.lookup(&b, file, Rights::READ), Ok(&"file"));
+        assert_eq!(
+            s.derive_object(&b, ro_vol, "file", RW),
+            Err(CapError::Amplification { excess: Rights::WRITE }),
+            "a read-only volume cannot yield a writable file"
+        );
+        assert_eq!(s.derive_object(&a, ro_vol, "file", Rights::READ), Err(CapError::WrongTable));
+        // Revoking the volume capability a derived from also kills b's file.
+        assert_eq!(s.revoke(&a, vol), Ok(2));
+        assert_eq!(s.lookup(&b, file, Rights::NONE), Err(CapError::Stale));
+    }
+
+    #[test]
+    fn handles_resolve_only_in_their_table_and_generation() {
+        let (mut s, a, b, _) = space();
+        let cap = s.insert_original(&a, "x", RW).unwrap();
+        let h = cap.handle();
+        assert_eq!(s.from_handle(&a, h), Ok(cap));
+        assert_eq!(s.from_handle(&b, h), Err(CapError::InvalidSlot), "b has no such slot");
+        let other = s.insert_original(&b, "y", Rights::READ).unwrap();
+        assert_eq!(s.from_handle(&b, h).map(|c| c.rights()), Ok(Rights::READ), "same slot, b's own cap");
+        assert_eq!(s.from_handle(&b, h), Ok(other));
+        s.delete(&a, cap).unwrap();
+        assert_eq!(s.from_handle(&a, h), Err(CapError::Stale), "stale after delete");
+        let reused = s.insert_original(&a, "z", RW).unwrap();
+        assert_eq!(reused.slot(), cap.slot());
+        assert_eq!(s.from_handle(&a, h), Err(CapError::Stale), "old generation never resolves to the new cap");
     }
 
     #[test]

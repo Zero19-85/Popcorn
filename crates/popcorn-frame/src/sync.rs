@@ -92,6 +92,16 @@ impl<T> SpinLock<T> {
         }
     }
 
+    /// Consume the lock and return the value (no other reference can exist).
+    pub fn into_inner(self) -> T {
+        self.value.into_inner()
+    }
+
+    /// Mutable access through an exclusive borrow (no locking needed).
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
+
     /// Acquire only if free right now.
     pub fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
         let irq = irq_save();

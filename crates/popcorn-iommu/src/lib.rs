@@ -289,6 +289,16 @@ impl DmaSpace {
     pub fn write_u64(&self, iova: u64, offset: u64, value: u64) -> bool {
         self.domain.frame(iova).is_some_and(|f| f.write_u64(offset, value))
     }
+
+    /// Copy bytes out of the page mapped at `iova`, from `offset`.
+    pub fn read_bytes(&self, iova: u64, offset: u64, out: &mut [u8]) -> bool {
+        self.domain.frame(iova).is_some_and(|f| f.read_bytes(offset, out))
+    }
+
+    /// Copy bytes into the page mapped at `iova`, at `offset`.
+    pub fn write_bytes(&self, iova: u64, offset: u64, data: &[u8]) -> bool {
+        self.domain.frame(iova).is_some_and(|f| f.write_bytes(offset, data))
+    }
 }
 
 #[cfg(test)]

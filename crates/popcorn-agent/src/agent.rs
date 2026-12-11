@@ -56,6 +56,19 @@ pub enum Object {
     /// A registered intent schema (popcorn-bus; EXECUTE = invoke it, READ =
     /// listen for it as its handler).
     Intent(u64),
+    /// A mounted PopcornFS volume (popcorn-fs; READ = look up, read, list and
+    /// stat; WRITE = create, write, remove, set attributes; EXECUTE = take
+    /// snapshots; WRITE + EXECUTE = roll back to a snapshot).
+    Volume(u64),
+    /// An open file or directory of a volume (popcorn-fs; READ = read,
+    /// WRITE = write/truncate). Minted as a child of the volume capability
+    /// it was opened through, so it dies with it.
+    File {
+        /// Volume id.
+        volume: u64,
+        /// Object (inode) number inside the volume.
+        node: u64,
+    },
 }
 
 /// Lifecycle of a live agent.
@@ -346,6 +359,28 @@ impl Registry {
         let n = self.caps.delete(table, cap)?;
         self.live_mut(agent)?.audit.append(AuditKind::Deleted, n as u64, 0);
         Ok(n)
+    }
+
+    /// Kernel use only: mint a capability to `object` (a sub-object of what
+    /// `agent`'s `parent` names, e.g. a file of a volume) into `agent`'s own
+    /// table as a child of `parent`, with `rights` (a subset of `parent`'s).
+    /// Revoking or deleting `parent` (or anything it was derived from)
+    /// deletes it.
+    pub fn mint_derived(
+        &mut self,
+        agent: AgentId,
+        parent: CapId,
+        object: Object,
+        rights: Rights,
+    ) -> Result<CapId, AgentError> {
+        let table = &self.agents.get(&agent).ok_or(AgentError::NoSuchAgent)?.caps;
+        Ok(self.caps.derive_object(table, parent, object, rights)?)
+    }
+
+    /// Resolve a [`CapId::handle`] that `agent` sent (e.g. in an intent) to
+    /// the live capability in `agent`'s own table.
+    pub fn resolve_handle(&self, agent: AgentId, handle: u64) -> Result<CapId, AgentError> {
+        Ok(self.caps.from_handle(&self.live(agent)?.caps, handle)?)
     }
 
     /// The object behind `agent`'s `cap`, requiring `needed`.

@@ -1,0 +1,19 @@
+[package]
+name = "popcorn-fs"
+description = "PopcornFS: copy-on-write, BLAKE3 content-addressed filesystem with O(1) snapshots, capability-gated and served on the intent bus."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+popcorn-frame.workspace = true
+popcorn-cap.workspace = true
+popcorn-agent.workspace = true
+popcorn-bus.workspace = true
+
+[dev-dependencies]
+popcorn-ring.workspace = true
+
+[lints]
+workspace = true

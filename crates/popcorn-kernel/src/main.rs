@@ -19,6 +19,9 @@ mod panic;
 mod platform;
 #[cfg(feature = "selftest")]
 mod selftest;
+mod storage;
+#[cfg(feature = "selftest-nvme")]
+mod storagetest;
 mod trap;
 #[cfg(feature = "selftest")]
 mod usertest;
@@ -78,12 +81,13 @@ fn kmain(boot: &'static BootInfo) -> ! {
     platform::init_smp();
     platform::init_ring3();
     ipc::init();
+    storage::init();
 
     #[cfg(feature = "selftest")]
     selftest::run();
 
     kprintln!();
-    kprintln!("\x1b[92mPhase 3.1 complete.\x1b[0m Halting BSP.");
+    kprintln!("\x1b[92mPhase 3.2 complete.\x1b[0m Halting BSP.");
     stop(Outcome::Finished)
 }
 
