@@ -154,6 +154,47 @@ impl PhysFrame {
         true
     }
 
+    /// HHDM address of the naturally aligned `size`-byte item at `offset`.
+    fn item(&self, offset: u64, size: u64) -> Option<u64> {
+        if !offset.is_multiple_of(size) || offset.checked_add(size)? > self.size.bytes() {
+            return None;
+        }
+        Some(hhdm() + self.start() + offset)
+    }
+
+    /// Read the `u16` at `offset` (2-byte aligned) as **one** access, so a
+    /// device writing it concurrently (a virtqueue index) is never seen
+    /// half-updated.
+    pub fn read_u16(&self, offset: u64) -> Option<u16> {
+        let p = self.item(offset, 2)?;
+        // SAFETY: owned RAM in this block, mapped through the HHDM, aligned;
+        // volatile, by copy, no reference made.
+        Some(unsafe { ptr::read_volatile(p as *const u16) })
+    }
+
+    /// Write the `u16` at `offset` (2-byte aligned) as one access.
+    pub fn write_u16(&self, offset: u64, value: u16) -> bool {
+        let Some(p) = self.item(offset, 2) else { return false };
+        // SAFETY: as for `write_u64`.
+        unsafe { ptr::write_volatile(p as *mut u16, value) };
+        true
+    }
+
+    /// Read the `u32` at `offset` (4-byte aligned) as one access.
+    pub fn read_u32(&self, offset: u64) -> Option<u32> {
+        let p = self.item(offset, 4)?;
+        // SAFETY: as for `read_u16`.
+        Some(unsafe { ptr::read_volatile(p as *const u32) })
+    }
+
+    /// Write the `u32` at `offset` (4-byte aligned) as one access.
+    pub fn write_u32(&self, offset: u64, value: u32) -> bool {
+        let Some(p) = self.item(offset, 4) else { return false };
+        // SAFETY: as for `write_u64`.
+        unsafe { ptr::write_volatile(p as *mut u32, value) };
+        true
+    }
+
     /// Copy `out.len()` bytes starting at byte `offset` of the block into
     /// `out`. Returns `false` (copying nothing) if the range is out of
     /// bounds. Volatile loads, by copy, so a device writing the frame by DMA

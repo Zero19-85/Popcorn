@@ -126,7 +126,7 @@ fn open_pid<S: UserSpace, H: Host<Space = S>>(
         names.extend([("cwd", Kind::Link), ("exe", Kind::Link), ("fd", Kind::Dir)]);
         return Ok(dir(&base, &names));
     }
-    let mm = l.mms.get(&p.mm).map(|m| &m.mm);
+    let mm = l.mms.get(&p.mm).and_then(|m| m.mm.as_ref());
     let (vsize, rss) = mm.map_or((0, 0), |m| (m.vsize(), m.pages() as u64));
     let text = match tail {
         "cmdline" => return Ok(Opened::File(p.cmdline.clone())),
@@ -221,6 +221,10 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
                         None => format!("/dev/char/{}:{}", rdev >> 8, rdev & 0xff),
                     }
                 }
+                Some(Obj::Drm { node, .. }) => match node {
+                    popcorn_gpu::kms::Node::Primary => "/dev/dri/card0".into(),
+                    popcorn_gpu::kms::Node::Render => "/dev/dri/renderD128".into(),
+                },
                 Some(Obj::Epoll { .. }) => "anon_inode:[eventpoll]".into(),
                 None => return Err(ENOENT),
             })

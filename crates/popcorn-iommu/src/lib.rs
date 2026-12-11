@@ -23,6 +23,7 @@ use popcorn_frame::iommu::{self, Domain, Fault, IommuError, Kind, UnitInfo};
 use popcorn_frame::mem::PhysFrame;
 use popcorn_frame::paging::FrameSource;
 use popcorn_frame::pci::PciAddress;
+use popcorn_frame::shm::SharedMemory;
 
 /// Page size for DMA mappings.
 pub const PAGE: u64 = 4096;
@@ -288,6 +289,60 @@ impl DmaSpace {
     /// Write the `u64` at `iova + offset` by copy.
     pub fn write_u64(&self, iova: u64, offset: u64, value: u64) -> bool {
         self.domain.frame(iova).is_some_and(|f| f.write_u64(offset, value))
+    }
+
+    /// Read the naturally aligned `u16` at `iova + offset` (one access).
+    pub fn read_u16(&self, iova: u64, offset: u64) -> Option<u16> {
+        self.domain.frame(iova)?.read_u16(offset)
+    }
+
+    /// Write the naturally aligned `u16` at `iova + offset` (one access).
+    pub fn write_u16(&self, iova: u64, offset: u64, value: u16) -> bool {
+        self.domain.frame(iova).is_some_and(|f| f.write_u16(offset, value))
+    }
+
+    /// Read the naturally aligned `u32` at `iova + offset` (one access).
+    pub fn read_u32(&self, iova: u64, offset: u64) -> Option<u32> {
+        self.domain.frame(iova)?.read_u32(offset)
+    }
+
+    /// Write the naturally aligned `u32` at `iova + offset` (one access).
+    pub fn write_u32(&self, iova: u64, offset: u64, value: u32) -> bool {
+        self.domain.frame(iova).is_some_and(|f| f.write_u32(offset, value))
+    }
+
+    /// Map every page of the shared region `shm` at fresh contiguous IOVAs
+    /// (zero-copy device access to memory that is also mapped elsewhere,
+    /// e.g. a scanout buffer user space draws into). Returns the first IOVA;
+    /// the domain keeps a handle to the region until it is unmapped.
+    pub fn map_shared(&mut self, shm: &SharedMemory, writable: bool) -> Result<u64, DmaError> {
+        let pages = shm.pages() as u64;
+        let base = self.iova.alloc(pages).ok_or(DmaError::NoIova)?;
+        for i in 0..pages {
+            if let Err(e) = self.domain.map_shared(base + i * 4096, shm, i as usize, writable) {
+                let undone = (0..i).all(|j| self.domain.unmap_shared(base + j * 4096).is_ok());
+                if undone {
+                    self.iova.free(base, pages);
+                }
+                return Err(DmaError::Iommu(e));
+            }
+        }
+        Ok(base)
+    }
+
+    /// Unmap a region mapped by [`map_shared`](Self::map_shared) (`pages`
+    /// pages at `iova`). Its IOVAs are reused only if every page came out.
+    pub fn unmap_shared(&mut self, iova: u64, pages: u64) -> Result<(), DmaError> {
+        let mut result = Ok(());
+        for i in 0..pages {
+            if let Err(e) = self.domain.unmap_shared(iova + i * 4096) {
+                result = Err(DmaError::Iommu(e));
+            }
+        }
+        if result.is_ok() {
+            self.iova.free(iova, pages);
+        }
+        result
     }
 
     /// Copy bytes out of the page mapped at `iova`, from `offset`.

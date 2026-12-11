@@ -54,6 +54,7 @@ pub mod sync;
 pub mod task;
 pub mod trap;
 pub mod user;
+pub mod virtio;
 
 #[cfg(target_os = "none")]
 mod entry;

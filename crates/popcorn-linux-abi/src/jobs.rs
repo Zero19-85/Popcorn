@@ -1,0 +1,873 @@
+//! Slow work done **without** the personality lock.
+//!
+//! The personality's state is guarded by one short lock in the kernel
+//! (`LINUX`, IRQ-safe), held only for in-memory bookkeeping. Anything that
+//! can take long is a [`Job`], run by the calling thread with no
+//! personality lock held and interrupts enabled:
+//!
+//! * volume I/O (PopcornFS through the `Volume` service; the kernel runs it
+//!   under the storage lock, a sleeping mutex);
+//! * loading a program (reading it, parsing it, building a *fresh* address
+//!   space nobody else can see);
+//! * copying an address space for `fork`: the parent's [`Mm`] is *checked
+//!   out* of the personality for the copy. Threads that need it meanwhile
+//!   (a system call or page fault of a sibling) sleep until it is checked
+//!   back in; nothing spins;
+//! * GPU work (DRM ioctls: device commands under the GPU lock).
+//!
+//! Protocol (the same restart model as a blocked call):
+//!
+//! 1. A handler asks for the *k*-th job of the current call
+//!    ([`Linux::fs`], [`Linux::load_job`], [`Linux::fork_job`], ...). If
+//!    the thread's log already holds a result for an identical request at
+//!    position *k*, it is served. Otherwise the request is recorded and the
+//!    handler bails out with the internal [`EDEFER`].
+//! 2. [`Linux::syscall`] returns [`Dispatch::Job`]; the kernel drops the
+//!    lock, runs [`Job::run`], hands the result to [`Linux::job_done`] and
+//!    dispatches the same call again.
+//! 3. The replay is served the logged results in order. A replay that
+//!    diverges (another thread changed something in between) asks for a
+//!    different request: the stale results are discarded (and whatever they
+//!    hold released) and the new request is run.
+//!
+//! The rule that makes this sound: **a handler changes no personality state
+//! before its last job** (it reads, asks, then commits), so a replayed call
+//! behaves like one atomic run that happened at the time of its final round.
+//!
+//! Teardown that may be slow (committing a closed file, freeing a dead
+//! address space, closing a DRM client) is queued as [`Deferred`] work and
+//! run by the kernel after the lock is dropped.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use popcorn_agent::{AgentId, Object};
+use popcorn_cap::{CapId, Rights};
+use popcorn_frame::user::UserContext;
+use popcorn_fs::service::{ServiceError, open};
+use popcorn_fs::{DirEntry, FsError, ObjectKind, Stat};
+
+use crate::elf;
+use crate::errno::*;
+use crate::files::{DirOp, o};
+use popcorn_gpu::kms::{
+    ClientId, ConnectorInfo, CrtcInfo, DumbInfo, EncoderInfo, FbInfo, FbRequest, GpuDevice, Kms, KmsError, ModeInfo,
+    Node, Resources,
+};
+use popcorn_gpu::{DeviceInfo, Rect};
+
+use crate::linux::{Host, Id, Linux, Loaded, from_service};
+use crate::mm::{Mm, PAGE, STACK_TOP, UserSpace};
+use crate::stack::{self, at};
+use crate::vfs;
+
+/// Internal "run a job first" marker. Never returned to user space:
+/// [`Linux::syscall`] turns it into [`Dispatch::Job`] (or `EIO` and a log
+/// line if a handler raised it without recording a request).
+pub(crate) const EDEFER: Errno = 1 << 20;
+
+/// Volume work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FsJob {
+    /// `stat` of a path, with the given authority.
+    Stat { agent: AgentId, vol: CapId, path: String },
+    /// `fstat` of an open file capability.
+    Fstat { agent: AgentId, cap: CapId },
+    /// Read up to `len` bytes at `off`.
+    Read { agent: AgentId, cap: CapId, off: u64, len: usize },
+    /// Write `data`.
+    Write { agent: AgentId, cap: CapId, at: WriteAt, data: Vec<u8> },
+    /// Open (creating / truncating per Linux `flags`): stat, checks, open, fstat.
+    Open { agent: AgentId, vol: CapId, path: String, flags: u32 },
+    /// List a directory.
+    Readdir { agent: AgentId, vol: CapId, path: String },
+    /// Commit the volume.
+    Sync { agent: AgentId, vol: CapId },
+    /// `ftruncate` of an open file capability.
+    Truncate { agent: AgentId, cap: CapId, size: u64 },
+    /// `truncate` of a path: open for writing, truncate, close, commit.
+    TruncatePath { agent: AgentId, vol: CapId, path: String, size: u64 },
+    /// `mkdir` / `unlink` / `rmdir` with the process's authority, then a
+    /// commit with the personality's.
+    Dir { agent: AgentId, vol: CapId, path: String, op: DirOp, commit: (AgentId, CapId) },
+}
+
+/// Where a write goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteAt {
+    /// At this offset.
+    At(u64),
+    /// At the end (`O_APPEND`), decided under the volume lock.
+    End,
+}
+
+/// What volume work produced.
+#[derive(Clone, Debug)]
+pub(crate) enum FsVal {
+    Unit,
+    Stat(Stat),
+    Data(Vec<u8>),
+    Wrote { n: usize, at: u64 },
+    Opened { cap: CapId, stat: Stat, dir: bool, changed: bool },
+    Entries(Vec<DirEntry>),
+}
+
+/// Load a program into a fresh address space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoadJob {
+    /// Checked first: the process's agent and volume capability must allow
+    /// READ (`None`: the caller already checked).
+    pub auth: Option<(AgentId, Option<CapId>)>,
+    /// The personality's agent and volume (they read the file).
+    pub agent: AgentId,
+    pub vol: Option<CapId>,
+    pub path: String,
+    pub argv: Vec<Vec<u8>>,
+    pub envp: Vec<Vec<u8>>,
+}
+
+/// GPU work: one call into the KMS core, under the GPU lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GpuJob {
+    Open {
+        node: Node,
+        rights: Rights,
+    },
+    Info,
+    GetCap {
+        client: ClientId,
+        cap: u64,
+    },
+    SetClientCap {
+        client: ClientId,
+        cap: u64,
+        value: u64,
+    },
+    SetMaster {
+        client: ClientId,
+        on: bool,
+    },
+    Resources {
+        client: ClientId,
+    },
+    Connector {
+        client: ClientId,
+        id: u32,
+    },
+    Encoder {
+        client: ClientId,
+        id: u32,
+    },
+    Crtc {
+        client: ClientId,
+        id: u32,
+    },
+    SetCrtc {
+        client: ClientId,
+        crtc: u32,
+        fb: Option<u32>,
+        x: u32,
+        y: u32,
+        connectors: Vec<u32>,
+        mode: Option<ModeInfo>,
+    },
+    CreateDumb {
+        client: ClientId,
+        width: u32,
+        height: u32,
+        bpp: u32,
+    },
+    MapDumb {
+        client: ClientId,
+        handle: u32,
+    },
+    CloseHandle {
+        client: ClientId,
+        handle: u32,
+    },
+    AddFb {
+        client: ClientId,
+        req: FbRequest,
+    },
+    GetFb {
+        client: ClientId,
+        fb: u32,
+    },
+    RmFb {
+        client: ClientId,
+        fb: u32,
+    },
+    DirtyFb {
+        client: ClientId,
+        fb: u32,
+        clips: Vec<Rect>,
+    },
+    Mmap {
+        client: ClientId,
+        offset: u64,
+        len: u64,
+    },
+}
+
+/// What GPU work produced (`M`: buffer memory).
+#[derive(Clone, Debug)]
+pub(crate) enum GpuVal<M> {
+    Unit,
+    Value(u64),
+    Client(ClientId),
+    Info(DeviceInfo),
+    Resources(Resources),
+    Connector(ConnectorInfo),
+    Encoder(EncoderInfo),
+    Crtc(CrtcInfo),
+    Dumb(DumbInfo),
+    Fb(FbInfo),
+    Memory(Vec<M>),
+}
+
+/// Identity of a request (what a replay must match).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Key {
+    Fs(FsJob),
+    Load(LoadJob),
+    /// Copy address space `mm` (checked out while it runs).
+    Fork(u64),
+    Gpu(GpuJob),
+}
+
+type GpuResult<S> = Result<GpuVal<<S as UserSpace>::Shared>, Errno>;
+
+/// A logged result.
+enum Out<S: UserSpace> {
+    Fs(Result<FsVal, Errno>),
+    /// Served once (it owns an address space).
+    Load(Option<Result<Box<Loaded<S>>, Errno>>),
+    Fork(Option<Result<Mm<S>, Errno>>),
+    Gpu(GpuResult<S>),
+}
+
+/// A result served to a handler.
+pub(crate) enum Served<S: UserSpace> {
+    Fs(Result<FsVal, Errno>),
+    Load(Result<Box<Loaded<S>>, Errno>),
+    Fork(Result<Mm<S>, Errno>),
+    Gpu(GpuResult<S>),
+}
+
+/// Per-thread (or kernel caller) record of the current call's jobs.
+pub(crate) struct JobLog<S: UserSpace> {
+    done: Vec<(Key, Out<S>)>,
+    cursor: usize,
+    want: Option<Key>,
+    running: Option<Key>,
+}
+
+impl<S: UserSpace> Default for JobLog<S> {
+    fn default() -> Self {
+        Self { done: Vec::new(), cursor: 0, want: None, running: None }
+    }
+}
+
+enum Work<S: UserSpace> {
+    Fs(FsJob),
+    Load(LoadJob),
+    Fork { mm: u64, parent: Mm<S> },
+    Gpu(GpuJob),
+}
+
+enum Done<S: UserSpace> {
+    Fs(Result<FsVal, Errno>),
+    Load(Result<Box<Loaded<S>>, Errno>),
+    Fork { mm: u64, parent: Mm<S>, child: Result<Mm<S>, Errno> },
+    Gpu(GpuResult<S>),
+}
+
+/// Slow work a system call needs, to be run without the personality lock
+/// ([`Job::run`]), then handed back with [`Linux::job_done`].
+pub struct Job<S: UserSpace>(Work<S>);
+
+/// The result of a [`Job`].
+pub struct JobOut<S: UserSpace>(Done<S>);
+
+impl<S: UserSpace> core::fmt::Debug for Job<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Job({})", self.kind())
+    }
+}
+
+impl<S: UserSpace> core::fmt::Debug for JobOut<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let k = match &self.0 {
+            Done::Fs(_) => "fs",
+            Done::Load(_) => "load",
+            Done::Fork { .. } => "fork",
+            Done::Gpu(_) => "gpu",
+        };
+        write!(f, "JobOut({k})")
+    }
+}
+
+/// What a system call wants next.
+#[derive(Debug)]
+pub enum Dispatch<S: UserSpace> {
+    /// Done (or blocked, yielded, exited): act on the step.
+    Step(popcorn_agent::Step),
+    /// Run this job without the lock, then [`Linux::job_done`] and dispatch
+    /// the same call again.
+    Job(Job<S>),
+}
+
+impl<S: UserSpace> Job<S> {
+    /// What kind of work this is (`fs`, `load`, `fork`, `gpu`).
+    pub fn kind(&self) -> &'static str {
+        match &self.0 {
+            Work::Fs(_) => "fs",
+            Work::Load(_) => "load",
+            Work::Fork { .. } => "fork",
+            Work::Gpu(_) => "gpu",
+        }
+    }
+
+    /// Do the work. Call it with **no** personality lock held: it takes the
+    /// volume / GPU locks it needs through `host`.
+    pub fn run<H: Host<Space = S>>(self, host: &mut H) -> JobOut<S> {
+        JobOut(match self.0 {
+            Work::Fs(j) => Done::Fs(run_fs(host, j)),
+            Work::Load(j) => Done::Load(load(host, &j).map(Box::new)),
+            Work::Fork { mm, parent } => {
+                let child = host.new_space().and_then(|space| parent.fork(space));
+                Done::Fork { mm, parent, child }
+            }
+            Work::Gpu(j) => Done::Gpu(run_gpu(host, j)),
+        })
+    }
+}
+
+/// Close work queued while the lock is held, run after it is dropped.
+#[derive(Debug)]
+pub(crate) enum Close {
+    /// Commit (if `sync` names the volume) and delete a file capability of
+    /// the personality.
+    Vol { agent: AgentId, sync: Option<CapId>, cap: CapId },
+    /// Close a `/dev/dri` client of the KMS core (its framebuffers, buffers
+    /// and scanouts go with it).
+    Gpu { client: ClientId },
+}
+
+/// Teardown to run after the personality lock is dropped.
+pub struct Deferred<S: UserSpace> {
+    pub(crate) release: Vec<Mm<S>>,
+    pub(crate) close: Vec<Close>,
+}
+
+impl<S: UserSpace> Default for Deferred<S> {
+    fn default() -> Self {
+        Self { release: Vec::new(), close: Vec::new() }
+    }
+}
+
+impl<S: UserSpace> core::fmt::Debug for Deferred<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Deferred({} spaces, {} closes)", self.release.len(), self.close.len())
+    }
+}
+
+impl<S: UserSpace> Deferred<S> {
+    /// Nothing to do.
+    pub fn is_empty(&self) -> bool {
+        self.release.is_empty() && self.close.is_empty()
+    }
+
+    /// Do it (no personality lock held).
+    pub fn run<H: Host<Space = S>>(self, host: &mut H) {
+        for c in self.close {
+            match c {
+                Close::Vol { agent, sync, cap } => {
+                    host.fs(|v, r| {
+                        if let Some(vol) = sync {
+                            let _ = v.sync(r, agent, vol);
+                        }
+                        let _ = r.delete(agent, cap);
+                    });
+                }
+                Close::Gpu { client } => {
+                    host.gpu(|k| k.close(client));
+                }
+            }
+        }
+        for mm in self.release {
+            drop(mm.release());
+        }
+    }
+}
+
+// ---- running jobs -----------------------------------------------------------
+
+/// KMS failures as errno values.
+pub(crate) fn kms_errno(e: KmsError) -> Errno {
+    match e {
+        KmsError::Invalid => EINVAL,
+        KmsError::NoEntry => ENOENT,
+        KmsError::Access | KmsError::NotMaster => EACCES,
+        KmsError::NoMemory => ENOMEM,
+        KmsError::Busy => EBUSY,
+        KmsError::NotSupported => EOPNOTSUPP,
+        KmsError::Device(_) => EIO,
+    }
+}
+
+fn run_gpu<H: Host>(host: &mut H, j: GpuJob) -> GpuResult<H::Space> {
+    let missing = if matches!(j, GpuJob::Open { .. }) { ENOENT } else { ENODEV };
+    host.gpu(|k| gpu_op(k, j)).unwrap_or(Err(missing))
+}
+
+fn gpu_op<G: GpuDevice>(k: &mut Kms<G>, j: GpuJob) -> Result<GpuVal<G::Memory>, Errno> {
+    use GpuVal as V;
+    let r = match j {
+        GpuJob::Open { node, rights } => k.open(node, rights).map(V::Client),
+        GpuJob::Info => Ok(V::Info(k.info().clone())),
+        GpuJob::GetCap { client, cap } => k.get_cap(client, cap).map(V::Value),
+        GpuJob::SetClientCap { client, cap, value } => k.set_client_cap(client, cap, value).map(|()| V::Unit),
+        GpuJob::SetMaster { client, on } => k.set_master(client, on).map(|()| V::Unit),
+        GpuJob::Resources { client } => k.resources(client).map(V::Resources),
+        GpuJob::Connector { client, id } => k.connector(client, id).map(V::Connector),
+        GpuJob::Encoder { client, id } => k.encoder(client, id).map(V::Encoder),
+        GpuJob::Crtc { client, id } => k.crtc(client, id).map(V::Crtc),
+        GpuJob::SetCrtc { client, crtc, fb, x, y, connectors, mode } => {
+            k.set_crtc(client, crtc, fb, (x, y), &connectors, mode).map(|()| V::Unit)
+        }
+        GpuJob::CreateDumb { client, width, height, bpp } => k.create_dumb(client, width, height, bpp).map(V::Dumb),
+        GpuJob::MapDumb { client, handle } => k.map_dumb(client, handle).map(V::Value),
+        GpuJob::CloseHandle { client, handle } => k.close_handle(client, handle).map(|()| V::Unit),
+        GpuJob::AddFb { client, req } => k.add_fb(client, req).map(|fb| V::Value(u64::from(fb))),
+        GpuJob::GetFb { client, fb } => k.get_fb(client, fb).map(V::Fb),
+        GpuJob::RmFb { client, fb } => k.rm_fb(client, fb).map(|()| V::Unit),
+        GpuJob::DirtyFb { client, fb, clips } => k.dirty_fb(client, fb, &clips).map(|()| V::Unit),
+        GpuJob::Mmap { client, offset, len } => k.mmap(client, offset, len).map(V::Memory),
+    };
+    r.map_err(kms_errno)
+}
+
+fn run_fs<H: Host>(host: &mut H, j: FsJob) -> Result<FsVal, Errno> {
+    let missing = match &j {
+        FsJob::Stat { .. } | FsJob::Open { .. } => ENOENT,
+        FsJob::Dir { .. } => EROFS,
+        FsJob::Sync { .. } => return host.fs(|v, r| sync(v, r, &j)).unwrap_or(Ok(FsVal::Unit)),
+        _ => EIO,
+    };
+    host.fs(|v, r| fs_op(v, r, j)).unwrap_or(Err(missing))
+}
+
+fn sync<D: popcorn_fs::BlockDevice>(
+    v: &mut popcorn_fs::service::Volume<D>,
+    r: &mut popcorn_agent::Registry,
+    j: &FsJob,
+) -> Result<FsVal, Errno> {
+    let FsJob::Sync { agent, vol } = j else { return Err(EINVAL) };
+    v.sync(r, *agent, *vol).map(|_| FsVal::Unit).map_err(from_service)
+}
+
+fn fs_op<D: popcorn_fs::BlockDevice>(
+    v: &mut popcorn_fs::service::Volume<D>,
+    r: &mut popcorn_agent::Registry,
+    j: FsJob,
+) -> Result<FsVal, Errno> {
+    let e = from_service;
+    match j {
+        FsJob::Stat { agent, vol, path } => v.stat(r, agent, vol, &path).map(FsVal::Stat).map_err(e),
+        FsJob::Fstat { agent, cap } => v.fstat(r, agent, cap).map(FsVal::Stat).map_err(e),
+        FsJob::Read { agent, cap, off, len } => {
+            let mut b = alloc::vec![0u8; len];
+            let n = v.read(r, agent, cap, off, &mut b).map_err(e)?;
+            b.truncate(n);
+            Ok(FsVal::Data(b))
+        }
+        FsJob::Write { agent, cap, at, data } => {
+            let off = match at {
+                WriteAt::At(o) => o,
+                WriteAt::End => v.fstat(r, agent, cap).map_err(e)?.size,
+            };
+            let n = v.write(r, agent, cap, off, &data).map_err(e)?;
+            Ok(FsVal::Wrote { n, at: off })
+        }
+        FsJob::Open { agent, vol, path, flags } => open_file(v, r, agent, vol, &path, flags),
+        FsJob::Readdir { agent, vol, path } => v.readdir(r, agent, vol, &path).map(FsVal::Entries).map_err(e),
+        FsJob::Sync { agent, vol } => v.sync(r, agent, vol).map(|_| FsVal::Unit).map_err(e),
+        FsJob::Truncate { agent, cap, size } => v.truncate(r, agent, cap, size).map(|()| FsVal::Unit).map_err(e),
+        FsJob::TruncatePath { agent, vol, path, size } => {
+            let st = v.stat(r, agent, vol, &path).map_err(e)?;
+            if st.kind == ObjectKind::Dir {
+                return Err(EISDIR);
+            }
+            let cap = v.open(r, agent, vol, &path, open::READ | open::WRITE).map_err(e)?;
+            let res = v.truncate(r, agent, cap, size).map_err(e);
+            let _ = r.delete(agent, cap);
+            res?;
+            v.sync(r, agent, vol).map(|_| FsVal::Unit).map_err(e)
+        }
+        FsJob::Dir { agent, vol, path, op, commit } => {
+            if op != DirOp::Mkdir {
+                let st = v.stat(r, agent, vol, &path).map_err(e)?;
+                match (op, st.kind == ObjectKind::Dir) {
+                    (DirOp::Unlink, true) => return Err(EISDIR),
+                    (DirOp::Rmdir, false) => return Err(ENOTDIR),
+                    _ => {}
+                }
+            }
+            match op {
+                DirOp::Mkdir => v.mkdir(r, agent, vol, &path).map(|_| ()),
+                DirOp::Unlink | DirOp::Rmdir => v.unlink(r, agent, vol, &path),
+            }
+            .map_err(e)?;
+            v.sync(r, commit.0, commit.1).map(|_| FsVal::Unit).map_err(e)
+        }
+    }
+}
+
+/// `open` of a volume path (the process's authority was checked already;
+/// this is the personality's handle).
+fn open_file<D: popcorn_fs::BlockDevice>(
+    v: &mut popcorn_fs::service::Volume<D>,
+    r: &mut popcorn_agent::Registry,
+    agent: AgentId,
+    vol: CapId,
+    path: &str,
+    flags: u32,
+) -> Result<FsVal, Errno> {
+    let acc = flags & o::ACCMODE;
+    let (exists, is_dir) = match v.stat(r, agent, vol, path) {
+        Ok(st) => (true, st.kind == ObjectKind::Dir),
+        Err(ServiceError::Fs(FsError::NotFound)) => (false, false),
+        Err(e) => return Err(from_service(e)),
+    };
+    if exists && flags & o::CREAT != 0 && flags & o::EXCL != 0 {
+        return Err(EEXIST);
+    }
+    if !exists && flags & o::CREAT == 0 {
+        return Err(ENOENT);
+    }
+    if is_dir && acc != o::RDONLY {
+        return Err(EISDIR);
+    }
+    if !is_dir && flags & o::DIRECTORY != 0 {
+        return Err(if exists { ENOTDIR } else { ENOENT });
+    }
+    // The personality's own handle always reads (fstat, O_APPEND); the
+    // descriptor's access mode is enforced on every read and write.
+    let mut f = open::READ;
+    if acc != o::RDONLY {
+        f |= open::WRITE;
+    }
+    if flags & o::CREAT != 0 {
+        f |= open::CREATE;
+    }
+    if flags & o::TRUNC != 0 && acc != o::RDONLY {
+        f |= open::TRUNCATE;
+    }
+    let changed = !exists || f & open::TRUNCATE != 0;
+    let cap = v.open(r, agent, vol, path, f).map_err(from_service)?;
+    match v.fstat(r, agent, cap) {
+        Ok(stat) => Ok(FsVal::Opened { cap, stat, dir: is_dir, changed }),
+        Err(e) => {
+            let _ = r.delete(agent, cap);
+            Err(from_service(e))
+        }
+    }
+}
+
+/// Read a whole PopcornFS file for exec.
+fn read_program<H: Host>(host: &mut H, agent: AgentId, vol: Option<CapId>, path: &str) -> Result<Vec<u8>, Errno> {
+    const MAX_PROGRAM: u64 = 64 << 20;
+    if vfs::route(path)? != vfs::Route::Volume {
+        return Err(EACCES);
+    }
+    let vol = vol.ok_or(ENOENT)?;
+    host.fs(|v, r| {
+        let st = v.stat(r, agent, vol, path).map_err(from_service)?;
+        if st.kind != ObjectKind::File {
+            return Err(EACCES);
+        }
+        if st.size > MAX_PROGRAM {
+            return Err(ENOMEM);
+        }
+        let cap = v.open(r, agent, vol, path, open::READ).map_err(from_service)?;
+        let mut buf = alloc::vec![0u8; st.size as usize];
+        let mut got = 0;
+        let res = loop {
+            if got == buf.len() {
+                break Ok(());
+            }
+            match v.read(r, agent, cap, got as u64, &mut buf[got..]) {
+                Ok(0) => break Err(EIO),
+                Ok(n) => got += n,
+                Err(e) => break Err(from_service(e)),
+            }
+        };
+        let _ = r.delete(agent, cap);
+        res.map(|()| buf)
+    })
+    .ok_or(ENOENT)?
+}
+
+/// Load `path` (following one `#!` line) into a fresh address space.
+fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<Loaded<S>, Errno> {
+    if let Some((agent, vol)) = j.auth {
+        let vol = vol.ok_or(EACCES)?;
+        match host.registry(|r| r.lookup(agent, vol, Rights::READ)) {
+            Ok(Object::Volume(_)) => {}
+            _ => return Err(EACCES),
+        }
+    }
+    let mut path = j.path.clone();
+    let mut argv = j.argv.clone();
+    let mut file = read_program(host, j.agent, j.vol, &path)?;
+    if file.starts_with(b"#!") {
+        let line_end = file.iter().position(|&b| b == b'\n').unwrap_or(file.len()).min(256);
+        let line = core::str::from_utf8(&file[2..line_end]).map_err(|_| ENOEXEC)?.trim();
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let interp = String::from(parts.next().filter(|s| !s.is_empty()).ok_or(ENOEXEC)?);
+        let mut new_argv = alloc::vec![interp.clone().into_bytes()];
+        if let Some(arg) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+            new_argv.push(arg.as_bytes().to_vec());
+        }
+        new_argv.push(path.clone().into_bytes());
+        new_argv.extend(argv.into_iter().skip(1));
+        argv = new_argv;
+        path = interp;
+        file = read_program(host, j.agent, j.vol, &path)?;
+    }
+    let img = elf::parse(&file).map_err(|e| e.errno())?;
+    let space = host.new_space()?;
+    let mut mm = Mm::new(space);
+    let built = (|| {
+        mm.load_image(&img, &file)?;
+        let mut random = [0u8; 16];
+        host.random(&mut random);
+        let aux = [
+            (at::PHDR, img.phdr),
+            (at::PHENT, 56),
+            (at::PHNUM, img.phnum),
+            (at::PAGESZ, PAGE),
+            (at::BASE, 0),
+            (at::FLAGS, 0),
+            (at::ENTRY, img.entry),
+            (at::UID, 0),
+            (at::EUID, 0),
+            (at::GID, 0),
+            (at::EGID, 0),
+            (at::SECURE, 0),
+            (at::HWCAP, 0x178b_fbff),
+            (at::CLKTCK, 100),
+        ];
+        let a: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+        let e: Vec<&[u8]> = j.envp.iter().map(Vec::as_slice).collect();
+        let st = stack::build(STACK_TOP, &a, &e, &aux, random, path.as_bytes())?;
+        mm.load_stack(&st.bytes)?;
+        Ok::<u64, Errno>(st.sp)
+    })();
+    let sp = match built {
+        Ok(sp) => sp,
+        Err(e) => {
+            drop(mm.release());
+            return Err(e);
+        }
+    };
+    let mut cmdline = Vec::new();
+    for a in &argv {
+        cmdline.extend_from_slice(a);
+        cmdline.push(0);
+    }
+    Ok(Loaded { mm, ctx: UserContext::new(img.entry, sp), exe: path, cmdline })
+}
+
+// ---- the log ------------------------------------------------------------------
+
+impl<S: UserSpace> Linux<S> {
+    /// Serve job `key` of the current call of the current caller (a thread,
+    /// or 0 for a kernel caller), or record the request and fail with
+    /// [`EDEFER`].
+    fn job(&mut self, key: Key) -> Result<Served<S>, Errno> {
+        let who = self.caller;
+        let log = self.logs.entry(who).or_default();
+        let i = log.cursor;
+        if let Some((k, out)) = log.done.get_mut(i)
+            && *k == key
+        {
+            let served = match out {
+                Out::Fs(r) => Some(Served::Fs(r.clone())),
+                Out::Load(o) => o.take().map(Served::Load),
+                Out::Fork(o) => o.take().map(Served::Fork),
+                Out::Gpu(r) => Some(Served::Gpu(r.clone())),
+            };
+            if let Some(s) = served {
+                log.cursor += 1;
+                return Ok(s);
+            }
+        }
+        let stale: Vec<Out<S>> = log.done.drain(i..).map(|(_, o)| o).collect();
+        log.want = Some(key);
+        for o in stale {
+            self.discard(o);
+        }
+        Err(EDEFER)
+    }
+
+    /// Volume work for the current caller.
+    pub(crate) fn fs(&mut self, j: FsJob) -> Result<FsVal, Errno> {
+        match self.job(Key::Fs(j))? {
+            Served::Fs(r) => r,
+            _ => Err(EIO),
+        }
+    }
+
+    /// A program loaded for the current caller.
+    pub(crate) fn load_job(&mut self, j: LoadJob) -> Result<Loaded<S>, Errno> {
+        match self.job(Key::Load(j))? {
+            Served::Load(r) => r.map(|l| *l),
+            _ => Err(EIO),
+        }
+    }
+
+    /// GPU work for the current caller.
+    pub(crate) fn gpu(&mut self, j: GpuJob) -> GpuResult<S> {
+        match self.job(Key::Gpu(j))? {
+            Served::Gpu(r) => r,
+            _ => Err(EIO),
+        }
+    }
+
+    /// A copy of address space `mm` for the current caller.
+    pub(crate) fn fork_job(&mut self, mm: u64) -> Result<Mm<S>, Errno> {
+        match self.job(Key::Fork(mm))? {
+            Served::Fork(r) => r,
+            _ => Err(EIO),
+        }
+    }
+
+    /// Release what an unused result holds.
+    fn discard(&mut self, o: Out<S>) {
+        match o {
+            Out::Fs(Ok(FsVal::Opened { cap, .. })) => {
+                self.deferred.close.push(Close::Vol { agent: self.cfg.agent, sync: None, cap });
+            }
+            Out::Load(Some(Ok(l))) => self.deferred.release.push(l.mm),
+            Out::Fork(Some(Ok(m))) => self.deferred.release.push(m),
+            Out::Gpu(Ok(GpuVal::Client(client))) => self.deferred.close.push(Close::Gpu { client }),
+            _ => {}
+        }
+    }
+
+    /// Start the current call of `who` from its first job.
+    pub(crate) fn rewind_jobs(&mut self, who: Id) {
+        if let Some(l) = self.logs.get_mut(&who) {
+            l.cursor = 0;
+            l.want = None;
+        }
+    }
+
+    /// Whether `who` is replaying a call (it has results logged).
+    pub(crate) fn replaying(&self, who: Id) -> bool {
+        self.logs.get(&who).is_some_and(|l| !l.done.is_empty())
+    }
+
+    /// The call of `who` ended: forget its log, releasing unserved results.
+    pub(crate) fn finish_jobs(&mut self, who: Id) {
+        if let Some(mut log) = self.logs.remove(&who) {
+            let cursor = log.cursor.min(log.done.len());
+            let stale: Vec<Out<S>> = log.done.drain(cursor..).map(|(_, o)| o).collect();
+            for o in stale {
+                self.discard(o);
+            }
+        }
+    }
+
+    /// The job the current call of `who` asked for: `Ok(Some(job))`, or
+    /// `Err(mm)` if it needs an address space that is checked out (the
+    /// caller then waits for it).
+    pub(crate) fn take_job(&mut self, who: Id) -> Result<Option<Job<S>>, u64> {
+        let Some(key) = self.logs.get_mut(&who).and_then(|l| l.want.take()) else { return Ok(None) };
+        let work = match &key {
+            Key::Fs(j) => Work::Fs(j.clone()),
+            Key::Load(j) => Work::Load(j.clone()),
+            Key::Gpu(j) => Work::Gpu(j.clone()),
+            Key::Fork(mm) => {
+                let slot = self.mms.get_mut(mm).ok_or(*mm)?;
+                match slot.mm.take() {
+                    Some(parent) => Work::Fork { mm: *mm, parent },
+                    None => {
+                        slot.waiters.insert(who);
+                        return Err(*mm);
+                    }
+                }
+            }
+        };
+        if let Some(l) = self.logs.get_mut(&who) {
+            l.running = Some(key);
+        }
+        Ok(Some(Job(work)))
+    }
+
+    /// Hand back the result of the job `who` (0: a kernel caller) ran; then
+    /// dispatch its call again. A checked-out address space is checked in
+    /// first (waking whoever waits for it).
+    pub fn job_done(&mut self, who: Id, out: JobOut<S>) {
+        let out = match out.0 {
+            Done::Fork { mm, parent, child } => {
+                self.check_in(mm, parent);
+                Out::Fork(Some(child))
+            }
+            Done::Fs(r) => Out::Fs(r),
+            Done::Load(r) => Out::Load(Some(r)),
+            Done::Gpu(r) => Out::Gpu(r),
+        };
+        let key = self.logs.get_mut(&who).and_then(|l| l.running.take());
+        match (key, self.logs.get_mut(&who)) {
+            (Some(k), Some(log)) => log.done.push((k, out)),
+            _ => self.discard(out),
+        }
+    }
+
+    /// Put a checked-out address space back.
+    fn check_in(&mut self, id: u64, mm: Mm<S>) {
+        let Some(slot) = self.mms.get_mut(&id) else {
+            self.deferred.release.push(mm);
+            return;
+        };
+        slot.mm = Some(mm);
+        let clears = core::mem::take(&mut slot.clears);
+        let waiters: Vec<Id> = core::mem::take(&mut slot.waiters).into_iter().collect();
+        let orphan = slot.users == 0;
+        for addr in clears {
+            let cleared =
+                self.mms.get_mut(&id).and_then(|s| s.mm.as_mut()).is_some_and(|m| m.write_u32(addr, 0).is_ok());
+            if cleared {
+                self.futex_wake(id, addr, 1, u32::MAX);
+            }
+        }
+        self.wake_all(waiters);
+        if orphan && let Some(slot) = self.mms.remove(&id) {
+            self.futexes.retain(|k, _| k.0 != id);
+            if let Some(m) = slot.mm {
+                self.deferred.release.push(m);
+            }
+        }
+    }
+
+    /// If `tid`'s address space is checked out, register it as a waiter and
+    /// return the space's id.
+    pub(crate) fn mm_busy(&mut self, tid: Id) -> Option<u64> {
+        let id = self.proc(tid).ok()?.mm;
+        let slot = self.mms.get_mut(&id)?;
+        if slot.mm.is_some() {
+            return None;
+        }
+        slot.waiters.insert(tid);
+        Some(id)
+    }
+
+    /// Teardown queued since the last call (run it with the lock dropped).
+    pub fn take_deferred(&mut self) -> Deferred<S> {
+        core::mem::take(&mut self.deferred)
+    }
+}

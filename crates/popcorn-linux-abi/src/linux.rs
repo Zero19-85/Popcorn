@@ -9,11 +9,11 @@ use popcorn_cap::{CapId, Rights};
 use popcorn_frame::user::UserContext;
 use popcorn_fs::BlockDevice;
 use popcorn_fs::service::Volume;
+use popcorn_gpu::kms::{ClientId, GpuDevice, Kms, Node};
 
-use crate::elf;
 use crate::errno::*;
-use crate::mm::{Access, Mm, PAGE, STACK_TOP, UserSpace};
-use crate::stack::{self, at};
+use crate::jobs::{Close, Deferred, Dispatch, EDEFER, JobLog, LoadJob};
+use crate::mm::{Access, Mm, UserSpace};
 use crate::vfs::{Dev, Dirent, Kind};
 
 /// Linux process / thread id.
@@ -25,6 +25,8 @@ pub trait Host {
     type Space: UserSpace;
     /// The PopcornFS device.
     type Disk: BlockDevice;
+    /// The GPU behind `/dev/dri` (its buffer memory is what user spaces map).
+    type Gpu: GpuDevice<Memory = <Self::Space as UserSpace>::Shared>;
     /// A fresh, empty user address space.
     fn new_space(&mut self) -> Result<Self::Space, Errno>;
     /// Monotonic nanoseconds (the scheduler's deadline clock).
@@ -39,10 +41,17 @@ pub trait Host {
     fn console(&mut self, data: &[u8]);
     /// A diagnostic line for the kernel log.
     fn log(&mut self, msg: core::fmt::Arguments<'_>);
-    /// Run `f` on the mounted volume and the agent registry (`None`: no volume).
+    /// Run `f` on the mounted volume and the agent registry (`None`: no
+    /// volume). Only ever called from jobs and deferred work, i.e. without
+    /// the personality lock (in the kernel this takes the storage lock, a
+    /// sleeping mutex, and may wait for the disk).
     fn fs<R>(&mut self, f: impl FnOnce(&mut Volume<Self::Disk>, &mut Registry) -> R) -> Option<R>;
     /// Run `f` on the agent registry.
     fn registry<R>(&mut self, f: impl FnOnce(&mut Registry) -> R) -> R;
+    /// Run `f` on the GPU's KMS core (`None`: no GPU). Like [`fs`](Self::fs),
+    /// only from jobs and deferred work (in the kernel this takes the GPU
+    /// lock, a sleeping mutex, and may wait for the device).
+    fn gpu<R>(&mut self, f: impl FnOnce(&mut Kms<Self::Gpu>) -> R) -> Option<R>;
     /// Machine facts for `/proc` and `uname`.
     fn system(&self) -> SystemInfo;
 }
@@ -69,6 +78,9 @@ pub struct Config {
     pub auth: CapId,
     /// Volume capability (READ | WRITE | GRANT), if a volume is mounted.
     pub vol: Option<CapId>,
+    /// GPU capability (`Object::Gpu`, READ | WRITE | EXECUTE | GRANT), if
+    /// the machine has one: processes get it attenuated to their rights.
+    pub gpu: Option<CapId>,
 }
 
 /// A thread the kernel must start.
@@ -93,6 +105,15 @@ pub struct Effects {
     pub wake: Vec<u64>,
     /// Threads to start.
     pub spawn: Vec<NewThread>,
+}
+
+/// Progress of a kernel-initiated call that may need a [`Job`](crate::Job).
+#[derive(Debug)]
+pub enum Progress<T, S: UserSpace> {
+    /// Finished.
+    Done(T),
+    /// Run this job without the lock, [`Linux::job_done`] (caller 0), retry.
+    Job(crate::Job<S>),
 }
 
 /// How a process ended (`wait` status semantics).
@@ -184,6 +205,12 @@ pub(crate) enum Obj {
         data: Vec<u8>,
         path: String,
     },
+    /// A `/dev/dri` node: a client of the GPU's KMS core.
+    Drm {
+        client: ClientId,
+        node: Node,
+        rdev: u64,
+    },
     /// A virtual directory (`/proc`, `/dev`, ...).
     SynthDir {
         path: String,
@@ -263,6 +290,8 @@ pub(crate) struct Proc {
     pub agent: AgentId,
     pub to_agent: CapId,
     pub vol: Option<CapId>,
+    /// GPU capability (`/dev/dri`), attenuated to `rights`.
+    pub gpu: Option<CapId>,
     pub rights: Rights,
     pub exiting: Option<ExitStatus>,
     pub zombie: Option<ExitStatus>,
@@ -274,9 +303,17 @@ pub(crate) struct Proc {
     pub umask: u32,
 }
 
+/// An address space shared by `users` processes (vfork / `CLONE_VM`).
 pub(crate) struct MmSlot<S: UserSpace> {
-    pub mm: Mm<S>,
+    /// `None` while checked out by a job (a fork copy).
+    pub mm: Option<Mm<S>>,
+    /// The space itself (threads keep running in it while it is checked out).
+    pub space: S,
     pub users: usize,
+    /// Threads waiting for it to be checked in.
+    pub waiters: BTreeSet<Id>,
+    /// `clear_child_tid` words of threads that exited while it was out.
+    pub clears: Vec<u64>,
 }
 
 /// Result of a system-call handler.
@@ -304,6 +341,11 @@ pub struct Linux<S: UserSpace> {
     pub(crate) next_id: Id,
     pub(crate) next_obj: u64,
     pub(crate) effects: Effects,
+    pub(crate) deferred: Deferred<S>,
+    /// Job logs of calls in progress, by thread (0: kernel callers).
+    pub(crate) logs: BTreeMap<Id, JobLog<S>>,
+    /// Whose call is being dispatched (the thread; 0: a kernel caller).
+    pub(crate) caller: Id,
     pub(crate) stats: Stats,
     pub(crate) boot_ns: u64,
 }
@@ -338,6 +380,9 @@ impl<S: UserSpace> Linux<S> {
             next_id: 1,
             next_obj: 1,
             effects: Effects::default(),
+            deferred: Deferred::default(),
+            logs: BTreeMap::new(),
+            caller: 0,
             stats: Stats::default(),
             boot_ns: 0,
         }
@@ -364,7 +409,7 @@ impl<S: UserSpace> Linux<S> {
     pub fn space(&self, tid: Id) -> Option<&S> {
         let t = self.threads.get(&tid)?;
         let p = self.procs.get(&t.pid)?;
-        self.mms.get(&p.mm).map(|m| m.mm.space())
+        self.mms.get(&p.mm).map(|m| &m.space)
     }
 
     /// Counters.
@@ -383,7 +428,7 @@ impl<S: UserSpace> Linux<S> {
             ppid: p.ppid,
             comm: p.comm.clone(),
             threads: p.threads.len(),
-            pages: self.mms.get(&p.mm).map_or(0, |m| m.mm.pages()),
+            pages: self.mms.get(&p.mm).and_then(|m| m.mm.as_ref()).map_or(0, Mm::pages),
             agent: p.agent,
             exit: p.zombie,
         }
@@ -447,7 +492,7 @@ impl<S: UserSpace> Linux<S> {
 
     pub(crate) fn mm(&mut self, tid: Id) -> Result<&mut Mm<S>, Errno> {
         let id = self.proc(tid)?.mm;
-        self.mms.get_mut(&id).map(|m| &mut m.mm).ok_or(EFAULT)
+        self.mms.get_mut(&id).and_then(|m| m.mm.as_mut()).ok_or(EFAULT)
     }
 
     pub(crate) fn mm_id(&self, tid: Id) -> Result<u64, Errno> {
@@ -461,23 +506,26 @@ impl<S: UserSpace> Linux<S> {
         host: &mut H,
         name: &str,
         rights: Rights,
-    ) -> Result<(AgentId, CapId, Option<CapId>), Errno> {
+    ) -> Result<NewAgent, Errno> {
         let cfg = self.cfg;
         host.registry(|r| {
             let (a, to) = r.spawn(cfg.agent, cfg.auth, name, Budget::ZERO, Rights::READ).map_err(|_| EAGAIN)?;
-            let vol = match cfg.vol {
-                Some(v) if rights != Rights::NONE => match r.delegate(cfg.agent, v, to, rights) {
-                    Ok(c) => Some(c),
-                    Err(_) => {
-                        let _ = r.exit(a);
-                        let _ = r.delete(cfg.agent, to);
-                        r.forget(a);
-                        return Err(EACCES);
-                    }
-                },
-                _ => None,
+            let mut give = |cap: Option<CapId>, rights: Rights| match cap {
+                Some(c) if rights != Rights::NONE => r.delegate(cfg.agent, c, to, rights).map(Some).map_err(|_| ()),
+                _ => Ok(None),
             };
-            Ok((a, to, vol))
+            // The GPU capability carries the same READ / WRITE as the volume one
+            // (EXECUTE, 3D submission, is never handed out implicitly).
+            let gpu_rights = rights & (Rights::READ | Rights::WRITE);
+            match (give(cfg.vol, rights), give(cfg.gpu, gpu_rights)) {
+                (Ok(vol), Ok(gpu)) => Ok(NewAgent { agent: a, to, vol, gpu }),
+                _ => {
+                    let _ = r.exit(a);
+                    let _ = r.delete(cfg.agent, to);
+                    r.forget(a);
+                    Err(EACCES)
+                }
+            }
         })
     }
 
@@ -488,6 +536,25 @@ impl<S: UserSpace> Linux<S> {
             let _ = r.delete(me, to);
             r.forget(agent);
         });
+    }
+
+    /// Check that process `pid` may use the GPU with `needed`; returns the
+    /// rights its GPU capability carries.
+    pub(crate) fn authorize_gpu<H: Host<Space = S>>(
+        &self,
+        host: &mut H,
+        pid: Id,
+        needed: Rights,
+    ) -> Result<Rights, Errno> {
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        let (agent, gpu) = (p.agent, p.gpu.ok_or(EACCES)?);
+        host.registry(|r| match r.lookup(agent, gpu, needed) {
+            Ok(Object::Gpu(_)) => Ok([Rights::READ, Rights::WRITE, Rights::EXECUTE]
+                .into_iter()
+                .filter(|&x| r.lookup(agent, gpu, x).is_ok())
+                .fold(Rights::NONE, |acc, x| acc | x)),
+            _ => Err(EACCES),
+        })
     }
 
     /// Check that process `pid` may act on the volume with `needed`.
@@ -501,8 +568,55 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// Start a program as a new process (parent: the kernel). `rights` is
-    /// its volume authority (e.g. READ | WRITE).
+    /// its volume authority (e.g. READ | WRITE). Loading the program is a
+    /// job: on [`Progress::Job`] run it without the lock, hand it to
+    /// [`Linux::job_done`] with caller 0 and call `spawn` again with the same
+    /// arguments.
     pub fn spawn<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        path: &str,
+        argv: &[&str],
+        envp: &[&str],
+        rights: Rights,
+    ) -> Progress<Result<Id, Errno>, S> {
+        self.caller = 0;
+        self.rewind_jobs(0);
+        let r = self.spawn_inner(host, path, argv, envp, rights);
+        match self.take_job(0) {
+            Ok(Some(job)) => return Progress::Job(job),
+            Ok(None) => {}
+            Err(_) => return Progress::Done(Err(EAGAIN)),
+        }
+        self.finish_jobs(0);
+        Progress::Done(match r {
+            Err(EDEFER) => Err(EIO),
+            r => r,
+        })
+    }
+
+    /// [`Linux::spawn`] running its jobs in place (for hosts without a lock
+    /// to drop, e.g. tests).
+    pub fn spawn_now<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        path: &str,
+        argv: &[&str],
+        envp: &[&str],
+        rights: Rights,
+    ) -> Result<Id, Errno> {
+        loop {
+            match self.spawn(host, path, argv, envp, rights) {
+                Progress::Done(r) => return r,
+                Progress::Job(j) => {
+                    let out = j.run(host);
+                    self.job_done(0, out);
+                }
+            }
+        }
+    }
+
+    fn spawn_inner<H: Host<Space = S>>(
         &mut self,
         host: &mut H,
         path: &str,
@@ -513,9 +627,30 @@ impl<S: UserSpace> Linux<S> {
         if self.boot_ns == 0 {
             self.boot_ns = host.now_ns().max(1);
         }
+        // The program is loaded first (a job, without the lock), with the
+        // authority the process will get: its volume capability carries
+        // exactly `rights`, so READ decides whether it may be read.
+        if !rights.contains(Rights::READ) {
+            return Err(EACCES);
+        }
+        let job = LoadJob {
+            auth: None,
+            agent: self.cfg.agent,
+            vol: self.cfg.vol,
+            path: path.into(),
+            argv: argv.iter().map(|s| s.as_bytes().to_vec()).collect(),
+            envp: envp.iter().map(|s| s.as_bytes().to_vec()).collect(),
+        };
+        let loaded = self.load_job(job)?;
         let pid = self.alloc_id();
         let comm = comm_of(path);
-        let (agent, to_agent, vol) = self.new_agent(host, &comm, rights)?;
+        let NewAgent { agent, to: to_agent, vol, gpu } = match self.new_agent(host, &comm, rights) {
+            Ok(a) => a,
+            Err(e) => {
+                self.deferred.release.push(loaded.mm);
+                return Err(e);
+            }
+        };
         let mut proc = Proc {
             ppid: 0,
             mm: 0,
@@ -530,6 +665,7 @@ impl<S: UserSpace> Linux<S> {
             agent,
             to_agent,
             vol,
+            gpu,
             rights,
             exiting: None,
             zombie: None,
@@ -545,17 +681,6 @@ impl<S: UserSpace> Linux<S> {
             proc.fds.insert(fd, Fd { file: console, cloexec: false });
         }
         self.procs.insert(pid, proc);
-        let argv: Vec<Vec<u8>> = argv.iter().map(|s| s.as_bytes().to_vec()).collect();
-        let envp: Vec<Vec<u8>> = envp.iter().map(|s| s.as_bytes().to_vec()).collect();
-        let loaded = match self.load_program(host, pid, path, argv, envp) {
-            Ok(l) => l,
-            Err(e) => {
-                self.close_all(host, pid);
-                self.procs.remove(&pid);
-                self.drop_agent(host, agent, to_agent);
-                return Err(e);
-            }
-        };
         let mm = self.install_mm(loaded.mm);
         let p = self.procs.get_mut(&pid).expect("inserted");
         p.mm = mm;
@@ -573,23 +698,28 @@ impl<S: UserSpace> Linux<S> {
 
     pub(crate) fn install_mm(&mut self, mm: Mm<S>) -> u64 {
         let id = self.alloc_obj();
-        self.mms.insert(id, MmSlot { mm, users: 1 });
+        let space = mm.space().clone();
+        self.mms.insert(id, MmSlot { mm: Some(mm), space, users: 1, waiters: BTreeSet::new(), clears: Vec::new() });
         id
     }
 
-    /// Drop one user of address space `id` (releasing it with the last).
+    /// Drop one user of address space `id`; the last one releases it (after
+    /// the lock is dropped). A space that is checked out stays until its job
+    /// checks it in.
     pub(crate) fn put_mm(&mut self, id: u64) {
         let last = match self.mms.get_mut(&id) {
             Some(slot) => {
                 slot.users -= 1;
-                slot.users == 0
+                slot.users == 0 && slot.mm.is_some()
             }
             None => false,
         };
         if last && let Some(slot) = self.mms.remove(&id) {
             // Futex waiters keyed on this space are gone with their threads.
             self.futexes.retain(|k, _| k.0 != id);
-            drop(slot.mm.release());
+            if let Some(mm) = slot.mm {
+                self.deferred.release.push(mm);
+            }
         }
     }
 
@@ -597,112 +727,6 @@ impl<S: UserSpace> Linux<S> {
         let id = self.alloc_obj();
         self.files.insert(id, OpenFile { obj, off: 0, flags, refs: 1, listing: None });
         id
-    }
-
-    /// Read a whole PopcornFS file for exec (process `pid`'s authority).
-    fn read_program<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id, path: &str) -> Result<Vec<u8>, Errno> {
-        const MAX_PROGRAM: u64 = 64 << 20;
-        self.authorize(host, pid, Rights::READ)?;
-        if crate::vfs::route(path)? != crate::vfs::Route::Volume {
-            return Err(EACCES);
-        }
-        let cfg = self.cfg;
-        let vol = cfg.vol.ok_or(ENOENT)?;
-        host.fs(|v, r| {
-            let st = v.stat(r, cfg.agent, vol, path).map_err(from_service)?;
-            if st.kind != popcorn_fs::ObjectKind::File {
-                return Err(EACCES);
-            }
-            if st.size > MAX_PROGRAM {
-                return Err(ENOMEM);
-            }
-            let cap = v.open(r, cfg.agent, vol, path, popcorn_fs::service::open::READ).map_err(from_service)?;
-            let mut buf = alloc::vec![0u8; st.size as usize];
-            let mut got = 0;
-            let res = loop {
-                if got == buf.len() {
-                    break Ok(());
-                }
-                match v.read(r, cfg.agent, cap, got as u64, &mut buf[got..]) {
-                    Ok(0) => break Err(EIO),
-                    Ok(n) => got += n,
-                    Err(e) => break Err(from_service(e)),
-                }
-            };
-            let _ = r.delete(cfg.agent, cap);
-            res.map(|()| buf)
-        })
-        .ok_or(ENOENT)?
-    }
-
-    /// Load `path` (following one `#!` line) into a fresh address space.
-    pub(crate) fn load_program<H: Host<Space = S>>(
-        &mut self,
-        host: &mut H,
-        pid: Id,
-        path: &str,
-        mut argv: Vec<Vec<u8>>,
-        envp: Vec<Vec<u8>>,
-    ) -> Result<Loaded<S>, Errno> {
-        let mut path = String::from(path);
-        let mut file = self.read_program(host, pid, &path)?;
-        if file.starts_with(b"#!") {
-            let line_end = file.iter().position(|&b| b == b'\n').unwrap_or(file.len()).min(256);
-            let line = core::str::from_utf8(&file[2..line_end]).map_err(|_| ENOEXEC)?.trim();
-            let mut parts = line.splitn(2, char::is_whitespace);
-            let interp = String::from(parts.next().filter(|s| !s.is_empty()).ok_or(ENOEXEC)?);
-            let mut new_argv = alloc::vec![interp.clone().into_bytes()];
-            if let Some(arg) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
-                new_argv.push(arg.as_bytes().to_vec());
-            }
-            new_argv.push(path.clone().into_bytes());
-            new_argv.extend(argv.into_iter().skip(1));
-            argv = new_argv;
-            path = interp;
-            file = self.read_program(host, pid, &path)?;
-        }
-        let img = elf::parse(&file).map_err(|e| e.errno())?;
-        let space = host.new_space()?;
-        let mut mm = Mm::new(space);
-        let built = (|| {
-            mm.load_image(&img, &file)?;
-            let mut random = [0u8; 16];
-            host.random(&mut random);
-            let aux = [
-                (at::PHDR, img.phdr),
-                (at::PHENT, 56),
-                (at::PHNUM, img.phnum),
-                (at::PAGESZ, PAGE),
-                (at::BASE, 0),
-                (at::FLAGS, 0),
-                (at::ENTRY, img.entry),
-                (at::UID, 0),
-                (at::EUID, 0),
-                (at::GID, 0),
-                (at::EGID, 0),
-                (at::SECURE, 0),
-                (at::HWCAP, 0x178b_fbff),
-                (at::CLKTCK, 100),
-            ];
-            let a: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
-            let e: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
-            let st = stack::build(STACK_TOP, &a, &e, &aux, random, path.as_bytes())?;
-            mm.load_stack(&st.bytes)?;
-            Ok::<u64, Errno>(st.sp)
-        })();
-        let sp = match built {
-            Ok(sp) => sp,
-            Err(e) => {
-                drop(mm.release());
-                return Err(e);
-            }
-        };
-        let mut cmdline = Vec::new();
-        for a in &argv {
-            cmdline.extend_from_slice(a);
-            cmdline.push(0);
-        }
-        Ok(Loaded { mm, ctx: UserContext::new(img.entry, sp), exe: path, cmdline })
     }
 
     /// Release every descriptor of `pid`.
@@ -744,6 +768,7 @@ impl<S: UserSpace> Linux<S> {
     /// last thread finishes the process.
     pub(crate) fn exit_thread<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id) {
         let Some(t) = self.threads.remove(&tid) else { return };
+        self.finish_jobs(tid);
         if let Some(Pending { wait: Wait::Futex { key }, .. }) = t.pending
             && let Some(q) = self.futexes.get_mut(&key)
         {
@@ -754,11 +779,17 @@ impl<S: UserSpace> Linux<S> {
         let last = p.threads.is_empty();
         let mm = p.mm;
         if t.clear_tid != 0 && !last {
-            // CLONE_CHILD_CLEARTID: zero the word and wake one joiner.
-            if let Some(slot) = self.mms.get_mut(&mm)
-                && slot.mm.write_u32(t.clear_tid, 0).is_ok()
-            {
-                self.futex_wake(mm, t.clear_tid, 1, u32::MAX);
+            // CLONE_CHILD_CLEARTID: zero the word and wake one joiner (when
+            // the space comes back if a fork is copying it right now).
+            if let Some(slot) = self.mms.get_mut(&mm) {
+                match slot.mm.as_mut() {
+                    Some(m) => {
+                        if m.write_u32(t.clear_tid, 0).is_ok() {
+                            self.futex_wake(mm, t.clear_tid, 1, u32::MAX);
+                        }
+                    }
+                    None => slot.clears.push(t.clear_tid),
+                }
             }
         }
         if last {
@@ -833,6 +864,10 @@ impl<S: UserSpace> Linux<S> {
             return Step::Exit;
         }
         let Ok(pid) = self.pid_of(tid) else { return Step::Exit };
+        if vector == 14 && self.mm_busy(tid).is_some() {
+            // A fork is copying this space: retry the access once it is back.
+            return Step::Wait { deadline: None };
+        }
         let signo = match vector {
             14 => {
                 let access = if error_code & 0x10 != 0 {
@@ -913,22 +948,61 @@ impl<S: UserSpace> Linux<S> {
         woken.len() as u64
     }
 
-    /// Dispatch the system call in `ctx` for thread `tid`.
-    pub fn syscall<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, ctx: &mut UserContext) -> Step {
-        let Some(t) = self.threads.get_mut(&tid) else { return Step::Exit };
+    /// Dispatch the system call in `ctx` for thread `tid`. Slow work comes
+    /// back as [`Dispatch::Job`]: run it without the lock, hand the result to
+    /// [`Linux::job_done`] and call this again (the call is replayed with the
+    /// result; see [`crate::jobs`]).
+    pub fn syscall<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, ctx: &mut UserContext) -> Dispatch<S> {
+        let Some(t) = self.threads.get_mut(&tid) else { return Dispatch::Step(Step::Exit) };
         if t.killed {
             self.exit_thread(host, tid);
-            return Step::Exit;
+            return Dispatch::Step(Step::Exit);
         }
         let pending = t.pending.take();
         let sc = ctx.syscall();
         let pending = pending.filter(|p| p.nr == sc.nr);
-        self.stats.syscalls += 1;
-        if pending.is_none() {
-            *self.stats.by_nr.entry(sc.nr).or_default() += 1;
+        // The caller's address space is being copied by a fork: wait for it
+        // (with the call's restart state kept).
+        if self.mm_busy(tid).is_some() {
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.pending = pending;
+            }
+            return Dispatch::Step(Step::Block { deadline: None });
         }
+        if !self.replaying(tid) {
+            self.stats.syscalls += 1;
+            if pending.is_none() {
+                *self.stats.by_nr.entry(sc.nr).or_default() += 1;
+            }
+        }
+        self.rewind_jobs(tid);
+        self.caller = tid;
         let r = self.dispatch(host, tid, ctx, sc.nr, sc.args, pending);
-        match r {
+        match self.take_job(tid) {
+            Ok(Some(job)) => {
+                if let Some(t) = self.threads.get_mut(&tid) {
+                    t.pending = pending;
+                }
+                return Dispatch::Job(job);
+            }
+            Err(_mm) => {
+                // Needs an address space another thread's fork has out.
+                if let Some(t) = self.threads.get_mut(&tid) {
+                    t.pending = pending;
+                }
+                return Dispatch::Step(Step::Block { deadline: None });
+            }
+            Ok(None) => {}
+        }
+        self.finish_jobs(tid);
+        let r = match r {
+            Err(EDEFER) => {
+                host.log(format_args!("linux: tid {tid}: system call {} deferred without a job", sc.nr));
+                Err(EIO)
+            }
+            r => r,
+        };
+        Dispatch::Step(match r {
             Ok(Ret::Val(v)) => {
                 ctx.set_return(v as u64);
                 Step::Resume
@@ -950,7 +1024,7 @@ impl<S: UserSpace> Linux<S> {
                 ctx.set_return(0);
                 Step::Yield
             }
-        }
+        })
     }
 }
 
@@ -970,6 +1044,23 @@ pub(crate) fn comm_of(path: &str) -> String {
 
 pub(crate) fn from_service(e: popcorn_fs::service::ServiceError) -> Errno {
     crate::errno::from_service(e)
+}
+
+/// A process agent with its delegated capabilities.
+pub(crate) struct NewAgent {
+    pub agent: AgentId,
+    pub to: CapId,
+    pub vol: Option<CapId>,
+    pub gpu: Option<CapId>,
+}
+
+/// Queue the close of a volume file capability (committed first if it was
+/// written).
+impl<S: UserSpace> Linux<S> {
+    pub(crate) fn close_vol(&mut self, cap: CapId, written: bool) {
+        let sync = if written { self.cfg.vol } else { None };
+        self.deferred.close.push(Close::Vol { agent: self.cfg.agent, sync, cap });
+    }
 }
 
 /// Kind of a PopcornFS object.

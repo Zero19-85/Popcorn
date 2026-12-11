@@ -10,7 +10,8 @@
 //!   [`sched::block`] and the *same* system call is dispatched again after
 //!   the wake-up (restart semantics: the handler keeps whatever state it
 //!   needs to tell a restart from a new call).
-//! * a user exception -> [`UserHandler::fault`] (demand paging, or kill).
+//! * a user exception -> [`UserHandler::fault`] (demand paging, or kill; or
+//!   [`Step::Wait`] to sleep and then retry the faulting instruction).
 //! * the timer / a wake-up IPI -> [`sched::preempt`], then
 //!   [`UserHandler::preempted`] (e.g. to notice a pending kill).
 //!
@@ -39,6 +40,13 @@ pub enum Step {
     },
     /// Give the CPU away, then resume.
     Yield,
+    /// Sleep until woken (or `deadline`), then return to Ring 3 *without*
+    /// dispatching anything again (e.g. a fault that must wait for a
+    /// resource: the faulting instruction simply runs again).
+    Wait {
+        /// Absolute deadline.
+        deadline: Option<u64>,
+    },
     /// End the thread.
     Exit,
 }
@@ -116,6 +124,12 @@ pub fn run_thread(mut ctx: UserContext, mut handler: Box<dyn UserHandler>) -> Us
                 sched::block(deadline);
                 st.syscalls += 1;
                 step = handler.syscall(&mut ctx);
+                continue;
+            }
+            Step::Wait { deadline } => {
+                st.blocks += 1;
+                sched::block(deadline);
+                step = Step::Resume;
                 continue;
             }
             Step::Resume => {}

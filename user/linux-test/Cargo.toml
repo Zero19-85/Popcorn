@@ -9,6 +9,12 @@ description = "Popcorn Linux-personality test program: a static x86_64-unknown-l
 # `cargo xtask` for x86_64-unknown-linux-musl and stored on PopcornFS.
 [workspace]
 
+# Safe DRM/KMS bindings (Smithay's drm-rs): the dumb-buffer test talks to
+# /dev/dri/card0 through them, so this program's own source needs no
+# `unsafe` for ioctl/mmap. Not a kernel dependency.
+[dependencies]
+drm = { version = "0.15", default-features = false }
+
 [lints.rust]
 unsafe_code = "forbid"
 

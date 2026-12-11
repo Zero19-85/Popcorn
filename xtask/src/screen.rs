@@ -1,0 +1,143 @@
+//! Screenshots for the GPU self-tests: a QMP `screendump` of a display
+//! device while the guest holds its picture, and the pixel check of the
+//! resulting PPM against the pattern `lxtest drm` draws.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+/// What the guest program prints once its picture is on the scanout:
+/// `lxtest-drm: ready <W>x<H> ...`.
+pub const READY: &str = "lxtest-drm: ready ";
+
+/// The picture `lxtest drm` draws (XRGB8888; keep in step with
+/// `user/linux-test/src/drm.rs`), as (r, g, b).
+pub fn pattern(x: u32, y: u32, w: u32, h: u32) -> [u8; 3] {
+    let r = x * 255 / (w - 1).max(1);
+    let g = y * 255 / (h - 1).max(1);
+    let b = if (x / 40 + y / 40) % 2 == 0 { 0x30 } else { 0xd0 };
+    [r as u8, g as u8, b]
+}
+
+/// `(W, H)` from the ready line in `log`.
+pub fn ready_size(log: &str) -> Option<(u32, u32)> {
+    let rest = log.split(READY).nth(1)?;
+    let (w, rest) = rest.split_once('x')?;
+    let h: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some((w.trim().parse().ok()?, h.parse().ok()?))
+}
+
+/// One QMP command; skips events until its answer.
+fn command(stream: &mut UnixStream, reader: &mut impl BufRead, json: &str) -> Result<String, String> {
+    stream.write_all(json.as_bytes()).and_then(|()| stream.write_all(b"\n")).map_err(|e| format!("qmp write: {e}"))?;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).map_err(|e| format!("qmp read: {e}"))? == 0 {
+            return Err("qmp: connection closed".into());
+        }
+        if line.contains("\"return\"") {
+            return Ok(line);
+        }
+        if line.contains("\"error\"") {
+            return Err(format!("qmp: {}", line.trim()));
+        }
+    }
+}
+
+/// Screendump display device `device` into `out` (PPM) over the QMP socket.
+pub fn screendump(socket: &Path, device: &str, out: &Path) -> Result<(), String> {
+    let mut stream = UnixStream::connect(socket).map_err(|e| format!("qmp connect {}: {e}", socket.display()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut greeting = String::new();
+    reader.read_line(&mut greeting).map_err(|e| format!("qmp greeting: {e}"))?;
+    if !greeting.contains("QMP") {
+        return Err(format!("qmp: unexpected greeting {greeting:?}"));
+    }
+    command(&mut stream, &mut reader, r#"{"execute":"qmp_capabilities"}"#)?;
+    let _ = std::fs::remove_file(out);
+    let req =
+        format!(r#"{{"execute":"screendump","arguments":{{"filename":"{}","device":"{}"}}}}"#, out.display(), device);
+    command(&mut stream, &mut reader, &req)?;
+    Ok(())
+}
+
+/// Check a binary PPM (P6, maxval 255) against [`pattern`] at `(w, h)`.
+/// Returns a one-line summary.
+pub fn verify(ppm: &[u8], w: u32, h: u32) -> Result<String, String> {
+    // Header: "P6" ws width ws height ws maxval single-ws.
+    let mut fields = Vec::new();
+    let mut i = 0;
+    while fields.len() < 4 {
+        while i < ppm.len() && ppm[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < ppm.len() && ppm[i] == b'#' {
+            while i < ppm.len() && ppm[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < ppm.len() && !ppm[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if start == i {
+            return Err("ppm: truncated header".into());
+        }
+        fields.push(String::from_utf8_lossy(&ppm[start..i]).into_owned());
+    }
+    i += 1;
+    if fields[0] != "P6" || fields[3] != "255" {
+        return Err(format!("ppm: not an 8-bit P6 image: {fields:?}"));
+    }
+    let (pw, ph): (u32, u32) =
+        (fields[1].parse().map_err(|_| "ppm: width")?, fields[2].parse().map_err(|_| "ppm: height")?);
+    if (pw, ph) != (w, h) {
+        return Err(format!("screenshot is {pw}x{ph}, the guest showed {w}x{h}"));
+    }
+    let data = &ppm[i..];
+    if data.len() < (w * h * 3) as usize {
+        return Err(format!("ppm: {} bytes of pixels, expected {}", data.len(), w * h * 3));
+    }
+    let mut bad = 0u64;
+    let mut first = None;
+    for y in 0..h {
+        for x in 0..w {
+            let o = ((y * w + x) * 3) as usize;
+            let want = pattern(x, y, w, h);
+            if data[o..o + 3] != want {
+                bad += 1;
+                first.get_or_insert((x, y, [data[o], data[o + 1], data[o + 2]], want));
+            }
+        }
+    }
+    if let Some((x, y, got, want)) = first {
+        return Err(format!("{bad} of {} pixels differ; first at ({x}, {y}): got {got:?}, want {want:?}", w * h));
+    }
+    Ok(format!("{w}x{h} screenshot of gpu0 matches the pattern pixel for pixel"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_line_and_ppm_check() {
+        assert_eq!(ready_size("x\nlxtest-drm: ready 1280x800 fb 7\n"), Some((1280, 800)));
+        assert_eq!(ready_size("nothing"), None);
+        let (w, h) = (90, 50);
+        let mut ppm = format!("P6\n# c\n{w} {h}\n255\n").into_bytes();
+        for y in 0..h {
+            for x in 0..w {
+                ppm.extend(pattern(x, y, w, h));
+            }
+        }
+        assert!(verify(&ppm, w, h).is_ok());
+        assert!(verify(&ppm, w + 1, h).is_err());
+        let n = ppm.len();
+        ppm[n - 1] ^= 1;
+        assert!(verify(&ppm, w, h).unwrap_err().starts_with("1 of 4500 pixels differ"));
+    }
+}

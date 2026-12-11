@@ -111,7 +111,6 @@ pub struct ThreadInfo {
 
 type Entry = Box<dyn FnOnce() + Send>;
 
-#[derive(Default)]
 struct CpuRq {
     ready: VecDeque<Task>,
     home: Option<Task>,
@@ -119,6 +118,17 @@ struct CpuRq {
     idle: bool,
     /// Has entered the scheduler at least once (APs: idle hook installed).
     active: bool,
+}
+
+/// Ready-queue slots reserved per CPU up front: queuing a thread then does
+/// not allocate under the scheduler lock, and the heap footprint does not
+/// depend on which CPUs happened to queue work first.
+const READY_RESERVE: usize = 16;
+
+impl Default for CpuRq {
+    fn default() -> Self {
+        Self { ready: VecDeque::with_capacity(READY_RESERVE), home: None, idle: false, active: false }
+    }
 }
 
 struct Sched {

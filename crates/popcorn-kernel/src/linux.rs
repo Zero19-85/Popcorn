@@ -7,11 +7,26 @@
 //!   Linux process is an agent below it holding its own attenuated copy.
 //! * Every Linux thread is a floating scheduler thread running
 //!   [`popcorn_agent::user::run_thread`] with a [`LinuxThread`] handler.
-//! * One lock, `LINUX`, guards the personality state. Lock order: `LINUX`
-//!   before `STORAGE` before the agent registry before the scheduler. It is
-//!   never held across a context switch: a blocking call returns
-//!   `Step::Block` and the thread sleeps after the lock is released (the
-//!   scheduler's `wake_pending` closes the gap).
+//! * `LINUX` (IRQ-safe spinlock) guards the personality's *bookkeeping*
+//!   only: processes, threads, descriptors, pipes, futexes, address-space
+//!   slots. It is held for short, bounded in-memory work and never across
+//!   anything slow:
+//!   - volume I/O, program loading, fork copies and GPU commands are jobs
+//!     ([`popcorn_linux_abi::jobs`]): the thread drops `LINUX`, runs the job
+//!     with interrupts on (taking `STORAGE` / `GPU`, sleeping mutexes, as
+//!     needed), then re-enters to replay the call with the result;
+//!   - slow teardown (committing closed files, freeing dead address spaces,
+//!     closing DRM clients) is deferred and run right after `LINUX` drops;
+//!   - a fork's copy checks the parent's address space out of `LINUX`:
+//!     siblings that need it sleep in the scheduler until it is back.
+//! * Lock order. Sleeping mutexes (may block, interrupts on, never taken
+//!   under a spinlock and never nested in each other): `STORAGE`, `GPU`.
+//!   Spinlocks (short, interrupts off): `LINUX` before the agent registry
+//!   before `SCHED`; `STORAGE` before `BUS` before the registry. `LINUX` and
+//!   the sleeping mutexes are never held together. Nothing is held across
+//!   a context switch: a blocking call returns `Step::Block` and the thread
+//!   sleeps after the lock is released (the scheduler's `wake_pending`
+//!   closes the gap).
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -24,14 +39,16 @@ use popcorn_cap::Rights;
 use popcorn_frame::addr::PageSize;
 use popcorn_frame::mem::PhysFrame;
 use popcorn_frame::paging::{AddressSpace, UserAccess};
+use popcorn_frame::shm::SharedMemory;
 use popcorn_frame::sync::SpinLock;
 use popcorn_frame::user::{Refusal, UserContext};
 use popcorn_frame::{cpu, smp};
 use popcorn_fs::blake3;
 use popcorn_fs::service::Volume;
 use popcorn_linux_abi::errno::{self, Errno};
-use popcorn_linux_abi::{Config, ExitStatus, Host, Linux, Prot, SystemInfo, UserSpace};
+use popcorn_linux_abi::{Config, Deferred, Dispatch, ExitStatus, Host, Linux, Progress, Prot, SystemInfo, UserSpace};
 
+use crate::gpu::{GPU, KGpu};
 use crate::storage::{NvmeDisk, STORAGE};
 use crate::{console, ipc, kprintln, platform};
 
@@ -41,8 +58,9 @@ const PID_BASE: u64 = 1 << 32;
 /// 2026-01-01T00:00:00Z.
 const EPOCH_NS: u64 = 1_767_225_600 * 1_000_000_000;
 
-/// A user address space of the frame, filled with popcorn-mm frames.
-#[derive(Debug)]
+/// A user address space of the frame, filled with popcorn-mm frames (a
+/// clone is another handle to the same space).
+#[derive(Clone, Debug)]
 pub struct KSpace(AddressSpace);
 
 fn free(frame: PhysFrame) {
@@ -53,6 +71,7 @@ fn free(frame: PhysFrame) {
 
 impl UserSpace for KSpace {
     type Page = PhysFrame;
+    type Shared = SharedMemory;
 
     fn alloc_page(&self, init: &[u8]) -> Result<PhysFrame, Errno> {
         let f = popcorn_mm::frames().and_then(|a| a.alloc(PageSize::Size4K)).ok_or(errno::ENOMEM)?;
@@ -100,6 +119,15 @@ impl UserSpace for KSpace {
     fn write(&self, va: u64, data: &[u8]) -> Result<(), u64> {
         self.0.write_user(va, data).map_err(|f| f.addr)
     }
+
+    fn map_shared(&self, va: u64, mem: &SharedMemory, writable: bool) -> Result<(), Errno> {
+        self.0.map_user_shared(va, mem, writable).map_err(|_| errno::ENOMEM)
+    }
+
+    fn unmap_shared(&self, va: u64) {
+        // The handle is dropped only after every CPU stopped seeing the pages.
+        let _ = self.0.unmap_user(va);
+    }
 }
 
 static ENTROPY: AtomicU64 = AtomicU64::new(0);
@@ -119,12 +147,15 @@ fn random(buf: &mut [u8]) {
     }
 }
 
-/// The kernel side of the personality.
+/// The kernel side of the personality. Stateless: its volume access takes
+/// `STORAGE` (a sleeping mutex), so it is only used by jobs and deferred
+/// work, with `LINUX` dropped.
 struct KernelHost;
 
 impl Host for KernelHost {
     type Space = KSpace;
     type Disk = NvmeDisk;
+    type Gpu = KGpu;
 
     fn new_space(&mut self) -> Result<KSpace, Errno> {
         AddressSpace::new().map(KSpace).map_err(|_| errno::ENOMEM)
@@ -160,6 +191,12 @@ impl Host for KernelHost {
         with_registry(f)
     }
 
+    fn gpu<R>(&mut self, f: impl FnOnce(&mut popcorn_gpu::kms::Kms<KGpu>) -> R) -> Option<R> {
+        let mut g = GPU.lock();
+        let kms = g.kms.as_mut()?;
+        Some(f(kms))
+    }
+
     fn system(&self) -> SystemInfo {
         let (total, free) =
             popcorn_mm::frames().map_or((0, 0), |a| (a.bitmap().capacity() * 4096, a.bitmap().free_frames() * 4096));
@@ -170,12 +207,29 @@ impl Host for KernelHost {
 static LINUX: SpinLock<Option<Linux<KSpace>>> = SpinLock::new(None);
 
 /// Run `f` on the personality, then start / wake the threads it asked for
-/// (still under the lock, so a new thread is attached before it can run).
+/// (still under the lock, so a new thread is attached before it can run),
+/// then drop the lock and run the deferred teardown.
 fn with_linux<R>(f: impl FnOnce(&mut Linux<KSpace>, &mut KernelHost) -> R) -> Option<R> {
-    let mut g = LINUX.lock();
-    let l = g.as_mut()?;
-    let mut host = KernelHost;
-    let r = f(l, &mut host);
+    let (r, deferred) = {
+        let mut g = LINUX.lock();
+        let l = g.as_mut()?;
+        let mut host = KernelHost;
+        let r = f(l, &mut host);
+        start_and_wake(l, &mut host);
+        (r, l.take_deferred())
+    };
+    run_deferred(deferred);
+    Some(r)
+}
+
+/// Deferred teardown, with no personality lock held.
+fn run_deferred(d: Deferred<KSpace>) {
+    if !d.is_empty() {
+        d.run(&mut KernelHost);
+    }
+}
+
+fn start_and_wake(l: &mut Linux<KSpace>, host: &mut KernelHost) {
     loop {
         let fx = l.take_effects();
         if fx.spawn.is_empty() && fx.wake.is_empty() {
@@ -188,7 +242,7 @@ fn with_linux<R>(f: impl FnOnce(&mut Linux<KSpace>, &mut KernelHost) -> R) -> Op
                 Ok(tid) => l.attach(t.tid, tid.0),
                 Err(e) => {
                     kprintln!("linux: cannot start thread {} of pid {}: {:?}", t.tid, t.pid, e);
-                    l.thread_gone(&mut host, t.tid);
+                    l.thread_gone(host, t.tid);
                 }
             }
         }
@@ -196,7 +250,6 @@ fn with_linux<R>(f: impl FnOnce(&mut Linux<KSpace>, &mut KernelHost) -> R) -> Op
             sched::wake(Tid(w));
         }
     }
-    Some(r)
 }
 
 /// One Linux thread.
@@ -210,7 +263,22 @@ impl UserHandler for LinuxThread {
     }
 
     fn syscall(&mut self, ctx: &mut UserContext) -> Step {
-        with_linux(|l, h| l.syscall(h, self.tid, ctx)).unwrap_or(Step::Exit)
+        let tid = self.tid;
+        let mut next = with_linux(|l, h| l.syscall(h, tid, ctx));
+        loop {
+            match next {
+                None => return Step::Exit,
+                Some(Dispatch::Step(step)) => return step,
+                Some(Dispatch::Job(job)) => {
+                    // The slow part, with `LINUX` dropped and interrupts on.
+                    let out = job.run(&mut KernelHost);
+                    next = with_linux(|l, h| {
+                        l.job_done(tid, out);
+                        l.syscall(h, tid, ctx)
+                    });
+                }
+            }
+        }
     }
 
     fn fault(&mut self, ctx: &mut UserContext, vector: u8, error_code: u64, cr2: u64) -> Step {
@@ -266,21 +334,29 @@ pub fn init() -> bool {
         return false;
     };
     let init = ipc::init_agent();
+    let init_gpu = crate::gpu::cap();
     let cfg = with_registry(|r| {
         let auth = r.agent(init).expect("init").self_cap();
         let half = u64::MAX / 2;
         let budget = Budget::new(half, half, half, half);
         let (agent, to_linux) = r.spawn(init, auth, "linux", budget, Rights::SPAWN | Rights::BUDGET | Rights::READ)?;
         let vol = r.delegate(init, init_vol, to_linux, Rights::READ | Rights::WRITE | Rights::GRANT)?;
+        let gpu = match init_gpu {
+            Some(c) => {
+                Some(r.delegate(init, c, to_linux, Rights::READ | Rights::WRITE | Rights::EXECUTE | Rights::GRANT)?)
+            }
+            None => None,
+        };
         let auth = r.agent(agent).expect("just spawned").self_cap();
-        Ok::<_, popcorn_agent::AgentError>(Config { agent, auth, vol: Some(vol) })
+        Ok::<_, popcorn_agent::AgentError>(Config { agent, auth, vol: Some(vol), gpu })
     })
     .unwrap_or_else(|e| panic!("linux personality agent: {e:?}"));
     *LINUX.lock() = Some(Linux::new(cfg));
     sched::install_idle_hook();
     kprintln!(
-        "  linux       personality agent {} (volume cap READ|WRITE|GRANT); x86-64 syscall ABI, static ELF64 + static-pie",
-        cfg.agent
+        "  linux       personality agent {} (volume cap READ|WRITE|GRANT{}); x86-64 syscall ABI, static ELF64 + static-pie",
+        cfg.agent,
+        if cfg.gpu.is_some() { ", GPU cap -> /dev/dri" } else { "" },
     );
     true
 }
@@ -291,9 +367,19 @@ pub fn agent() -> Option<popcorn_agent::AgentId> {
     LINUX.lock().as_ref().map(|l| l.config().agent)
 }
 
-/// Start `path` as a new process with volume rights `rights`; returns its pid.
+/// Start `path` as a new process with volume rights `rights`; returns its
+/// pid. The program is loaded with the personality lock dropped.
 pub fn spawn(path: &str, argv: &[&str], envp: &[&str], rights: Rights) -> Result<i32, Errno> {
-    with_linux(|l, h| l.spawn(h, path, argv, envp, rights)).unwrap_or(Err(errno::ENOSYS))
+    loop {
+        match with_linux(|l, h| l.spawn(h, path, argv, envp, rights)) {
+            None => return Err(errno::ENOSYS),
+            Some(Progress::Done(r)) => return r,
+            Some(Progress::Job(job)) => {
+                let out = job.run(&mut KernelHost);
+                with_linux(|l, _| l.job_done(0, out));
+            }
+        }
+    }
 }
 
 /// Run kernel-launched process `pid` to completion (this CPU runs threads

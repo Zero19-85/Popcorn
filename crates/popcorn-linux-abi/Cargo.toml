@@ -11,6 +11,7 @@ popcorn-frame.workspace = true
 popcorn-cap.workspace = true
 popcorn-agent.workspace = true
 popcorn-fs.workspace = true
+popcorn-gpu.workspace = true
 
 [lints]
 workspace = true

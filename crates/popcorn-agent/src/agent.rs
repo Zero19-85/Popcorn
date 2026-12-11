@@ -60,6 +60,9 @@ pub enum Object {
     /// stat; WRITE = create, write, remove, set attributes; EXECUTE = take
     /// snapshots; WRITE + EXECUTE = roll back to a snapshot).
     Volume(u64),
+    /// A GPU (popcorn-gpu; READ = open `/dev/dri` and query, WRITE = buffers,
+    /// framebuffers and mode setting, EXECUTE = 3D command submission).
+    Gpu(u64),
     /// An open file or directory of a volume (popcorn-fs; READ = read,
     /// WRITE = write/truncate). Minted as a child of the volume capability
     /// it was opened through, so it dies with it.

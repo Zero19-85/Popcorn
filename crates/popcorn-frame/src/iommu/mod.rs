@@ -17,6 +17,12 @@
 //! never switched off again, and bus mastering is only allowed for devices an
 //! enforcing unit covers ([`guards`], used by `pci::set_bus_master`).
 //!
+//! A page of a [`SharedMemory`] region (zero-copy buffers that are also
+//! mapped into user space, e.g. GPU scanout buffers) can be mapped too: the
+//! domain then keeps a *handle* to the region, so its frames cannot be
+//! released while a device can still reach them; the handle is dropped only
+//! after the unmap's IOTLB invalidation completed.
+//!
 //! Interrupt remapping is not enabled: MSIs pass through untranslated.
 
 mod amdvi;
@@ -29,6 +35,7 @@ use crate::addr::PageSize;
 use crate::mem::PhysFrame;
 use crate::mmio::MmioError;
 use crate::pci::PciAddress;
+use crate::shm::SharedMemory;
 use crate::sync::SpinLock;
 
 /// I/O virtual addresses are below `1 << IOVA_BITS` (3-level tables).
@@ -77,6 +84,8 @@ pub enum IommuError {
     AlreadyMapped,
     /// Nothing is mapped there.
     NotMapped,
+    /// The mapping is of the other kind (owned frame vs shared page).
+    WrongKind,
 }
 
 /// One remapping unit as the frame sees it.
@@ -368,8 +377,26 @@ fn invalidate_all(st: &mut State, id: u16) -> Result<(), IommuError> {
     Ok(())
 }
 
+/// What backs one mapped IOVA page.
+enum Backing {
+    /// An owned frame, handed back by [`Domain::unmap`].
+    Owned(PhysFrame),
+    /// Page `.1` of a shared region; the handle keeps its frames alive.
+    Shared(SharedMemory, usize),
+}
+
+impl Backing {
+    fn pa(&self) -> u64 {
+        match self {
+            Backing::Owned(f) => f.start(),
+            Backing::Shared(m, i) => m.page_pa(*i),
+        }
+    }
+}
+
 /// An I/O address space. Devices attached to it can DMA only to the pages
-/// mapped in it, each of which the domain owns until it is unmapped.
+/// mapped in it, each of which the domain owns (or holds a shared-region
+/// handle to) until it is unmapped.
 pub struct Domain {
     id: u16,
     kind: Kind,
@@ -377,7 +404,7 @@ pub struct Domain {
     flush: bool,
     root: Option<PhysFrame>,
     tables: BTreeMap<u64, PhysFrame>,
-    mapped: BTreeMap<u64, (PhysFrame, bool)>,
+    mapped: BTreeMap<u64, (Backing, bool)>,
     attached: Vec<PciAddress>,
 }
 
@@ -438,7 +465,7 @@ impl Domain {
 
     /// Mapped IOVAs.
     pub fn mappings(&self) -> impl Iterator<Item = (u64, u64, bool)> + '_ {
-        self.mapped.iter().map(|(&iova, (f, w))| (iova, f.start(), *w))
+        self.mapped.iter().map(|(&iova, (b, w))| (iova, b.pa(), *w))
     }
 
     fn table_entry(&self, pa: u64, next_level: u32) -> u64 {
@@ -515,31 +542,74 @@ impl Domain {
             Ok(l) => l,
             Err(e) => return Err((e, frame)),
         };
-        self.write(leaf, (iova >> 12) & 511, self.leaf_entry(frame.start(), writable));
-        self.mapped.insert(iova, (frame, writable));
+        self.install(leaf, iova, Backing::Owned(frame), writable);
+        Ok(())
+    }
+
+    /// Map page `page` of the shared region `shm` at `iova` (read, and write
+    /// if `writable`). The domain keeps a handle to the region until the
+    /// page is unmapped (and the IOTLB invalidated) or the domain dropped.
+    pub fn map_shared(&mut self, iova: u64, shm: &SharedMemory, page: usize, writable: bool) -> Result<(), IommuError> {
+        Self::check_iova(iova)?;
+        if page >= shm.pages() {
+            return Err(IommuError::BadFrame);
+        }
+        if self.mapped.contains_key(&iova) {
+            return Err(IommuError::AlreadyMapped);
+        }
+        let leaf = self.leaf_table(iova)?;
+        self.install(leaf, iova, Backing::Shared(shm.clone(), page), writable);
+        Ok(())
+    }
+
+    fn install(&mut self, leaf: u64, iova: u64, backing: Backing, writable: bool) {
+        self.write(leaf, (iova >> 12) & 511, self.leaf_entry(backing.pa(), writable));
+        self.mapped.insert(iova, (backing, writable));
         // Hardware may cache non-present entries (VT-d caching mode, AMD-Vi):
         // invalidate so the new page is visible. A failure here only delays
         // visibility; it cannot expose memory.
         let _ = invalidate_all(&mut STATE.lock(), self.id);
-        Ok(())
+    }
+
+    /// Clear the entry for `iova` (which must hold `shared` backing or not)
+    /// and invalidate; the backing is removed only once that completed.
+    fn clear(&mut self, iova: u64, shared: bool) -> Result<Backing, IommuError> {
+        match self.mapped.get(&iova) {
+            None => return Err(IommuError::NotMapped),
+            Some((Backing::Shared(..), _)) if !shared => return Err(IommuError::WrongKind),
+            Some((Backing::Owned(_), _)) if shared => return Err(IommuError::WrongKind),
+            Some(_) => {}
+        }
+        let leaf = self.leaf_table(iova)?;
+        self.write(leaf, (iova >> 12) & 511, 0);
+        invalidate_all(&mut STATE.lock(), self.id)?;
+        self.mapped.remove(&iova).map(|(b, _)| b).ok_or(IommuError::NotMapped)
     }
 
     /// Unmap `iova` and return its frame once no device can reach it (the
     /// IOTLBs have been invalidated). On invalidation failure the frame is
     /// kept (leaked to the domain) and an error returned.
     pub fn unmap(&mut self, iova: u64) -> Result<PhysFrame, IommuError> {
-        if !self.mapped.contains_key(&iova) {
-            return Err(IommuError::NotMapped);
+        match self.clear(iova, false)? {
+            Backing::Owned(f) => Ok(f),
+            Backing::Shared(..) => Err(IommuError::WrongKind),
         }
-        let leaf = self.leaf_table(iova)?;
-        self.write(leaf, (iova >> 12) & 511, 0);
-        invalidate_all(&mut STATE.lock(), self.id)?;
-        self.mapped.remove(&iova).map(|(f, _)| f).ok_or(IommuError::NotMapped)
     }
 
-    /// The frame mapped at `iova` (read/write it by copy).
+    /// Unmap the shared page at `iova`; the domain's handle to its region
+    /// is dropped only after the IOTLB invalidation completed. On failure
+    /// the handle is kept (the region stays alive).
+    pub fn unmap_shared(&mut self, iova: u64) -> Result<(), IommuError> {
+        self.clear(iova, true).map(drop)
+    }
+
+    /// The owned frame mapped at `iova` (read/write it by copy); `None` for
+    /// shared pages (their owner reaches them through the region).
     pub fn frame(&self, iova: u64) -> Option<&PhysFrame> {
-        self.mapped.get(&iova).map(|(f, _)| f)
+        match self.mapped.get(&iova) {
+            Some((Backing::Owned(f), _)) => Some(f),
+            _ => None,
+        }
     }
 
     /// Route `addr`'s DMA through this domain.
@@ -610,14 +680,22 @@ impl Drop for Domain {
         let flushed = invalidate_all(&mut STATE.lock(), self.id).is_ok();
         if !flushed {
             // Hardware may still hold translations into our frames: leak them
-            // (dropping a `PhysFrame` token leaves its frame OWNED forever).
-            self.mapped.clear();
+            // (dropping a `PhysFrame` token leaves its frame OWNED forever;
+            // a shared region handle is forgotten, so the region never frees).
+            for (_, (b, _)) in core::mem::take(&mut self.mapped) {
+                if let Backing::Shared(m, _) = b {
+                    core::mem::forget(m);
+                }
+            }
             self.tables.clear();
             self.root = None;
             return;
         }
-        for (_, (f, _)) in core::mem::take(&mut self.mapped) {
-            free(f);
+        for (_, (b, _)) in core::mem::take(&mut self.mapped) {
+            match b {
+                Backing::Owned(f) => free(f),
+                Backing::Shared(m, _) => drop(m),
+            }
         }
         for (_, f) in core::mem::take(&mut self.tables) {
             free(f);

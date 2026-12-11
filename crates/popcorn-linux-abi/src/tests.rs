@@ -5,18 +5,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use popcorn_agent::{AgentId, Budget, Registry, Step};
+use popcorn_agent::{AgentId, Budget, Object, Registry, Step};
 use popcorn_cap::{CapId, Rights};
 use popcorn_frame::user::UserContext;
 use popcorn_fs::service::{Volume, open};
 use popcorn_fs::{MemDisk, PopcornFs};
+use popcorn_gpu::kms::Kms;
+use popcorn_gpu::soft::{SoftGpu, SoftMemory};
 
 use crate::errno::*;
 use crate::linux::Id;
 use crate::mm::mock::MockSpace;
 use crate::stack::at;
 use crate::syscalls::nr;
-use crate::{Config, ExitStatus, Host, Linux, SystemInfo};
+use crate::{Config, Dispatch, ExitStatus, Host, Linux, SystemInfo};
 
 // ---- host ----------------------------------------------------------------
 
@@ -28,11 +30,13 @@ struct TestHost {
     console: Vec<u8>,
     logs: Vec<String>,
     spaces: Vec<MockSpace>,
+    kms: Option<Kms<SoftGpu>>,
 }
 
 impl Host for TestHost {
     type Space = MockSpace;
     type Disk = MemDisk;
+    type Gpu = SoftGpu;
     fn new_space(&mut self) -> Result<MockSpace, Errno> {
         let s = MockSpace::default();
         self.spaces.push(s.clone());
@@ -59,6 +63,9 @@ impl Host for TestHost {
     }
     fn registry<R>(&mut self, f: impl FnOnce(&mut Registry) -> R) -> R {
         f(&mut self.reg)
+    }
+    fn gpu<R>(&mut self, f: impl FnOnce(&mut Kms<SoftGpu>) -> R) -> Option<R> {
+        self.kms.as_mut().map(f)
     }
     fn system(&self) -> SystemInfo {
         SystemInfo { cpus: 4, mem_total: 1 << 30, mem_free: 1 << 29, uptime_ns: self.now }
@@ -104,6 +111,8 @@ struct World {
     me: AgentId,
     ctx: BTreeMap<Id, UserContext>,
     woken: BTreeSet<u64>,
+    /// Jobs run without the "lock" so far.
+    jobs: u64,
     agents0: usize,
     caps0: usize,
 }
@@ -115,6 +124,15 @@ fn put_file(vol: &mut Volume<MemDisk>, reg: &mut Registry, me: AgentId, root: Ca
 }
 
 fn world() -> World {
+    world_with(true)
+}
+
+/// Display size of the test GPU.
+const SCREEN: (u32, u32) = (64, 48);
+
+/// A world; `gpu`: the machine has a (software) GPU and the personality
+/// holds an `Object::Gpu` capability for it.
+fn world_with(gpu: bool) -> World {
     let mut disk = MemDisk::new(2048);
     PopcornFs::format(&mut disk, [1; 16]).unwrap();
     let fs = PopcornFs::mount(disk, [7; 32]).unwrap();
@@ -132,7 +150,12 @@ fn world() -> World {
     put_file(&mut vol, &mut reg, me, root, "/bin/script", b"#!/bin/prog -a\necho hi\n");
     put_file(&mut vol, &mut reg, me, root, "/etc/motd", b"hello popcorn\n");
     vol.sync(&mut reg, me, root).unwrap();
-    let l = Linux::new(Config { agent: me, auth, vol: Some(root) });
+    let gpu_cap = gpu.then(|| {
+        let all = Rights::READ | Rights::WRITE | Rights::EXECUTE | Rights::GRANT;
+        reg.grant_original(me, Object::Gpu(1), all).unwrap()
+    });
+    let kms = gpu.then(|| Kms::new(SoftGpu::new(&[SCREEN])).unwrap());
+    let l = Linux::new(Config { agent: me, auth, vol: Some(root), gpu: gpu_cap });
     let agents0 = reg.agents().count();
     let caps0 = reg.caps().len(reg.agent(me).unwrap().caps());
     let h = TestHost {
@@ -143,11 +166,14 @@ fn world() -> World {
         console: Vec::new(),
         logs: Vec::new(),
         spaces: Vec::new(),
+        kms,
     };
-    World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), agents0, caps0 }
+    World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }
 
 impl World {
+    /// Apply what the last call left: threads to start / wake (under the
+    /// "lock"), then the deferred teardown (after it, as the kernel does).
     fn pump(&mut self) {
         let fx = self.l.take_effects();
         for t in fx.spawn {
@@ -155,10 +181,11 @@ impl World {
             self.ctx.insert(t.tid, t.ctx);
         }
         self.woken.extend(fx.wake);
+        self.l.take_deferred().run(&mut self.h);
     }
 
     fn start(&mut self, path: &str, argv: &[&str], rights: Rights) -> Id {
-        let pid = self.l.spawn(&mut self.h, path, argv, &["HOME=/", "TERM=popcorn"], rights).unwrap();
+        let pid = self.l.spawn_now(&mut self.h, path, argv, &["HOME=/", "TERM=popcorn"], rights).unwrap();
         self.pump();
         pid
     }
@@ -177,10 +204,19 @@ impl World {
     /// Run whatever call `tid`'s context holds (a restart after a block).
     fn resume(&mut self, tid: Id) -> Out {
         let mut c = self.ctx.remove(&tid).expect("no such thread");
-        let step = self.l.syscall(&mut self.h, tid, &mut c);
+        let step = loop {
+            match self.l.syscall(&mut self.h, tid, &mut c) {
+                Dispatch::Step(s) => break s,
+                Dispatch::Job(job) => {
+                    self.jobs += 1;
+                    let out = job.run(&mut self.h);
+                    self.l.job_done(tid, out);
+                }
+            }
+        };
         let out = match step {
             Step::Resume => Out::Val(c.regs.rax as i64),
-            Step::Block { deadline } => Out::Blocked(deadline),
+            Step::Block { deadline } | Step::Wait { deadline } => Out::Blocked(deadline),
             Step::Exit => Out::Exit,
             Step::Yield => Out::Yield,
         };
@@ -189,6 +225,32 @@ impl World {
         }
         self.pump();
         out
+    }
+
+    /// Start a call that must need a job: the job, not yet run (the
+    /// "lock" is dropped; other threads may act before [`World::finish`]).
+    fn begin(&mut self, tid: Id, n: u64, a: &[u64]) -> crate::Job<MockSpace> {
+        let c = self.ctx.get_mut(&tid).expect("no such thread");
+        let r = &mut c.regs;
+        r.rax = n;
+        let mut args = [0u64; 6];
+        args[..a.len()].copy_from_slice(a);
+        [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9] = args;
+        let mut c = self.ctx.remove(&tid).expect("present");
+        let d = self.l.syscall(&mut self.h, tid, &mut c);
+        self.ctx.insert(tid, c);
+        self.pump();
+        match d {
+            Dispatch::Job(j) => j,
+            Dispatch::Step(s) => panic!("syscall {n} on {tid} needed no job: {s:?}"),
+        }
+    }
+
+    /// Run `job` (begun on `tid`), hand it back and finish the call.
+    fn finish(&mut self, tid: Id, job: crate::Job<MockSpace>) -> Out {
+        let out = job.run(&mut self.h);
+        self.l.job_done(tid, out);
+        self.resume(tid)
     }
 
     /// A call that must complete: its result.
@@ -274,6 +336,13 @@ impl World {
         for (i, s) in self.h.spaces.iter().enumerate() {
             assert_eq!(s.live(), 0, "pages still allocated in space {i}");
             assert!(s.0.borrow().pages.is_empty(), "pages still mapped in space {i}");
+        }
+        for (i, s) in self.h.spaces.iter().enumerate() {
+            assert_eq!(s.shared_maps(), 0, "device memory still mapped in space {i}");
+        }
+        if let Some(k) = &self.h.kms {
+            let s = k.stats();
+            assert_eq!((s.clients, s.buffers, s.framebuffers, s.active_crtcs), (0, 0, 0, 0), "GPU objects left behind");
         }
         let reg = &self.h.reg;
         assert_eq!(reg.agents().count(), self.agents0, "process agents left behind");
@@ -417,6 +486,7 @@ fn memory_is_demand_paged_and_accounted() {
     assert_eq!(w.h.spaces[0].live(), before);
     // Touching it now kills the process with SIGSEGV.
     assert_eq!(w.l.fault(&mut w.h, pid, &mut ctx, 14, 0x6, a + 0x5000), Step::Exit);
+    w.pump(); // the dead address space is released after the call, as in the kernel
     w.ctx.remove(&pid);
     assert_eq!(w.l.reap(pid), Some(ExitStatus::Signal(11)));
     assert!(w.h.logs.iter().any(|l| l.contains("killed by signal 11")));
@@ -539,7 +609,7 @@ fn capabilities_bound_file_system_authority() {
     w.exit(pid, 0);
     w.l.reap(pid);
     // No authority at all: not even exec.
-    assert_eq!(w.l.spawn(&mut w.h, "/bin/prog", &["prog"], &[], Rights::NONE).unwrap_err(), EACCES);
+    assert_eq!(w.l.spawn_now(&mut w.h, "/bin/prog", &["prog"], &[], Rights::NONE).unwrap_err(), EACCES);
     w.assert_no_leaks();
 }
 
@@ -898,4 +968,476 @@ fn many_processes_leave_nothing_behind() {
     }
     assert_eq!(w.l.stats().processes, 9);
     assert_eq!(w.l.stats().threads, 12);
+}
+
+// ---- lock split: jobs, replay, address-space checkout, deferred teardown ----
+
+#[test]
+fn volume_io_runs_as_jobs_outside_the_lock() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let jobs0 = w.jobs;
+    let fd = w.open(pid, "/etc/motd", 0);
+    assert!(w.jobs > jobs0, "open is a job");
+    // A read is a job; until it is run nothing about the file changed.
+    let buf = w.scratch(pid, 4096);
+    let job = w.begin(pid, nr::READ, &[fd as u64, buf, 5]);
+    assert_eq!(job.kind(), "fs");
+    let id = w.l.fd(pid, fd as i32).unwrap();
+    assert_eq!(w.l.files[&id].off, 0, "no offset moved before the job ran");
+    assert_eq!(w.finish(pid, job), Out::Val(5));
+    assert_eq!(w.peek(pid, buf, 5), b"hello");
+    assert_eq!(w.l.files[&id].off, 5);
+    // readv: one job for all the buffers, scattered in order.
+    let iov = w.scratch(pid, 4096);
+    let (b1, b2) = (buf + 100, buf + 200);
+    w.poke(pid, iov, &[b1.to_le_bytes(), 2u64.to_le_bytes(), b2.to_le_bytes(), 3u64.to_le_bytes()].concat());
+    let before = w.jobs;
+    assert_eq!(w.call(pid, nr::READV, &[fd as u64, iov, 2]), 5);
+    assert_eq!(w.jobs, before + 1, "readv is a single volume job");
+    assert_eq!((w.peek(pid, b1, 2), w.peek(pid, b2, 3)), (b" p".to_vec(), b"opc".to_vec()));
+    assert_eq!(w.call(pid, nr::CLOSE, &[fd as u64]), 0);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn a_diverging_replay_releases_stale_results() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let stk = w.scratch(pid, 8192);
+    let t = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, stk + 8192, stk, 0, 0]) as Id;
+    let fd = w.open(pid, "/etc/motd", 0);
+    let buf = w.scratch(pid, 4096);
+    let job = w.begin(pid, nr::READ, &[fd as u64, buf, 64]);
+    // While the read runs unlocked, a sibling closes the descriptor: the
+    // replay sees EBADF and nothing is left behind.
+    assert_eq!(w.call(t, nr::CLOSE, &[fd as u64]), 0);
+    assert_eq!(w.finish(pid, job), Out::Val(-EBADF));
+    // An open whose result goes unused: the replay finds the cwd changed
+    // to a directory the relative path does not exist in; the opened
+    // capability is released, not leaked.
+    let path = w.cstr(pid, "motd");
+    let etc = w.cstr(pid, "/etc");
+    assert_eq!(w.call(pid, nr::CHDIR, &[etc]), 0);
+    let root = w.cstr(pid, "/");
+    let job = w.begin(pid, nr::OPEN, &[path, 0]);
+    assert_eq!(w.call(t, nr::CHDIR, &[root]), 0);
+    let r = w.finish(pid, job);
+    assert_eq!(r, Out::Val(-ENOENT), "replayed against the new cwd");
+    w.exit(pid, 0);
+    assert_eq!(w.resume(t), Out::Exit, "the sibling dies at its next entry");
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn fork_checks_the_parent_space_out_and_siblings_wait() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let mem = w.scratch(pid, 3 * 4096);
+    w.poke(pid, mem, b"before fork");
+    let t = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, mem + 3 * 4096, mem + 64, 0, 0]) as Id;
+    let job = w.begin(pid, nr::FORK, &[]);
+    assert_eq!(job.kind(), "fork");
+    // The parent's space is out: a sibling's call and page fault wait
+    // instead of touching it.
+    assert_eq!(w.sys(t, nr::GETPID, &[]), Out::Blocked(None));
+    let mut ctx = w.ctx[&t].clone();
+    assert_eq!(w.l.fault(&mut w.h, t, &mut ctx, 14, 0x6, mem + 0x10_0000), Step::Wait { deadline: None });
+    let child = match w.finish(pid, job) {
+        Out::Val(c) => c as Id,
+        other => panic!("fork: {other:?}"),
+    };
+    assert!(w.take_woken(t), "checking the space in wakes the waiters");
+    assert_eq!(w.resume(t), Out::Val(i64::from(pid)), "the sibling's call runs once the space is back");
+    assert_eq!(w.peek(child, mem, 11), b"before fork", "the child got a copy");
+    w.exit(child, 0);
+    w.exit(pid, 0);
+    assert_eq!(w.resume(t), Out::Exit);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn closing_a_written_file_commits_after_the_lock() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let fd = w.open(pid, "/tmp/later", O_CREAT | O_WRONLY);
+    assert_eq!(w.write_str(pid, fd, b"durable"), 7);
+    // Run the close by hand: the commit is queued, not done under the lock.
+    let c = w.ctx.get_mut(&pid).unwrap();
+    c.regs.rax = nr::CLOSE;
+    c.regs.rdi = fd as u64;
+    let mut c = w.ctx.remove(&pid).unwrap();
+    assert!(matches!(w.l.syscall(&mut w.h, pid, &mut c), Dispatch::Step(Step::Resume)));
+    w.ctx.insert(pid, c);
+    let deferred = w.l.take_deferred();
+    assert!(!deferred.is_empty(), "the commit and capability release are deferred");
+    deferred.run(&mut w.h);
+    assert_eq!(w.slurp(pid, "/tmp/later"), b"durable");
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+// ---- DRM/KMS ----------------------------------------------------------------
+
+/// `_IOWR('d', n, size)`.
+fn iowr(n: u32, size: usize) -> u64 {
+    u64::from(0xc000_0000 | (size as u32) << 16 | 0x64 << 8 | n)
+}
+
+fn p32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn p64(b: &mut [u8], o: usize, v: u64) {
+    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn g32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn g64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+fn g16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+const MAP_SHARED: u64 = 0x01;
+const MAP_PRIVATE: u64 = 0x02;
+// ioctl numbers ('d', low byte).
+const DRM_VERSION: u32 = 0x00;
+const DRM_GET_CAP: u32 = 0x0c;
+const DRM_SET_MASTER: u32 = 0x1e;
+const DRM_GETRESOURCES: u32 = 0xa0;
+const DRM_GETCRTC: u32 = 0xa1;
+const DRM_SETCRTC: u32 = 0xa2;
+const DRM_GETCONNECTOR: u32 = 0xa7;
+const DRM_ADDFB: u32 = 0xae;
+const DRM_RMFB: u32 = 0xaf;
+const DRM_DIRTYFB: u32 = 0xb1;
+const DRM_CREATE_DUMB: u32 = 0xb2;
+const DRM_MAP_DUMB: u32 = 0xb3;
+const DRM_DESTROY_DUMB: u32 = 0xb4;
+
+/// The test pattern: a function of the position only.
+fn pattern(x: u32, y: u32) -> u32 {
+    0x00ff_0000 & (x * 4) << 16 | 0xff00 & (y * 5) << 8 | ((x ^ y) & 0xff)
+}
+
+/// What one display's KMS objects are called.
+struct Pipe {
+    crtc: u32,
+    connector: u32,
+    encoder: u32,
+    mode: Vec<u8>,
+}
+
+/// A dumb buffer.
+struct Dumb {
+    handle: u32,
+    pitch: u32,
+    size: u64,
+}
+
+impl World {
+    /// An ioctl with `arg` copied in and out: (result, structure after).
+    fn ioctl(&mut self, tid: Id, fd: i64, n: u32, arg: &[u8]) -> (i64, Vec<u8>) {
+        let a = self.scratch(tid, 4096);
+        self.poke(tid, a, arg);
+        let r = self.call(tid, nr::IOCTL, &[fd as u64, iowr(n, arg.len()), a]);
+        let out = self.peek(tid, a, arg.len());
+        self.call(tid, nr::MUNMAP, &[a, 4096]);
+        (r, out)
+    }
+
+    /// GETRESOURCES (both calls) + GETCONNECTOR (both calls).
+    fn pipe(&mut self, tid: Id, fd: i64) -> Pipe {
+        let (r, res) = self.ioctl(tid, fd, DRM_GETRESOURCES, &[0; 64]);
+        assert_eq!(r, 0);
+        assert_eq!((g32(&res, 36), g32(&res, 40), g32(&res, 44)), (1, 1, 1), "crtcs, connectors, encoders");
+        assert_eq!((g32(&res, 52), g32(&res, 60)), (4096, 4096), "max width / height");
+        let ids = self.scratch(tid, 4096);
+        let mut q = [0u8; 64];
+        for i in 1..4 {
+            p64(&mut q, 8 * i, ids + 4 * (i as u64 - 1));
+            p32(&mut q, 32 + 4 * i, 1);
+        }
+        assert_eq!(self.ioctl(tid, fd, DRM_GETRESOURCES, &q).0, 0);
+        let idb = self.peek(tid, ids, 12);
+        let (crtc, connector, encoder) = (g32(&idb, 0), g32(&idb, 4), g32(&idb, 8));
+        let mut q = [0u8; 80];
+        p32(&mut q, 48, connector);
+        let (r, c) = self.ioctl(tid, fd, DRM_GETCONNECTOR, &q);
+        assert_eq!(r, 0);
+        assert_eq!(g32(&c, 60), 1, "connected");
+        assert_eq!(g32(&c, 44), encoder, "current encoder");
+        let modes = g32(&c, 32);
+        assert!(modes >= 1);
+        p64(&mut q, 8, ids);
+        p32(&mut q, 32, modes);
+        assert_eq!(self.ioctl(tid, fd, DRM_GETCONNECTOR, &q).0, 0);
+        let mode = self.peek(tid, ids, 68);
+        self.call(tid, nr::MUNMAP, &[ids, 4096]);
+        Pipe { crtc, connector, encoder, mode }
+    }
+
+    fn create_dumb(&mut self, tid: Id, fd: i64, width: u32, height: u32) -> Result<Dumb, i64> {
+        let mut q = [0u8; 32];
+        p32(&mut q, 0, height);
+        p32(&mut q, 4, width);
+        p32(&mut q, 8, 32);
+        let (r, d) = self.ioctl(tid, fd, DRM_CREATE_DUMB, &q);
+        if r != 0 {
+            return Err(r);
+        }
+        Ok(Dumb { handle: g32(&d, 16), pitch: g32(&d, 20), size: g64(&d, 24) })
+    }
+
+    fn map_dumb(&mut self, tid: Id, fd: i64, handle: u32) -> u64 {
+        let mut q = [0u8; 16];
+        p32(&mut q, 0, handle);
+        let (r, d) = self.ioctl(tid, fd, DRM_MAP_DUMB, &q);
+        assert_eq!(r, 0, "MAP_DUMB");
+        g64(&d, 8)
+    }
+
+    fn add_fb(&mut self, tid: Id, fd: i64, d: &Dumb, width: u32, height: u32) -> u32 {
+        let mut q = [0u8; 28];
+        for (i, v) in [width, height, d.pitch, 32, 24, d.handle].into_iter().enumerate() {
+            p32(&mut q, 4 + 4 * i, v);
+        }
+        let (r, out) = self.ioctl(tid, fd, DRM_ADDFB, &q);
+        assert_eq!(r, 0, "ADDFB");
+        g32(&out, 0)
+    }
+
+    /// SETCRTC: show `fb` on the pipe with its mode, or (`None`) turn it off.
+    fn set_crtc(&mut self, tid: Id, fd: i64, p: &Pipe, fb: Option<u32>) -> i64 {
+        let conns = self.scratch(tid, 4096);
+        self.poke(tid, conns, &p.connector.to_le_bytes());
+        let mut q = [0u8; 104];
+        p32(&mut q, 12, p.crtc);
+        if let Some(fb) = fb {
+            p64(&mut q, 0, conns);
+            p32(&mut q, 8, 1);
+            p32(&mut q, 16, fb);
+            p32(&mut q, 32, 1);
+            q[36..].copy_from_slice(&p.mode);
+        }
+        let r = self.ioctl(tid, fd, DRM_SETCRTC, &q).0;
+        self.call(tid, nr::MUNMAP, &[conns, 4096]);
+        r
+    }
+
+    /// The memory behind the device mapping at `va` in some space.
+    fn device_memory(&self, va: u64) -> Vec<(SoftMemory, bool)> {
+        self.h.spaces.iter().filter_map(|s| s.shared_at(va)).collect()
+    }
+
+    fn kms(&self) -> &Kms<SoftGpu> {
+        self.h.kms.as_ref().unwrap()
+    }
+}
+
+#[test]
+fn drm_dumb_buffer_reaches_the_scanout() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let (wd, ht) = SCREEN;
+    let fd = w.open(pid, "/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    assert!(fd >= 0, "open card0: {fd}");
+    let link = w.cstr(pid, &std::format!("/proc/self/fd/{fd}"));
+    let buf = w.scratch(pid, 4096);
+    let n = w.call(pid, nr::READLINK, &[link, buf, 64]);
+    assert_eq!(w.peek(pid, buf, n as usize), b"/dev/dri/card0");
+
+    // Identity and capabilities.
+    let mut v = [0u8; 64];
+    p64(&mut v, 16, 32);
+    p64(&mut v, 24, buf);
+    let (r, v) = w.ioctl(pid, fd, DRM_VERSION, &v);
+    assert_eq!(r, 0);
+    assert_eq!(g64(&v, 16), 8, "name length");
+    assert_eq!(w.peek(pid, buf, 8), b"soft_gpu");
+    let mut c = [0u8; 16];
+    p64(&mut c, 0, 1);
+    let (r, c) = w.ioctl(pid, fd, DRM_GET_CAP, &c);
+    assert_eq!((r, g64(&c, 8)), (0, 1), "DRM_CAP_DUMB_BUFFER");
+
+    // Modes.
+    let pipe = w.pipe(pid, fd);
+    assert_eq!((g16(&pipe.mode, 4), g16(&pipe.mode, 14)), (wd as u16, ht as u16), "preferred mode = display size");
+    assert_ne!(pipe.encoder, 0);
+
+    // A dumb buffer, mapped rw- shared, never executable.
+    let d = w.create_dumb(pid, fd, wd, ht).unwrap();
+    assert_eq!(d.pitch, wd * 4);
+    assert_eq!(d.size, u64::from(wd * ht * 4).next_multiple_of(4096));
+    let off = w.map_dumb(pid, fd, d.handle);
+    assert_eq!(w.call(pid, nr::MMAP, &[0, d.size, 7, MAP_SHARED, fd as u64, off]), -EACCES, "W+X");
+    assert_eq!(w.call(pid, nr::MMAP, &[0, d.size, 5, MAP_SHARED, fd as u64, off]), -EACCES, "R+X");
+    assert_eq!(w.call(pid, nr::MMAP, &[0, d.size, 3, MAP_PRIVATE, fd as u64, off]), -EINVAL, "private");
+    assert!(w.call(pid, nr::MMAP, &[0, d.size + 4096, 3, MAP_SHARED, fd as u64, off]) < 0, "beyond the buffer");
+    assert!(w.call(pid, nr::MMAP, &[0, d.size, 3, MAP_SHARED, fd as u64, off + 4096 * 1024]) < 0, "no such offset");
+    let spot = w.scratch(pid, d.size);
+    assert_eq!(
+        w.call(pid, nr::MMAP, &[spot, 4096, 3, MAP_SHARED | 0x10, fd as u64, off]),
+        -EINVAL,
+        "a fixed partial mapping would replace pages past its length"
+    );
+    w.call(pid, nr::MUNMAP, &[spot, d.size]);
+    let addr = w.call(pid, nr::MMAP, &[0, d.size, 3, MAP_SHARED, fd as u64, off]);
+    assert!(addr > 0, "mmap: {addr}");
+    let addr = addr as u64;
+    let maps = String::from_utf8(w.slurp(pid, "/proc/self/maps")).unwrap();
+    let line = maps.lines().find(|l| l.contains("/dev/dri/card0")).unwrap_or_else(|| panic!("{maps}"));
+    assert!(line.contains(" rw-s "), "{line}");
+    assert_eq!(w.call(pid, nr::MPROTECT, &[addr, 4096, 5]), -EACCES, "never executable");
+    let mapped = w.device_memory(addr);
+    assert_eq!(mapped.len(), 1);
+    let (mem, writable) = mapped.into_iter().next().unwrap();
+    assert!(writable);
+
+    // Ring 3 draws (stores straight into the shared pages).
+    for y in 0..ht {
+        for x in 0..wd {
+            assert!(popcorn_gpu::soft::write_pixel(
+                core::slice::from_ref(&mem),
+                u64::from(y * d.pitch + x * 4),
+                pattern(x, y)
+            ));
+        }
+    }
+
+    // Framebuffer, mode set, flush.
+    let fb = w.add_fb(pid, fd, &d, wd, ht);
+    assert_eq!(w.set_crtc(pid, fd, &pipe, Some(fb)), 0);
+    let mut q = [0u8; 104];
+    p32(&mut q, 12, pipe.crtc);
+    let (r, crtc) = w.ioctl(pid, fd, DRM_GETCRTC, &q);
+    assert_eq!((r, g32(&crtc, 16), g32(&crtc, 32)), (0, fb, 1), "fb shown, mode valid");
+    let clips = w.scratch(pid, 4096);
+    let clip: Vec<u8> = [0u16, 0, wd as u16, ht as u16].iter().flat_map(|v| v.to_le_bytes()).collect();
+    w.poke(pid, clips, &clip);
+    let mut q = [0u8; 24];
+    p32(&mut q, 0, fb);
+    p32(&mut q, 12, 1);
+    p64(&mut q, 16, clips);
+    assert_eq!(w.ioctl(pid, fd, DRM_DIRTYFB, &q).0, 0);
+    let shown = w.kms().device().scanned_out(0).expect("scanout set");
+    assert_eq!((shown.1.width, shown.1.height), (wd, ht));
+    for (x, y) in [(0, 0), (wd - 1, 0), (0, ht - 1), (wd - 1, ht - 1), (17, 33)] {
+        assert_eq!(w.kms().device().screen_pixel(shown, x, y), Some(pattern(x, y)), "pixel ({x}, {y})");
+    }
+    assert!(w.kms().stats().flushes >= 1);
+
+    // Tear down in the order a client would.
+    assert_eq!(w.set_crtc(pid, fd, &pipe, None), 0);
+    assert!(w.kms().device().scanned_out(0).is_none());
+    assert_eq!(w.ioctl(pid, fd, DRM_RMFB, &fb.to_le_bytes()).0, 0);
+    assert_eq!(w.call(pid, nr::MUNMAP, &[addr, d.size]), 0);
+    assert!(w.device_memory(addr).is_empty());
+    assert_eq!(w.ioctl(pid, fd, DRM_DESTROY_DUMB, &d.handle.to_le_bytes()).0, 0);
+    assert_eq!(mem.handles(), 1, "only the test holds the memory now");
+    drop(mem);
+    assert_eq!(w.call(pid, nr::CLOSE, &[fd as u64]), 0);
+    assert_eq!(w.kms().stats().clients, 0);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn drm_access_is_bounded_by_the_gpu_capability() {
+    // No GPU capability: no device.
+    let mut w = world_with(false);
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    assert_eq!(w.open(pid, "/dev/dri/card0", O_RDWR), -EACCES);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+
+    let mut w = world();
+    // Read-only authority: may look, not allocate or write.
+    let ro = w.start("/bin/prog", &["prog"], Rights::READ);
+    let fd = w.open(ro, "/dev/dri/card0", 0);
+    assert!(fd >= 0, "{fd}");
+    w.pipe(ro, fd);
+    assert_eq!(w.create_dumb(ro, fd, 16, 16).err(), Some(-EACCES));
+    assert_eq!(
+        w.call(ro, nr::MMAP, &[0, 4096, 3, MAP_SHARED, fd as u64, 1 << 28]),
+        -EACCES,
+        "write map of a read-only fd"
+    );
+    // Malformed requests.
+    let a = w.scratch(ro, 4096);
+    assert_eq!(w.call(ro, nr::IOCTL, &[fd as u64, iowr(DRM_GETRESOURCES, 60), a]), -EINVAL, "wrong size");
+    assert_eq!(w.call(ro, nr::IOCTL, &[fd as u64, iowr(0x77, 8), a]), -EINVAL, "unknown request");
+    assert_eq!(w.call(ro, nr::IOCTL, &[fd as u64, 0x5401, a]), -ENOTTY, "not a DRM request");
+    assert_eq!(w.call(ro, nr::IOCTL, &[fd as u64, iowr(DRM_GETRESOURCES, 64), 0x10]), -EFAULT);
+    // The render node has no KMS.
+    let rfd = w.open(ro, "/dev/dri/renderD128", 0);
+    assert!(rfd >= 0, "{rfd}");
+    assert_eq!(w.ioctl(ro, rfd, DRM_GETRESOURCES, &[0; 64]).0, -EACCES);
+    let mut c = [0u8; 16];
+    p64(&mut c, 0, 1);
+    let (r, c) = w.ioctl(ro, rfd, DRM_GET_CAP, &c);
+    assert_eq!((r, g64(&c, 8)), (0, 0), "no dumb buffers on a render node");
+
+    // Mode setting belongs to the master: the first writer of card0.
+    let a = w.start("/bin/prog", &["prog"], rw());
+    let b = w.start("/bin/prog", &["prog"], rw());
+    let fa = w.open(a, "/dev/dri/card0", O_RDWR);
+    let fb_ = w.open(b, "/dev/dri/card0", O_RDWR);
+    assert!(fa >= 0 && fb_ >= 0);
+    let pipe = w.pipe(b, fb_);
+    let da = w.create_dumb(a, fa, 64, 48).unwrap();
+    let off_a = w.map_dumb(a, fa, da.handle);
+    assert!(w.call(b, nr::MMAP, &[0, da.size, 3, MAP_SHARED, fb_ as u64, off_a]) < 0, "another client's buffer");
+    let db = w.create_dumb(b, fb_, 64, 48).unwrap();
+    let fbb = w.add_fb(b, fb_, &db, 64, 48);
+    assert_eq!(w.set_crtc(b, fb_, &pipe, Some(fbb)), -EACCES, "not master");
+    assert_eq!(w.ioctl(b, fb_, DRM_SET_MASTER, &[]).0, -EBUSY);
+    assert_eq!(w.ioctl(a, fa, DRM_RMFB, &fbb.to_le_bytes()).0, -ENOENT, "fbs are per client");
+    assert_eq!(w.call(a, nr::CLOSE, &[fa as u64]), 0);
+    assert_eq!(w.ioctl(b, fb_, DRM_SET_MASTER, &[]).0, 0, "master is free again");
+    assert_eq!(w.set_crtc(b, fb_, &pipe, Some(fbb)), 0);
+    assert_eq!(w.kms().stats().active_crtcs, 1);
+    // Exiting with everything live releases it all.
+    for p in [ro, a, b] {
+        w.exit(p, 0);
+        w.l.reap(p);
+    }
+    assert!(w.kms().device().scanned_out(0).is_none());
+    w.assert_no_leaks();
+}
+
+#[test]
+fn drm_mappings_are_shared_across_fork_and_released_at_exit() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let fd = w.open(pid, "/dev/dri/card0", O_RDWR);
+    let d = w.create_dumb(pid, fd, 64, 48).unwrap();
+    let off = w.map_dumb(pid, fd, d.handle);
+    let addr = w.call(pid, nr::MMAP, &[0, d.size, 3, MAP_SHARED, fd as u64, off]) as u64;
+    let child = w.call(pid, nr::FORK, &[]) as Id;
+    assert!(child > 0);
+    let maps = w.device_memory(addr);
+    assert_eq!(maps.len(), 2, "parent and child map the buffer");
+    let (m1, m2) = (maps[0].0.clone(), maps[1].0.clone());
+    drop(maps);
+    assert_eq!(popcorn_gpu::Memory::id(&m1), popcorn_gpu::Memory::id(&m2), "the same pages, not a copy");
+    assert!(popcorn_gpu::soft::write_pixel(core::slice::from_ref(&m1), 4, 0xc0ffee));
+    assert_eq!(popcorn_gpu::soft::read_pixel(core::slice::from_ref(&m2), 4), Some(0xc0ffee));
+    drop(m2);
+    w.exit(child, 0);
+    assert_eq!(w.device_memory(addr).len(), 1);
+    assert_eq!(w.kms().stats().buffers, 1, "the parent still has the file");
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    assert_eq!(m1.handles(), 1, "everything else let go");
+    w.assert_no_leaks();
 }

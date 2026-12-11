@@ -504,6 +504,9 @@ impl<const W: usize> SlotAlloc for SlotBitmap<W> {
     }
 }
 
+/// The kernel's paging state. Lock order: a process's `regions` lock, then
+/// `VM`; the heap lock (growing / shrinking the heap) is taken *before* `VM`,
+/// so code holding `VM` must never allocate or free heap memory.
 static VM: SpinLock<Vm> = SpinLock::new(Vm {
     tables: None,
     src: None,
@@ -1125,18 +1128,28 @@ impl Drop for ProcessRoot {
     fn drop(&mut self) {
         // No CPU has this root loaded (every loader holds a handle), and
         // switching CR3 away flushed its TLB and paging-structure caches.
-        let regions = core::mem::take(&mut *self.regions.lock());
-        let mut release = alloc::vec::Vec::new();
-        let mut shared = alloc::vec::Vec::new();
+        // No heap allocation or deallocation may happen under the VM lock:
+        // growing or shrinking the heap takes it (heap lock -> VM lock), so
+        // everything is moved into vectors sized up front, and they are
+        // freed only after the lock is dropped.
+        let mut regions: alloc::vec::Vec<(u64, UserRegion)> =
+            core::mem::take(&mut *self.regions.lock()).into_iter().collect();
+        let mut release = alloc::vec::Vec::with_capacity(regions.len());
+        let mut shared = alloc::vec::Vec::with_capacity(regions.len());
         let vm = VM.lock();
         let (Some(t), Some(src)) = (process_tables(&vm, self.root), vm.src) else {
+            drop(vm);
             // Cannot prove anything is unmapped: leak it all (a dropped
             // `PhysFrame` stays OWNED; shared regions must not be unmapped).
-            core::mem::forget(regions);
+            for (_, r) in regions.drain(..) {
+                if let UserBacking::Shared(s) = r.backing {
+                    core::mem::forget(s);
+                }
+            }
             return;
         };
         let mut clean = true;
-        for (va, r) in regions {
+        for (va, r) in regions.drain(..) {
             let ok = (0..r.pages).all(|i| t.unmap(va + i as u64 * 4096, PageSize::Size4K, Some(src)).is_ok());
             clean &= ok;
             match r.backing {
@@ -1154,6 +1167,7 @@ impl Drop for ProcessRoot {
             src.release_frame(frame);
         }
         drop(vm);
+        drop(regions);
         for f in release {
             src.release_frame(f);
         }

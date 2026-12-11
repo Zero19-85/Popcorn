@@ -27,6 +27,11 @@
 //! scheduler and the call is dispatched again when it is woken (by
 //! [`Effects::wake`]) or its deadline passes.
 //!
+//! Slow work never runs under the personality's lock: volume I/O, program
+//! loading, fork copies and GPU commands are [`Job`]s the kernel runs with
+//! the lock dropped, replaying the call with the result ([`jobs`]); slow
+//! teardown is [`Deferred`].
+//!
 //! Everything here is hardware independent and host-tested (with a
 //! hash-map user space and PopcornFS on a `MemDisk`).
 
@@ -35,9 +40,11 @@
 
 extern crate alloc;
 
+pub mod drm;
 pub mod elf;
 pub mod errno;
 mod files;
+pub mod jobs;
 mod linux;
 pub mod mm;
 mod procfs;
@@ -48,5 +55,6 @@ pub mod vfs;
 #[cfg(test)]
 mod tests;
 
-pub use linux::{Config, Effects, ExitStatus, Host, Linux, NewThread, ProcInfo, Stats, SystemInfo};
+pub use jobs::{Deferred, Dispatch, Job, JobOut};
+pub use linux::{Config, Effects, ExitStatus, Host, Linux, NewThread, ProcInfo, Progress, Stats, SystemInfo};
 pub use mm::{Prot, UserSpace};

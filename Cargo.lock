@@ -44,6 +44,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "popcorn-gpu"
+version = "3.0.0"
+dependencies = [
+ "popcorn-cap",
+ "popcorn-frame",
+ "popcorn-iommu",
+]
+
+[[package]]
 name = "popcorn-hal"
 version = "3.0.0"
 dependencies = [
@@ -67,6 +76,7 @@ dependencies = [
  "popcorn-console",
  "popcorn-frame",
  "popcorn-fs",
+ "popcorn-gpu",
  "popcorn-hal",
  "popcorn-iommu",
  "popcorn-linux-abi",
@@ -83,6 +93,7 @@ dependencies = [
  "popcorn-cap",
  "popcorn-frame",
  "popcorn-fs",
+ "popcorn-gpu",
 ]
 
 [[package]]

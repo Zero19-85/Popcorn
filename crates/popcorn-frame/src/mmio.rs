@@ -156,6 +156,37 @@ impl MmioRegion {
         Some(self.va + off)
     }
 
+    /// 8-bit read (registers the spec defines as bytes, e.g. VirtIO
+    /// `device_status`).
+    pub fn read8(&self, off: u64) -> Option<u8> {
+        let p = self.ptr(off, 1)?;
+        // SAFETY: as for `read32`, one byte.
+        Some(unsafe { ptr::read_volatile(p as *const u8) })
+    }
+
+    /// 8-bit write; `false` if refused.
+    pub fn write8(&self, off: u64, v: u8) -> bool {
+        let Some(p) = self.ptr(off, 1) else { return false };
+        // SAFETY: as for `write32`, one byte.
+        unsafe { ptr::write_volatile(p as *mut u8, v) };
+        true
+    }
+
+    /// 16-bit read (naturally aligned).
+    pub fn read16(&self, off: u64) -> Option<u16> {
+        let p = self.ptr(off, 2)?;
+        // SAFETY: as for `read32`, two aligned bytes.
+        Some(unsafe { ptr::read_volatile(p as *const u16) })
+    }
+
+    /// 16-bit write (naturally aligned); `false` if refused.
+    pub fn write16(&self, off: u64, v: u16) -> bool {
+        let Some(p) = self.ptr(off, 2) else { return false };
+        // SAFETY: as for `write32`, two aligned bytes.
+        unsafe { ptr::write_volatile(p as *mut u16, v) };
+        true
+    }
+
     /// 32-bit read.
     pub fn read32(&self, off: u64) -> Option<u32> {
         let p = self.ptr(off, 4)?;

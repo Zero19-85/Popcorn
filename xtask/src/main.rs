@@ -13,6 +13,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 mod disk;
+mod screen;
 
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 const KERNEL_BIN: &str = "popcorn-kernel";
@@ -521,6 +522,9 @@ struct SelfTest {
     /// When not empty: boot a second time on the same disk image; that
     /// log must contain these.
     reboot_expect: &'static [&'static str],
+    /// Screenshot `gpu0` over QMP when the guest prints
+    /// [`screen::READY`] and check it against the drawn pattern.
+    screenshot: bool,
 }
 
 const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
@@ -536,6 +540,7 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
+        screenshot: false,
     }
 }
 
@@ -645,6 +650,7 @@ const fn smp_case(
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
+        screenshot: false,
     }
 }
 
@@ -722,6 +728,54 @@ const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: 
         disk_mib: LINUX_DISK_MIB,
         linux: true,
         reboot_expect: LINUX_REBOOT_EXPECT,
+        screenshot: false,
+    }
+}
+
+/// The VirtIO-GPU the GPU cases add: modern PCI, DMA through the IOMMU.
+const GPU_DEVICE: &str = "virtio-gpu-pci,iommu_platform=on,id=gpu0";
+
+const GPU_EXPECT: &[&str] = &[
+    "virtio-gpu: IOMMU domain",
+    "bus mastering on, controlq MSI-X vector Some(",
+    "GPU cap -> /dev/dri",
+    "confined to IOMMU domain",
+    "MSI-X completion interrupts",
+    "blocked by the IOMMU",
+    "page unchanged",
+    "selftest: kernel KMS client:",
+    "close released every mapping, resource and handle",
+    "selftest: gpu linux refused",
+    "drm: driver virtio_gpu",
+    "drm: renderD128 MODE_GETRESOURCES -> EACCES",
+    "mapped rw-s, pattern drawn",
+    "lxtest-drm: ready",
+    "drm: torn down",
+    "selftest: gpu linux run 1: lxtest drm exit code 0",
+    "selftest: gpu linux run 2: lxtest drm exit code 0",
+    "selftest: gpu linux run 3: lxtest drm exit code 0",
+    "selftest: gpu third Ring-3 run left every count as the second: zero leaks",
+    "and re-attached (new domain",
+    "selftest: gpu OK",
+    "Phase 3.3 complete",
+];
+
+/// The Linux userland plus a VirtIO-GPU behind the IOMMU `qemu` adds; the
+/// Ring-3 picture is screenshotted and checked.
+const fn gpu_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "gpu",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: GPU_EXPECT,
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        reboot_expect: &[],
+        screenshot: true,
     }
 }
 
@@ -739,6 +793,7 @@ const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         disk_mib: 64,
         linux: false,
         reboot_expect: NVME_REBOOT_EXPECT,
+        screenshot: false,
     }
 }
 
@@ -796,6 +851,7 @@ const SELFTESTS: &[SelfTest] = &[
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
+        screenshot: false,
     },
     SelfTest {
         name: "paging-4level",
@@ -809,6 +865,7 @@ const SELFTESTS: &[SelfTest] = &[
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
+        screenshot: false,
     },
     case(
         "wx-rodata",
@@ -850,6 +907,7 @@ const SELFTESTS: &[SelfTest] = &[
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
+        screenshot: false,
     },
     case(
         "thread-stack-overflow",
@@ -868,6 +926,7 @@ const SELFTESTS: &[SelfTest] = &[
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
+        screenshot: false,
     },
     SelfTest {
         name: "smp-4level",
@@ -881,6 +940,7 @@ const SELFTESTS: &[SelfTest] = &[
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
+        screenshot: false,
     },
     SelfTest {
         name: "smp-topology",
@@ -901,6 +961,7 @@ const SELFTESTS: &[SelfTest] = &[
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
+        screenshot: false,
     },
     SelfTest {
         name: "iommu",
@@ -914,6 +975,7 @@ const SELFTESTS: &[SelfTest] = &[
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
+        screenshot: false,
     },
     SelfTest {
         name: "iommu-amd",
@@ -927,6 +989,7 @@ const SELFTESTS: &[SelfTest] = &[
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
+        screenshot: false,
     },
     nvme_case("nvme", &["-device", "intel-iommu"]),
     nvme_case("nvme-amd", &["-device", "amd-iommu,dma-remap=on"]),
@@ -937,6 +1000,8 @@ const SELFTESTS: &[SelfTest] = &[
     linux_case("linux", &["-device", "intel-iommu"], false),
     linux_case("linux-amd", &["-device", "amd-iommu,dma-remap=on"], false),
     linux_case("linux-4level", &["-device", "intel-iommu"], true),
+    gpu_case("gpu", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
+    gpu_case("gpu-amd", &["-device", "amd-iommu,dma-remap=on", "-device", GPU_DEVICE]),
 ];
 
 /// QEMU arguments attaching `img` as an NVMe controller's namespace 1.
@@ -994,7 +1059,22 @@ fn strip_ansi(s: &str) -> String {
 }
 
 /// Run QEMU to completion (or timeout), returning (exit code, serial log).
-fn run_captured(mut cmd: Command, timeout: Duration) -> Result<(Option<i32>, String)> {
+fn run_captured(cmd: Command, timeout: Duration) -> Result<(Option<i32>, String)> {
+    run_watched(cmd, timeout, None).map(|(code, log, _)| (code, log))
+}
+
+/// Where to put a screenshot: (QMP socket, PPM file).
+type Shot<'a> = (&'a Path, &'a Path);
+/// Whether the screenshot was taken.
+type ShotResult = std::result::Result<(), String>;
+
+/// [`run_captured`]; with `shot`, take the screenshot as soon as the guest
+/// prints its ready line (the result: `None` if it never did).
+fn run_watched(
+    mut cmd: Command,
+    timeout: Duration,
+    shot: Option<Shot<'_>>,
+) -> Result<(Option<i32>, String, Option<ShotResult>)> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1002,10 +1082,26 @@ fn run_captured(mut cmd: Command, timeout: Duration) -> Result<(Option<i32>, Str
         .spawn()
         .map_err(|e| format!("failed to spawn QEMU: {e}"))?;
     let mut stdout = child.stdout.take().expect("piped");
+    let shot = shot.map(|(s, o)| (s.to_path_buf(), o.to_path_buf()));
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
+        let mut taken = None;
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if let Some((sock, out)) = &shot
+                && taken.is_none()
+            {
+                let text = String::from_utf8_lossy(&buf);
+                if text.split(screen::READY).nth(1).is_some_and(|rest| rest.contains('\n')) {
+                    taken = Some(screen::screendump(sock, "gpu0", out));
+                }
+            }
+        }
+        (buf, taken)
     });
     let deadline = Instant::now() + timeout;
     let code = loop {
@@ -1019,8 +1115,8 @@ fn run_captured(mut cmd: Command, timeout: Duration) -> Result<(Option<i32>, Str
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let log = reader.join().unwrap_or_default();
-    Ok((code, String::from_utf8_lossy(&log).into_owned()))
+    let (log, taken) = reader.join().unwrap_or_default();
+    Ok((code, String::from_utf8_lossy(&log).into_owned(), taken))
 }
 
 fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str) -> Vec<String> {
@@ -1101,6 +1197,13 @@ fn selftest(opts: &Opts) -> Result {
             }
             qemu_extra.extend(nvme_args(&img));
         }
+        let qmp = logs.join(format!("{}.qmp", case.name));
+        let ppm = logs.join(format!("{}.ppm", case.name));
+        if case.screenshot {
+            let _ = fs::remove_file(&qmp);
+            qemu_extra.push("-qmp".into());
+            qemu_extra.push(format!("unix:{},server=on,wait=off", qmp.display()).into());
+        }
         let case_opts = Opts {
             release: opts.release,
             headless: true,
@@ -1114,11 +1217,29 @@ fn selftest(opts: &Opts) -> Result {
         };
         let iso = iso(&case_opts)?;
         let started = Instant::now();
-        let (code, raw) = run_captured(qemu_command(&case_opts, &iso)?, SELFTEST_TIMEOUT)?;
+        let shot = case.screenshot.then_some((qmp.as_path(), ppm.as_path()));
+        let (code, raw, taken) = run_watched(qemu_command(&case_opts, &iso)?, SELFTEST_TIMEOUT, shot)?;
         let log = strip_ansi(&raw);
         let log_path = logs.join(format!("{}.log", case.name));
         fs::write(&log_path, &log).map_err(|e| e.to_string())?;
         let mut problems = check_selftest(case, code, &log);
+        let mut notes = Vec::new();
+        if case.screenshot {
+            match (taken, screen::ready_size(&log)) {
+                (Some(Ok(())), Some((w, h))) => {
+                    match fs::read(&ppm)
+                        .map_err(|e| format!("{}: {e}", ppm.display()))
+                        .and_then(|b| screen::verify(&b, w, h))
+                    {
+                        Ok(note) => notes.push(note),
+                        Err(e) => problems.push(format!("screenshot: {e} ({})", ppm.display())),
+                    }
+                }
+                (Some(Err(e)), _) => problems.push(format!("screenshot: {e}")),
+                _ => problems.push("screenshot: the guest never reported its picture ready".into()),
+            }
+            let _ = fs::remove_file(&qmp);
+        }
         if problems.is_empty() && !case.reboot_expect.is_empty() {
             // Same image, same kernel: what the first boot left must be found.
             let again = SelfTest { expect: case.reboot_expect, reboot_expect: &[], ..**case };
@@ -1130,6 +1251,9 @@ fn selftest(opts: &Opts) -> Result {
         let secs = started.elapsed().as_secs_f32();
         if problems.is_empty() {
             println!("selftest {:<15} PASS  ({:.1}s, {})", case.name, secs, describe_exit(code.unwrap_or(-1)));
+            for n in &notes {
+                println!("    {n}");
+            }
         } else {
             println!("selftest {:<15} FAIL  ({:.1}s) log: {}", case.name, secs, log_path.display());
             for p in &problems {
@@ -1176,6 +1300,8 @@ fn test() -> Result {
         "popcorn-bus",
         "-p",
         "popcorn-nvme",
+        "-p",
+        "popcorn-gpu",
         "-p",
         "popcorn-fs",
         "-p",

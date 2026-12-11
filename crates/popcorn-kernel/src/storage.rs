@@ -10,18 +10,23 @@
 //! `file.snapshot.rollback`, and `init` holds the original volume
 //! capability.
 //!
-//! Lock order: `STORAGE` before `BUS` before the agent registry. NVMe I/O
-//! is polled (MSI-X completions are counted per CPU), so holding `STORAGE`
-//! with interrupts off across I/O is fine; it is never held while waiting
-//! for another CPU.
+//! `STORAGE` is a *sleeping* mutex ([`popcorn_agent::sync::Mutex`]): it is
+//! held across disk I/O with interrupts on, and contenders sleep in the
+//! scheduler instead of spinning. Never take it while holding a spinlock
+//! (`LINUX`, `BUS`, the registry, ...). Lock order: `STORAGE` before `BUS`
+//! before the agent registry. NVMe I/O is polled (MSI-X completions are
+//! counted per CPU).
+//!
+//! The Linux personality reaches the volume only from jobs and deferred
+//! work, i.e. never under its own lock (`linux.rs`).
 
 use alloc::sync::Arc;
 
+use popcorn_agent::sync::Mutex;
 use popcorn_agent::{AgentId, Budget, with_registry};
 use popcorn_bus::{BusError, SchemaId};
 use popcorn_cap::{CapId, Rights};
 use popcorn_frame::smp;
-use popcorn_frame::sync::SpinLock;
 use popcorn_fs::blake3;
 use popcorn_fs::service::{self, Volume};
 use popcorn_fs::{BLOCK_SIZE, BlockDevice, FsError, IoError, PopcornFs};
@@ -177,9 +182,8 @@ pub struct Storage {
     pub service: Option<FileService>,
 }
 
-/// Storage state.
-pub static STORAGE: SpinLock<Storage> =
-    SpinLock::new(Storage { nvme: None, volume: None, volume_cap: None, service: None });
+/// Storage state (a sleeping lock: see the module docs).
+pub static STORAGE: Mutex<Storage> = Mutex::new(Storage { nvme: None, volume: None, volume_cap: None, service: None });
 
 /// The first NVMe controller (class 01:08:02) found on PCI.
 pub fn find_nvme() -> Option<PciDevice> {

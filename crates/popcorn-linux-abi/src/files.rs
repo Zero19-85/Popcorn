@@ -6,15 +6,19 @@
 //! and `fork` like a Linux open file description, and deleted when its
 //! last descriptor closes. Writes are committed (a PopcornFS transaction)
 //! when a written file is closed or synced, and after directory changes.
+//!
+//! Every volume operation is a [`FsJob`](crate::jobs::FsJob) run without the
+//! personality lock (see [`crate::jobs`]); handlers commit their changes to
+//! descriptors and offsets only after their last job.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use popcorn_cap::Rights;
-use popcorn_fs::service::open;
 
 use crate::errno::*;
-use crate::linux::{Fd, Host, Id, Linux, Obj, OpenFile, PIPE_BUF_BYTES, Pipe, from_service, kind_of};
+use crate::jobs::{FsJob, FsVal, WriteAt};
+use crate::linux::{Fd, Host, Id, Linux, Obj, OpenFile, PIPE_BUF_BYTES, Pipe, kind_of};
 use crate::mm::UserSpace;
 use crate::procfs;
 use crate::vfs::{self, DEVICES, Dev, Dirent, Kind, Route, StatBuf};
@@ -110,7 +114,7 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// Drop one reference to an open file description.
-    pub(crate) fn put_file<H: Host<Space = S>>(&mut self, host: &mut H, id: u64) {
+    pub(crate) fn put_file<H: Host<Space = S>>(&mut self, _host: &mut H, id: u64) {
         let last = self.files.get_mut(&id).is_some_and(|f| {
             f.refs -= 1;
             f.refs == 0
@@ -120,15 +124,8 @@ impl<S: UserSpace> Linux<S> {
         }
         let f = self.files.remove(&id).expect("present");
         match f.obj {
-            Obj::Vol { cap, written, .. } => {
-                let (agent, vol) = (self.cfg.agent, self.cfg.vol);
-                host.fs(|v, r| {
-                    if written && let Some(vol) = vol {
-                        let _ = v.sync(r, agent, vol);
-                    }
-                    let _ = r.delete(agent, cap);
-                });
-            }
+            Obj::Vol { cap, written, .. } => self.close_vol(cap, written),
+            Obj::Drm { client, .. } => self.deferred.close.push(crate::jobs::Close::Gpu { client }),
             Obj::PipeR(p) | Obj::PipeW(p) => {
                 let reader = matches!(f.obj, Obj::PipeR(_));
                 let mut waiters = Vec::new();
@@ -181,7 +178,7 @@ impl<S: UserSpace> Linux<S> {
             Route::Volume => {
                 let p = self.procs.get(&pid).ok_or(ESRCH)?;
                 let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
-                let st = host.fs(|v, r| v.stat(r, agent, vol, path)).ok_or(ENOENT)?.map_err(from_service)?;
+                let FsVal::Stat(st) = self.fs(FsJob::Stat { agent, vol, path: path.into() })? else { return Err(EIO) };
                 Ok(StatBuf::new(DEV_VOLUME, st.obj, kind_of(st.kind), st.size))
             }
             Route::Proc(rest) => {
@@ -193,7 +190,8 @@ impl<S: UserSpace> Linux<S> {
                 Ok(StatBuf::new(DEV_PROC + 1, node.ino, node.kind, node.size))
             }
             Route::DevDir => Ok(StatBuf::new(DEV_PROC + 2, 1, Kind::Dir, 0)),
-            Route::Dev(_, rdev) => {
+            Route::DriDir => Ok(StatBuf::new(DEV_PROC + 2, 2, Kind::Dir, 0)),
+            Route::Dev(_, rdev) | Route::Dri(_, rdev) => {
                 let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
                 st.rdev = rdev;
                 Ok(st)
@@ -245,11 +243,34 @@ impl<S: UserSpace> Linux<S> {
                 if wants_write {
                     return Err(EISDIR);
                 }
-                let entries = DEVICES
+                let mut entries: Vec<Dirent> = DEVICES
+                    .iter()
+                    .map(|d| Dirent { ino: vfs::makedev(d.2, d.3), kind: Kind::Char, name: d.0.into() })
+                    .collect();
+                entries.push(Dirent { ino: 2, kind: Kind::Dir, name: "dri".into() });
+                Obj::SynthDir { path, entries }
+            }
+            Route::DriDir => {
+                if wants_write {
+                    return Err(EISDIR);
+                }
+                let entries = vfs::DRI_NODES
                     .iter()
                     .map(|d| Dirent { ino: vfs::makedev(d.2, d.3), kind: Kind::Char, name: d.0.into() })
                     .collect();
                 Obj::SynthDir { path, entries }
+            }
+            Route::Dri(node, rdev) => {
+                if flags & o::DIRECTORY != 0 {
+                    return Err(ENOTDIR);
+                }
+                // The process's GPU capability decides: READ to open at all;
+                // the client gets exactly the rights the capability carries.
+                let rights = self.authorize_gpu(host, pid, Rights::READ)?;
+                let crate::jobs::GpuVal::Client(client) = self.gpu(crate::jobs::GpuJob::Open { node, rights })? else {
+                    return Err(EIO);
+                };
+                Obj::Drm { client, node, rdev }
             }
             Route::Dev(d, rdev) => {
                 if flags & o::DIRECTORY != 0 {
@@ -282,75 +303,36 @@ impl<S: UserSpace> Linux<S> {
         }
         self.authorize(host, pid, needed)?;
         let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
-        let existing = host.fs(|v, r| v.stat(r, agent, vol, &path)).ok_or(ENOENT)?;
-        let (exists, is_dir) = match existing {
-            Ok(st) => (true, st.kind == popcorn_fs::ObjectKind::Dir),
-            Err(popcorn_fs::service::ServiceError::Fs(popcorn_fs::FsError::NotFound)) => (false, false),
-            Err(e) => return Err(from_service(e)),
+        let FsVal::Opened { cap, stat, dir, changed } =
+            self.fs(FsJob::Open { agent, vol, path: path.clone(), flags })?
+        else {
+            return Err(EIO);
         };
-        if exists && flags & o::CREAT != 0 && flags & o::EXCL != 0 {
-            return Err(EEXIST);
-        }
-        if !exists && flags & o::CREAT == 0 {
-            return Err(ENOENT);
-        }
-        if is_dir && acc != o::RDONLY {
-            return Err(EISDIR);
-        }
-        if !is_dir && flags & o::DIRECTORY != 0 {
-            return Err(if exists { ENOTDIR } else { ENOENT });
-        }
-        // The process's authority was checked above; the personality's own
-        // handle always reads (fstat, O_APPEND) and the descriptor's access
-        // mode is enforced on every read and write.
-        let mut f = open::READ;
-        if acc != o::RDONLY {
-            f |= open::WRITE;
-        }
-        if flags & o::CREAT != 0 {
-            f |= open::CREATE;
-        }
-        if flags & o::TRUNC != 0 && acc != o::RDONLY {
-            f |= open::TRUNCATE;
-        }
-        let changed = !exists || f & open::TRUNCATE != 0;
-        let (cap, st) = host
-            .fs(|v, r| {
-                let cap = v.open(r, agent, vol, &path, f)?;
-                match v.fstat(r, agent, cap) {
-                    Ok(st) => Ok((cap, st)),
-                    Err(e) => {
-                        let _ = r.delete(agent, cap);
-                        Err(e)
-                    }
-                }
-            })
-            .ok_or(ENOENT)?
-            .map_err(from_service)?;
-        let obj = Obj::Vol { cap, obj: st.obj, dir: is_dir, path, written: changed };
+        let obj = Obj::Vol { cap, obj: stat.obj, dir, path, written: changed };
         let id = self.new_file(obj, flags & (o::ACCMODE | o::APPEND | o::NONBLOCK));
         self.install_new(host, pid, id, flags & o::CLOEXEC != 0)
     }
 
     /// Commit PopcornFS (after directory changes and on `sync`).
-    pub(crate) fn commit<H: Host<Space = S>>(&self, host: &mut H) -> Result<(), Errno> {
+    pub(crate) fn commit(&mut self) -> Result<(), Errno> {
         let (agent, Some(vol)) = (self.cfg.agent, self.cfg.vol) else { return Ok(()) };
-        host.fs(|v, r| v.sync(r, agent, vol)).unwrap_or(Ok(0)).map(|_| ()).map_err(from_service)
+        self.fs(FsJob::Sync { agent, vol }).map(|_| ())
     }
 
-    /// Read up to `len` bytes from `fd` into user memory at `buf`
-    /// (`at`: pread offset). `Ok(None)`: would block (waiter registered).
+    /// Read from `fd` into the user buffers `iov` (`(address, length)`
+    /// pairs, filled in order; `at`: pread offset). `Ok(None)`: would block
+    /// (waiter registered). Data is copied out before anything is consumed,
+    /// so a bad buffer loses nothing.
     pub(crate) fn read_fd<H: Host<Space = S>>(
         &mut self,
         host: &mut H,
         tid: Id,
         fd: i32,
-        buf: u64,
-        len: usize,
+        iov: &[(u64, usize)],
         at: Option<u64>,
     ) -> Result<Option<usize>, Errno> {
         let pid = self.pid_of(tid)?;
-        let len = len.min(MAX_IO);
+        let len = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1)).min(MAX_IO);
         let id = self.fd(pid, fd)?;
         let f = self.files.get(&id).ok_or(EBADF)?;
         if f.flags & o::ACCMODE == o::WRONLY {
@@ -359,11 +341,11 @@ impl<S: UserSpace> Linux<S> {
         let off = at.unwrap_or(f.off);
         let data: Vec<u8> = match &f.obj {
             Obj::Vol { dir: true, .. } | Obj::SynthDir { .. } => return Err(EISDIR),
+            // DRM event reads: no events are ever queued (no page flips).
+            Obj::Drm { .. } => return Err(EAGAIN),
             Obj::Vol { cap, .. } => {
                 let (agent, cap) = (self.cfg.agent, *cap);
-                let mut b = alloc::vec![0u8; len];
-                let n = host.fs(|v, r| v.read(r, agent, cap, off, &mut b)).ok_or(EIO)?.map_err(from_service)?;
-                b.truncate(n);
+                let FsVal::Data(b) = self.fs(FsJob::Read { agent, cap, off, len })? else { return Err(EIO) };
                 b
             }
             Obj::Synth { data, .. } => {
@@ -395,9 +377,8 @@ impl<S: UserSpace> Linux<S> {
                     return Ok(None);
                 }
                 let n = len.min(pipe.buf.len());
-                // Copy out before consuming, so a bad buffer loses nothing.
                 let data: Vec<u8> = pipe.buf.iter().take(n).copied().collect();
-                self.mm(tid)?.copy_out(buf, &data)?;
+                let n = self.scatter(tid, iov, &data)?;
                 let pipe = self.pipes.get_mut(&p).expect("present");
                 pipe.buf.drain(..n);
                 let waiters: Vec<Id> = core::mem::take(&mut pipe.waiters).into_iter().collect();
@@ -406,28 +387,65 @@ impl<S: UserSpace> Linux<S> {
             }
             Obj::PipeW(_) | Obj::Epoll { .. } => return Err(EBADF),
         };
-        self.mm(tid)?.copy_out(buf, &data)?;
+        let n = self.scatter(tid, iov, &data)?;
         if at.is_none()
             && let Some(f) = self.files.get_mut(&id)
             && !matches!(f.obj, Obj::Dev(..))
         {
-            f.off = off + data.len() as u64;
+            f.off = off + n as u64;
         }
-        Ok(Some(data.len()))
+        Ok(Some(n))
     }
 
-    /// Write `len` bytes from user memory at `buf` to `fd`.
+    /// Copy `data` into the user buffers `iov` in order; returns the bytes
+    /// copied (`EFAULT` only if the very first byte cannot be written).
+    fn scatter(&mut self, tid: Id, iov: &[(u64, usize)], data: &[u8]) -> Result<usize, Errno> {
+        let mut done = 0;
+        for &(addr, len) in iov {
+            if done == data.len() {
+                break;
+            }
+            let k = len.min(data.len() - done);
+            if let Err(e) = self.mm(tid)?.copy_out(addr, &data[done..done + k]) {
+                return if done == 0 { Err(e) } else { Ok(done) };
+            }
+            done += k;
+        }
+        Ok(done)
+    }
+
+    /// Copy up to `max` bytes out of the user buffers `iov`, in order
+    /// (`EFAULT` only if the very first byte cannot be read).
+    fn gather(&mut self, tid: Id, iov: &[(u64, usize)], max: usize) -> Result<Vec<u8>, Errno> {
+        let mut out = Vec::new();
+        for &(addr, len) in iov {
+            let k = len.min(max - out.len());
+            if k == 0 {
+                break;
+            }
+            let mut b = alloc::vec![0u8; k];
+            if let Err(e) = self.mm(tid)?.copy_in(addr, &mut b) {
+                if out.is_empty() {
+                    return Err(e);
+                }
+                break;
+            }
+            out.extend_from_slice(&b);
+        }
+        Ok(out)
+    }
+
+    /// Write the user buffers `iov` (in order) to `fd`.
     pub(crate) fn write_fd<H: Host<Space = S>>(
         &mut self,
         host: &mut H,
         tid: Id,
         fd: i32,
-        buf: u64,
-        len: usize,
+        iov: &[(u64, usize)],
         at: Option<u64>,
     ) -> Result<Option<usize>, Errno> {
         let pid = self.pid_of(tid)?;
-        let len = len.min(MAX_IO);
+        let len = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1)).min(MAX_IO);
         let id = self.fd(pid, fd)?;
         let f = self.files.get(&id).ok_or(EBADF)?;
         if f.flags & o::ACCMODE == o::RDONLY && !matches!(f.obj, Obj::Dev(..) | Obj::PipeW(_)) {
@@ -450,42 +468,37 @@ impl<S: UserSpace> Linux<S> {
                 self.pipes.get_mut(&p).expect("present").waiters.insert(tid);
                 return Ok(None);
             }
-            let mut data = alloc::vec![0u8; len.min(room)];
-            self.mm(tid)?.copy_in(buf, &mut data)?;
+            let data = self.gather(tid, iov, len.min(room))?;
             let pipe = self.pipes.get_mut(&p).expect("present");
             pipe.buf.extend(&data);
             let waiters: Vec<Id> = core::mem::take(&mut pipe.waiters).into_iter().collect();
             self.wake_all(waiters);
             return Ok(Some(data.len()));
         }
-        let mut data = alloc::vec![0u8; len];
-        self.mm(tid)?.copy_in(buf, &mut data)?;
+        let data = self.gather(tid, iov, len)?;
         let f = self.files.get(&id).ok_or(EBADF)?;
         let append = f.flags & o::APPEND != 0;
         let n = match &f.obj {
             Obj::Vol { dir: true, .. } => return Err(EISDIR),
             Obj::Vol { cap, .. } => {
-                let (agent, cap, off0) = (self.cfg.agent, *cap, f.off);
-                let n = host
-                    .fs(|v, r| {
-                        let off = match (at, append) {
-                            (Some(o), _) => o,
-                            (None, true) => v.fstat(r, agent, cap)?.size,
-                            (None, false) => off0,
-                        };
-                        v.write(r, agent, cap, off, &data).map(|n| (n, off))
-                    })
-                    .ok_or(EIO)?
-                    .map_err(from_service)?;
+                let (agent, cap) = (self.cfg.agent, *cap);
+                let pos = match (at, append) {
+                    (Some(o), _) => WriteAt::At(o),
+                    (None, true) => WriteAt::End,
+                    (None, false) => WriteAt::At(f.off),
+                };
+                let FsVal::Wrote { n, at: wrote_at } = self.fs(FsJob::Write { agent, cap, at: pos, data })? else {
+                    return Err(EIO);
+                };
                 if let Some(f) = self.files.get_mut(&id)
                     && let Obj::Vol { written, .. } = &mut f.obj
                 {
                     *written = true;
                     if at.is_none() {
-                        f.off = n.1 + n.0 as u64;
+                        f.off = wrote_at + n as u64;
                     }
                 }
-                n.0
+                n
             }
             Obj::Dev(Dev::Console, _) => {
                 host.console(&data);
@@ -499,17 +512,17 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// `fstat` of an open description.
-    pub(crate) fn fstat_file<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id, fd: i32) -> Result<StatBuf, Errno> {
+    pub(crate) fn fstat_file<H: Host<Space = S>>(&mut self, _host: &mut H, pid: Id, fd: i32) -> Result<StatBuf, Errno> {
         let f = self.file(pid, fd)?;
         Ok(match &f.obj {
             Obj::Vol { cap, dir, .. } => {
                 let (agent, cap, dir) = (self.cfg.agent, *cap, *dir);
-                let st = host.fs(|v, r| v.fstat(r, agent, cap)).ok_or(EIO)?.map_err(from_service)?;
+                let FsVal::Stat(st) = self.fs(FsJob::Fstat { agent, cap })? else { return Err(EIO) };
                 StatBuf::new(DEV_VOLUME, st.obj, if dir { Kind::Dir } else { Kind::File }, st.size)
             }
             Obj::Synth { data, path } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::File, data.len() as u64),
             Obj::SynthDir { path, .. } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::Dir, 0),
-            Obj::Dev(_, rdev) => {
+            Obj::Dev(_, rdev) | Obj::Drm { rdev, .. } => {
                 let mut st = StatBuf::new(DEV_PROC + 2, *rdev, Kind::Char, 0);
                 st.rdev = *rdev;
                 st
@@ -532,7 +545,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Vol { dir: false, .. } => self.fstat_file(host, pid, fd)?.size as i64,
             Obj::Vol { dir: true, .. } | Obj::SynthDir { .. } => 0,
             Obj::Synth { data, .. } => data.len() as i64,
-            Obj::Dev(..) => return Ok(0),
+            Obj::Dev(..) | Obj::Drm { .. } => return Ok(0),
             _ => return Err(ESPIPE),
         };
         let f = self.file_mut(pid, fd)?;
@@ -553,7 +566,7 @@ impl<S: UserSpace> Linux<S> {
     /// `getdents64`: entries of a directory into user memory.
     pub(crate) fn getdents<H: Host<Space = S>>(
         &mut self,
-        host: &mut H,
+        _host: &mut H,
         tid: Id,
         fd: i32,
         buf: u64,
@@ -561,14 +574,26 @@ impl<S: UserSpace> Linux<S> {
     ) -> Result<i64, Errno> {
         let pid = self.pid_of(tid)?;
         let id = self.fd(pid, fd)?;
+        enum Src {
+            Cached(Vec<Dirent>),
+            Vol(String, u64),
+            Synth(Vec<Dirent>, String),
+        }
         let f = self.files.get(&id).ok_or(EBADF)?;
-        let listing = match (&f.listing, &f.obj) {
-            (Some(l), _) => l.clone(),
-            (None, Obj::Vol { dir: true, path, obj, .. }) => {
+        let start = f.off as usize;
+        let src = match (f.listing.clone(), &f.obj) {
+            (Some(l), _) => Src::Cached(l),
+            (None, Obj::Vol { dir: true, path, obj, .. }) => Src::Vol(path.clone(), *obj),
+            (None, Obj::SynthDir { entries, path }) => Src::Synth(entries.clone(), path.clone()),
+            _ => return Err(ENOTDIR),
+        };
+        let listing = match src {
+            Src::Cached(l) => l,
+            Src::Vol(path, obj) => {
                 let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(EBADF)?);
-                let path = path.clone();
-                let obj = *obj;
-                let entries = host.fs(|v, r| v.readdir(r, agent, vol, &path)).ok_or(EIO)?.map_err(from_service)?;
+                let FsVal::Entries(entries) = self.fs(FsJob::Readdir { agent, vol, path: path.clone() })? else {
+                    return Err(EIO);
+                };
                 let mut l = alloc::vec![
                     Dirent { ino: obj, kind: Kind::Dir, name: ".".into() },
                     Dirent { ino: obj, kind: Kind::Dir, name: "..".into() },
@@ -583,18 +608,16 @@ impl<S: UserSpace> Linux<S> {
                 }
                 l
             }
-            (None, Obj::SynthDir { entries, path }) => {
-                let me = procfs::ino(path);
+            Src::Synth(entries, path) => {
+                let me = procfs::ino(&path);
                 let mut l = alloc::vec![
                     Dirent { ino: me, kind: Kind::Dir, name: ".".into() },
                     Dirent { ino: me, kind: Kind::Dir, name: "..".into() },
                 ];
-                l.extend(entries.iter().cloned());
+                l.extend(entries);
                 l
             }
-            _ => return Err(ENOTDIR),
         };
-        let start = f.off as usize;
         let mut out = Vec::new();
         let mut next = start;
         for e in listing.iter().skip(start) {
@@ -727,7 +750,7 @@ impl<S: UserSpace> Linux<S> {
     /// `mkdir` / `unlink` / `rmdir` (authorised by the process's volume capability).
     pub(crate) fn dir_op<H: Host<Space = S>>(
         &mut self,
-        host: &mut H,
+        _host: &mut H,
         pid: Id,
         path: &str,
         op: DirOp,
@@ -737,27 +760,14 @@ impl<S: UserSpace> Linux<S> {
         }
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
         let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
-        if op != DirOp::Mkdir {
-            let st = self.stat_path(host, pid, path)?;
-            match (op, st.mode & 0o170000 == 0o040000) {
-                (DirOp::Unlink, true) => return Err(EISDIR),
-                (DirOp::Rmdir, false) => return Err(ENOTDIR),
-                _ => {}
-            }
-        }
-        host.fs(|v, r| match op {
-            DirOp::Mkdir => v.mkdir(r, agent, vol, path).map(|_| ()),
-            DirOp::Unlink | DirOp::Rmdir => v.unlink(r, agent, vol, path),
-        })
-        .ok_or(EROFS)?
-        .map_err(from_service)?;
-        self.commit(host)
+        let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+        self.fs(FsJob::Dir { agent, vol, path: path.into(), op, commit }).map(|_| ())
     }
 
     /// `ftruncate`.
     pub(crate) fn truncate_fd<H: Host<Space = S>>(
         &mut self,
-        host: &mut H,
+        _host: &mut H,
         pid: Id,
         fd: i32,
         size: u64,
@@ -768,13 +778,32 @@ impl<S: UserSpace> Linux<S> {
         }
         let Obj::Vol { cap, dir: false, .. } = f.obj else { return Err(EINVAL) };
         let agent = self.cfg.agent;
-        host.fs(|v, r| v.truncate(r, agent, cap, size)).ok_or(EIO)?.map_err(from_service)?;
+        self.fs(FsJob::Truncate { agent, cap, size })?;
         if let Ok(f) = self.file_mut(pid, fd)
             && let Obj::Vol { written, .. } = &mut f.obj
         {
             *written = true;
         }
         Ok(())
+    }
+
+    /// `truncate` of a path (the process needs WRITE on the volume).
+    pub(crate) fn truncate_path<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        path: &str,
+        size: u64,
+    ) -> Result<(), Errno> {
+        match vfs::route(path)? {
+            Route::Volume => {}
+            Route::Proc(_) | Route::Sys(_) => return Err(EACCES),
+            Route::DevDir | Route::DriDir => return Err(EISDIR),
+            Route::Dev(..) | Route::Dri(..) => return Err(EINVAL),
+        }
+        self.authorize(host, pid, Rights::WRITE)?;
+        let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
+        self.fs(FsJob::TruncatePath { agent, vol, path: path.into(), size }).map(|_| ())
     }
 }
 

@@ -11,6 +11,8 @@
 //!   built on the frame's context switch.
 //! * [`user`]: preemptively scheduled Ring-3 threads driven by a pluggable
 //!   [`user::UserHandler`] (a system-call personality).
+//! * [`sync`]: a sleeping [`sync::Mutex`] for slow paths (held with
+//!   interrupts on; contenders block in the scheduler instead of spinning).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -21,6 +23,7 @@ pub mod agent;
 pub mod audit;
 pub mod budget;
 pub mod sched;
+pub mod sync;
 pub mod user;
 
 pub use agent::{Agent, AgentCheckpoint, AgentError, AgentId, AgentState, Object, Registry};

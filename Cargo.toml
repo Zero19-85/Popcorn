@@ -10,6 +10,7 @@ members = [
     "crates/popcorn-ring",
     "crates/popcorn-bus",
     "crates/popcorn-nvme",
+    "crates/popcorn-gpu",
     "crates/popcorn-fs",
     "crates/popcorn-linux-abi",
     "crates/popcorn-console",
@@ -28,6 +29,7 @@ default-members = [
     "crates/popcorn-ring",
     "crates/popcorn-bus",
     "crates/popcorn-nvme",
+    "crates/popcorn-gpu",
     "crates/popcorn-fs",
     "crates/popcorn-linux-abi",
     "crates/popcorn-console",
@@ -50,6 +52,7 @@ popcorn-agent = { path = "crates/popcorn-agent" }
 popcorn-ring = { path = "crates/popcorn-ring" }
 popcorn-bus = { path = "crates/popcorn-bus" }
 popcorn-nvme = { path = "crates/popcorn-nvme" }
+popcorn-gpu = { path = "crates/popcorn-gpu" }
 popcorn-fs = { path = "crates/popcorn-fs" }
 popcorn-linux-abi = { path = "crates/popcorn-linux-abi" }
 popcorn-console = { path = "crates/popcorn-console" }

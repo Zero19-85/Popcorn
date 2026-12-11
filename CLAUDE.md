@@ -10,8 +10,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   pointers, inline/naked asm, port I/O, MSRs, control registers, `link_section`,
   `no_mangle`/`export_name`, `UnsafeCell` + `unsafe impl Sync`, etc.
 - **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
-  `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-fs`, `popcorn-linux-abi`,
-  `popcorn-console`, `xtask`, and any new crate) MUST have:
+  `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-gpu`, `popcorn-fs`,
+  `popcorn-linux-abi`, `popcorn-console`, `xtask`, and any new crate) MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
 - Never weaken this: no `#[allow(unsafe_code)]`, no `allow_internal_unsafe`, no
@@ -64,6 +64,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   frees user tables, then the root; anything it cannot prove unmapped is leaked, never
   released. Do not add a safe API that maps an arbitrary physical address or VA, or
   edits a PTE directly.
+- **Frame lock order:** a process's `regions` lock before the paging `VM` lock; the heap lock
+  before `VM` (heap grow/shrink maps pages). **Never allocate or free heap memory, or drop a
+  `SharedMemory` handle, while holding `VM`**: collect under the lock, release after it
+  (`ProcessRoot::drop` does this; violating it deadlocks CPUs against heap growth).
 - Kernel top-level entries (256..511) are all created by `init_kernel_space` and then
   frozen: `AddressSpace::new` copies them into every process root. Never add a kernel
   top-level entry later, and never free a table that hangs directly off a root (empty
@@ -122,11 +126,19 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   start in default deny and are never switched off. A `iommu::Domain` maps only owned
   4 KiB `PhysFrame`s (below 2^39, never the MSI range) and returns a frame from `unmap`
   only after the IOTLB invalidation completed; dropping a domain detaches its devices
-  first. Interrupt remapping is not enabled yet (MSIs pass through untranslated).
+  first. A domain may also map pages of a `SharedMemory` (`Domain::map_shared`, r-- or rw-): it
+  holds a handle until `unmap_shared`'s invalidation completed, so device-visible buffers (GPU
+  dumb buffers) can be shared with Ring 3 without ever being freed under the device.
+  Interrupt remapping is not enabled yet (MSIs pass through untranslated).
   Drivers follow the order in `popcorn_nvme::hw::attach`: refuse unless `iommu::guards`,
   attach to a fresh domain, *then* bus mastering on, *then* show the device queue memory;
   detach in reverse (device shut down, MSI-X masked + vectors freed, bus mastering off,
   domain dropped last).
+- **VirtIO (`frame::virtio`):** `virtio::probe` walks a modern VirtIO PCI function's vendor
+  capabilities (id 0x09: common / notify / ISR / device windows), checks each window lies inside
+  its BAR (mapped once through `pci::map_bar`, so MSI-X tables stay holes) and exposes only
+  bounds-checked `read*/write*(Window, offset)` and `notify`. Virtqueue rings and command
+  buffers are ordinary DMA pages (`DmaSpace`), so the driver crate stays safe.
 
 ### 3. Boot / execution model
 - Ring 0 is **64-bit long mode only**, entered via **UEFI + Limine Boot Protocol**.
@@ -164,11 +176,23 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `file.snapshot.create`, `file.snapshot.rollback` in the `file` namespace; `init` holds
   the original `Object::Volume` capability).
   Lock order: `STORAGE` before `RINGS` / `BUS` before the agent registry (`with_registry`).
+- `gpu::init` (after storage) attaches the first modern VirtIO-GPU (1AF4:1050) behind the IOMMU
+  (`popcorn_gpu::hw::attach`: refused without an enforcing IOMMU or without
+  `VIRTIO_F_ACCESS_PLATFORM`, fresh domain *before* bus mastering, controlq completion on an MSI-X
+  vector on CPU 0) under the KMS core; `init` holds the original `Object::Gpu` capability.
 - `linux::init` (after storage, if a volume is served) starts the Linux personality: agent
-  `linux` (child of `init`) with a delegated READ|WRITE|GRANT volume capability; the idle hook
+  `linux` (child of `init`) with a delegated READ|WRITE|GRANT volume capability (and, if a GPU is
+  up, a READ|WRITE|EXECUTE|GRANT GPU capability); the idle hook
   is installed so APs run user threads. A normal boot then runs `/sbin/init` from the volume
-  and waits for it. Lock order: `LINUX` before `STORAGE` before the registry before `SCHED`
-  (the scheduler lock is a leaf; the tick handler takes it from IRQ context).
+  and waits for it.
+- **Lock order** (kernel; also in `kernel/linux.rs`):
+  - Sleeping mutexes (`popcorn_agent::sync::Mutex`: may block, held with interrupts on):
+    `STORAGE`, `GPU`. Never taken under any spinlock, never from IRQ context, never nested in
+    each other, and never held together with `LINUX`.
+  - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
+    `STORAGE` before `RINGS` / `BUS` before the registry. `SCHED` is a leaf (the tick and the
+    GPU's MSI-X handler take it from IRQ context, via `sched::wake`).
+  - Frame-internal: `regions` before `VM`, heap before `VM` (see the frame rules).
 - Linker script section symbols (`__text_start`, `__text_end`, `__rodata_end`,
   `__kernel_end`) are page-aligned and drive W^X; keep every output section inside them.
 - Ring-0 code uses the target's soft-float ABI: **no SSE/AVX in the kernel**.
@@ -198,8 +222,11 @@ crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained aud
                         queues + a never-queued home context per CPU, pinned or floating threads (idle
                         CPUs steal floating ones), block/wake with no lost wake-ups, deadlines woken by
                         the tick; user.rs: Ring-3 threads (UserHandler personality: syscall/fault/
-                        preempted -> Step::{Resume, Block, Yield, Exit}; a blocked call is dispatched
-                        again after the wake-up), preempted by the timer and the wake IPI
+                        preempted -> Step::{Resume, Block, Wait, Yield, Exit}; a blocked call is
+                        dispatched again after the wake-up), preempted by the timer and the wake IPI;
+                        sync.rs: sleeping Mutex (contenders block in the scheduler); objects include
+                        Object::Volume/File/Ring/Namespace/Intent and Object::Gpu (READ open/query,
+                        WRITE buffers/framebuffers/mode set, EXECUTE 3D)
 crates/popcorn-ring     safe zero-copy rings over shared memory: cache-line-padded SPSC + Vyukov MPSC
                         queues (acquire/release, free-running u64 indices, peer indices validated ->
                         Corrupt), io_uring-style Sqe(4 words)/Cqe(2 words), IoRing (SQ + optional CQ)
@@ -210,6 +237,14 @@ crates/popcorn-bus      safe typed intent bus: dotted schemas (<=16 typed fields
                         (Object::Namespace, WRITE registers), intents (Object::Intent: EXECUTE invokes,
                         READ listens), in-place validated wire format, one SPSC ring pair + arena per
                         connection, audit of every send/refusal/handling (host-tested)
+crates/popcorn-gpu      safe GPU stack (host-tested): VirtIO-GPU 1.x protocol encode/decode (2D + 3D command
+                        set), split virtqueue (one page, chain bookkeeping, bogus completions refused),
+                        VirtioGpu driver generic over Transport/Dma/Platform/InterruptRouter (feature
+                        negotiation requires VERSION_1 + ACCESS_PLATFORM, one controlq command in flight,
+                        MSI-X or polling waits, timeouts break the device); kms.rs = device-agnostic
+                        GpuDevice/RenderQueue traits + the DRM/KMS core (clients, master, dumb buffers,
+                        framebuffers, CRTC/encoder/connector, capability rights); soft.rs = in-memory
+                        GpuDevice; hw.rs binds frame virtio + IOMMU DmaSpace + MSI-X (PciGpu)
 crates/popcorn-nvme     safe NVMe driver: spec encoding, admin + per-CPU I/O queue pairs (phase tags, PRP
                         lists, timeouts), Identify/Read/Write/Flush, shutdown; generic over Registers/
                         DmaMemory/InterruptRouter (host-tested against a simulated controller); hw.rs binds
@@ -231,8 +266,10 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects 
                         panic, selftests (selftest.rs; SMP/IOMMU in hwtest.rs, ring/bus in ipctest.rs,
                         Ring 3 in usertest.rs, NVMe/PopcornFS in storagetest.rs, Linux in linuxtest.rs),
                         linux.rs (KSpace = frame AddressSpace + mm frames, KernelHost, LINUX lock, one
-                        floating scheduler thread per Linux thread), linker.ld
-user/linux-test         static musl multi-call test program (init, sh, suite, tools); not a workspace member
+                        floating scheduler thread per Linux thread), gpu.rs (boot GPU, GPU sleeping mutex,
+                        MSI-X wake-ups; selftest gputest.rs), linker.ld
+user/linux-test         static musl multi-call test program (init, sh, suite, drm, tools); not a workspace
+                        member; depends on Smithay's `drm` crate (safe DRM/KMS bindings) for `lxtest drm`
 xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
                         user/linux-test for x86_64-unknown-linux-musl and writes PopcornFS images
 boot/limine.conf        Limine config (copied into the ISO)
@@ -251,13 +288,17 @@ cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland:
 cargo xtask disk [PATH]        # build user/linux-test, write target/popcorn/linux.img (PopcornFS:
                                # /bin/lxtest = /sbin/init = /bin/sh, /etc/rc, /etc/motd, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
-                               # topology, PCI, IOMMU discovery/policy, NVMe driver, PopcornFS, Linux ABI)
+                               # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
+                               # PopcornFS, Linux ABI incl. DRM ioctls)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
                                # bus (two scoped agents), user/user-4level (Ring 3 round trips),
                                # nvme/nvme-amd (64 MiB NVMe image under VT-d/AMD-Vi, booted twice:
                                # queues + MSI-X, PopcornFS snapshot/corrupt/rollback/remount, persistence),
+                               # gpu/gpu-amd (Linux image + virtio-gpu-pci,iommu_platform=on under VT-d/
+                               # AMD-Vi: MSI-X controlq, rogue DMA blocked + logged, `lxtest drm` from Ring 3
+                               # 3x with zero leaks, QMP screendump of gpu0 checked pixel for pixel),
                                # linux/linux-amd/linux-4level (Linux userland image under VT-d/AMD-Vi:
                                # /sbin/init run twice, refusals, zero-leak accounting, reboot persistence)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
@@ -280,6 +321,10 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   a per-device INVALIDATE_DEVTAB_ENTRY; its IO_PAGE_FAULT events carry devfn (not BDF)
   and put the access direction in non-spec bits. VT-d serves cached translations without
   logging permission faults. Same-vector IPIs coalesce while pending (one IRR bit).
+  amd-iommu also reports every IO_PAGE_FAULT address as 0 (its event encoder masks bits
+  64..127 away): attribute AMD faults by source and time, not address. QEMU's virtio-gpu,
+  like its NVMe, answers OK when the IOMMU blocked a backing (the failed translation is
+  bounce-buffered).
   QEMU's NVMe completes a command *successfully* when the IOMMU dropped its DMA (bounce
   buffer, write-back error ignored): prove confinement by checking memory + the fault log.
 - PopcornFS volume key (xattr MACs) is `storage::volume_key(uuid)`, derived from a constant
@@ -287,17 +332,36 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   attributes against an attacker who can read the kernel image.
 - Hardware-independent logic goes in crates that are testable on the host
   (`#![cfg_attr(not(test), no_std)]`); add host tests to `cargo xtask test`.
-- **Linux personality** (`popcorn-linux-abi` + `kernel/linux.rs`): one big lock (`LINUX`, IRQ-safe)
-  around all personality state; blocking calls return `Step::Block` and record a `Pending`
-  (what they wait for) instead of sleeping under the lock. Wake-ups and new threads come back
-  as `Effects` and are applied before the lock is dropped (so a new thread is attached before
-  it can run). No signal handlers: default actions only (SIGCHLD/URG/WINCH/CONT ignored,
-  everything else kills); no shared file mappings, no `rename` (EXDEV). W^X is absolute: no
-  W+X segment, mmap or mprotect, ever. Wall clock starts at 2026-01-01 (no RTC driver).
+- **Linux personality** (`popcorn-linux-abi` + `kernel/linux.rs`): `LINUX` (IRQ-safe spinlock)
+  guards the personality's *bookkeeping* only (processes, threads, fds, pipes, futexes,
+  address-space slots) and is never held across slow work. Slow work is a **job**
+  (`jobs.rs`: volume I/O, program loading, fork copies, GPU/DRM commands): the handler asks
+  for its k-th job; if the per-thread log has the result it is served, else the request is
+  recorded and the call returns `Dispatch::Job`; the kernel drops `LINUX`, runs the job
+  (taking `STORAGE` / `GPU` as needed), hands it back with `job_done` and re-dispatches the
+  call, which replays to the same point. Rule: **a handler changes no personality state before
+  its last job** (stale or unused results are released through `discard`). Fork checks the
+  parent's address space out of its slot; siblings that need it block (`Step::Block` / fault
+  `Step::Wait`) until it is back. Slow teardown (committing closed files, freeing address
+  spaces, closing DRM clients) is `Deferred` and runs right after `LINUX` drops.
+  Blocking calls return `Step::Block` and record a `Pending` (what they wait for) instead of
+  sleeping under the lock. Wake-ups and new threads come back as `Effects` and are applied
+  before the lock is dropped (so a new thread is attached before it can run). No signal
+  handlers: default actions only (SIGCHLD/URG/WINCH/CONT ignored, everything else kills); no
+  shared file mappings, no `rename` (EXDEV). W^X is absolute: no W+X segment, mmap or
+  mprotect, ever (DRM dumb buffers are `MAP_SHARED` rw-/r--, never executable, and cannot be
+  mprotect'ed or mremap'ed). Wall clock starts at 2026-01-01 (no RTC driver).
   Memory accounting in tests: run `PopcornFs::gc` + `drop_caches` before comparing heap counts.
+- **`/dev/dri`** (`linux-abi/drm.rs` over `popcorn_gpu::kms`): `card0` (primary) and `renderD128`
+  are gated by the process's `Object::Gpu` capability (attenuated from the personality's at
+  spawn: READ opens/queries, WRITE creates buffers/framebuffers and mode-sets, EXECUTE submits
+  3D). The first primary writer is DRM master; mode setting and DIRTYFB are master-only; the
+  render node has no KMS. Ioctl sizes are checked exactly against the uapi layouts; every
+  decision is the KMS core's. Each ioctl is one GPU job.
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
-  own source.
+  own source. (`user/linux-test` is not in the workspace: it uses Smithay's `drm` crate so
+  its own source stays `forbid(unsafe_code)` while it issues DRM ioctls and mmaps.)
 - Toolchain is pinned in `rust-toolchain.toml`; bump it deliberately in its own change.
 
 ## Dev environment (current)

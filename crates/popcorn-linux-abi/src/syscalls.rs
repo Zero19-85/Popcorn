@@ -8,6 +8,7 @@ use popcorn_frame::user::UserContext;
 
 use crate::errno::*;
 use crate::files::{AT_FDCWD, DirOp, ev, o};
+use crate::jobs::{FsJob, FsVal, LoadJob};
 use crate::linux::{ExitStatus, Fd, Host, Id, Linux, Obj, Pending, Proc, Ret, SysResult, Thread, Wait, comm_of};
 use crate::mm::{PAGE, Prot, UserSpace, VmaKind};
 use crate::procfs;
@@ -178,6 +179,9 @@ mod futex_op {
 }
 
 const NS: u64 = 1_000_000_000;
+/// Most bytes of a file one private `mmap` copies in (the rest of the
+/// mapping reads as zeros, as past the end of a file).
+const MAX_FILE_MAP: u64 = 64 << 20;
 
 fn io_block(nr: u64) -> Ret {
     Ret::Block(Pending { nr, deadline: None, wait: Wait::Other })
@@ -253,49 +257,45 @@ impl<S: UserSpace> Linux<S> {
             // ---- files -------------------------------------------------
             nr::READ | nr::PREAD64 => {
                 let at = (n == nr::PREAD64).then_some(a[3]);
-                match self.read_fd(host, tid, fd0, a[1], a[2] as usize, at)? {
+                match self.read_fd(host, tid, fd0, &[(a[1], a[2] as usize)], at)? {
                     Some(k) => v(k as i64),
                     None => Ok(io_block(n)),
                 }
             }
             nr::WRITE | nr::PWRITE64 => {
                 let at = (n == nr::PWRITE64).then_some(a[3]);
-                match self.write_fd(host, tid, fd0, a[1], a[2] as usize, at)? {
+                match self.write_fd(host, tid, fd0, &[(a[1], a[2] as usize)], at)? {
                     Some(k) => v(k as i64),
                     None => Ok(io_block(n)),
                 }
             }
             nr::READV | nr::WRITEV => {
+                // One transfer over all the buffers (one volume job, so a
+                // replay sees the same request).
                 let cnt = a[2] as usize;
                 if cnt > 1024 {
                     return Err(EINVAL);
                 }
-                let mut total = 0usize;
+                let mut iov = Vec::with_capacity(cnt);
                 for i in 0..cnt as u64 {
                     let base = self.mm(tid)?.read_u64(a[1] + i * 16)?;
                     let len = self.mm(tid)?.read_u64(a[1] + i * 16 + 8)? as usize;
-                    if len == 0 {
-                        continue;
-                    }
-                    let r = if n == nr::READV {
-                        self.read_fd(host, tid, fd0, base, len, None)
-                    } else {
-                        self.write_fd(host, tid, fd0, base, len, None)
-                    };
-                    match r {
-                        Ok(Some(k)) => {
-                            total += k;
-                            if k < len {
-                                break;
-                            }
-                        }
-                        Ok(None) if total == 0 => return Ok(io_block(n)),
-                        Ok(None) => break,
-                        Err(e) if total == 0 => return Err(e),
-                        Err(_) => break,
+                    if len > 0 {
+                        iov.push((base, len));
                     }
                 }
-                v(total as i64)
+                if iov.is_empty() {
+                    return v(0);
+                }
+                let r = if n == nr::READV {
+                    self.read_fd(host, tid, fd0, &iov, None)?
+                } else {
+                    self.write_fd(host, tid, fd0, &iov, None)?
+                };
+                match r {
+                    Some(k) => v(k as i64),
+                    None => Ok(io_block(n)),
+                }
             }
             nr::OPEN | nr::OPENAT | nr::CREAT => {
                 let (dirfd, path, flags) = match n {
@@ -411,11 +411,11 @@ impl<S: UserSpace> Linux<S> {
             nr::RENAME | nr::RENAMEAT | nr::RENAMEAT2 => Err(EXDEV),
             nr::FSYNC | nr::FDATASYNC => {
                 self.fd(pid, fd0)?;
-                self.commit(host)?;
+                self.commit()?;
                 v(0)
             }
             nr::SYNC | nr::SYNCFS => {
-                self.commit(host)?;
+                self.commit()?;
                 v(0)
             }
             nr::FTRUNCATE => {
@@ -424,10 +424,9 @@ impl<S: UserSpace> Linux<S> {
             }
             nr::TRUNCATE => {
                 let path = self.user_str(tid, a[0])?;
-                let fd = self.open_path(host, pid, AT_FDCWD, &path, o::WRONLY)?;
-                let r = self.truncate_fd(host, pid, fd, a[1]);
-                let _ = self.close_fd(host, pid, fd);
-                r.map(|()| Ret::Val(0))
+                let path = self.abs_path(pid, AT_FDCWD, &path)?;
+                self.truncate_path(host, pid, &path, a[1])?;
+                v(0)
             }
             nr::UMASK => {
                 let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
@@ -773,6 +772,9 @@ impl<S: UserSpace> Linux<S> {
 
     fn ioctl(&mut self, tid: Id, pid: Id, fd: i32, req: u32, arg: u64) -> SysResult {
         let file = self.fd(pid, fd)?;
+        if let Obj::Drm { client, .. } = self.files[&file].obj {
+            return self.drm_ioctl(tid, client, req, arg);
+        }
         let console = matches!(self.files[&file].obj, Obj::Dev(crate::vfs::Dev::Console, _));
         match req {
             0x5401 if console => {
@@ -868,7 +870,7 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
-    fn mmap<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, a: [u64; 6]) -> SysResult {
+    fn mmap<H: Host<Space = S>>(&mut self, _host: &mut H, tid: Id, a: [u64; 6]) -> SysResult {
         const SHARED: u64 = 1;
         const FIXED: u64 = 0x10;
         const ANON: u64 = 0x20;
@@ -885,31 +887,38 @@ impl<S: UserSpace> Linux<S> {
                 .map_anon(addr, len, prot, VmaKind::Anon, fixed, noreplace)
                 .map(|x| Ret::Val(x as i64));
         }
+        // A GPU dumb buffer: shared device memory.
+        let pid = self.pid_of(tid)?;
+        if let Obj::Drm { client, .. } = self.file(pid, fd)?.obj {
+            let writable_fd = self.file(pid, fd)?.flags & o::ACCMODE != o::RDONLY;
+            return self.drm_mmap(tid, client, writable_fd, addr, len, prot, flags & SHARED != 0, fixed, off);
+        }
         // A private copy of a file (a shared writable mapping cannot be kept
         // coherent with PopcornFS).
         if flags & SHARED != 0 && prot.contains(Prot::WRITE) {
             return Err(ENODEV);
         }
-        let pid = self.pid_of(tid)?;
+        if prot.is_wx() {
+            return Err(EACCES);
+        }
         let f = self.file(pid, fd)?;
         let Obj::Vol { cap, dir: false, .. } = f.obj else { return Err(ENODEV) };
         if f.flags & o::ACCMODE == o::WRONLY {
             return Err(EACCES);
         }
+        // Read the file first (a job), then map: nothing changes before it.
         let agent = self.cfg.agent;
-        let start = self.mm(tid)?.map_anon(addr, len, prot, VmaKind::File, fixed, noreplace)?;
-        let pages = crate::mm::page_up(len) / PAGE;
-        for i in 0..pages {
-            let mut b = alloc::vec![0u8; PAGE as usize];
-            let n = host
-                .fs(|v, r| v.read(r, agent, cap, off + i * PAGE, &mut b))
-                .ok_or(EIO)?
-                .map_err(crate::linux::from_service)?;
-            if n == 0 {
-                break;
+        let span = crate::mm::page_up(len).min(MAX_FILE_MAP);
+        let FsVal::Data(data) = self.fs(FsJob::Read { agent, cap, off, len: span as usize })? else {
+            return Err(EIO);
+        };
+        let mm = self.mm(tid)?;
+        let start = mm.map_anon(addr, len, prot, VmaKind::File, fixed, noreplace)?;
+        for (i, chunk) in data.chunks(PAGE as usize).enumerate() {
+            if let Err(e) = mm.fill(start + i as u64 * PAGE, chunk) {
+                let _ = mm.munmap(start, len);
+                return Err(e);
             }
-            b.truncate(n);
-            self.mm(tid)?.fill(start + i * PAGE, &b)?;
         }
         Ok(Ret::Val(start as i64))
     }
@@ -946,6 +955,14 @@ impl<S: UserSpace> Linux<S> {
             return Err(EPERM);
         }
         let pid = self.pid_of(tid)?;
+        // fork: copy the address space first (a job; the parent's space is
+        // checked out meanwhile). Nothing below runs before it is done.
+        let forked = if flags & (cf::THREAD | cf::VM) == 0 {
+            let parent_mm = self.procs.get(&pid).ok_or(ESRCH)?.mm;
+            Some(self.fork_job(parent_mm)?)
+        } else {
+            None
+        };
         let mut c = ctx.clone();
         c.set_return(0);
         if newsp != 0 {
@@ -977,18 +994,20 @@ impl<S: UserSpace> Linux<S> {
         // A new process: shared memory (vfork / CLONE_VM) or a copy (fork).
         let parent = &self.procs[&pid];
         let (comm, rights, parent_mm) = (parent.comm.clone(), parent.rights, parent.mm);
-        let (agent, to_agent, vol) = self.new_agent(host, &comm, rights)?;
-        let mm = if flags & cf::VM != 0 {
-            self.mms.get_mut(&parent_mm).ok_or(EFAULT)?.users += 1;
-            parent_mm
-        } else {
-            let forked = host.new_space().and_then(|space| self.mms[&parent_mm].mm.fork(space));
-            match forked {
-                Ok(m) => self.install_mm(m),
-                Err(e) => {
-                    self.drop_agent(host, agent, to_agent);
-                    return Err(e);
+        let crate::linux::NewAgent { agent, to: to_agent, vol, gpu } = match self.new_agent(host, &comm, rights) {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(m) = forked {
+                    self.deferred.release.push(m);
                 }
+                return Err(e);
+            }
+        };
+        let mm = match forked {
+            Some(m) => self.install_mm(m),
+            None => {
+                self.mms.get_mut(&parent_mm).ok_or(EFAULT)?.users += 1;
+                parent_mm
             }
         };
         let parent = &self.procs[&pid];
@@ -1014,6 +1033,7 @@ impl<S: UserSpace> Linux<S> {
             agent,
             to_agent,
             vol,
+            gpu,
             rights,
             exiting: None,
             zombie: None,
@@ -1059,7 +1079,10 @@ impl<S: UserSpace> Linux<S> {
         if let Route::Proc(rest) = vfs::route(&abs)? {
             abs = procfs::readlink(self, pid, &rest).map_err(|_| EACCES)?;
         }
-        let loaded = self.load_program(host, pid, &abs, argv, envp)?;
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        let job =
+            LoadJob { auth: Some((p.agent, p.vol)), agent: self.cfg.agent, vol: self.cfg.vol, path: abs, argv, envp };
+        let loaded = self.load_job(job)?;
         // Point of no return: the old image goes, other threads die.
         self.kill_threads(pid, Some(tid));
         let new_mm = self.install_mm(loaded.mm);

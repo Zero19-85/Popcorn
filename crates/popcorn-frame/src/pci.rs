@@ -293,6 +293,26 @@ pub fn set_bus_master(addr: PciAddress, on: bool) -> Result<(), PciError> {
     Ok(())
 }
 
+/// Every capability in the function's list, as `(id, offset)` in list
+/// order (at most 48; a malformed list ends the walk).
+pub fn capabilities(addr: PciAddress) -> Vec<(u8, u16)> {
+    let mut out = Vec::new();
+    let Some(status) = read32(addr, 4) else { return out };
+    if status & STATUS_CAP_LIST == 0 {
+        return out;
+    }
+    let mut ptr = (read32(addr, 0x34).unwrap_or(0) & 0xfc) as u16;
+    for _ in 0..48 {
+        if ptr < 0x40 {
+            break;
+        }
+        let Some(v) = read32(addr, ptr) else { break };
+        out.push((v as u8, ptr));
+        ptr = ((v >> 8) & 0xfc) as u16;
+    }
+    out
+}
+
 /// Offset of capability `id`, if present.
 pub fn find_capability(addr: PciAddress, id: u8) -> Option<u16> {
     if read32(addr, 4)? & STATUS_CAP_LIST == 0 {

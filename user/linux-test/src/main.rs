@@ -13,10 +13,17 @@
 //!   `argv[0]` set to the word) or absolute paths.
 //! * `suite`: the integration tests (processes, threads, futexes, pipes,
 //!   `/proc`, memory, files, preemption); prints one line per test.
+//! * `drm [HOLD_MS]`: the DRM/KMS test: opens `/dev/dri/card0`, queries
+//!   modes, creates and maps a dumb buffer, draws [`drm::pattern`], shows
+//!   it on the first CRTC, flushes, prints `lxtest-drm: ready` and holds the
+//!   picture for `HOLD_MS` (the self-test screenshots it), then tears
+//!   everything down.
 //! * tools: `echo`, `cat`, `wc`, `upper`, `ls`, `ps`, `sleep`, `exit`,
 //!   `true`, `false`.
 
 #![forbid(unsafe_code)]
+
+mod drm;
 
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -55,6 +62,7 @@ fn main() -> ExitCode {
         "exit" => rest.first().and_then(|s| s.parse().ok()).unwrap_or(0),
         "true" => 0,
         "false" => 1,
+        "drm" => drm::run(rest),
         other => {
             eprintln!("lxtest: unknown command '{other}'");
             127

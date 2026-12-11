@@ -6,7 +6,7 @@
 //! namespace is PopcornFS at `/`, with three kernel-backed trees mounted
 //! over it: `/proc` (processes and kernel state), `/sys` (CPU topology,
 //! PopcornFS info) and `/dev` (null, zero, full, console, tty, random,
-//! urandom).
+//! urandom, and the GPU nodes `dri/card0` and `dri/renderD128`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -81,6 +81,10 @@ pub const DEVICES: &[(&str, Dev, u32, u32)] = &[
     ("console", Dev::Console, 5, 1),
 ];
 
+/// DRM nodes under `/dev/dri`: (name, node, major, minor).
+pub const DRI_NODES: &[(&str, popcorn_gpu::kms::Node, u32, u32)] =
+    &[("card0", popcorn_gpu::kms::Node::Primary, 226, 0), ("renderD128", popcorn_gpu::kms::Node::Render, 226, 128)];
+
 /// Encode a device number like glibc's `makedev`.
 pub fn makedev(major: u32, minor: u32) -> u64 {
     (u64::from(major & 0xfff) << 8) | u64::from(minor & 0xff) | (u64::from(minor & !0xff) << 12)
@@ -99,6 +103,10 @@ pub enum Route {
     DevDir,
     /// A device.
     Dev(Dev, u64),
+    /// `/dev/dri`.
+    DriDir,
+    /// A DRM node (with its device number).
+    Dri(popcorn_gpu::kms::Node, u64),
 }
 
 /// Route a normalised path.
@@ -119,6 +127,12 @@ pub fn route(path: &str) -> Result<Route, Errno> {
     if let Some(r) = under("/dev") {
         if r.is_empty() {
             return Ok(Route::DevDir);
+        }
+        if r == "dri" {
+            return Ok(Route::DriDir);
+        }
+        if let Some(name) = r.strip_prefix("dri/") {
+            return DRI_NODES.iter().find(|d| d.0 == name).map(|d| Route::Dri(d.1, makedev(d.2, d.3))).ok_or(ENOENT);
         }
         return DEVICES.iter().find(|d| d.0 == r).map(|d| Route::Dev(d.1, makedev(d.2, d.3))).ok_or(ENOENT);
     }

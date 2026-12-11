@@ -10,6 +10,9 @@
 extern crate alloc;
 
 mod console;
+mod gpu;
+#[cfg(feature = "selftest-gpu")]
+mod gputest;
 #[cfg(feature = "selftest")]
 mod hwtest;
 mod ipc;
@@ -85,6 +88,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
     platform::init_ring3();
     ipc::init();
     storage::init();
+    gpu::init();
     linux::init();
 
     #[cfg(feature = "selftest")]

@@ -11,6 +11,14 @@
 //!   kept, so `mprotect` back restores the contents).
 //! * Every page is accounted: [`Mm::release`] gives each one back to the
 //!   space (`free_page`), so a process leaves nothing behind.
+//! * **Device mappings** (`MAP_SHARED` of a `/dev/dri` dumb buffer) map
+//!   shared device memory ([`UserSpace::Shared`]) eagerly, rw- or r--,
+//!   **never executable**. They are not private pages (not counted in
+//!   [`Mm::pages`]), are shared with a forked child, cannot be re-protected
+//!   or resized, and are removed whole: an `munmap` touching any part of
+//!   one removes all of it. The kernel does not copy to or from them
+//!   (`EFAULT`), as the frame exposes shared memory to the kernel only as
+//!   atomics.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -99,10 +107,14 @@ impl Prot {
 }
 
 /// Where a process's pages come from and go to (the frame's address space
-/// in the kernel, a hash map in host tests).
-pub trait UserSpace {
+/// in the kernel, a hash map in host tests). A clone is another handle to
+/// the *same* space (threads keep running in it while a fork copies it).
+pub trait UserSpace: Clone {
     /// An owned page of memory.
     type Page;
+    /// Shared device memory (GPU buffers): a handle that keeps its pages
+    /// alive while the mapping exists.
+    type Shared: popcorn_gpu::Memory;
     /// A zeroed page with `init` copied to its start.
     fn alloc_page(&self, init: &[u8]) -> Result<Self::Page, Errno>;
     /// Give a page back.
@@ -118,6 +130,12 @@ pub trait UserSpace {
     fn read(&self, va: u64, buf: &mut [u8]) -> Result<(), u64>;
     /// Copy into mapped, writable user memory.
     fn write(&self, va: u64, data: &[u8]) -> Result<(), u64>;
+    /// Map every page of `mem` at `va` (rw- if `writable`, else r--; never
+    /// executable). The space keeps a handle to `mem` until unmapped.
+    fn map_shared(&self, va: u64, mem: &Self::Shared, writable: bool) -> Result<(), Errno>;
+    /// Remove the mapping [`map_shared`](Self::map_shared) made at `va`
+    /// (all CPUs stop seeing it first).
+    fn unmap_shared(&self, va: u64);
 }
 
 /// What an area holds.
@@ -133,6 +151,15 @@ pub enum VmaKind {
     Anon,
     /// Private copy of a file (`mmap` of a file).
     File,
+    /// Shared device memory (`MAP_SHARED` of a `/dev/dri` buffer).
+    Device,
+}
+
+/// One device mapping: chunks of shared memory mapped back to back.
+struct DeviceMap<M> {
+    end: u64,
+    chunks: Vec<(u64, M)>,
+    writable: bool,
 }
 
 /// One virtual memory area `[start, end)`.
@@ -152,6 +179,7 @@ pub struct Mm<S: UserSpace> {
     vmas: BTreeMap<u64, Vma>,
     mapped: BTreeMap<u64, Prot>,
     parked: BTreeMap<u64, S::Page>,
+    devices: BTreeMap<u64, DeviceMap<S::Shared>>,
     /// Start of the heap.
     pub brk_start: u64,
     /// Current program break.
@@ -197,6 +225,7 @@ impl<S: UserSpace> Mm<S> {
             vmas: BTreeMap::new(),
             mapped: BTreeMap::new(),
             parked: BTreeMap::new(),
+            devices: BTreeMap::new(),
             brk_start: 0,
             brk: 0,
             peak_pages: 0,
@@ -212,6 +241,11 @@ impl<S: UserSpace> Mm<S> {
     /// Pages held (mapped + parked).
     pub fn pages(&self) -> usize {
         self.mapped.len() + self.parked.len()
+    }
+
+    /// Pages of device memory mapped (not private memory).
+    pub fn device_pages(&self) -> usize {
+        self.devices.values().map(|d| d.chunks.iter().map(|c| popcorn_gpu::Memory::pages(&c.1)).sum::<usize>()).sum()
     }
 
     /// Bytes of address space in areas.
@@ -318,8 +352,20 @@ impl<S: UserSpace> Mm<S> {
         self.mapped.range(start..end).map(|(&p, _)| p).chain(self.parked.range(start..end).map(|(&p, _)| p)).collect()
     }
 
-    /// Remove every area and page in `[start, end)` (page aligned).
+    /// Remove every area and page in `[start, end)` (page aligned). A device
+    /// mapping that intersects the range is removed whole.
     pub fn unmap_range(&mut self, start: u64, end: u64) {
+        let (mut start, mut end) = (start, end);
+        let hit: Vec<u64> = self.devices.range(..end).filter(|(_, d)| d.end > start).map(|(&s, _)| s).collect();
+        for s in hit {
+            if let Some(d) = self.devices.remove(&s) {
+                start = start.min(s);
+                end = end.max(d.end);
+                for (va, _) in d.chunks {
+                    self.space.unmap_shared(va);
+                }
+            }
+        }
         self.split(start);
         self.split(end);
         let doomed: Vec<u64> = self.vmas.range(start..end).map(|(&s, _)| s).collect();
@@ -388,6 +434,56 @@ impl<S: UserSpace> Mm<S> {
         Ok(start)
     }
 
+    /// Map shared device memory `chunks` (back to back) for `len` bytes:
+    /// `MAP_SHARED` of a device. Whole chunks are mapped, so the area may be
+    /// longer than `len`. Never executable; `fixed` replaces what is there.
+    pub fn map_device(
+        &mut self,
+        hint: u64,
+        len: u64,
+        prot: Prot,
+        chunks: &[S::Shared],
+        fixed: bool,
+    ) -> Result<u64, Errno> {
+        if prot.contains(Prot::EXEC) {
+            return Err(EACCES);
+        }
+        if prot == Prot::NONE || len == 0 {
+            return Err(EINVAL);
+        }
+        let total: u64 = chunks.iter().map(|c| popcorn_gpu::Memory::pages(c) as u64 * PAGE).sum();
+        if total < page_up(len) {
+            return Err(EINVAL);
+        }
+        // Buffer memory is mapped in whole chunks, so a short mapping covers
+        // a little more than asked. At a fixed address that would replace
+        // the caller's pages past `len`: refuse it there.
+        if fixed && total != page_up(len) {
+            return Err(EINVAL);
+        }
+        let start = self.map_anon(hint, total, prot, VmaKind::Device, fixed, false)?;
+        let writable = prot.contains(Prot::WRITE);
+        let mut mapped = Vec::with_capacity(chunks.len());
+        let mut va = start;
+        for c in chunks {
+            if let Err(e) = self.space.map_shared(va, c, writable) {
+                for (v, _) in mapped {
+                    self.space.unmap_shared(v);
+                }
+                self.vmas.remove(&start);
+                return Err(e);
+            }
+            mapped.push((va, c.clone()));
+            va += popcorn_gpu::Memory::pages(c) as u64 * PAGE;
+        }
+        self.devices.insert(start, DeviceMap { end: start + total, chunks: mapped, writable });
+        Ok(start)
+    }
+
+    fn touches_device(&self, start: u64, end: u64) -> bool {
+        self.devices.range(..end).next_back().is_some_and(|(_, d)| d.end > start)
+    }
+
     /// `munmap`.
     pub fn munmap(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
         if !addr.is_multiple_of(PAGE) || len == 0 {
@@ -411,6 +507,9 @@ impl<S: UserSpace> Mm<S> {
         let (_, v) = self.vma(addr).ok_or(EFAULT)?;
         if old_end > v.end {
             return Err(EFAULT);
+        }
+        if v.kind == VmaKind::Device {
+            return Err(EINVAL);
         }
         if new <= old {
             self.unmap_range(addr + new, old_end);
@@ -440,6 +539,17 @@ impl<S: UserSpace> Mm<S> {
         while at < end {
             let (_, v) = self.vma(at).ok_or(ENOMEM)?;
             at = v.end;
+        }
+        // Device mappings keep the permissions they were mapped with.
+        if self.touches_device(addr, end) {
+            let same = self.vmas.range(..end).filter(|(_, v)| v.end > addr).all(|(_, v)| v.prot == prot);
+            return if same {
+                Ok(())
+            } else if prot.contains(Prot::EXEC) {
+                Err(EACCES)
+            } else {
+                Err(EINVAL)
+            };
         }
         self.split(addr);
         self.split(end);
@@ -492,7 +602,9 @@ impl<S: UserSpace> Mm<S> {
             return Err(EFAULT);
         }
         let (_, v) = self.vma(addr).ok_or(EFAULT)?;
-        if !access.allowed(v.prot) {
+        // Device pages are always mapped: a fault there is a violation, and
+        // the kernel does not copy through them.
+        if !access.allowed(v.prot) || v.kind == VmaKind::Device {
             return Err(EFAULT);
         }
         self.populate(page, v.prot, &[])?;
@@ -504,6 +616,9 @@ impl<S: UserSpace> Mm<S> {
     /// with the area's permissions (file mappings).
     pub fn fill(&mut self, page: u64, init: &[u8]) -> Result<(), Errno> {
         let (_, v) = self.vma(page).ok_or(EFAULT)?;
+        if v.kind == VmaKind::Device {
+            return Err(EFAULT);
+        }
         if !page.is_multiple_of(PAGE) || init.len() > PAGE as usize {
             return Err(EINVAL);
         }
@@ -659,6 +774,21 @@ impl<S: UserSpace> Mm<S> {
                 return Err(e);
             }
         }
+        // Shared mappings stay shared: the child maps the same memory.
+        for (&start, d) in &self.devices {
+            let mut chunks = Vec::with_capacity(d.chunks.len());
+            for (va, c) in &d.chunks {
+                if let Err(e) = m.space.map_shared(*va, c, d.writable) {
+                    for (v, _) in chunks {
+                        m.space.unmap_shared(v);
+                    }
+                    m.release();
+                    return Err(e);
+                }
+                chunks.push((*va, c.clone()));
+            }
+            m.devices.insert(start, DeviceMap { end: d.end, chunks, writable: d.writable });
+        }
         Ok(m)
     }
 
@@ -667,6 +797,11 @@ impl<S: UserSpace> Mm<S> {
         let pages: Vec<u64> = self.mapped.keys().chain(self.parked.keys()).copied().collect();
         for p in pages {
             self.drop_page(p);
+        }
+        for (_, d) in core::mem::take(&mut self.devices) {
+            for (va, _) in d.chunks {
+                self.space.unmap_shared(va);
+            }
         }
         self.vmas.clear();
         self.space
@@ -681,12 +816,14 @@ impl<S: UserSpace> Mm<S> {
                 VmaKind::Image => exe,
                 VmaKind::Heap => "[heap]",
                 VmaKind::Stack => "[stack]",
+                VmaKind::Device => "/dev/dri/card0",
                 VmaKind::Anon | VmaKind::File => "",
             };
+            let share = if v.kind == VmaKind::Device { 's' } else { 'p' };
             let _ = writeln!(
                 out,
-                "{:08x}-{:08x} {}{}{}p 00000000 00:00 0 {}",
-                s, v.end, l[0] as char, l[1] as char, l[2] as char, name
+                "{:08x}-{:08x} {}{}{}{} 00000000 00:00 0 {}",
+                s, v.end, l[0] as char, l[1] as char, l[2] as char, share, name
             );
         }
         out
@@ -707,6 +844,8 @@ pub(crate) mod mock {
         pub pages: HashMap<u64, (Box<[u8; 4096]>, Prot)>,
         pub live: i64,
         pub allocs: u64,
+        /// Shared mappings: start -> (memory, writable).
+        pub shared: HashMap<u64, (popcorn_gpu::soft::SoftMemory, bool)>,
     }
 
     /// Shared so tests can inspect it after handing a clone to an `Mm`.
@@ -720,10 +859,31 @@ pub(crate) mod mock {
         pub fn prot(&self, va: u64) -> Option<Prot> {
             self.0.borrow().pages.get(&va).map(|p| p.1)
         }
+        /// The shared memory mapped at `va` (start of a chunk) and whether it is writable.
+        pub fn shared_at(&self, va: u64) -> Option<(popcorn_gpu::soft::SoftMemory, bool)> {
+            self.0.borrow().shared.get(&va).cloned()
+        }
+        /// Shared chunks mapped.
+        pub fn shared_maps(&self) -> usize {
+            self.0.borrow().shared.len()
+        }
     }
 
     impl UserSpace for MockSpace {
         type Page = Box<[u8; 4096]>;
+        type Shared = popcorn_gpu::soft::SoftMemory;
+        fn map_shared(&self, va: u64, mem: &Self::Shared, writable: bool) -> Result<(), Errno> {
+            let mut s = self.0.borrow_mut();
+            let pages = popcorn_gpu::Memory::pages(mem) as u64;
+            for i in 0..pages {
+                assert!(!s.pages.contains_key(&(va + i * PAGE)), "mock: shared over private at {va:#x}");
+            }
+            assert!(s.shared.insert(va, (mem.clone(), writable)).is_none(), "mock: double shared map");
+            Ok(())
+        }
+        fn unmap_shared(&self, va: u64) {
+            assert!(self.0.borrow_mut().shared.remove(&va).is_some(), "mock: unmap of unmapped shared {va:#x}");
+        }
         fn alloc_page(&self, init: &[u8]) -> Result<Self::Page, Errno> {
             let mut s = self.0.borrow_mut();
             s.live += 1;
