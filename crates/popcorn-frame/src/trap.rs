@@ -281,14 +281,25 @@ fn fallback(frame: &TrapFrame, ctx: &TrapContext) {
 
 /// Rust side of the common entry stub.
 pub(crate) extern "C" fn dispatch(frame: &TrapFrame) {
+    let from_user = frame.cs & 3 == 3;
     // External interrupts and IPIs (never exceptions: devices and IPIs can
     // only target allocated vectors >= 0x40 or frame vectors).
     if frame.vector >= 32 {
-        crate::irq::dispatch(frame.vector as u8);
+        let vector = frame.vector as u8;
+        crate::irq::dispatch(vector);
+        // The timer preempts Ring 3: hand control back to the kernel.
+        if from_user && vector == crate::irq::TIMER_VECTOR {
+            crate::user::exit_from_trap(frame, 0, true);
+        }
         return;
     }
     // Capture CR2 first: any nested #PF would overwrite it.
     let ctx = TrapContext { cr2: cpu::read_cr2(), cr3: cpu::read_cr3() };
+    // Exceptions raised by user code become an exit of `user::run`, never a
+    // kernel fault. NMI, #DF and #MC are machine events, not user faults.
+    if from_user && !matches!(frame.vector, 2 | 8 | 18) {
+        crate::user::exit_from_trap(frame, ctx.cr2, false);
+    }
     match handler() {
         Some(h) => h(frame, &ctx),
         None => fallback(frame, &ctx),

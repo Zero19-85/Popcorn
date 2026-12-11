@@ -21,6 +21,7 @@ pub mod budget;
 pub mod sched;
 
 pub use agent::{Agent, AgentCheckpoint, AgentError, AgentId, AgentState, Object, Registry};
+pub use audit::{AuditEntry, AuditKind, AuditLog};
 pub use budget::{Budget, BudgetExceeded, Resource};
 pub use sched::{Pid, Process, ThreadInfo, ThreadState, Tid};
 

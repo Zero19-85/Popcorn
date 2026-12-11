@@ -11,6 +11,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "popcorn-bus"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-cap",
+ "popcorn-frame",
+ "popcorn-ring",
+]
+
+[[package]]
 name = "popcorn-cap"
 version = "3.0.0"
 
@@ -41,18 +51,29 @@ name = "popcorn-kernel"
 version = "3.0.0"
 dependencies = [
  "popcorn-agent",
+ "popcorn-bus",
  "popcorn-cap",
  "popcorn-console",
  "popcorn-frame",
  "popcorn-hal",
  "popcorn-iommu",
  "popcorn-mm",
+ "popcorn-ring",
 ]
 
 [[package]]
 name = "popcorn-mm"
 version = "3.0.0"
 dependencies = [
+ "popcorn-frame",
+]
+
+[[package]]
+name = "popcorn-ring"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-cap",
  "popcorn-frame",
 ]
 

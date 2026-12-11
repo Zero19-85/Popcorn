@@ -22,6 +22,29 @@ pub enum AuditKind {
     Resumed,
     Checkpointed,
     Note,
+    /// A ring was created for the agent (a = ring id).
+    RingCreated,
+    /// The agent attached to a ring (a = ring id, b = role).
+    RingAttached,
+    /// A ring operation was refused (a = ring id or 0, b = reason code).
+    RingDenied,
+    /// The agent registered an intent schema (a = schema id, b = name hash).
+    SchemaRegistered,
+    /// The agent connected to an intent (a = schema id, b = connection id).
+    IntentConnected,
+    /// The agent sent an intent (a = schema id, b = message hash).
+    IntentSent,
+    /// An intent operation was refused for lack of authority (a = schema or
+    /// namespace id, b = reason code).
+    IntentDenied,
+    /// The agent's intent message failed schema validation (a = schema id, b = reason code).
+    IntentRejected,
+    /// The agent handled an intent (a = schema id, b = message hash).
+    IntentHandled,
+    /// The agent gave up a capability (a = capabilities removed, its derivations included).
+    Deleted,
+    /// The agent destroyed a ring it owned (a = ring id).
+    RingDestroyed,
 }
 
 /// One immutable log record.

@@ -482,7 +482,7 @@ const AGENTS_EXPECT: &[&str] = &[
     "revoked alpha's cap -> stale",
     "process roots freed",
     "selftest: agents OK",
-    "Phase 2.3 complete",
+    "Phase 3.1 complete",
 ];
 
 const SMP_EXPECT: &[&str] = &[
@@ -500,7 +500,7 @@ const SMP_EXPECT: &[&str] = &[
     "2 thread(s)/core",
     "SMT siblings: (0,1) (2,3)",
     "selftest: smp OK",
-    "Phase 2.3 complete",
+    "Phase 3.1 complete",
 ];
 
 const IOMMU_EXPECT: &[&str] = &[
@@ -516,14 +516,57 @@ const IOMMU_EXPECT: &[&str] = &[
     "edu MSI vector",
     "e1000e 0000:00:02.0 MSI-X entry 0",
     "selftest: iommu OK",
-    "Phase 2.3 complete",
+    "Phase 3.1 complete",
 ];
+
+const RING_EXPECT: &[&str] = &[
+    "ring 3      SYSCALL/SYSRET on 4/4 CPUs",
+    "selftest: ring SPSC 200000 x 64 B payloads cpu1 -> cpu2",
+    "zero-copy;",
+    "selftest: ring capabilities: wrong agent/right/handle refused, revocation stops every endpoint, all audited",
+    "selftest: ring MPSC 3 producers (cpu1-3) -> cpu0: 120000 entries",
+    "per-producer FIFO kept",
+    "selftest: ring OK",
+    "Phase 3.1 complete",
+];
+
+const BUS_EXPECT: &[&str] = &[
+    "ipc         popcorn-ring (lock-free SPSC/MPSC, capability-gated); intent bus: namespaces file, window, agent, sys",
+    "file.open",
+    "selftest: bus 5000 file.open intents app@cpu1 -> fs@cpu2",
+    "messages read in place, every reply checked",
+    "rogue 2 refusals audited",
+    "selftest: bus sys.status -> 4 CPUs online",
+    "selftest: bus OK",
+    "Phase 3.1 complete",
+];
+
+const USER_EXPECT: &[&str] = &[
+    "ring 3      SYSCALL/SYSRET on 4/4 CPUs",
+    "selftest: cpu0 20000 SYSCALL/SYSRET round trips",
+    "selftest: cpu1 20000 SYSCALL/SYSRET round trips",
+    "selftest: Ring 3 produced 1000 SQEs into a shared SPSC ring",
+    "selftest: user faults -> exits: kernel read #PF(5), cli #GP, code write #PF(7), NX stack #PF(0x15), unmapped #PF(0x14)",
+    "selftest: Ring 3 spin loop preempted 5x by the x2APIC timer and resumed",
+    "selftest: address space dropped",
+    "selftest: user OK",
+    "Phase 3.1 complete",
+];
+
+const fn smp_case(
+    name: &'static str,
+    feature: &'static str,
+    no_la57: bool,
+    expect: &'static [&'static str],
+) -> SelfTest {
+    SelfTest { name, feature, memory: "512M", no_la57, smp: "4", qemu: &[], exit: EXIT_FINISHED, expect }
+}
 
 const SELFTESTS: &[SelfTest] = &[
     case(
         "bp",
         EXIT_FINISHED,
-        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 2.3 complete"],
+        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 3.1 complete"],
     ),
     case("de", EXIT_TRAP_DUMPED, &["*** CPU EXCEPTION: #DE Divide Error (vector 0) ***"]),
     case(
@@ -605,7 +648,7 @@ const SELFTESTS: &[SelfTest] = &[
             "Box<align 4096>",
             "all frames returned",
             "selftest: heap OK",
-            "Phase 2.3 complete",
+            "Phase 3.1 complete",
         ],
     ),
     case("agents", EXIT_FINISHED, AGENTS_EXPECT),
@@ -681,6 +724,10 @@ const SELFTESTS: &[SelfTest] = &[
         exit: EXIT_FINISHED,
         expect: IOMMU_EXPECT,
     },
+    smp_case("ring", "ring", false, RING_EXPECT),
+    smp_case("bus", "bus", false, BUS_EXPECT),
+    smp_case("user", "user", false, USER_EXPECT),
+    smp_case("user-4level", "user", true, USER_EXPECT),
 ];
 
 /// Never acceptable in any self-test log.
@@ -883,6 +930,10 @@ fn test() -> Result {
         "popcorn-hal",
         "-p",
         "popcorn-iommu",
+        "-p",
+        "popcorn-ring",
+        "-p",
+        "popcorn-bus",
     ]))
 }
 

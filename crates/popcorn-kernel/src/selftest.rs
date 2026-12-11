@@ -95,6 +95,15 @@ pub fn run() {
     #[cfg(feature = "selftest-iommu")]
     crate::hwtest::iommu();
 
+    #[cfg(feature = "selftest-ring")]
+    crate::ipctest::ring();
+
+    #[cfg(feature = "selftest-bus")]
+    crate::ipctest::bus();
+
+    #[cfg(feature = "selftest-user")]
+    crate::usertest::user();
+
     #[cfg(feature = "selftest-thread-stack-overflow")]
     {
         let mut p = popcorn_agent::Process::kernel("overflow");

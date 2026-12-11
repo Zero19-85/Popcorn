@@ -40,6 +40,12 @@ pub(crate) struct PerCpu {
     self_ptr: AtomicU64,
     /// Initial RSP of the AP's idle context (`ap_entry` loads it).
     boot_stack: AtomicU64,
+    /// Kernel RSP saved by `user::enter_user` while Ring 3 runs.
+    pub(crate) user_krsp: AtomicU64,
+    /// `*mut UserContext` of the Ring-3 context running on this CPU (0 = none).
+    pub(crate) user_ctx: AtomicU64,
+    /// Scratch slot for the user RSP in the SYSCALL entry.
+    pub(crate) user_scratch: AtomicU64,
     // ----
     index: u32,
     apic_id: AtomicU32,
@@ -64,9 +70,20 @@ pub(crate) struct PerCpu {
     _stacks: Option<[KernelStack; 4]>,
 }
 
+/// GS-relative offsets used by assembly.
+pub(crate) const GS_USER_KRSP: usize = 16;
+pub(crate) const GS_USER_CTX: usize = 24;
+pub(crate) const GS_USER_SCRATCH: usize = 32;
+/// GS-relative offset of this CPU's TSS.RSP0.
+pub(crate) const GS_TSS_RSP0: usize = core::mem::offset_of!(PerCpu, tss) + 4;
+
 const _: () = {
     assert!(core::mem::offset_of!(PerCpu, self_ptr) == 0);
     assert!(core::mem::offset_of!(PerCpu, boot_stack) == 8);
+    assert!(core::mem::offset_of!(PerCpu, user_krsp) == GS_USER_KRSP);
+    assert!(core::mem::offset_of!(PerCpu, user_ctx) == GS_USER_CTX);
+    assert!(core::mem::offset_of!(PerCpu, user_scratch) == GS_USER_SCRATCH);
+    assert!(core::mem::offset_of!(TaskStateSegment, privilege_stacks) == 4);
 };
 
 // SAFETY: every field is an atomic, a lock, or immutable after construction,
@@ -81,6 +98,9 @@ impl PerCpu {
         Self {
             self_ptr: AtomicU64::new(0),
             boot_stack: AtomicU64::new(0),
+            user_krsp: AtomicU64::new(0),
+            user_ctx: AtomicU64::new(0),
+            user_scratch: AtomicU64::new(0),
             index,
             apic_id: AtomicU32::new(0),
             online: AtomicBool::new(false),
@@ -115,7 +135,7 @@ impl PerCpu {
         unsafe { core::ptr::write_unaligned(&raw mut (*p).privilege_stacks[0], rsp0) }
     }
 
-    fn rsp0(&self) -> u64 {
+    pub(crate) fn rsp0(&self) -> u64 {
         let p = self.tss_ptr();
         // SAFETY: as for `set_rsp0`; an unaligned volatile-free read of a u64.
         unsafe { core::ptr::read_unaligned(&raw const (*p).privilege_stacks[0]) }
@@ -426,6 +446,7 @@ extern "C" fn ap_entry() -> ! {
 extern "C" fn ap_main(cpu: &'static PerCpu) -> ! {
     load_cpu_tables(cpu);
     crate::idt::load();
+    crate::user::init_cpu();
     // Join shootdowns: take the current generation as acknowledged, go
     // online, then drop anything cached before (covers a request whose
     // initiator did not see us online yet).

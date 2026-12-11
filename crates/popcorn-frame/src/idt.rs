@@ -118,7 +118,16 @@ unsafe extern "C" fn stub_with_error<const V: u8>() {
     naked_asm!("push {v}", "jmp {common}", v = const V, common = sym common_entry)
 }
 
-/// Save all GPRs, call `trap::dispatch(&TrapFrame)`, restore, `iretq`.
+/// Save all GPRs, make the kernel GS base active, call
+/// `trap::dispatch(&TrapFrame)`, restore, `iretq`.
+///
+/// GS: the decision to `swapgs` is made from the GS base itself (kernel
+/// per-CPU blocks live in the higher half; user code can never load a
+/// higher-half GS base: no FSGSBASE, and segment loads give 32-bit bases), so
+/// it is also right for an NMI/#MC that hits between a `swapgs` and the
+/// following `sysretq`/`iretq`, or in the first instruction of the SYSCALL
+/// entry. RBX (callee-saved, already pushed) remembers it for the way out.
+/// RFLAGS is reset to 0x2 (DF and AC clear) before Rust runs.
 ///
 /// Alignment: in 64-bit mode the CPU aligns RSP to 16 before pushing its
 /// 5-qword frame; with error code + vector (7 qwords) and 15 GPRs the total is
@@ -143,9 +152,22 @@ unsafe extern "C" fn common_entry() {
         "push r13",
         "push r14",
         "push r15",
+        "xor ebx, ebx",
+        "mov ecx, {gs_base}",
+        "rdmsr",
+        "test edx, edx",
+        "js 2f",
+        "swapgs",
+        "mov ebx, 1",
+        "2:",
+        "push 2",
+        "popfq",
         "mov rdi, rsp",
-        "cld",
         "call {dispatch}",
+        "test ebx, ebx",
+        "jz 3f",
+        "swapgs",
+        "3:",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -164,6 +186,7 @@ unsafe extern "C" fn common_entry() {
         "add rsp, 16",
         "iretq",
         dispatch = sym trap::dispatch,
+        gs_base = const crate::cpu::MSR_GS_BASE,
     )
 }
 

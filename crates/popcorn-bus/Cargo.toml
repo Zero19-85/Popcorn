@@ -1,0 +1,16 @@
+[package]
+name = "popcorn-bus"
+description = "Popcorn typed semantic intent bus: capability-scoped schemas, zero-copy messages, audited dispatch."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+popcorn-frame.workspace = true
+popcorn-cap.workspace = true
+popcorn-agent.workspace = true
+popcorn-ring.workspace = true
+
+[lints]
+workspace = true

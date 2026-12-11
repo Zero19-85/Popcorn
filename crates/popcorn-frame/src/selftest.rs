@@ -172,3 +172,212 @@ unsafe extern "C" fn check_callee_saved(f: extern "C" fn(), salt: u64) -> u64 {
         s12 = const sentinel(12), s13 = const sentinel(13), s14 = const sentinel(14), s15 = const sentinel(15),
     )
 }
+
+// ---------------------------------------------------------------------------
+// Ring-3 test program
+// ---------------------------------------------------------------------------
+
+/// Modes of the Ring-3 test program (passed in RDI; see [`user_test_program`]).
+pub mod user_mode {
+    /// RSI = n: `n` echo syscalls (nr 1, expects arg + 1), with sentinels in
+    /// every other register checked afterwards; also loads a null GS selector
+    /// and checks that an unknown syscall returns -38. Exits (0, n).
+    pub const ECHO: u64 = 0;
+    /// RSI = SQ ring, RDX = CQ ring, R10 = n, R8 = SQ capacity, R9 = CQ
+    /// capacity: submit `n` ADD SQEs (4 words: op 1, user_data i, i, 1000)
+    /// through a shared-memory SPSC ring, ring the doorbell (nr 2), reap the
+    /// CQEs (user_data, result) in order. Exits (0, sum of results, doorbells).
+    pub const RING: u64 = 1;
+    /// Read the address in RSI (a kernel address: must fault).
+    pub const READ_KERNEL: u64 = 2;
+    /// Execute `cli` (privileged: must fault).
+    pub const PRIVILEGED: u64 = 3;
+    /// Write to its own (read-only) code page (must fault).
+    pub const WRITE_CODE: u64 = 4;
+    /// Spin forever counting in RBX (only the timer gets it out).
+    pub const SPIN: u64 = 5;
+    /// Jump onto its (no-execute) stack (must fault).
+    pub const EXEC_STACK: u64 = 6;
+}
+
+/// Syscall numbers used by the test program.
+pub mod user_sys {
+    /// exit(status, value, extra).
+    pub const EXIT: u64 = 0;
+    /// echo(x) -> x + 1.
+    pub const ECHO: u64 = 1;
+    /// ring doorbell -> entries processed (negative = error).
+    pub const RING_ENTER: u64 = 2;
+}
+
+core::arch::global_asm!(
+    ".pushsection .rodata.popcorn_user_test, \"a\"",
+    ".balign 16",
+    ".global __popcorn_user_test_start",
+    ".hidden __popcorn_user_test_start",
+    "__popcorn_user_test_start:",
+    "cmp rdi, 0", "je 10f",
+    "cmp rdi, 1", "je 20f",
+    "cmp rdi, 2", "je 30f",
+    "cmp rdi, 3", "je 40f",
+    "cmp rdi, 4", "je 50f",
+    "cmp rdi, 5", "je 60f",
+    "cmp rdi, 6", "je 70f",
+    "mov edi, 0xdead",
+    "jmp 99f",
+    // ---- echo ----
+    "10:",
+    "xor eax, eax",
+    "mov gs, ax",
+    "mov r15, rsi",
+    "xor r14d, r14d",
+    "mov rbx, {s3}", "mov rbp, {s5}", "mov r12, {s12}", "mov r13, {s13}",
+    "mov rdx, {s2}", "mov r8, {s8}", "mov r9, {s9}", "mov r10, {s10}", "mov rsi, {s6}",
+    "11:",
+    "cmp r14, r15",
+    "jae 12f",
+    "mov eax, 1",
+    "mov rdi, r14",
+    "syscall",
+    "lea rcx, [r14 + 1]",
+    "cmp rax, rcx",
+    "jne 18f",
+    "inc r14",
+    "jmp 11b",
+    "12:",
+    "mov rcx, {s3}", "cmp rbx, rcx", "jne 18f",
+    "mov rcx, {s5}", "cmp rbp, rcx", "jne 18f",
+    "mov rcx, {s12}", "cmp r12, rcx", "jne 18f",
+    "mov rcx, {s13}", "cmp r13, rcx", "jne 18f",
+    "mov rcx, {s2}", "cmp rdx, rcx", "jne 18f",
+    "mov rcx, {s8}", "cmp r8, rcx", "jne 18f",
+    "mov rcx, {s9}", "cmp r9, rcx", "jne 18f",
+    "mov rcx, {s10}", "cmp r10, rcx", "jne 18f",
+    "mov rcx, {s6}", "cmp rsi, rcx", "jne 18f",
+    "mov eax, 0x7777",
+    "syscall",
+    "cmp rax, -38",
+    "jne 18f",
+    "xor edi, edi",
+    "mov rsi, r14",
+    "jmp 99f",
+    "18:",
+    "mov edi, 1",
+    "mov rsi, r14",
+    "jmp 99f",
+    // ---- ring ----
+    "20:",
+    "mov r12, rsi",
+    "mov r13, rdx",
+    "mov r14, r10",
+    "mov rbx, r8",
+    "dec rbx",
+    "dec r9",
+    "xor r15d, r15d",
+    "xor ebp, ebp",
+    "xor r8d, r8d",
+    "xor r10d, r10d",
+    "21:",
+    "cmp r15, r14",
+    "jae 24f",
+    "mov rax, [r12 + 64]",
+    "mov rcx, r15",
+    "sub rcx, rax",
+    "cmp rcx, rbx",
+    "ja 24f",
+    "mov rcx, r15",
+    "and rcx, rbx",
+    "shl rcx, 5",
+    "lea rcx, [r12 + rcx + 128]",
+    "mov qword ptr [rcx], 1",
+    "mov [rcx + 8], r15",
+    "mov [rcx + 16], r15",
+    "mov qword ptr [rcx + 24], 1000",
+    "inc r15",
+    "mov [r12], r15",
+    "jmp 21b",
+    "24:",
+    "mov eax, 2",
+    "inc r10",
+    "syscall",
+    "test rax, rax",
+    "js 28f",
+    "25:",
+    "mov rax, [r13]",
+    "cmp rbp, rax",
+    "je 26f",
+    "mov rcx, rbp",
+    "and rcx, r9",
+    "shl rcx, 4",
+    "lea rcx, [r13 + rcx + 128]",
+    "mov rax, [rcx]",
+    "cmp rax, rbp",
+    "jne 28f",
+    "add r8, [rcx + 8]",
+    "inc rbp",
+    "mov [r13 + 64], rbp",
+    "jmp 25b",
+    "26:",
+    "cmp rbp, r14",
+    "jb 21b",
+    "xor edi, edi",
+    "mov rsi, r8",
+    "mov rdx, r10",
+    "jmp 99f",
+    "28:",
+    "mov edi, 2",
+    "mov rsi, rbp",
+    "jmp 99f",
+    // ---- faults ----
+    "30:",
+    "mov rax, [rsi]",
+    "mov edi, 3",
+    "jmp 99f",
+    "40:",
+    "cli",
+    "mov edi, 4",
+    "jmp 99f",
+    "50:",
+    "lea rax, [rip + 50b]",
+    "mov qword ptr [rax], rax",
+    "mov edi, 5",
+    "jmp 99f",
+    "60:",
+    "xor ebx, ebx",
+    "61:",
+    "inc rbx",
+    "jmp 61b",
+    "70:",
+    "mov rax, rsp",
+    "sub rax, 64",
+    "jmp rax",
+    // ---- exit(rdi, rsi, rdx) ----
+    "99:",
+    "xor eax, eax",
+    "syscall",
+    "ud2",
+    ".global __popcorn_user_test_end",
+    ".hidden __popcorn_user_test_end",
+    "__popcorn_user_test_end:",
+    ".popsection",
+    s2 = const sentinel(2), s3 = const sentinel(3), s5 = const sentinel(5), s6 = const sentinel(6),
+    s8 = const sentinel(8), s9 = const sentinel(9), s10 = const sentinel(10),
+    s12 = const sentinel(12), s13 = const sentinel(13),
+);
+
+unsafe extern "C" {
+    static __popcorn_user_test_start: u8;
+    static __popcorn_user_test_end: u8;
+}
+
+/// Machine code of the position-independent Ring-3 test program (entry at
+/// offset 0; mode in RDI, see [`user_mode`]). Plain bytes in `.rodata`:
+/// the kernel copies them into a user page.
+pub fn user_test_program() -> &'static [u8] {
+    let start = &raw const __popcorn_user_test_start;
+    let end = &raw const __popcorn_user_test_end;
+    // SAFETY: both symbols delimit the bytes emitted by the `global_asm!`
+    // above, in this order, in the kernel's read-only data, which is mapped
+    // for the kernel's whole lifetime and never written.
+    unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
+}

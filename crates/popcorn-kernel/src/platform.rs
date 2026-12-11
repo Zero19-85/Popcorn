@@ -8,7 +8,7 @@ use core::fmt::Write;
 use popcorn_frame::apic::{self, Divide};
 use popcorn_frame::pmtimer::PmTimer;
 use popcorn_frame::sync::{InitOnce, SpinLock};
-use popcorn_frame::{acpi, cpu, ioapic, pci, smp};
+use popcorn_frame::{acpi, cpu, ioapic, pci, smp, user};
 use popcorn_hal::acpi::{self as tables, Dmar, EcamWindow, Fadt, Ivrs, Madt, Sig};
 use popcorn_hal::pci::{self as pcidev, PciDevice};
 use popcorn_hal::time::{self, Calibration};
@@ -309,6 +309,35 @@ pub fn init_apic() {
         },
         TICK_HZ
     );
+}
+
+static RING3: SpinLock<Vec<(usize, user::UserFeatures)>> = SpinLock::new(Vec::new());
+
+fn probe_ring3(_: usize) {
+    RING3.lock().push((smp::cpu_index(), user::features()));
+}
+
+/// Check and report Ring-3 support (SYSCALL/SYSRET MSRs, SMEP, SMAP) on
+/// every online CPU.
+pub fn init_ring3() {
+    for c in 0..smp::cpu_count() {
+        let _ = smp::run_on(c, probe_ring3, 0);
+    }
+    let seen = core::mem::take(&mut *RING3.lock());
+    let ready = seen.iter().filter(|(_, f)| f.syscall).count();
+    let all = |pick: fn(&user::UserFeatures) -> bool| seen.iter().all(|(_, f)| pick(f));
+    let on = |b: bool| if b { "\x1b[92mon\x1b[0m" } else { "\x1b[93moff\x1b[0m" };
+    let bsp = seen.iter().find(|(c, _)| *c == 0).map(|(_, f)| *f).unwrap_or_default();
+    kprintln!(
+        "  ring 3      SYSCALL/SYSRET on {}/{} CPUs (STAR {:#x}, FMASK {:#x}); SMEP {}, SMAP {}; RSP0 per CPU",
+        ready,
+        smp::cpu_count(),
+        bsp.star,
+        bsp.fmask,
+        on(all(|f| f.smep)),
+        on(all(|f| f.smap)),
+    );
+    assert_eq!(ready, seen.len(), "SYSCALL not configured on every CPU");
 }
 
 fn probe_topology(_: usize) {

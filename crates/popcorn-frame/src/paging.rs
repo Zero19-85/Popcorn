@@ -21,6 +21,7 @@
 //! (popcorn-mm's allocator); they become frame-owned on use and go back to it
 //! when freed.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::fmt;
 use core::ptr;
@@ -82,6 +83,13 @@ const WINDOW_AREAS: [(PageSize, u64, usize); 3] = [
     (PageSize::Size2M, 64 << 30, 1 << 15), // 64 GiB of 2 MiB slots
     (PageSize::Size1G, 128 << 30, 64),     // 64 GiB of 1 GiB slots
 ];
+/// Shared-memory regions (`shm::SharedMemory`): 2 MiB VA slots (up to 512
+/// pages each), recycled. 32 GiB starting right after the 4 KiB area.
+const SHM_AREA: (u64, usize) = (1 << 30, 1 << 14);
+/// VA span of one shared-memory slot.
+pub(crate) const SHM_SLOT_BYTES: u64 = 2 << 20;
+/// Most pages in one shared-memory region.
+pub const MAX_SHARED_PAGES: usize = (SHM_SLOT_BYTES / 4096) as usize;
 /// Frame-internal MMIO mappings (uncached, never recycled): 64 GiB.
 const MMIO_AREA: (u64, u64) = (192 << 30, 256 << 30);
 /// Bytes of [`WINDOW_SLOT`] in use by the areas.
@@ -99,6 +107,14 @@ static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 /// Paging mode currently active on this CPU (CR4.LA57).
 pub fn current_mode() -> PagingMode {
     if cpu::read_cr4() & cpu::CR4_LA57 != 0 { PagingMode::Level5 } else { PagingMode::Level4 }
+}
+
+/// Lowest user virtual address Popcorn maps (page 0 stays unmapped).
+pub const USER_MIN: u64 = 0x1000;
+
+/// First address above the user half (`1 << 47`, or `1 << 56` with LA57).
+pub fn user_limit() -> u64 {
+    1 << (current_mode().virt_bits() - 1)
 }
 
 /// Effective translation of one virtual address.
@@ -241,6 +257,23 @@ impl Tables {
         src: &dyn FrameSource,
         stats: &mut MapStats,
     ) -> Result<(), MapError> {
+        self.map_leaf(va, pa, size, flags, false, src, stats)
+    }
+
+    /// Like `map`; with `user`, the leaf and every table on its path carry
+    /// the USER bit (callers guarantee `va` is in the user half).
+    #[allow(clippy::too_many_arguments)]
+    fn map_leaf(
+        &self,
+        va: u64,
+        pa: u64,
+        size: PageSize,
+        flags: PageFlags,
+        user: bool,
+        src: &dyn FrameSource,
+        stats: &mut MapStats,
+    ) -> Result<(), MapError> {
+        let user_bit = if user { bits::USER } else { 0 };
         if !self.mode.is_canonical(va) {
             return Err(MapError::NotCanonical);
         }
@@ -257,11 +290,13 @@ impl Tables {
                 }
                 let frame = src.allocate_frame(PageSize::Size4K).ok_or(MapError::OutOfFrames)?;
                 let next = frame.into_page_table().ok_or(MapError::Unsupported("page-table frame not owned"))?;
-                self.write(table, index, pte::encode_table(next));
+                self.write(table, index, pte::encode_table(next) | user_bit);
                 stats.table_frames += 1;
                 table = next;
             } else if level <= 3 && entry & bits::HUGE != 0 {
                 return Err(MapError::HugePageConflict);
+            } else if entry & bits::USER != user_bit {
+                return Err(MapError::Unsupported("user/supervisor table mismatch"));
             } else {
                 table = entry & bits::ADDR;
             }
@@ -270,7 +305,7 @@ impl Tables {
         if self.read(table, index) & bits::PRESENT != 0 {
             return Err(MapError::AlreadyMapped);
         }
-        self.write(table, index, pte::encode_leaf(pa, size, flags));
+        self.write(table, index, pte::encode_leaf(pa, size, flags) | user_bit);
         stats.add(size);
         Ok(())
     }
@@ -439,6 +474,7 @@ struct Vm {
     win_2m: SlotBitmap<512>,
     win_1g: SlotBitmap<1>,
     stacks: SlotBitmap<{ STACK_SLOTS / 64 }>,
+    shm: SlotBitmap<{ SHM_AREA.1 / 64 }>,
     /// Next free offset in the MMIO area.
     mmio_next: u64,
 }
@@ -475,8 +511,50 @@ static VM: SpinLock<Vm> = SpinLock::new(Vm {
     win_2m: SlotBitmap::new(WINDOW_AREAS[1].2),
     win_1g: SlotBitmap::new(WINDOW_AREAS[2].2),
     stacks: SlotBitmap::new(STACK_SLOTS),
+    shm: SlotBitmap::new(SHM_AREA.1),
     mmio_next: MMIO_AREA.0,
 });
+
+/// Map owned 4 KiB `frames` contiguously, rw- NX, into a fresh shared-memory
+/// slot of the window; returns the base VA. The caller keeps the tokens (and
+/// with them the frames) until [`unmap_shared`].
+pub(crate) fn map_shared(frames: &[PhysFrame]) -> Result<u64, MapError> {
+    if frames.is_empty() || frames.len() > MAX_SHARED_PAGES || frames.iter().any(|f| f.size() != PageSize::Size4K) {
+        return Err(MapError::Unsupported("shared region must be 1..=512 4 KiB frames"));
+    }
+    let mut vm = VM.lock();
+    let (Some(mode), Some(src)) = (vm.tables.as_ref().map(|t| t.mode), vm.src) else { return Err(MapError::NotActive) };
+    let slot = vm.shm.alloc().ok_or(MapError::WindowExhausted)?;
+    let base = mode.top_slot_base(WINDOW_SLOT) + SHM_AREA.0 + slot as u64 * SHM_SLOT_BYTES;
+    let tables = vm.tables.as_ref().expect("checked above");
+    for (i, f) in frames.iter().enumerate() {
+        let va = base + i as u64 * PageSize::Size4K.bytes();
+        if let Err(e) =
+            tables.map(va, f.start(), PageSize::Size4K, PageFlags::READ_WRITE, src, &mut MapStats::default())
+        {
+            for j in 0..i {
+                let _ = tables.unmap(base + j as u64 * PageSize::Size4K.bytes(), PageSize::Size4K, Some(src));
+            }
+            vm.shm.free(slot);
+            return Err(e);
+        }
+    }
+    Ok(base)
+}
+
+/// Remove a region mapped by [`map_shared`] (all CPUs' TLBs included) and
+/// recycle its slot. Afterwards its frames may be released.
+pub(crate) fn unmap_shared(base: u64, pages: usize) -> Result<(), MapError> {
+    let mut vm = VM.lock();
+    let (Some(mode), src) = (vm.tables.as_ref().map(|t| t.mode), vm.src) else { return Err(MapError::NotActive) };
+    let tables = vm.tables.as_ref().expect("checked above");
+    for i in 0..pages {
+        tables.unmap(base + i as u64 * PageSize::Size4K.bytes(), PageSize::Size4K, src)?;
+    }
+    let slot = (base - mode.top_slot_base(WINDOW_SLOT) - SHM_AREA.0) / SHM_SLOT_BYTES;
+    vm.shm.free(slot as usize);
+    Ok(())
+}
 
 /// Map the physical MMIO range `[pa, pa + len)` uncached, rw-, NX into the
 /// window's MMIO area (2 MiB pages where possible); returns the VA of `pa`.
@@ -548,6 +626,8 @@ pub struct RegionStats {
     pub window: [usize; 3],
     /// Thread stack slots in use.
     pub stacks: usize,
+    /// Shared-memory regions mapped.
+    pub shared: usize,
     /// Page-table frames freed because they became empty (cumulative).
     pub tables_freed: u64,
 }
@@ -558,6 +638,7 @@ pub fn region_stats() -> RegionStats {
     RegionStats {
         window: [vm.win_4k.used(), vm.win_2m.used(), vm.win_1g.used()],
         stacks: vm.stacks.used(),
+        shared: vm.shm.used(),
         tables_freed: TABLES_FREED.load(Ordering::Relaxed),
     }
 }
@@ -835,6 +916,9 @@ pub fn init_kernel_space(src: &'static dyn FrameSource) -> Result<KernelSpaceRep
         cpu::write_cr3(root);
     }
     cpu::flush_tlb_all();
+    // Ring 3 support on the BSP (APs do it in `smp::ap_main`): SYSCALL MSRs,
+    // SMEP/SMAP. Safe now that no page the kernel uses has the USER bit.
+    crate::user::init_cpu();
 
     vm.tables = Some(new);
     vm.src = Some(src);
@@ -940,24 +1024,129 @@ pub fn unmap(mapping: KernelMapping) -> PhysFrame {
 }
 
 /// A page-table root: the kernel's own, or a per-process root that shares
-/// the kernel half (top-level entries 256..512, frozen at init) and has an
-/// empty user half. Cheap to clone; a process root is freed with its last
-/// handle (never while loaded: the running context holds a handle).
+/// the kernel half (top-level entries 256..512, frozen at init) and owns its
+/// user half. Cheap to clone; a process root is freed with its last handle
+/// (never while loaded: the running context, or `user::run`, holds a handle).
+///
+/// User pages are mapped only through this type: owned frames
+/// ([`map_user_frame`](Self::map_user_frame), the space keeps the token) and
+/// shared regions ([`map_user_shared`](Self::map_user_shared), the space keeps
+/// a handle). Their leaves and tables carry the USER bit; kernel-half entries
+/// never do. Dropping the last handle unmaps everything, gives the frames
+/// back and frees the user-half tables.
 #[derive(Clone)]
 pub struct AddressSpace(Option<Arc<ProcessRoot>>);
 
+/// Permissions of a user page (W^X: no writable + executable variant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserAccess {
+    /// r--
+    ReadOnly,
+    /// rw-
+    ReadWrite,
+    /// r-x
+    ReadExecute,
+}
+
+impl UserAccess {
+    fn flags(self) -> PageFlags {
+        match self {
+            Self::ReadOnly => PageFlags::READ_ONLY,
+            Self::ReadWrite => PageFlags::READ_WRITE,
+            Self::ReadExecute => PageFlags::READ_EXECUTE,
+        }
+    }
+}
+
+enum UserBacking {
+    Private(PhysFrame),
+    Shared(crate::shm::SharedMemory),
+}
+
+struct UserRegion {
+    pages: usize,
+    backing: UserBacking,
+}
+
 struct ProcessRoot {
     root: u64,
+    regions: SpinLock<BTreeMap<u64, UserRegion>>,
+}
+
+/// Process tables for `root`, using the kernel tables' mode and HHDM.
+fn process_tables(vm: &Vm, root: u64) -> Option<Tables> {
+    vm.tables.as_ref().map(|k| Tables { root, mode: k.mode, hhdm: k.hhdm, frozen: false })
+}
+
+/// Free every table below the user half of `t.root` (all leaves must be
+/// gone). Returns false, freeing nothing further, if a leaf is still present.
+fn free_user_tables(t: &Tables, src: &dyn FrameSource) -> bool {
+    fn subtree(t: &Tables, table: u64, level: u8, src: &dyn FrameSource) -> bool {
+        for i in 0..512 {
+            let e = t.read(table, i);
+            if e & bits::PRESENT == 0 {
+                continue;
+            }
+            if level == 1 || e & bits::HUGE != 0 || !subtree(t, e & bits::ADDR, level - 1, src) {
+                return false;
+            }
+            t.write(table, i, 0);
+        }
+        if let Some(frame) = mem::from_page_table(table) {
+            src.release_frame(frame);
+            TABLES_FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+    for i in 0..256 {
+        let e = t.read(t.root, i);
+        if e & bits::PRESENT != 0 {
+            if !subtree(t, e & bits::ADDR, t.mode.levels() - 1, src) {
+                return false;
+            }
+            t.write(t.root, i, 0);
+        }
+    }
+    true
 }
 
 impl Drop for ProcessRoot {
     fn drop(&mut self) {
-        // The user half is empty in this phase, so the root is the only table
-        // this space owns; the kernel-half tables it points to are shared.
-        let src = frame_source();
-        if let (Some(src), Some(frame)) = (src, mem::from_page_table(self.root)) {
+        // No CPU has this root loaded (every loader holds a handle), and
+        // switching CR3 away flushed its TLB and paging-structure caches.
+        let regions = core::mem::take(&mut *self.regions.lock());
+        let mut release = alloc::vec::Vec::new();
+        let mut shared = alloc::vec::Vec::new();
+        let vm = VM.lock();
+        let (Some(t), Some(src)) = (process_tables(&vm, self.root), vm.src) else {
+            // Cannot prove anything is unmapped: leak it all (a dropped
+            // `PhysFrame` stays OWNED; shared regions must not be unmapped).
+            core::mem::forget(regions);
+            return;
+        };
+        let mut clean = true;
+        for (va, r) in regions {
+            let ok = (0..r.pages).all(|i| t.unmap(va + i as u64 * 4096, PageSize::Size4K, Some(src)).is_ok());
+            clean &= ok;
+            match r.backing {
+                UserBacking::Private(f) if ok => release.push(f),
+                // Possibly still mapped: dropping the handle leaks the frame.
+                UserBacking::Private(_) => {}
+                UserBacking::Shared(s) if ok => shared.push(s),
+                UserBacking::Shared(s) => core::mem::forget(s),
+            }
+        }
+        if clean
+            && free_user_tables(&t, src)
+            && let Some(frame) = mem::from_page_table(self.root)
+        {
             src.release_frame(frame);
         }
+        drop(vm);
+        for f in release {
+            src.release_frame(f);
+        }
+        drop(shared); // may unmap regions from the window: needs the VM lock
     }
 }
 
@@ -980,7 +1169,7 @@ impl AddressSpace {
             tables.write(root, i, tables.read(tables.root, i));
         }
         drop(vm);
-        Ok(Self(Some(Arc::new(ProcessRoot { root }))))
+        Ok(Self(Some(Arc::new(ProcessRoot { root, regions: SpinLock::new(BTreeMap::new()) }))))
     }
 
     /// Physical address of the root table (what CR3 holds while it is active).
@@ -994,6 +1183,102 @@ impl AddressSpace {
     /// Whether this is the kernel's own space.
     pub fn is_kernel(&self) -> bool {
         self.0.is_none()
+    }
+
+    fn user_root(&self, va: u64, pages: usize) -> Result<&ProcessRoot, MapError> {
+        let p = self.0.as_deref().ok_or(MapError::Unsupported("the kernel space has no user half"))?;
+        let len = (pages as u64).checked_mul(4096).ok_or(MapError::NotCanonical)?;
+        if !va.is_multiple_of(4096) {
+            return Err(MapError::Misaligned);
+        }
+        if va < USER_MIN || va.checked_add(len).is_none_or(|end| end > user_limit()) || pages == 0 {
+            return Err(MapError::NotCanonical);
+        }
+        Ok(p)
+    }
+
+    /// Map one owned 4 KiB frame at user address `va`. The space keeps the
+    /// frame until [`unmap_user`](Self::unmap_user) (or its last handle drops).
+    pub fn map_user_frame(&self, va: u64, frame: PhysFrame, access: UserAccess) -> Result<(), (MapError, PhysFrame)> {
+        if frame.size() != PageSize::Size4K {
+            return Err((MapError::Unsupported("user pages are 4 KiB"), frame));
+        }
+        let p = match self.user_root(va, 1) {
+            Ok(p) => p,
+            Err(e) => return Err((e, frame)),
+        };
+        let mut regions = p.regions.lock();
+        let vm = VM.lock();
+        let (Some(t), Some(src)) = (process_tables(&vm, p.root), vm.src) else {
+            return Err((MapError::NotActive, frame));
+        };
+        if let Err(e) =
+            t.map_leaf(va, frame.start(), PageSize::Size4K, access.flags(), true, src, &mut MapStats::default())
+        {
+            return Err((e, frame));
+        }
+        drop(vm);
+        regions.insert(va, UserRegion { pages: 1, backing: UserBacking::Private(frame) });
+        Ok(())
+    }
+
+    /// Map every page of `shm` contiguously at user address `va` (rw- or
+    /// r--, never executable). The space keeps a handle to the region.
+    pub fn map_user_shared(&self, va: u64, shm: &crate::shm::SharedMemory, writable: bool) -> Result<(), MapError> {
+        let p = self.user_root(va, shm.pages())?;
+        let flags = if writable { PageFlags::READ_WRITE } else { PageFlags::READ_ONLY };
+        let mut regions = p.regions.lock();
+        let vm = VM.lock();
+        let (Some(t), Some(src)) = (process_tables(&vm, p.root), vm.src) else { return Err(MapError::NotActive) };
+        for i in 0..shm.pages() {
+            let page_va = va + i as u64 * 4096;
+            if let Err(e) =
+                t.map_leaf(page_va, shm.page_pa(i), PageSize::Size4K, flags, true, src, &mut MapStats::default())
+            {
+                for j in 0..i {
+                    let _ = t.unmap(va + j as u64 * 4096, PageSize::Size4K, Some(src));
+                }
+                return Err(e);
+            }
+        }
+        drop(vm);
+        regions.insert(va, UserRegion { pages: shm.pages(), backing: UserBacking::Shared(shm.clone()) });
+        Ok(())
+    }
+
+    /// Remove the user mapping that starts at `va` (every CPU stops seeing
+    /// it first). Returns the frame of a private page; a shared region's
+    /// handle is dropped.
+    pub fn unmap_user(&self, va: u64) -> Result<Option<PhysFrame>, MapError> {
+        let p = self.user_root(va, 1)?;
+        let mut regions = p.regions.lock();
+        let region = regions.remove(&va).ok_or(MapError::NotMapped)?;
+        let vm = VM.lock();
+        let (Some(t), Some(src)) = (process_tables(&vm, p.root), vm.src) else { return Err(MapError::NotActive) };
+        for i in 0..region.pages {
+            // Only this type edits user leaves, and the region was recorded
+            // as mapped: a failure here would leave a page the user can still
+            // reach, so it must not be released.
+            t.unmap(va + i as u64 * 4096, PageSize::Size4K, Some(src)).expect("recorded user page vanished");
+        }
+        drop(vm);
+        drop(regions);
+        Ok(match region.backing {
+            UserBacking::Private(f) => Some(f),
+            UserBacking::Shared(_) => None,
+        })
+    }
+
+    /// Translate a user address through this space's tables.
+    pub fn translate_user(&self, va: u64) -> Option<Translation> {
+        let p = self.0.as_deref()?;
+        let vm = VM.lock();
+        process_tables(&vm, p.root)?.translate(va)
+    }
+
+    /// Number of user regions mapped.
+    pub fn user_regions(&self) -> usize {
+        self.0.as_deref().map_or(0, |p| p.regions.lock().len())
     }
 }
 
@@ -1035,6 +1320,10 @@ mod tests {
             end = offset + slots as u64 * size.bytes();
         }
         assert!(end <= MMIO_AREA.0 && MMIO_AREA.1 <= WINDOW_SPAN, "MMIO area overlaps the slot areas");
+        let shm_end = SHM_AREA.0 + SHM_AREA.1 as u64 * SHM_SLOT_BYTES;
+        assert!(SHM_AREA.0 >= WINDOW_AREAS[0].1 + WINDOW_AREAS[0].2 as u64 * 4096, "shm overlaps the 4K area");
+        assert!(shm_end <= WINDOW_AREAS[1].1, "shm overlaps the 2M area");
+        assert_eq!(MAX_SHARED_PAGES, 512);
         assert!(end <= WINDOW_SPAN);
         assert!(WINDOW_SPAN <= PagingMode::Level4.top_slot_size());
         assert!(STACK_SLOTS as u64 * STACK_SLOT_BYTES <= PagingMode::Level4.top_slot_size());

@@ -31,6 +31,9 @@ selftest-agents = ["selftest"]          # two agents in two processes: context s
 selftest-thread-stack-overflow = ["selftest"]  # kernel thread recursion -> guard -> #DF on IST1
 selftest-smp = ["selftest"]             # APs online, per-CPU tables, x2APIC ticks, IPIs, TLB shootdown, IRQ-safe locks
 selftest-iommu = ["selftest"]           # IOMMU default deny, domains, read-only IOVAs, detach, MSI/MSI-X routing
+selftest-ring = ["selftest"]            # cross-CPU zero-copy SPSC/MPSC ring throughput, capability-gated endpoints
+selftest-bus = ["selftest"]             # intent dispatch between two capability-scoped agents on two CPUs, audit
+selftest-user = ["selftest"]            # Ring 3: SYSCALL/SYSRET round trips (BSP + AP), user rings, faults, preemption
 
 [dependencies]
 popcorn-frame.workspace = true
@@ -39,6 +42,8 @@ popcorn-iommu.workspace = true
 popcorn-mm.workspace = true
 popcorn-cap.workspace = true
 popcorn-agent.workspace = true
+popcorn-ring.workspace = true
+popcorn-bus.workspace = true
 popcorn-console.workspace = true
 
 [lints]

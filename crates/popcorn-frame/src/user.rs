@@ -1,0 +1,581 @@
+//! Ring 3: SYSCALL/SYSRET setup and the user-mode entry/exit path.
+//!
+//! Model: user code runs *inside a call*. [`run`] enters Ring 3 with a
+//! [`UserContext`] in an [`AddressSpace`] and returns an [`Exit`] when the
+//! user code leaves it again:
+//!
+//! * `SYSCALL` -> [`Exit::Syscall`] (the kernel reads the arguments from the
+//!   context, writes the result into `rax` and calls [`run`] again, which
+//!   resumes with `SYSRET`);
+//! * a CPU exception raised by user code -> [`Exit::Fault`] (the kernel is
+//!   never harmed by what user code does: its exceptions become values);
+//! * the LAPIC timer firing while user code runs -> [`Exit::Interrupted`]
+//!   (preemption point; other interrupts are serviced and user code resumes).
+//!
+//! Mechanics: `enter_user` saves the caller's callee-saved registers on its
+//! kernel stack, records that stack pointer in the per-CPU block and in
+//! TSS.RSP0 (so interrupts from Ring 3 land just below the suspended
+//! caller), loads the user registers and `IRETQ`s or `SYSRETQ`s. Every exit
+//! path stores the user registers into the context and resumes the caller
+//! from the saved stack pointer. GS: the kernel's GS base is swapped out
+//! (`SWAPGS`) while Ring 3 runs; every entry swaps it back (see
+//! `idt::common_entry`, which decides from the GS base itself, so NMIs
+//! between `SWAPGS` and `SYSRETQ`/`IRETQ` are handled too).
+//!
+//! Soundness of the safe API: user code can only touch pages mapped with
+//! the USER bit in its own address space (kernel pages are supervisor-only,
+//! SMEP/SMAP keep the kernel off user pages); RIP/RSP are checked to be
+//! canonical user addresses before entry (so `SYSRETQ`/`IRETQ` can never
+//! fault in Ring 0) and RFLAGS is sanitised (IF on, IOPL 0, no NT/AC/TF/VM).
+
+use core::arch::naked_asm;
+use core::sync::atomic::Ordering;
+
+use crate::cpu;
+use crate::gdt::selector;
+use crate::paging::{self, AddressSpace};
+use crate::smp::{GS_TSS_RSP0, GS_USER_CTX, GS_USER_KRSP, GS_USER_SCRATCH};
+
+/// IA32_STAR.
+const MSR_STAR: u32 = 0xC000_0081;
+/// IA32_LSTAR (64-bit SYSCALL target).
+const MSR_LSTAR: u32 = 0xC000_0082;
+/// IA32_CSTAR (compatibility-mode SYSCALL target; unused: no 32-bit segments).
+const MSR_CSTAR: u32 = 0xC000_0083;
+/// IA32_FMASK (RFLAGS bits cleared on SYSCALL).
+const MSR_FMASK: u32 = 0xC000_0084;
+/// EFER.SCE: SYSCALL/SYSRET enable.
+const EFER_SCE: u64 = 1 << 0;
+/// CR4.SMEP / CR4.SMAP.
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+
+/// RFLAGS bits.
+mod flags {
+    pub const CF: u64 = 1 << 0;
+    pub const RESERVED1: u64 = 1 << 1;
+    pub const PF: u64 = 1 << 2;
+    pub const AF: u64 = 1 << 4;
+    pub const ZF: u64 = 1 << 6;
+    pub const SF: u64 = 1 << 7;
+    pub const TF: u64 = 1 << 8;
+    pub const IF: u64 = 1 << 9;
+    pub const DF: u64 = 1 << 10;
+    pub const OF: u64 = 1 << 11;
+    pub const IOPL: u64 = 3 << 12;
+    pub const NT: u64 = 1 << 14;
+    pub const RF: u64 = 1 << 16;
+    pub const AC: u64 = 1 << 18;
+}
+
+/// RFLAGS cleared on SYSCALL entry: interrupts stay off until the kernel
+/// stack is live, and the kernel never runs with TF/DF/AC/NT/IOPL from user.
+pub const SYSCALL_FMASK: u64 = flags::TF | flags::IF | flags::DF | flags::IOPL | flags::NT | flags::AC | flags::RF;
+
+/// User-controllable RFLAGS bits (arithmetic flags and DF).
+const USER_FLAGS: u64 = flags::CF | flags::PF | flags::AF | flags::ZF | flags::SF | flags::DF | flags::OF;
+
+/// IA32_STAR value: SYSCALL loads CS = 0x08 / SS = 0x10; 64-bit SYSRET loads
+/// CS = 0x10 + 16 = user code, SS = 0x10 + 8 = user data (both RPL 3).
+pub const STAR_VALUE: u64 = ((selector::KERNEL_DATA as u64) << 48) | ((selector::KERNEL_CODE as u64) << 32);
+
+/// Force a user RFLAGS value into the allowed set (IF on, bit 1 set).
+pub const fn sanitize_rflags(rflags: u64) -> u64 {
+    (rflags & USER_FLAGS) | flags::IF | flags::RESERVED1
+}
+
+/// User-mode general-purpose registers plus RIP/RSP/RFLAGS. Field order is
+/// used by the assembly below (offsets are checked at compile time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+#[allow(missing_docs)]
+pub struct UserRegs {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rsp: u64,
+    pub rflags: u64,
+}
+
+mod off {
+    use super::UserRegs;
+    use core::mem::offset_of;
+    pub const RAX: usize = offset_of!(UserRegs, rax);
+    pub const RBX: usize = offset_of!(UserRegs, rbx);
+    pub const RCX: usize = offset_of!(UserRegs, rcx);
+    pub const RDX: usize = offset_of!(UserRegs, rdx);
+    pub const RSI: usize = offset_of!(UserRegs, rsi);
+    pub const RDI: usize = offset_of!(UserRegs, rdi);
+    pub const RBP: usize = offset_of!(UserRegs, rbp);
+    pub const R8: usize = offset_of!(UserRegs, r8);
+    pub const R9: usize = offset_of!(UserRegs, r9);
+    pub const R10: usize = offset_of!(UserRegs, r10);
+    pub const R11: usize = offset_of!(UserRegs, r11);
+    pub const R12: usize = offset_of!(UserRegs, r12);
+    pub const R13: usize = offset_of!(UserRegs, r13);
+    pub const R14: usize = offset_of!(UserRegs, r14);
+    pub const R15: usize = offset_of!(UserRegs, r15);
+    pub const RIP: usize = offset_of!(UserRegs, rip);
+    pub const RSP: usize = offset_of!(UserRegs, rsp);
+    pub const RFLAGS: usize = offset_of!(UserRegs, rflags);
+}
+
+/// A Ring-3 execution context (registers + why it last left Ring 3).
+#[derive(Clone, Debug, Default)]
+#[repr(C)]
+pub struct UserContext {
+    /// User registers. Safe code may set any value: [`run`] validates RIP
+    /// and RSP and sanitises RFLAGS before entering.
+    pub regs: UserRegs,
+    fault_vector: u64,
+    fault_error: u64,
+    fault_cr2: u64,
+    /// The last exit was a SYSCALL: resume with SYSRETQ.
+    after_syscall: bool,
+    entries: u64,
+}
+
+const _: () = assert!(core::mem::offset_of!(UserContext, regs) == 0);
+
+/// System-call arguments (Popcorn native ABI: number in RAX, arguments in
+/// RDI, RSI, RDX, R10, R8, R9; result in RAX; RCX and R11 are clobbered).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Syscall {
+    /// Call number.
+    pub nr: u64,
+    /// Arguments.
+    pub args: [u64; 6],
+}
+
+impl UserContext {
+    /// A context that starts at `rip` with stack `rsp` (other registers 0).
+    pub fn new(rip: u64, rsp: u64) -> Self {
+        Self {
+            regs: UserRegs { rip, rsp, rflags: flags::IF | flags::RESERVED1, ..UserRegs::default() },
+            ..Self::default()
+        }
+    }
+
+    /// The system call that caused the last [`Exit::Syscall`].
+    pub fn syscall(&self) -> Syscall {
+        let r = &self.regs;
+        Syscall { nr: r.rax, args: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9] }
+    }
+
+    /// Set the system call's return value.
+    pub fn set_return(&mut self, value: u64) {
+        self.regs.rax = value;
+    }
+
+    /// Times this context entered Ring 3.
+    pub fn entries(&self) -> u64 {
+        self.entries
+    }
+}
+
+/// Why user code stopped running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// It executed `SYSCALL` (see [`UserContext::syscall`]).
+    Syscall,
+    /// It raised a CPU exception.
+    Fault {
+        /// Exception vector.
+        vector: u8,
+        /// Error code (0 if the vector has none).
+        error_code: u64,
+        /// CR2 (page-fault address; meaningful for vector 14).
+        cr2: u64,
+    },
+    /// The timer interrupted it (preemption point); [`run`] resumes it.
+    Interrupted {
+        /// The interrupt vector.
+        vector: u8,
+    },
+    /// Ring 3 was not entered.
+    Refused(Refusal),
+}
+
+/// Why [`run`] refused to enter Ring 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The kernel's own address space has no user half.
+    KernelSpace,
+    /// RIP is not a canonical user address.
+    BadRip,
+    /// RSP is not a canonical user address.
+    BadRsp,
+    /// SYSCALL/SYSRET is not set up on this CPU.
+    NotReady,
+}
+
+const EXIT_SYSCALL: u64 = 1;
+const EXIT_FAULT: u64 = 2;
+const EXIT_INTERRUPT: u64 = 3;
+
+/// What the frame enabled for Ring 3 on the boot CPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UserFeatures {
+    /// SYSCALL/SYSRET MSRs programmed.
+    pub syscall: bool,
+    /// Supervisor-mode execution prevention.
+    pub smep: bool,
+    /// Supervisor-mode access prevention.
+    pub smap: bool,
+    /// IA32_STAR as programmed.
+    pub star: u64,
+    /// IA32_LSTAR as programmed.
+    pub lstar: u64,
+    /// IA32_FMASK as programmed.
+    pub fmask: u64,
+}
+
+/// Read back this CPU's Ring-3 configuration.
+pub fn features() -> UserFeatures {
+    let efer = cpu::read_efer();
+    let cr4 = cpu::read_cr4();
+    // SAFETY: STAR/LSTAR/FMASK are architectural on every x86_64 CPU.
+    let (star, lstar, fmask) = unsafe { (cpu::read_msr(MSR_STAR), cpu::read_msr(MSR_LSTAR), cpu::read_msr(MSR_FMASK)) };
+    UserFeatures {
+        syscall: efer & EFER_SCE != 0 && lstar == syscall_entry as *const () as u64,
+        smep: cr4 & CR4_SMEP != 0,
+        smap: cr4 & CR4_SMAP != 0,
+        star,
+        lstar,
+        fmask,
+    }
+}
+
+/// Program SYSCALL/SYSRET and turn on SMEP/SMAP (where supported) on the
+/// current CPU. Needs this CPU's GDT and Popcorn's page tables (no page the
+/// kernel uses may carry the USER bit). Called by the frame for every CPU.
+pub(crate) fn init_cpu() {
+    let leaf7 = if cpu::cpuid(0, 0).eax >= 7 { cpu::cpuid(7, 0).ebx } else { 0 };
+    let mut cr4 = cpu::read_cr4();
+    if leaf7 & (1 << 7) != 0 {
+        cr4 |= CR4_SMEP;
+    }
+    if leaf7 & (1 << 20) != 0 {
+        cr4 |= CR4_SMAP;
+    }
+    // SAFETY: STAR selects the GDT's kernel/user selectors (fixed layout, see
+    // `gdt`); LSTAR points at the frame's SYSCALL entry; FMASK clears IF etc.
+    // on entry. SCE only enables the SYSCALL instruction, which can only be
+    // executed meaningfully from Ring 3 (the kernel never executes it).
+    // SMEP/SMAP: the kernel never executes or accesses user pages, and only
+    // user-half leaves (made by `AddressSpace::map_user_*`) carry the USER bit.
+    unsafe {
+        cpu::write_msr(MSR_STAR, STAR_VALUE);
+        cpu::write_msr(MSR_LSTAR, syscall_entry as *const () as u64);
+        cpu::write_msr(MSR_CSTAR, 0);
+        cpu::write_msr(MSR_FMASK, SYSCALL_FMASK);
+        cpu::write_msr(cpu::MSR_EFER, cpu::read_efer() | EFER_SCE);
+        cpu::write_cr4(cr4);
+    }
+}
+
+/// Run `ctx` in Ring 3 in `space` until it exits; see the module docs.
+/// Interrupts are disabled on the calling CPU while user code is not
+/// running; the caller's interrupt state is restored on return.
+pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
+    if space.is_kernel() {
+        return Exit::Refused(Refusal::KernelSpace);
+    }
+    let limit = paging::user_limit();
+    if ctx.regs.rip >= limit {
+        return Exit::Refused(Refusal::BadRip);
+    }
+    if ctx.regs.rsp >= limit {
+        return Exit::Refused(Refusal::BadRsp);
+    }
+    if !features().syscall {
+        return Exit::Refused(Refusal::NotReady);
+    }
+    ctx.regs.rflags = sanitize_rflags(ctx.regs.rflags);
+
+    let irq = cpu::interrupts_enabled();
+    cpu::disable_interrupts();
+    let me = crate::smp::current();
+    let old_cr3 = cpu::read_cr3();
+    let root = space.root();
+    if old_cr3 & crate::pte::bits::ADDR != root {
+        // SAFETY: `root` is a live process root (the borrowed `space` keeps it
+        // alive until we switch back below) whose kernel half is a copy of the
+        // kernel's frozen top-level entries, so all kernel code, data and
+        // stacks stay mapped at the same addresses.
+        unsafe { cpu::write_cr3(root) };
+    }
+    let old_rsp0 = me.rsp0();
+    let sysret = u64::from(ctx.after_syscall);
+    ctx.entries += 1;
+    let ptr: *mut UserContext = ctx;
+    me.user_ctx.store(ptr as u64, Ordering::Relaxed);
+    // SAFETY: the user GS base is 0 on every entry (no state leaks between
+    // contexts through it); KERNEL_GS_BASE is only read by SWAPGS.
+    unsafe { cpu::write_msr(cpu::MSR_KERNEL_GS_BASE, 0) };
+    // SAFETY: `ptr` is valid for reads and writes for the whole call (it comes
+    // from `&mut UserContext`, which is not used until the call returns); RIP
+    // and RSP were checked to be canonical user addresses and RFLAGS was
+    // sanitised, so neither IRETQ nor SYSRETQ can fault in Ring 0. Interrupts
+    // are off; CR3 holds a root whose user half only maps pages the user may
+    // touch. Every way out of Ring 3 returns here through `return_to_kernel`
+    // with the callee-saved registers restored.
+    let code = unsafe { enter_user(ptr, sysret) };
+    me.user_ctx.store(0, Ordering::Relaxed);
+    me.set_rsp0(old_rsp0);
+    if old_cr3 & crate::pte::bits::ADDR != root {
+        // SAFETY: switching back to the root that was loaded on entry, which
+        // the caller's context still holds.
+        unsafe { cpu::write_cr3(old_cr3) };
+    }
+    if irq {
+        cpu::enable_interrupts();
+    }
+    ctx.after_syscall = code == EXIT_SYSCALL;
+    match code {
+        EXIT_SYSCALL => Exit::Syscall,
+        EXIT_INTERRUPT => Exit::Interrupted { vector: ctx.fault_vector as u8 },
+        _ => Exit::Fault { vector: ctx.fault_vector as u8, error_code: ctx.fault_error, cr2: ctx.fault_cr2 },
+    }
+}
+
+/// Called by `trap::dispatch` for a trap taken in Ring 3: save the user
+/// state into the running context and resume the caller of [`run`].
+///
+/// Must be called last in the dispatcher, with no live values that need
+/// dropping (the frames between here and `run` are discarded).
+pub(crate) fn exit_from_trap(frame: &crate::trap::TrapFrame, cr2: u64, interrupted: bool) -> ! {
+    let p = crate::smp::current().user_ctx.load(Ordering::Relaxed) as *mut UserContext;
+    if p.is_null() {
+        // CS was a user selector, so Ring 3 was entered through `run`, which
+        // always sets the pointer. Anything else is a frame bug.
+        crate::serial::write_str("popcorn-frame: Ring-3 trap without a user context; halting\n");
+        cpu::halt_forever();
+    }
+    let regs = UserRegs {
+        rax: frame.rax,
+        rbx: frame.rbx,
+        rcx: frame.rcx,
+        rdx: frame.rdx,
+        rsi: frame.rsi,
+        rdi: frame.rdi,
+        rbp: frame.rbp,
+        r8: frame.r8,
+        r9: frame.r9,
+        r10: frame.r10,
+        r11: frame.r11,
+        r12: frame.r12,
+        r13: frame.r13,
+        r14: frame.r14,
+        r15: frame.r15,
+        rip: frame.rip,
+        rsp: frame.rsp,
+        rflags: frame.rflags,
+    };
+    // SAFETY: `p` is the context `run` is executing on this CPU (set before
+    // entering Ring 3, cleared after); `run`'s caller is suspended inside
+    // `enter_user` and does not touch it. Field writes only, no reference.
+    unsafe {
+        (*p).regs = regs;
+        (*p).fault_vector = frame.vector;
+        (*p).fault_error = frame.error_code;
+        (*p).fault_cr2 = cr2;
+    }
+    let code = if interrupted { EXIT_INTERRUPT } else { EXIT_FAULT };
+    // SAFETY: we are on this CPU's kernel stack below the frame `enter_user`
+    // saved (TSS.RSP0 pointed there), with the kernel GS base active; the
+    // discarded frames (entry stub, dispatcher, this function) hold nothing
+    // that needs dropping.
+    unsafe { return_to_kernel(code) }
+}
+
+/// Enter Ring 3 with the registers in `*ctx`; returns an `EXIT_*` code when
+/// user code leaves Ring 3 (through `return_to_kernel`).
+///
+/// # Safety
+/// See the call in [`run`]: interrupts off, valid context pointer, validated
+/// RIP/RSP/RFLAGS, a user address space loaded.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_user(ctx: *mut UserContext, sysret: u64) -> u64 {
+    naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov gs:[{krsp}], rsp",
+        // Interrupts from Ring 3 push their frame right below ours.
+        "mov gs:[{rsp0}], rsp",
+        "mov gs:[{uctx}], rdi",
+        "test rsi, rsi",
+        "jnz 2f",
+        // ---- IRETQ path (first entry, or resume after a fault/interrupt) ----
+        "push {uss}",
+        "push qword ptr [rdi + {o_rsp}]",
+        "push qword ptr [rdi + {o_rflags}]",
+        "push {ucs}",
+        "push qword ptr [rdi + {o_rip}]",
+        "mov rax, [rdi + {o_rax}]",
+        "mov rbx, [rdi + {o_rbx}]",
+        "mov rcx, [rdi + {o_rcx}]",
+        "mov rdx, [rdi + {o_rdx}]",
+        "mov rsi, [rdi + {o_rsi}]",
+        "mov rbp, [rdi + {o_rbp}]",
+        "mov r8, [rdi + {o_r8}]",
+        "mov r9, [rdi + {o_r9}]",
+        "mov r10, [rdi + {o_r10}]",
+        "mov r11, [rdi + {o_r11}]",
+        "mov r12, [rdi + {o_r12}]",
+        "mov r13, [rdi + {o_r13}]",
+        "mov r14, [rdi + {o_r14}]",
+        "mov r15, [rdi + {o_r15}]",
+        "mov rdi, [rdi + {o_rdi}]",
+        "swapgs",
+        "iretq",
+        // ---- SYSRETQ path (resume after a SYSCALL) ----
+        "2:",
+        "mov rcx, [rdi + {o_rip}]",
+        "mov r11, [rdi + {o_rflags}]",
+        "mov rax, [rdi + {o_rax}]",
+        "mov rbx, [rdi + {o_rbx}]",
+        "mov rdx, [rdi + {o_rdx}]",
+        "mov rsi, [rdi + {o_rsi}]",
+        "mov rbp, [rdi + {o_rbp}]",
+        "mov r8, [rdi + {o_r8}]",
+        "mov r9, [rdi + {o_r9}]",
+        "mov r10, [rdi + {o_r10}]",
+        "mov r12, [rdi + {o_r12}]",
+        "mov r13, [rdi + {o_r13}]",
+        "mov r14, [rdi + {o_r14}]",
+        "mov r15, [rdi + {o_r15}]",
+        "mov rsp, [rdi + {o_rsp}]",
+        "mov rdi, [rdi + {o_rdi}]",
+        "swapgs",
+        "sysretq",
+        krsp = const GS_USER_KRSP,
+        rsp0 = const GS_TSS_RSP0,
+        uctx = const GS_USER_CTX,
+        uss = const selector::USER_DATA as u64,
+        ucs = const selector::USER_CODE as u64,
+        o_rax = const off::RAX, o_rbx = const off::RBX, o_rcx = const off::RCX, o_rdx = const off::RDX,
+        o_rsi = const off::RSI, o_rdi = const off::RDI, o_rbp = const off::RBP,
+        o_r8 = const off::R8, o_r9 = const off::R9, o_r10 = const off::R10, o_r11 = const off::R11,
+        o_r12 = const off::R12, o_r13 = const off::R13, o_r14 = const off::R14, o_r15 = const off::R15,
+        o_rip = const off::RIP, o_rsp = const off::RSP, o_rflags = const off::RFLAGS,
+    )
+}
+
+/// SYSCALL entry (IA32_LSTAR). CPL 0, IF/DF/AC/TF cleared by FMASK, RCX =
+/// user RIP, R11 = user RFLAGS, RSP still the user's. Store every user
+/// register into the running context, then resume the caller of [`run`].
+#[unsafe(naked)]
+extern "C" fn syscall_entry() -> ! {
+    naked_asm!(
+        "swapgs",
+        "mov gs:[{scratch}], rsp",
+        // RSP only as a base register (no stack use; NMI/#MC switch to IST stacks).
+        "mov rsp, gs:[{uctx}]",
+        "mov [rsp + {o_rax}], rax",
+        "mov [rsp + {o_rbx}], rbx",
+        "mov [rsp + {o_rcx}], rcx",
+        "mov [rsp + {o_rdx}], rdx",
+        "mov [rsp + {o_rsi}], rsi",
+        "mov [rsp + {o_rdi}], rdi",
+        "mov [rsp + {o_rbp}], rbp",
+        "mov [rsp + {o_r8}], r8",
+        "mov [rsp + {o_r9}], r9",
+        "mov [rsp + {o_r10}], r10",
+        "mov [rsp + {o_r11}], r11",
+        "mov [rsp + {o_r12}], r12",
+        "mov [rsp + {o_r13}], r13",
+        "mov [rsp + {o_r14}], r14",
+        "mov [rsp + {o_r15}], r15",
+        "mov [rsp + {o_rip}], rcx",
+        "mov [rsp + {o_rflags}], r11",
+        "mov rax, gs:[{scratch}]",
+        "mov [rsp + {o_rsp}], rax",
+        "mov edi, {code}",
+        "jmp {ret}",
+        scratch = const GS_USER_SCRATCH,
+        uctx = const GS_USER_CTX,
+        code = const EXIT_SYSCALL,
+        ret = sym return_to_kernel,
+        o_rax = const off::RAX, o_rbx = const off::RBX, o_rcx = const off::RCX, o_rdx = const off::RDX,
+        o_rsi = const off::RSI, o_rdi = const off::RDI, o_rbp = const off::RBP,
+        o_r8 = const off::R8, o_r9 = const off::R9, o_r10 = const off::R10, o_r11 = const off::R11,
+        o_r12 = const off::R12, o_r13 = const off::R13, o_r14 = const off::R14, o_r15 = const off::R15,
+        o_rip = const off::RIP, o_rsp = const off::RSP, o_rflags = const off::RFLAGS,
+    )
+}
+
+/// Resume the caller of `enter_user` with `code` as its return value:
+/// reload the kernel RSP it saved, clean RFLAGS (IF, AC, DF off), restore the
+/// callee-saved registers and return. Kernel GS base must be active.
+///
+/// # Safety
+/// Only from a Ring-3 exit path on a CPU that is inside `enter_user`.
+#[unsafe(naked)]
+unsafe extern "C" fn return_to_kernel(code: u64) -> ! {
+    naked_asm!(
+        "mov rsp, gs:[{krsp}]",
+        "push 2",
+        "popfq",
+        "mov rax, rdi",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+        krsp = const GS_USER_KRSP,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn star_matches_gdt_layout() {
+        assert_eq!((STAR_VALUE >> 32) & 0xffff, 0x08, "SYSCALL CS");
+        let base = (STAR_VALUE >> 48) & 0xffff;
+        assert_eq!(base + 16, u64::from(selector::USER_CODE & !3), "SYSRET CS");
+        assert_eq!(base + 8, u64::from(selector::USER_DATA & !3), "SYSRET SS");
+    }
+
+    #[test]
+    fn rflags_are_sanitised() {
+        let evil = flags::IOPL | flags::NT | flags::AC | flags::TF | flags::RF | (1 << 17) | flags::CF | flags::DF;
+        let f = sanitize_rflags(evil);
+        assert_eq!(f, flags::CF | flags::DF | flags::IF | flags::RESERVED1);
+        assert_eq!(sanitize_rflags(0), 0x202);
+        assert_ne!(SYSCALL_FMASK & flags::IF, 0);
+        assert_ne!(SYSCALL_FMASK & flags::AC, 0);
+        assert_ne!(SYSCALL_FMASK & flags::DF, 0);
+    }
+
+    #[test]
+    fn register_offsets_are_dense() {
+        assert_eq!(off::RAX, 0);
+        assert_eq!(off::R15, 14 * 8);
+        assert_eq!((off::RIP, off::RSP, off::RFLAGS), (15 * 8, 16 * 8, 17 * 8));
+        let ctx = UserContext::new(0x40_0000, 0x7000);
+        assert_eq!(ctx.regs.rflags, 0x202);
+        assert_eq!(ctx.syscall(), Syscall { nr: 0, args: [0; 6] });
+    }
+}

@@ -47,6 +47,15 @@ pub enum Object {
         /// Size in bytes.
         bytes: u64,
     },
+    /// A shared-memory submission/completion ring (popcorn-ring; rights:
+    /// WRITE = submit, READ = reap completions, EXECUTE = serve it).
+    Ring(u64),
+    /// An intent namespace (popcorn-bus; WRITE = register schemas and create
+    /// sub-namespaces in it).
+    Namespace(u64),
+    /// A registered intent schema (popcorn-bus; EXECUTE = invoke it, READ =
+    /// listen for it as its handler).
+    Intent(u64),
 }
 
 /// Lifecycle of a live agent.
@@ -330,9 +339,25 @@ impl Registry {
         Ok(n)
     }
 
+    /// `agent` gives up `cap`: it and everything derived from it are deleted
+    /// (needs no rights). Returns capabilities removed.
+    pub fn delete(&mut self, agent: AgentId, cap: CapId) -> Result<usize, AgentError> {
+        let table = &self.agents.get(&agent).ok_or(AgentError::NoSuchAgent)?.caps;
+        let n = self.caps.delete(table, cap)?;
+        self.live_mut(agent)?.audit.append(AuditKind::Deleted, n as u64, 0);
+        Ok(n)
+    }
+
     /// The object behind `agent`'s `cap`, requiring `needed`.
     pub fn lookup(&self, agent: AgentId, cap: CapId, needed: Rights) -> Result<Object, AgentError> {
         Ok(*self.caps.lookup(&self.live(agent)?.caps, cap, needed)?)
+    }
+
+    /// Kernel use only: append an event about a service the kernel performed
+    /// for (or refused to) `agent` to its audit chain. Returns the entry's
+    /// sequence number.
+    pub fn record(&mut self, agent: AgentId, kind: AuditKind, a: u64, b: u64) -> Result<u64, AgentError> {
+        Ok(self.live_mut(agent)?.audit.append(kind, a, b))
     }
 
     /// Charge `agent`'s own budget. Exceeding it is refused and audited.

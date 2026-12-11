@@ -47,11 +47,13 @@ pub mod pte;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 pub mod serial;
+pub mod shm;
 pub mod smp;
 pub mod stack;
 pub mod sync;
 pub mod task;
 pub mod trap;
+pub mod user;
 
 #[cfg(target_os = "none")]
 mod entry;

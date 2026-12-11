@@ -10,7 +10,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   pointers, inline/naked asm, port I/O, MSRs, control registers, `link_section`,
   `no_mangle`/`export_name`, `UnsafeCell` + `unsafe impl Sync`, etc.
 - **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
-  `popcorn-agent`, `popcorn-console`, `xtask`, and any new crate) MUST have:
+  `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-console`, `xtask`, and any new crate) MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
 - Never weaken this: no `#[allow(unsafe_code)]`, no `allow_internal_unsafe`, no
@@ -51,7 +51,14 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   refuses RAM-kind memory-map regions, the MSI window `0xFEE00000..0xFEF00000`, addresses
   beyond MAXPHYADDR and overlaps with other claims; accessors are bounds-checked and honour
   holes. Heap (slot 449) and thread stacks (slot 450) are mapped only by `frame::heap` /
-  `stack::KernelStack`, rw- NX. Do not add a safe API that maps an arbitrary physical address or VA, or
+  `stack::KernelStack`, rw- NX. `shm::SharedMemory` (1..=512 zeroed owned frames, window SHM
+  area, rw- NX, exposed only as `&[AtomicU64]`) unmaps with a shootdown *before* releasing its
+  frames. User pages go only through `AddressSpace::map_user_frame` (an owned `PhysFrame`) /
+  `map_user_shared` (a `SharedMemory` handle the space keeps alive), into the user half
+  `[USER_MIN, user_limit())`, r--/rw-/r-x (`UserAccess`, no RWX); user tables carry the USER
+  bit and `map_leaf` refuses a user/supervisor mix. Dropping a process root unmaps everything,
+  frees user tables, then the root; anything it cannot prove unmapped is leaked, never
+  released. Do not add a safe API that maps an arbitrary physical address or VA, or
   edits a PTE directly.
 - Kernel top-level entries (256..511) are all created by `init_kernel_space` and then
   frozen: `AddressSpace::new` copies them into every process root. Never add a kernel
@@ -81,6 +88,19 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   0xFE APIC error, 0xFF spurious. IPIs, MSI and MSI-X may only target *allocated* vectors
   on online CPUs (a device raising an exception vector would corrupt the trap frame);
   the frame composes every MSI message, and MSI-X tables are holes in driver BAR views.
+- **Ring 3 (`frame::user`): user code runs inside a call.** `user::run(&mut UserContext,
+  &AddressSpace) -> Exit` enters Ring 3 (IRETQ first / after a trap, SYSRETQ after a syscall)
+  and returns on SYSCALL, a user exception (`Exit::Fault`, never routed to trap handlers) or
+  the timer (`Exit::Interrupted`; the IRQ was handled first). It refuses kernel-half RIP/RSP
+  and the kernel space, sanitises RFLAGS (only CF/PF/AF/ZF/SF/DF/OF from the context; IF on;
+  IOPL/NT/AC/TF/RF never), zeroes `KERNEL_GS_BASE`, writes the per-CPU TSS.RSP0 and switches
+  CR3 there and back. SYSCALL MSRs: STAR `(0x10<<48)|(0x08<<32)`, LSTAR `syscall_entry`,
+  FMASK TF|IF|DF|IOPL|NT|AC|RF, CSTAR 0; SMEP/SMAP when CPUID has them (`user::init_cpu` on
+  every CPU). The kernel stays IRQ-off between `swapgs` points: `common_entry` decides
+  `swapgs` from the sign of the current GS base (kernel bases are higher-half, user ones
+  never are), so it is right from user, kernel, and the SYSCALL/SYSRET windows. Keep all of
+  that, and every SYSCALL/SYSRET/IRETQ-to-user path, inside `user.rs`/`idt.rs`. User ABI:
+  `nr` in rax, args rdi, rsi, rdx, r10, r8, r9, result rax; rcx/r11 are clobbered.
 - **DMA: frame validates, iommu decides.** `pci::init` clears bus mastering on every
   endpoint; `pci::set_bus_master(on)` is refused unless an enforcing IOMMU covers the
   device (`iommu::guards`). IOMMU units (found by the frame in its own DMAR/IVRS copies)
@@ -116,6 +136,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   copies of MADT/MCFG/DMAR/IVRS/FADT/HPET), IOMMU default deny, PCI (ECAM, bus mastering
   off), x2APIC + I/O APIC masking + LAPIC timer calibration (CPUID 0x15 / hypervisor
   leaf / ACPI PM timer) + 100 Hz tick, AP start-up, CPU/cache topology.
+- `kmain` then brings up Ring 3 on every CPU (`platform::init_ring3`) and IPC (`ipc::init`):
+  the `RINGS` table and the intent `BUS`, root namespace owned by `init`, top-level namespaces
+  `file`, `window`, `agent`, `sys` and the kernel intents `sys.status` and `agent.query`.
+  Lock order: `RINGS` / `BUS` before the agent registry (`with_registry`).
 - Linker script section symbols (`__text_start`, `__text_end`, `__rodata_end`,
   `__kernel_end`) are page-aligned and drive W^X; keep every output section inside them.
 - Ring-0 code uses the target's soft-float ABI: **no SSE/AVX in the kernel**.
@@ -129,7 +153,9 @@ crates/popcorn-frame    unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IS
                         (timer, IPIs), I/O APIC masking, PM timer, ACPI table walker, MMIO claims,
                         PCI ECAM + MSI/MSI-X/BAR mapping, IOMMU engine (VT-d, AMD-Vi), guard-paged
                         stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
-                        context switch (task), framebuffer mapping, COM1, CPU regs, selftest
+                        context switch (task), Ring 3 entry/exit + SYSCALL/SYSRET (user), shared
+                        memory (shm), user address spaces, framebuffer mapping, COM1, CPU regs,
+                        selftest (incl. the Ring-3 test program)
 crates/popcorn-hal      safe device services: framebuffer console + font, ACPI parsers (MADT, MCFG,
                         DMAR, IVRS, FADT, HPET), CPUID topology + cache domains, timer calibration,
                         PCI enumeration (host-tested)
@@ -140,9 +166,21 @@ crates/popcorn-cap      safe object capabilities: generation-tagged CapIds, atte
                         cascading revocation across tables (host-tested)
 crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained audit ring, Registry
                         (capability-mediated), cooperative round-robin scheduler
+crates/popcorn-ring     safe zero-copy rings over shared memory: cache-line-padded SPSC + Vyukov MPSC
+                        queues (acquire/release, free-running u64 indices, peer indices validated ->
+                        Corrupt), io_uring-style Sqe(4 words)/Cqe(2 words), IoRing (SQ + optional CQ)
+                        as capability object Object::Ring: Submit=WRITE, Reap=READ, Serve=EXECUTE,
+                        attach_user=READ|WRITE; exclusive roles, epoch revocation, owner-only destroy,
+                        audited (host-tested)
+crates/popcorn-bus      safe typed intent bus: dotted schemas (<=16 typed fields), namespaces
+                        (Object::Namespace, WRITE registers), intents (Object::Intent: EXECUTE invokes,
+                        READ listens), in-place validated wire format, one SPSC ring pair + arena per
+                        connection, audit of every send/refusal/handling (host-tested)
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
-crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, trap policy (red register dump), panic,
-                        selftests (selftest.rs; SMP/IOMMU in hwtest.rs), linker.ld
+crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), trap policy
+                        (red register dump), panic,
+                        selftests (selftest.rs; SMP/IOMMU in hwtest.rs, ring/bus in ipctest.rs,
+                        Ring 3 in usertest.rs), linker.ld
 xtask                   host build runner (std only, no crates.io deps)
 boot/limine.conf        Limine config (copied into the ISO)
 limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fetch-limine`)
@@ -156,11 +194,12 @@ cargo xtask iso                # target/popcorn/popcorn.iso (UEFI-only, xorriso)
 cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--smp 4] [-- <qemu args>]
                                # QEMU q35 + OVMF pflash, serial on stdio
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
-cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, ring, ACPI,
+cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
-                               # iommu-amd (amd-iommu,dma-remap=on + edu)
+                               # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
+                               # bus (two scoped agents), user/user-4level (Ring 3 round trips)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask check-unsafe       # framekernel guardrails only
 cargo clippy --workspace --exclude xtask && cargo fmt --all

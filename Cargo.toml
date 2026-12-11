@@ -7,6 +7,8 @@ members = [
     "crates/popcorn-mm",
     "crates/popcorn-cap",
     "crates/popcorn-agent",
+    "crates/popcorn-ring",
+    "crates/popcorn-bus",
     "crates/popcorn-console",
     "crates/popcorn-kernel",
     "xtask",
@@ -20,6 +22,8 @@ default-members = [
     "crates/popcorn-mm",
     "crates/popcorn-cap",
     "crates/popcorn-agent",
+    "crates/popcorn-ring",
+    "crates/popcorn-bus",
     "crates/popcorn-console",
     "crates/popcorn-kernel",
 ]
@@ -37,6 +41,8 @@ popcorn-iommu = { path = "crates/popcorn-iommu" }
 popcorn-mm = { path = "crates/popcorn-mm" }
 popcorn-cap = { path = "crates/popcorn-cap" }
 popcorn-agent = { path = "crates/popcorn-agent" }
+popcorn-ring = { path = "crates/popcorn-ring" }
+popcorn-bus = { path = "crates/popcorn-bus" }
 popcorn-console = { path = "crates/popcorn-console" }
 
 # Framekernel rule: every crate except popcorn-frame inherits these lints.
