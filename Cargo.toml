@@ -11,6 +11,8 @@ members = [
     "crates/popcorn-bus",
     "crates/popcorn-nvme",
     "crates/popcorn-gpu",
+    "crates/popcorn-npu",
+    "crates/popcorn-kv",
     "crates/popcorn-fs",
     "crates/popcorn-linux-abi",
     "crates/popcorn-console",
@@ -30,6 +32,8 @@ default-members = [
     "crates/popcorn-bus",
     "crates/popcorn-nvme",
     "crates/popcorn-gpu",
+    "crates/popcorn-npu",
+    "crates/popcorn-kv",
     "crates/popcorn-fs",
     "crates/popcorn-linux-abi",
     "crates/popcorn-console",
@@ -53,6 +57,8 @@ popcorn-ring = { path = "crates/popcorn-ring" }
 popcorn-bus = { path = "crates/popcorn-bus" }
 popcorn-nvme = { path = "crates/popcorn-nvme" }
 popcorn-gpu = { path = "crates/popcorn-gpu" }
+popcorn-npu = { path = "crates/popcorn-npu" }
+popcorn-kv = { path = "crates/popcorn-kv" }
 popcorn-fs = { path = "crates/popcorn-fs" }
 popcorn-linux-abi = { path = "crates/popcorn-linux-abi" }
 popcorn-console = { path = "crates/popcorn-console" }

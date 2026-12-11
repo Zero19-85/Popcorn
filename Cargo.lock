@@ -79,9 +79,22 @@ dependencies = [
  "popcorn-gpu",
  "popcorn-hal",
  "popcorn-iommu",
+ "popcorn-kv",
  "popcorn-linux-abi",
  "popcorn-mm",
+ "popcorn-npu",
  "popcorn-nvme",
+ "popcorn-ring",
+]
+
+[[package]]
+name = "popcorn-kv"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-bus",
+ "popcorn-cap",
+ "popcorn-fs",
  "popcorn-ring",
 ]
 
@@ -102,6 +115,14 @@ name = "popcorn-mm"
 version = "3.0.0"
 dependencies = [
  "popcorn-frame",
+]
+
+[[package]]
+name = "popcorn-npu"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-cap",
 ]
 
 [[package]]

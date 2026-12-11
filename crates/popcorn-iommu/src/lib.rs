@@ -318,31 +318,24 @@ impl DmaSpace {
     pub fn map_shared(&mut self, shm: &SharedMemory, writable: bool) -> Result<u64, DmaError> {
         let pages = shm.pages() as u64;
         let base = self.iova.alloc(pages).ok_or(DmaError::NoIova)?;
-        for i in 0..pages {
-            if let Err(e) = self.domain.map_shared(base + i * 4096, shm, i as usize, writable) {
-                let undone = (0..i).all(|j| self.domain.unmap_shared(base + j * 4096).is_ok());
-                if undone {
-                    self.iova.free(base, pages);
-                }
-                return Err(DmaError::Iommu(e));
+        // One IOTLB invalidation for the whole region (all or nothing).
+        if let Err(e) = self.domain.map_shared_range(base, shm, writable) {
+            // Reuse the IOVAs only if the undo left nothing behind.
+            if !(0..pages).any(|i| self.domain.is_mapped(base + i * 4096)) {
+                self.iova.free(base, pages);
             }
+            return Err(DmaError::Iommu(e));
         }
         Ok(base)
     }
 
     /// Unmap a region mapped by [`map_shared`](Self::map_shared) (`pages`
-    /// pages at `iova`). Its IOVAs are reused only if every page came out.
+    /// pages at `iova`), with one IOTLB invalidation. All or nothing: its
+    /// IOVAs are reused only once every page came out.
     pub fn unmap_shared(&mut self, iova: u64, pages: u64) -> Result<(), DmaError> {
-        let mut result = Ok(());
-        for i in 0..pages {
-            if let Err(e) = self.domain.unmap_shared(iova + i * 4096) {
-                result = Err(DmaError::Iommu(e));
-            }
-        }
-        if result.is_ok() {
-            self.iova.free(iova, pages);
-        }
-        result
+        self.domain.unmap_shared_range(iova, pages).map_err(DmaError::Iommu)?;
+        self.iova.free(iova, pages);
+        Ok(())
     }
 
     /// Copy bytes out of the page mapped at `iova`, from `offset`.

@@ -55,6 +55,24 @@ pub enum AuditKind {
     SnapshotCreated,
     /// The agent rolled a volume back (a = volume id, b = snapshot id).
     SnapshotRolledBack,
+    /// A KV-cache allocation was made (a = pool, b = bytes).
+    KvAllocated,
+    /// A KV-cache allocation was freed (a = pool, b = bytes).
+    KvFreed,
+    /// KV-cache data moved to a colder tier (a = pool, b = bytes).
+    KvEvicted,
+    /// KV-cache data moved to a warmer tier (a = pool, b = bytes).
+    KvRestored,
+    /// A cold-tier restore failed its BLAKE3 check (a = pool, b = allocation).
+    KvCorrupt,
+    /// A KV-cache request was refused (a = pool, b = error code).
+    KvDenied,
+    /// An accelerator job was admitted (a = job, b = deadline in us).
+    AccelSubmitted,
+    /// An accelerator job was refused (a = job or 0, b = error code).
+    AccelDenied,
+    /// An accelerator job finished after its deadline (a = job, b = lateness in us).
+    AccelMissed,
 }
 
 /// One immutable log record.

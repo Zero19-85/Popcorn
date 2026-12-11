@@ -463,6 +463,11 @@ impl Domain {
         &self.attached
     }
 
+    /// Whether `iova` is mapped.
+    pub fn is_mapped(&self, iova: u64) -> bool {
+        self.mapped.contains_key(&iova)
+    }
+
     /// Mapped IOVAs.
     pub fn mappings(&self) -> impl Iterator<Item = (u64, u64, bool)> + '_ {
         self.mapped.iter().map(|(&iova, (b, w))| (iova, b.pa(), *w))
@@ -601,6 +606,69 @@ impl Domain {
     /// the handle is kept (the region stays alive).
     pub fn unmap_shared(&mut self, iova: u64) -> Result<(), IommuError> {
         self.clear(iova, true).map(drop)
+    }
+
+    /// Map every page of `shm` at `iova..iova + pages * 4096` with **one**
+    /// IOTLB invalidation (instead of one per page). All or nothing: every
+    /// IOVA is checked first; if a table cannot be allocated midway, the
+    /// entries already written are cleared and invalidated before their
+    /// handles are dropped (kept, leaked to the domain, if that fails).
+    pub fn map_shared_range(&mut self, iova: u64, shm: &SharedMemory, writable: bool) -> Result<(), IommuError> {
+        let pages = shm.pages() as u64;
+        for i in 0..pages {
+            let at = iova.checked_add(i * 4096).ok_or(IommuError::BadIova)?;
+            Self::check_iova(at)?;
+            if self.mapped.contains_key(&at) {
+                return Err(IommuError::AlreadyMapped);
+            }
+        }
+        for i in 0..pages {
+            let at = iova + i * 4096;
+            let leaf = match self.leaf_table(at) {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = self.unmap_shared_range(iova, i);
+                    return Err(e);
+                }
+            };
+            let backing = Backing::Shared(shm.clone(), i as usize);
+            self.write(leaf, (at >> 12) & 511, self.leaf_entry(backing.pa(), writable));
+            self.mapped.insert(at, (backing, writable));
+        }
+        // Hardware may cache non-present entries: one invalidation makes the
+        // whole range visible (a failure only delays visibility).
+        let _ = invalidate_all(&mut STATE.lock(), self.id);
+        Ok(())
+    }
+
+    /// Unmap `pages` shared pages at `iova` with **one** IOTLB invalidation.
+    /// Every page must be a shared mapping (checked first: nothing changes
+    /// otherwise). The domain's handles are dropped only after the
+    /// invalidation completed; on failure they are all kept.
+    pub fn unmap_shared_range(&mut self, iova: u64, pages: u64) -> Result<(), IommuError> {
+        for i in 0..pages {
+            let at = iova.checked_add(i * 4096).ok_or(IommuError::BadIova)?;
+            match self.mapped.get(&at) {
+                Some((Backing::Shared(..), _)) => {}
+                Some(_) => return Err(IommuError::WrongKind),
+                None => return Err(IommuError::NotMapped),
+            }
+        }
+        for i in 0..pages {
+            let at = iova + i * 4096;
+            // Mapped, so its tables exist: this allocates nothing.
+            let leaf = self.leaf_table(at)?;
+            self.write(leaf, (at >> 12) & 511, 0);
+        }
+        invalidate_all(&mut STATE.lock(), self.id)?;
+        let mut gone = Vec::with_capacity(pages as usize);
+        for i in 0..pages {
+            if let Some((b, _)) = self.mapped.remove(&(iova + i * 4096)) {
+                gone.push(b);
+            }
+        }
+        drop(gone);
+        Ok(())
     }
 
     /// The owned frame mapped at `iova` (read/write it by copy); `None` for

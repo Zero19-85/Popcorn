@@ -534,7 +534,11 @@ fn run(opts: &Opts) -> Result {
         let lane = out_dir().join("lane.img");
         let file = fs::File::create(&lane).map_err(|e| format!("{}: {e}", lane.display()))?;
         file.set_len(16 << 20).map_err(|e| e.to_string())?;
-        cmd.args(["-device", "intel-iommu"]).args(nvme_args(&img, Some(&lane)));
+        // A raw namespace 3: the KV-cache cold tier (contents not kept).
+        let kv = out_dir().join("kv.img");
+        let file = fs::File::create(&kv).map_err(|e| format!("{}: {e}", kv.display()))?;
+        file.set_len(16 << 20).map_err(|e| e.to_string())?;
+        cmd.args(["-device", "intel-iommu"]).args(nvme_args(&img, Some(&lane), Some(&kv)));
     }
     println!("xtask: booting (close the QEMU window or press Ctrl-C to stop)");
     let st = cmd.status().map_err(|e| format!("failed to spawn QEMU: {e}"))?;
@@ -595,6 +599,9 @@ struct SelfTest {
     screenshot: bool,
     /// Attach a raw NVMe namespace 2 of this many MiB for bypass lanes (0: none).
     lane_mib: u64,
+    /// Attach a raw NVMe namespace 3 of this many MiB as the KV-cache cold
+    /// tier (0: none; needs `lane_mib`).
+    kv_mib: u64,
 }
 
 const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
@@ -612,6 +619,7 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     }
 }
 
@@ -723,6 +731,7 @@ const fn smp_case(
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     }
 }
 
@@ -802,6 +811,7 @@ const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: 
         reboot_expect: LINUX_REBOOT_EXPECT,
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     }
 }
 
@@ -850,6 +860,7 @@ const fn gpu_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         reboot_expect: &[],
         screenshot: true,
         lane_mib: 0,
+        kv_mib: 0,
     }
 }
 
@@ -898,6 +909,51 @@ const fn win_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 16,
+        kv_mib: 0,
+    }
+}
+
+const KV_EXPECT: &[&str] = &[
+    "kv cold     ns3 16.0 MiB reserved as the KV-cache cold tier",
+    "kv          KV-cache pool: VRAM window 24 MiB (GPU IOMMU domain), DDR 64 MiB (2 MiB under a game), NVMe ns3 16 MiB",
+    "accel       unified EDF deadline scheduler: Npu soft-npu, Cpu cpu-int8",
+    "selftest: kv pool: agent llm",
+    "selftest: kv accel:",
+    "game: master,",
+    "game: torn down",
+    "kv governor foreground",
+    "selftest: kv game:",
+    "selftest: kv gaming cores:",
+    "background slices on reserved cores 0",
+    "selftest: kv restore: 6 allocation(s) back in VRAM, every page BLAKE3-verified, patterns + NPU results identical",
+    "selftest: kv intents:",
+    "kv.restore of a corrupted NVMe copy -> -74",
+    "selftest: kv run 1:",
+    "selftest: kv run 3:",
+    "selftest: kv third run left every count as the second: zero leaks",
+    "selftest: kv OK",
+    "Phase 3.3 complete",
+];
+
+/// AI memory + scheduling: the Linux userland (for `lxtest game`), a lane
+/// namespace and a 16 MiB KV cold-tier namespace, VirtIO-GPU, behind the
+/// IOMMU `qemu` adds.
+const fn kv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "kv",
+        memory: "512M",
+        no_la57: false,
+        smp: "4,sockets=1,cores=4,threads=1",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: KV_EXPECT,
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 16,
+        kv_mib: 16,
     }
 }
 
@@ -917,6 +973,7 @@ const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         reboot_expect: NVME_REBOOT_EXPECT,
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     }
 }
 
@@ -976,6 +1033,7 @@ const SELFTESTS: &[SelfTest] = &[
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     },
     SelfTest {
         name: "paging-4level",
@@ -991,6 +1049,7 @@ const SELFTESTS: &[SelfTest] = &[
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     },
     case(
         "wx-rodata",
@@ -1034,6 +1093,7 @@ const SELFTESTS: &[SelfTest] = &[
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     },
     case(
         "thread-stack-overflow",
@@ -1054,6 +1114,7 @@ const SELFTESTS: &[SelfTest] = &[
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     },
     SelfTest {
         name: "smp-4level",
@@ -1069,6 +1130,7 @@ const SELFTESTS: &[SelfTest] = &[
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     },
     SelfTest {
         name: "smp-topology",
@@ -1091,6 +1153,7 @@ const SELFTESTS: &[SelfTest] = &[
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     },
     SelfTest {
         name: "iommu",
@@ -1106,6 +1169,7 @@ const SELFTESTS: &[SelfTest] = &[
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     },
     SelfTest {
         name: "iommu-amd",
@@ -1121,6 +1185,7 @@ const SELFTESTS: &[SelfTest] = &[
         reboot_expect: &[],
         screenshot: false,
         lane_mib: 0,
+        kv_mib: 0,
     },
     nvme_case("nvme", &["-device", "intel-iommu"]),
     nvme_case("nvme-amd", &["-device", "amd-iommu,dma-remap=on"]),
@@ -1135,13 +1200,16 @@ const SELFTESTS: &[SelfTest] = &[
     gpu_case("gpu-amd", &["-device", "amd-iommu,dma-remap=on", "-device", GPU_DEVICE]),
     win_case("win", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
     win_case("win-amd", &["-device", "amd-iommu,dma-remap=on", "-device", GPU_DEVICE]),
+    kv_case("kv", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
+    kv_case("kv-amd", &["-device", "amd-iommu,dma-remap=on", "-device", GPU_DEVICE]),
 ];
 
 /// QEMU arguments attaching `img` as an NVMe controller's namespace 1 (and
-/// `lane`, if any, as its raw namespace 2 for bypass lanes).
-fn nvme_args(img: &Path, lane: Option<&Path>) -> Vec<OsString> {
+/// `lane`, if any, as its raw namespace 2 for bypass lanes, and `kv`, if
+/// any, as its raw namespace 3, the KV-cache cold tier).
+fn nvme_args(img: &Path, lane: Option<&Path>, kv: Option<&Path>) -> Vec<OsString> {
     let drive = |p: &Path, id: &str| format!("file={},if=none,id={id},format=raw", p.display());
-    let args: Vec<String> = match lane {
+    let mut args: Vec<String> = match lane {
         None => vec!["-drive".into(), drive(img, "nvm"), "-device".into(), "nvme,serial=popcorn0,drive=nvm".into()],
         Some(lane) => vec![
             "-drive".into(),
@@ -1156,6 +1224,14 @@ fn nvme_args(img: &Path, lane: Option<&Path>) -> Vec<OsString> {
             "nvme-ns,drive=nvmlane,bus=nvme0,nsid=2".into(),
         ],
     };
+    if let (Some(_), Some(kv)) = (lane, kv) {
+        args.extend([
+            "-drive".into(),
+            drive(kv, "nvmkv"),
+            "-device".into(),
+            "nvme-ns,drive=nvmkv,bus=nvme0,nsid=3".into(),
+        ]);
+    }
     args.into_iter().map(OsString::from).collect()
 }
 
@@ -1347,7 +1423,15 @@ fn selftest(opts: &Opts) -> Result {
                     Ok::<_, String>(lane)
                 })
                 .transpose()?;
-            qemu_extra.extend(nvme_args(&img, lane.as_deref()));
+            let kv = (case.kv_mib > 0)
+                .then(|| {
+                    let kv = logs.join(format!("{}-kv.img", case.name));
+                    let file = fs::File::create(&kv).map_err(|e| format!("{}: {e}", kv.display()))?;
+                    file.set_len(case.kv_mib << 20).map_err(|e| e.to_string())?;
+                    Ok::<_, String>(kv)
+                })
+                .transpose()?;
+            qemu_extra.extend(nvme_args(&img, lane.as_deref(), kv.as_deref()));
         }
         let qmp = logs.join(format!("{}.qmp", case.name));
         let ppm = logs.join(format!("{}.ppm", case.name));
@@ -1458,6 +1542,10 @@ fn test() -> Result {
         "popcorn-fs",
         "-p",
         "popcorn-linux-abi",
+        "-p",
+        "popcorn-npu",
+        "-p",
+        "popcorn-kv",
     ]))
 }
 

@@ -138,7 +138,7 @@ static ENTROPY: AtomicU64 = AtomicU64::new(0);
 /// Random bytes: BLAKE3 over RDRAND (when present), the TSC, the clock and
 /// a counter. Good enough for ASLR-free AT_RANDOM and hash seeds; not a
 /// vetted CSPRNG.
-fn random(buf: &mut [u8]) {
+pub(crate) fn random(buf: &mut [u8]) {
     for chunk in buf.chunks_mut(32) {
         let mut seed = [0u8; 32];
         seed[..8].copy_from_slice(&cpu::rdrand64().unwrap_or(0).to_le_bytes());
@@ -198,7 +198,10 @@ impl Host for KernelHost {
     fn gpu<R>(&mut self, f: impl FnOnce(&mut popcorn_gpu::kms::Kms<KGpu>) -> R) -> Option<R> {
         let mut g = GPU.lock();
         let kms = g.kms.as_mut()?;
-        Some(f(kms))
+        let r = f(kms);
+        // Only atomics + a wake-up: safe under `GPU`.
+        crate::kv::gpu_pressure(kms.stats().buffer_bytes, kms.master_owner());
+        Some(r)
     }
 
     fn blk<R>(&mut self, f: impl FnOnce(&mut NvmeLanes) -> R) -> Option<R> {

@@ -134,6 +134,8 @@ pub struct SoftGpu {
     pub log: Vec<&'static str>,
     /// Fail the next `alloc` (out-of-memory tests).
     pub fail_alloc: bool,
+    /// Pinned windows: address -> pages.
+    windows: BTreeMap<u64, usize>,
 }
 
 impl core::fmt::Debug for SoftGpu {
@@ -156,6 +158,7 @@ impl SoftGpu {
             scanouts: alloc::vec![None; displays.len()],
             log: Vec::new(),
             fail_alloc: false,
+            windows: BTreeMap::new(),
         }
     }
 
@@ -260,5 +263,25 @@ impl GpuDevice for SoftGpu {
 
     fn resources(&self) -> usize {
         self.resources.len()
+    }
+
+    fn map_window(&mut self, memory: &SoftMemory) -> Result<u64, GpuError> {
+        let at = 0x8000_0000 + self.windows.keys().last().map_or(0, |&w| w - 0x8000_0000 + (1 << 21));
+        self.windows.insert(at, memory.pages());
+        Ok(at)
+    }
+
+    fn unmap_window(&mut self, window: u64, pages: usize) -> Result<(), GpuError> {
+        match self.windows.get(&window) {
+            Some(&p) if p == pages => {
+                self.windows.remove(&window);
+                Ok(())
+            }
+            _ => Err(GpuError::Invalid),
+        }
+    }
+
+    fn window_pages(&self) -> usize {
+        self.windows.values().sum()
     }
 }

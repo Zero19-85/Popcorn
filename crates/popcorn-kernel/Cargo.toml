@@ -36,6 +36,7 @@ selftest-bus = ["selftest"]             # intent dispatch between two capability
 selftest-user = ["selftest"]            # Ring 3: SYSCALL/SYSRET round trips (BSP + AP), user rings, faults, preemption
 selftest-nvme = ["selftest"]            # NVMe under the IOMMU: per-CPU queues + MSI-X, PopcornFS format/snapshot/corrupt/rollback/remount
 selftest-gpu = ["selftest"]             # VirtIO-GPU under the IOMMU: MSI-X controlq, 2D resources + scanout, rogue DMA blocked, zero leaks
+selftest-kv = ["selftest"]              # AI memory + scheduling: KV pool VRAM -> DDR -> NVMe under a Ring-3 game and back (BLAKE3-verified, lossless), NPU/CPU deadline jobs, gaming cores, kv.* intents, zero leaks
 selftest-win = ["selftest"]             # Windows primitives from Ring 3: ntsync stress, SUD -> SIGSYS -> rt_sigreturn, FS/GS, zero-copy NVMe/GPU lanes, zero leaks, revocation
 selftest-linux = ["selftest"]           # Linux personality: a static musl ELF from PopcornFS (execve, pipes, /proc, mmap, futex, threads), run twice, zero leaks
 
@@ -52,6 +53,8 @@ popcorn-nvme.workspace = true
 popcorn-fs.workspace = true
 popcorn-linux-abi.workspace = true
 popcorn-gpu.workspace = true
+popcorn-kv.workspace = true
+popcorn-npu.workspace = true
 popcorn-console.workspace = true
 
 [lints]

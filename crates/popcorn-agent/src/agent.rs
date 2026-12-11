@@ -71,6 +71,14 @@ pub enum Object {
     /// bypass lanes (READ = create lanes, read blocks into lane buffers and
     /// flush the device's write cache; WRITE = write blocks).
     BlockLane(u64),
+    /// A KV-cache pool of popcorn-kv (READ = status and reading resident
+    /// pages; WRITE = allocate, write and free; EXECUTE = move allocations
+    /// between tiers: `kv.evict` / `kv.restore`).
+    KvPool(u64),
+    /// The unified CPU / GPU / NPU deadline scheduler of popcorn-npu
+    /// (READ = query; EXECUTE = submit jobs, charged to the agent's
+    /// `AccelMicros` budget).
+    Accel(u64),
     /// An open file or directory of a volume (popcorn-fs; READ = read,
     /// WRITE = write/truncate). Minted as a child of the volume capability
     /// it was opened through, so it dies with it.

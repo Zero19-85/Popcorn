@@ -59,6 +59,22 @@ pub trait GpuDevice {
     fn render(&mut self) -> Option<&mut dyn RenderQueue> {
         None
     }
+    /// Make `memory` device-visible (rw-) as a pinned window that no
+    /// resource or scanout uses: popcorn-kv's hot tier on devices without
+    /// dedicated VRAM (the stand-in for a ReBAR / SVM window). Returns the
+    /// window's device address.
+    fn map_window(&mut self, _memory: &Self::Memory) -> Result<u64, GpuError> {
+        Err(GpuError::NotSupported)
+    }
+    /// Undo [`map_window`](Self::map_window); `Ok` once the device can no
+    /// longer reach the pages.
+    fn unmap_window(&mut self, _window: u64, _pages: usize) -> Result<(), GpuError> {
+        Err(GpuError::NotSupported)
+    }
+    /// Pages mapped as windows now (leak accounting).
+    fn window_pages(&self) -> usize {
+        0
+    }
 }
 
 /// 3D command submission (VirGL-style contexts).
@@ -340,11 +356,16 @@ pub struct KmsStats {
     pub flushes: u64,
     /// Mode sets.
     pub modesets: u64,
+    /// Bytes of buffer memory claimed by clients now (their share of the
+    /// device's memory: what a gaming workload takes from the VRAM budget).
+    pub buffer_bytes: u64,
 }
 
 struct Client {
     node: Node,
     rights: Rights,
+    /// Who opened it (the personality's tag: its process's agent id).
+    owner: u64,
     handles: BTreeMap<u32, u64>,
     next_handle: u32,
     contexts: BTreeSet<u32>,
@@ -456,6 +477,7 @@ impl<G: GpuDevice> Kms<G> {
             buffers: self.buffers.len(),
             framebuffers: self.fbs.len(),
             active_crtcs: self.crtcs.iter().filter(|c| c.mode.is_some()).count(),
+            buffer_bytes: self.buffers.values().map(|b| b.size).sum(),
             ..self.stats
         }
     }
@@ -471,13 +493,21 @@ impl<G: GpuDevice> Kms<G> {
     /// opened through (needs `READ`). The first primary client with `WRITE`
     /// becomes the DRM master.
     pub fn open(&mut self, node: Node, rights: Rights) -> Result<ClientId, KmsError> {
+        self.open_for(node, rights, 0)
+    }
+
+    /// [`open`](Self::open) on behalf of `owner` (an opaque tag the caller
+    /// chooses, reported by [`master_owner`](Self::master_owner)).
+    pub fn open_for(&mut self, node: Node, rights: Rights, owner: u64) -> Result<ClientId, KmsError> {
         if !rights.contains(Rights::READ) {
             return Err(KmsError::Access);
         }
         let id = self.next_client;
         self.next_client += 1;
-        self.clients
-            .insert(id, Client { node, rights, handles: BTreeMap::new(), next_handle: 1, contexts: BTreeSet::new() });
+        self.clients.insert(
+            id,
+            Client { node, rights, owner, handles: BTreeMap::new(), next_handle: 1, contexts: BTreeSet::new() },
+        );
         if node == Node::Primary && rights.contains(Rights::WRITE) && self.master.is_none() {
             self.master = Some(id);
         }
@@ -524,6 +554,11 @@ impl<G: GpuDevice> Kms<G> {
     /// Whether `client` is the DRM master.
     pub fn is_master(&self, client: ClientId) -> bool {
         self.master == Some(client)
+    }
+
+    /// The owner tag of the DRM master's client, if there is a master.
+    pub fn master_owner(&self) -> Option<u64> {
+        self.master.and_then(|m| self.clients.get(&m)).map(|c| c.owner)
     }
 
     fn client(&self, id: ClientId) -> Result<&Client, KmsError> {
@@ -1022,6 +1057,26 @@ mod tests {
         k.close(master);
         k.close(render);
         assert_eq!(k.stats().clients, 0);
+    }
+
+    #[test]
+    fn vram_claims_master_owner_and_windows() {
+        let mut k = Kms::new(SoftGpu::new(&[(1280, 800)])).unwrap();
+        let game = k.open_for(Node::Primary, Rights::READ | Rights::WRITE, 77).unwrap();
+        let other = k.open_for(Node::Primary, Rights::READ | Rights::WRITE, 78).unwrap();
+        assert_eq!(k.master_owner(), Some(77), "the first primary writer is master");
+        let d = k.create_dumb(game, 1280, 800, 32).unwrap();
+        k.create_dumb(other, 64, 64, 32).unwrap();
+        assert_eq!(k.stats().buffer_bytes, d.size + 16384);
+        let mem = k.device_mut().alloc(8192).unwrap().remove(0);
+        let w = k.device_mut().map_window(&mem).unwrap();
+        assert_eq!(k.device().window_pages(), 2);
+        assert_eq!(k.device_mut().unmap_window(w, 1), Err(GpuError::Invalid), "the whole window or nothing");
+        k.device_mut().unmap_window(w, 2).unwrap();
+        assert_eq!(k.device().window_pages(), 0);
+        k.close(game);
+        assert_eq!((k.master_owner(), k.stats().buffer_bytes), (None, 16384));
+        k.close(other);
     }
 
     #[test]

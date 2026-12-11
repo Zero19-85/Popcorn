@@ -55,6 +55,9 @@ use crate::{ipc, kprintln, platform};
 pub const NSID: u32 = 1;
 /// The namespace served raw to bypass lanes, if the controller has it.
 pub const LANE_NSID: u32 = 2;
+/// NVMe namespace reserved for the KV-cache cold tier (popcorn-kv; zero-copy
+/// writes and BLAKE3-verified reads through the same direct path as lanes).
+pub const KV_NSID: u32 = 3;
 /// Volume id of the boot volume.
 pub const BOOT_VOLUME: u64 = 1;
 /// Per-queue depth requested.
@@ -316,11 +319,20 @@ pub struct Storage {
     pub lanes: Option<NvmeLanes>,
     /// `init`'s original `Object::BlockLane` capability.
     pub lane_cap: Option<CapId>,
+    /// The KV-cache cold tier on [`KV_NSID`], if the controller has it.
+    pub kv_cold: Option<NvmeLanes>,
 }
 
 /// Storage state (a sleeping lock: see the module docs).
-pub static STORAGE: Mutex<Storage> =
-    Mutex::new(Storage { nvme: None, volume: None, volume_cap: None, service: None, lanes: None, lane_cap: None });
+pub static STORAGE: Mutex<Storage> = Mutex::new(Storage {
+    nvme: None,
+    volume: None,
+    volume_cap: None,
+    service: None,
+    lanes: None,
+    lane_cap: None,
+    kv_cold: None,
+});
 
 /// The first NVMe controller (class 01:08:02) found on PCI.
 pub fn find_nvme() -> Option<PciDevice> {
@@ -490,6 +502,15 @@ pub fn init() {
         let mut st = STORAGE.lock();
         st.lanes = Some(lanes);
         st.lane_cap = Some(cap);
+    }
+    if let Some(cold) = NvmeLanes::new(nvme.clone(), KV_NSID) {
+        let g = cold.geometry();
+        kprintln!(
+            "  kv cold     ns{} {} reserved as the KV-cache cold tier (zero-copy, BLAKE3-verified restores)",
+            KV_NSID,
+            Bytes(g.blocks * u64::from(g.block)),
+        );
+        STORAGE.lock().kv_cold = Some(cold);
     }
     match mount(nvme) {
         Ok(fs) => {

@@ -27,9 +27,24 @@
 //!   straight back. Callers re-check their condition after [`block`]
 //!   returns (spurious wake-ups are allowed).
 //!
+//! * **Deadline work** ([`set_urgency`]): a thread that carries an absolute
+//!   deadline (the CPU executor of the unified accelerator scheduler,
+//!   popcorn-npu) is picked ahead of ordinary threads on its CPU, earliest
+//!   deadline first; ordinary threads keep FIFO order among themselves.
+//! * **Gaming cores** ([`reserve_cores`], policy in [`crate::cores`]): while a
+//!   reservation is active only threads of the foreground agents run on the
+//!   reserved CPUs. Background threads queued there are moved to open CPUs
+//!   at once, background threads running there are kicked (Ring 3: the wake
+//!   IPI ends the run; kernel threads at their next yield or block) and leave
+//!   at that switch, threads pinned there are re-pinned to an open CPU until
+//!   [`release_cores`] puts the pins back. Placement, stealing and the
+//!   preemption path all enforce [`cores::admits`]; foreground threads are
+//!   pulled onto the reserved CPUs. Home contexts are exempt.
+//!
 //! One lock (`SCHED`, IRQ-safe) guards all queues and the thread table; it
 //! is never held across a context switch. The tick handler takes it from
-//! interrupt context, which is safe because holding it disables interrupts.
+//! interrupt context, which is safe because holding it disables interrupts:
+//! nothing reachable from it ([`wake`], placement) allocates.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -43,6 +58,7 @@ use popcorn_frame::sync::SpinLock;
 use popcorn_frame::task::{self, Task};
 
 use crate::agent::AgentId;
+use crate::cores::{self, CoreInfo, CpuSet, MAX_CPUS};
 
 /// Thread identity (0 = a CPU's home context).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,6 +119,8 @@ pub struct ThreadInfo {
     pub preemptions: u64,
     /// CPUs it has run on (bit per CPU, first 64).
     pub cpus_seen: u64,
+    /// Absolute deadline of the deadline work it is doing ([`set_urgency`]).
+    pub urgency: Option<u64>,
     wake_pending: bool,
     deadline: Option<u64>,
     /// Forget the record as soon as the thread exits.
@@ -131,6 +149,35 @@ impl Default for CpuRq {
     }
 }
 
+/// An active gaming-core reservation.
+struct Gaming {
+    cpus: CpuSet,
+    foreground: Vec<AgentId>,
+    topo: Vec<CoreInfo>,
+    /// Threads re-pinned off a reserved CPU: their original pin.
+    displaced: BTreeMap<Tid, usize>,
+}
+
+/// Gaming-core counters (cumulative since boot, except `reserved`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GamingStats {
+    /// CPUs reserved right now.
+    pub reserved: CpuSet,
+    /// Reservations made.
+    pub reservations: u64,
+    /// Background threads moved off a reserved CPU (queued, preempted or
+    /// re-pinned).
+    pub migrations: u64,
+    /// Slices foreground threads ran on reserved CPUs.
+    pub fg_reserved: u64,
+    /// Slices foreground threads ran on open CPUs.
+    pub fg_open: u64,
+    /// Slices background threads ran on reserved CPUs (must stay 0).
+    pub bg_reserved: u64,
+    /// Deadline threads picked ahead of the queue order.
+    pub urgent_picks: u64,
+}
+
 struct Sched {
     cpus: Vec<CpuRq>,
     threads: BTreeMap<Tid, ThreadInfo>,
@@ -141,6 +188,10 @@ struct Sched {
     next_pid: u64,
     wakeups: u64,
     steals: u64,
+    gaming: Option<Gaming>,
+    gstats: GamingStats,
+    /// CPUs to kick once the lock is dropped (bit per CPU).
+    kicks: u64,
 }
 
 static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
@@ -153,6 +204,17 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     next_pid: 1,
     wakeups: 0,
     steals: 0,
+    gaming: None,
+    gstats: GamingStats {
+        reserved: CpuSet::EMPTY,
+        reservations: 0,
+        migrations: 0,
+        fg_reserved: 0,
+        fg_open: 0,
+        bg_reserved: 0,
+        urgent_picks: 0,
+    },
+    kicks: 0,
 });
 
 impl Sched {
@@ -164,6 +226,18 @@ impl Sched {
     }
 
     fn mark(&mut self, tid: Tid, state: ThreadState, cpu: usize) {
+        if state == ThreadState::Running
+            && tid.0 != 0
+            && let Some(g) = &self.gaming
+        {
+            let (fg, reserved) = (self.fg(tid), g.cpus.contains(cpu));
+            match (fg, reserved) {
+                (true, true) => self.gstats.fg_reserved += 1,
+                (true, false) => self.gstats.fg_open += 1,
+                (false, true) => self.gstats.bg_reserved += 1,
+                (false, false) => {}
+            }
+        }
         if let Some(t) = self.threads.get_mut(&tid) {
             if state == ThreadState::Running {
                 t.slices += 1;
@@ -180,22 +254,117 @@ impl Sched {
         self.threads.get(&tid).is_some_and(|t| t.placement == Placement::Any)
     }
 
-    /// Next context for `cpu`: its own queue first, then (if `steal`) a
-    /// floating thread from the busiest other queue.
+    /// Is `tid` a thread of a foreground agent (while a reservation is active)?
+    fn fg(&self, tid: Tid) -> bool {
+        let Some(g) = &self.gaming else { return false };
+        tid.0 != 0 && self.threads.get(&tid).and_then(|t| t.agent).is_some_and(|a| g.foreground.contains(&a))
+    }
+
+    /// May `tid` run on `cpu` now?
+    fn allowed(&self, cpu: usize, tid: Tid) -> bool {
+        tid.0 == 0 || self.gaming.as_ref().is_none_or(|g| cores::admits(g.cpus, cpu, self.fg(tid)))
+    }
+
+    /// Ready-queue lengths of the CPUs that schedule (no allocation: this
+    /// runs from the tick).
+    fn loads(&self) -> [Option<usize>; MAX_CPUS] {
+        let mut l = [None; MAX_CPUS];
+        for (c, rq) in self.cpus.iter().enumerate().take(MAX_CPUS) {
+            if rq.active {
+                l[c] = Some(rq.ready.len());
+            }
+        }
+        l
+    }
+
+    fn idle_set(&self) -> CpuSet {
+        self.cpus
+            .iter()
+            .enumerate()
+            .take(MAX_CPUS)
+            .filter(|(_, r)| r.active && r.idle)
+            .fold(CpuSet::EMPTY, |s, (c, _)| s.with(c))
+    }
+
+    /// Open CPU for a background thread leaving reserved CPU `from`.
+    fn evict_target(&self, from: usize) -> usize {
+        let Some(g) = &self.gaming else { return from };
+        cores::migrate_target(&g.topo, g.cpus, &self.loads(), from)
+    }
+
+    /// Queue `task` (thread `tid`) on `cpu` and remember to kick it.
+    fn enqueue(&mut self, cpu: usize, task: Task) {
+        let rq = self.rq(cpu);
+        rq.ready.push_back(task);
+        rq.idle = false;
+        if cpu < MAX_CPUS {
+            self.kicks |= 1 << cpu;
+        }
+    }
+
+    /// Next context for `cpu`: from its own queue the admitted thread with
+    /// the earliest urgency deadline, else the first admitted one (threads
+    /// it may no longer run are moved off first); then (if `steal`) a
+    /// floating thread it admits from the busiest other queue.
     fn pick(&mut self, cpu: usize, steal: bool) -> Option<Task> {
+        if self.gaming.is_some() {
+            self.evict_queued(cpu);
+        }
+        self.rq(cpu);
+        let urgent = {
+            let q = &self.cpus[cpu].ready;
+            q.iter()
+                .enumerate()
+                .filter_map(|(i, t)| self.threads.get(&Tid(t.tag())).and_then(|th| th.urgency).map(|d| (d, i)))
+                .min()
+                .map(|(_, i)| i)
+        };
+        match urgent {
+            Some(i) if i > 0 => {
+                self.gstats.urgent_picks += 1;
+                return self.rq(cpu).ready.remove(i);
+            }
+            _ => {}
+        }
         if let Some(t) = self.rq(cpu).ready.pop_front() {
             return Some(t);
         }
         if !steal {
             return None;
         }
+        let stealable = |s: &Self, from: usize, t: &Task| {
+            let tid = Tid(t.tag());
+            s.floating(tid) && s.allowed(cpu, tid) && !s.keeps(from, cpu, tid)
+        };
         let victim = (0..self.cpus.len())
             .filter(|&c| c != cpu)
-            .filter(|&c| self.cpus[c].ready.iter().any(|t| self.floating(Tid(t.tag()))))
+            .filter(|&c| self.cpus[c].ready.iter().any(|t| stealable(self, c, t)))
             .max_by_key(|&c| self.cpus[c].ready.len())?;
-        let at = self.cpus[victim].ready.iter().rposition(|t| self.floating(Tid(t.tag())))?;
+        let at = self.cpus[victim].ready.iter().rposition(|t| stealable(self, victim, t))?;
         self.steals += 1;
         self.cpus[victim].ready.remove(at)
+    }
+
+    /// Does reserved CPU `from` keep foreground thread `tid` from open CPU
+    /// `to`? Gaming cores hold their foreground threads unless they are
+    /// backed up (two or more queued): an idle open CPU must not pull the
+    /// game off its low-jitter cores just because it woke first.
+    fn keeps(&self, from: usize, to: usize, tid: Tid) -> bool {
+        let Some(g) = &self.gaming else { return false };
+        let queued = self.cpus.get(from).map_or(0, |r| r.ready.len());
+        cores::keeps(g.cpus, from, to, self.fg(tid), queued)
+    }
+
+    /// Move every thread `cpu` may not run out of its queue.
+    fn evict_queued(&mut self, cpu: usize) {
+        while let Some(i) =
+            self.cpus.get(cpu).and_then(|rq| rq.ready.iter().position(|t| !self.allowed(cpu, Tid(t.tag()))))
+        {
+            let Some(task) = self.cpus[cpu].ready.remove(i) else { break };
+            let to = self.place(Tid(task.tag()));
+            self.gstats.migrations += 1;
+            self.enqueue(to, task);
+        }
     }
 
     /// CPU to queue a woken thread on.
@@ -203,17 +372,32 @@ impl Sched {
         let me = smp::cpu_index();
         let (placement, last) = self.threads.get(&tid).map_or((Placement::Pinned(me), me), |t| (t.placement, t.cpu));
         if let Placement::Pinned(c) = placement {
+            return if self.allowed(c, tid) { c } else { self.evict_target(c) };
+        }
+        if self.fg(tid)
+            && let Some(g) = &self.gaming
+            && let Some(c) = cores::foreground_target(g.cpus, &self.loads(), self.idle_set(), last)
+        {
             return c;
         }
         let load = |s: &Self, c: usize| s.cpus.get(c).map_or(usize::MAX, |r| r.ready.len());
-        let active = |s: &Self, c: usize| s.cpus.get(c).is_some_and(|r| r.active);
-        if active(self, last) && self.cpus[last].idle {
+        let ok = |s: &Self, c: usize| s.cpus.get(c).is_some_and(|r| r.active) && s.allowed(c, tid);
+        if ok(self, last) && self.cpus[last].idle {
             return last;
         }
-        if let Some(c) = (0..self.cpus.len()).find(|&c| active(self, c) && self.cpus[c].idle) {
+        if let Some(c) = (0..self.cpus.len()).find(|&c| ok(self, c) && self.cpus[c].idle) {
             return c;
         }
-        (0..self.cpus.len()).filter(|&c| active(self, c)).min_by_key(|&c| load(self, c)).unwrap_or(me)
+        match (0..self.cpus.len()).filter(|&c| ok(self, c)).min_by_key(|&c| load(self, c)) {
+            Some(c) => c,
+            None if self.allowed(me, tid) => me,
+            None => self.evict_target(me),
+        }
+    }
+
+    /// Take the CPUs to kick.
+    fn take_kicks(&mut self) -> u64 {
+        core::mem::take(&mut self.kicks)
     }
 
     /// Make a blocked, parked thread ready; returns the CPU to kick.
@@ -256,6 +440,13 @@ impl Sched {
 fn kick(cpu: usize) {
     if cpu != smp::cpu_index() {
         smp::kick(cpu);
+    }
+}
+
+/// Kick every CPU in `mask` (after the lock is dropped).
+fn kick_mask(mask: u64) {
+    for cpu in (0..MAX_CPUS).filter(|&c| mask & (1 << c) != 0) {
+        kick(cpu);
     }
 }
 
@@ -365,6 +556,7 @@ pub(crate) fn spawn_thread(
         blocks: 0,
         preemptions: 0,
         cpus_seen: 0,
+        urgency: None,
         wake_pending: false,
         deadline: None,
         autoreap: false,
@@ -399,15 +591,33 @@ fn switch(next: Task) {
 /// `false` if there was nothing else to run.
 pub fn yield_now() -> bool {
     let me = smp::cpu_index();
-    let next = {
+    let (next, kicks) = {
         let mut s = SCHED.lock();
         s.rq(me).active = true;
-        let Some(next) = s.pick(me, false) else { return false };
         let cur = current();
+        let next = match s.pick(me, false) {
+            Some(n) => n,
+            // A thread this CPU may no longer run leaves even with nothing
+            // else queued: the home context takes over and `park` moves it.
+            None if !s.allowed(me, cur) => match s.rq(me).home.take() {
+                Some(h) => {
+                    s.rq(me).idle = true;
+                    h
+                }
+                None => return false,
+            },
+            None => {
+                let k = s.take_kicks();
+                drop(s);
+                kick_mask(k);
+                return false;
+            }
+        };
         s.mark(cur, ThreadState::Ready, me);
         s.mark(Tid(next.tag()), ThreadState::Running, me);
-        next
+        (next, s.take_kicks())
     };
+    kick_mask(kicks);
     switch(next);
     true
 }
@@ -461,9 +671,10 @@ pub fn block(deadline: Option<u64>) {
             }
         };
         s.mark(Tid(next.tag()), ThreadState::Running, me);
-        next
+        (next, s.take_kicks())
     };
-    switch(next);
+    kick_mask(next.1);
+    switch(next.0);
 }
 
 /// Wake `tid` if it is blocked (or make its next [`block`] return).
@@ -504,18 +715,22 @@ pub fn tick(now: u64) {
 /// from a home context. Returns `false` if there was none.
 pub fn run_pending() -> bool {
     let me = smp::cpu_index();
-    let next = {
+    let (next, kicks) = {
         let mut s = SCHED.lock();
         let rq = s.rq(me);
         rq.active = true;
         let Some(next) = s.pick(me, true) else {
             s.rq(me).idle = true;
+            let k = s.take_kicks();
+            drop(s);
+            kick_mask(k);
             return false;
         };
         s.rq(me).idle = false;
         s.mark(Tid(next.tag()), ThreadState::Running, me);
-        next
+        (next, s.take_kicks())
     };
+    kick_mask(kicks);
     switch(next);
     true
 }
@@ -573,6 +788,17 @@ fn park(t: Task) {
         let cpu = s.make_ready(tid, t);
         drop(s);
         kick(cpu);
+    } else if s.gaming.is_some() {
+        // Preempted or yielded under a reservation: a background thread
+        // leaves a reserved CPU, a foreground one moves onto one.
+        let cpu = s.place(tid);
+        if cpu != me && !s.allowed(me, tid) {
+            s.gstats.migrations += 1;
+        }
+        s.enqueue(cpu, t);
+        let k = s.take_kicks();
+        drop(s);
+        kick_mask(k);
     } else {
         s.rq(me).ready.push_back(t);
     }
@@ -654,6 +880,123 @@ pub struct SchedStats {
     pub blocked: usize,
     /// Ready threads per CPU right now (first 8 CPUs).
     pub ready: [usize; 8],
+}
+
+/// Mark the current thread as doing deadline work due at `deadline` (in
+/// [`tick`]'s clock), or as ordinary again (`None`). Its CPU picks it ahead
+/// of ordinary threads, earliest deadline first.
+pub fn set_urgency(deadline: Option<u64>) {
+    let cur = current();
+    if let Some(t) = SCHED.lock().threads.get_mut(&cur) {
+        t.urgency = deadline;
+    }
+}
+
+/// What [`reserve_cores`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reserved {
+    /// Background threads moved out of reserved run queues.
+    pub moved: usize,
+    /// Threads pinned to a reserved CPU, re-pinned to an open one.
+    pub repinned: usize,
+    /// Reserved CPUs kicked because a background thread was running there.
+    pub kicked: usize,
+}
+
+/// Reserve `cpus` for the threads of `foreground` (see the module docs).
+/// `topo` describes every CPU (for migration targets). CPU 0 is dropped
+/// from `cpus`. Replaces an active reservation (its pins are restored first).
+pub fn reserve_cores(cpus: CpuSet, topo: Vec<CoreInfo>, foreground: Vec<AgentId>) -> Reserved {
+    // CPU 0 is never reserved: it is where background work always may go.
+    let cpus = CpuSet(cpus.0 & !1);
+    release_cores();
+    let mut s = SCHED.lock();
+    s.gaming = Some(Gaming { cpus, foreground, topo, displaced: BTreeMap::new() });
+    s.gstats.reserved = cpus;
+    s.gstats.reservations += 1;
+    let mut out = Reserved::default();
+    // Re-pin background threads pinned to a reserved CPU.
+    let pinned: Vec<(Tid, usize)> = s
+        .threads
+        .values()
+        .filter_map(|t| match t.placement {
+            Placement::Pinned(c) if cpus.contains(c) && t.state != ThreadState::Exited => Some((t.tid, c)),
+            _ => None,
+        })
+        .filter(|&(tid, _)| !s.fg(tid))
+        .collect();
+    for (tid, c) in pinned {
+        let to = s.evict_target(c);
+        if let Some(t) = s.threads.get_mut(&tid) {
+            t.placement = Placement::Pinned(to);
+        }
+        if let Some(g) = s.gaming.as_mut() {
+            g.displaced.insert(tid, c);
+        }
+        out.repinned += 1;
+        s.gstats.migrations += 1;
+    }
+    // Empty the reserved queues of background threads.
+    let known = s.cpus.len();
+    for c in cpus.iter().filter(|&c| c < known) {
+        let before = s.gstats.migrations;
+        s.evict_queued(c);
+        out.moved += (s.gstats.migrations - before) as usize;
+    }
+    // Background threads running on a reserved CPU leave at their next switch.
+    let running: Vec<usize> = s
+        .threads
+        .values()
+        .filter(|t| t.state == ThreadState::Running && cpus.contains(t.cpu))
+        .filter(|t| !s.fg(t.tid))
+        .map(|t| t.cpu)
+        .collect();
+    for c in running {
+        if c < MAX_CPUS {
+            s.kicks |= 1 << c;
+            out.kicked += 1;
+        }
+    }
+    let k = s.take_kicks();
+    drop(s);
+    kick_mask(k);
+    out
+}
+
+/// Change the foreground agents of the active reservation.
+pub fn set_foreground(foreground: Vec<AgentId>) {
+    let old = {
+        let mut s = SCHED.lock();
+        match s.gaming.as_mut() {
+            Some(g) => core::mem::replace(&mut g.foreground, foreground),
+            None => foreground,
+        }
+    };
+    drop(old); // outside the lock
+}
+
+/// End the reservation (if any): put displaced pins back. Returns the CPUs
+/// that were reserved.
+pub fn release_cores() -> CpuSet {
+    let gaming = {
+        let mut s = SCHED.lock();
+        let Some(g) = s.gaming.take() else { return CpuSet::EMPTY };
+        for (tid, c) in &g.displaced {
+            if let Some(t) = s.threads.get_mut(tid) {
+                t.placement = Placement::Pinned(*c);
+            }
+        }
+        s.gstats.reserved = CpuSet::EMPTY;
+        g
+    };
+    let cpus = gaming.cpus;
+    drop(gaming); // frees its vectors outside the lock
+    cpus
+}
+
+/// Gaming-core counters.
+pub fn gaming_stats() -> GamingStats {
+    SCHED.lock().gstats
 }
 
 /// Current counters.

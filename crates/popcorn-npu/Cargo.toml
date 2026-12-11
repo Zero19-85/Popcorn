@@ -1,0 +1,16 @@
+[package]
+name = "popcorn-npu"
+description = "Popcorn accelerators: device-agnostic CPU / GPU / NPU queues under one deadline scheduler, plus a software NPU."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+popcorn-agent.workspace = true
+
+[dev-dependencies]
+popcorn-cap.workspace = true
+
+[lints]
+workspace = true

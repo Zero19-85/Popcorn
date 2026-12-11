@@ -139,6 +139,9 @@ pub(crate) enum GpuJob {
     Open {
         node: Node,
         rights: Rights,
+        /// The opening process's agent (the KMS owner tag: the kernel's
+        /// gaming governor learns the DRM master's agent from it).
+        owner: u64,
     },
     Info,
     GetCap {
@@ -462,7 +465,7 @@ fn run_gpu<H: Host>(host: &mut H, j: GpuJob) -> GpuResult<H::Space> {
 fn gpu_op<G: GpuDevice>(k: &mut Kms<G>, j: GpuJob) -> Result<GpuVal<G::Memory>, Errno> {
     use GpuVal as V;
     let r = match j {
-        GpuJob::Open { node, rights } => k.open(node, rights).map(V::Client),
+        GpuJob::Open { node, rights, owner } => k.open_for(node, rights, owner).map(V::Client),
         GpuJob::Info => Ok(V::Info(k.info().clone())),
         GpuJob::GetCap { client, cap } => k.get_cap(client, cap).map(V::Value),
         GpuJob::SetClientCap { client, cap, value } => k.set_client_cap(client, cap, value).map(|()| V::Unit),

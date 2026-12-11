@@ -11,7 +11,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `no_mangle`/`export_name`, `UnsafeCell` + `unsafe impl Sync`, etc.
 - **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
   `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-gpu`, `popcorn-fs`,
-  `popcorn-linux-abi`, `popcorn-console`, `xtask`, and any new crate) MUST have:
+  `popcorn-linux-abi`, `popcorn-console`, `popcorn-npu`, `popcorn-kv`, `xtask`, and any new crate)
+  MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
 - Never weaken this: no `#[allow(unsafe_code)]`, no `allow_internal_unsafe`, no
@@ -155,6 +156,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   first. A domain may also map pages of a `SharedMemory` (`Domain::map_shared`, r-- or rw-): it
   holds a handle until `unmap_shared`'s invalidation completed, so device-visible buffers (GPU
   dumb buffers) can be shared with Ring 3 without ever being freed under the device.
+  `Domain::map_shared_range` / `unmap_shared_range` do a whole region with **one** IOTLB
+  invalidation (every IOVA checked first; unmap clears every entry, invalidates once, and only
+  then drops the handles, all of them kept if the invalidation fails). `DmaSpace::map_shared` /
+  `unmap_shared` use them: per-page invalidation made a 1 MiB window cost 256 invalidations.
   Interrupt remapping is not enabled yet (MSIs pass through untranslated).
   Drivers follow the order in `popcorn_nvme::hw::attach`: refuse unless `iommu::guards`,
   attach to a fresh domain, *then* bus mastering on, *then* show the device queue memory;
@@ -202,12 +207,19 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `file.snapshot.create`, `file.snapshot.rollback` in the `file` namespace; `init` holds
   the original `Object::Volume` capability). If the controller has namespace 2
   (`storage::LANE_NSID`, never the PopcornFS namespace), it is served raw to bypass lanes
-  (`NvmeLanes`); `init` holds the original `Object::BlockLane(2)` capability.
+  (`NvmeLanes`); `init` holds the original `Object::BlockLane(2)` capability. Namespace 3
+  (`storage::KV_NSID`), if present, is reserved raw as the KV-cache cold tier
+  (`Storage::kv_cold`, an `NvmeLanes` only `kv.rs` uses).
   Lock order: `STORAGE` before `RINGS` / `BUS` before the agent registry (`with_registry`).
 - `gpu::init` (after storage) attaches the first modern VirtIO-GPU (1AF4:1050) behind the IOMMU
   (`popcorn_gpu::hw::attach`: refused without an enforcing IOMMU or without
   `VIRTIO_F_ACCESS_PLATFORM`, fresh domain *before* bus mastering, controlq completion on an MSI-X
   vector on CPU 0) under the KMS core; `init` holds the original `Object::Gpu` capability.
+- `kv::init` then `accel::init` (after the GPU, only if both the GPU and NVMe namespace 3 are
+  up; otherwise nothing starts and no capability is minted): agent `kv` (child of `init`) with a
+  new top-level `kv` namespace serving the `kv.status` / `kv.evict` / `kv.restore` intents, the
+  `KvManager` and the `kv-governor` thread; then the unified accelerator scheduler (simulated NPU
+  + CPU int8 engine), its `accel` executor thread and `Object::Accel(1)` for `init`.
 - `linux::init` (after storage, if a volume is served) starts the Linux personality: agent
   `linux` (child of `init`) with a delegated READ|WRITE|GRANT volume capability (and, if a GPU is
   up, a READ|WRITE|EXECUTE|GRANT GPU capability). It also gets a READ|WRITE|GRANT
@@ -219,8 +231,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   and waits for it.
 - **Lock order** (kernel; also in `kernel/linux.rs`):
   - Sleeping mutexes (`popcorn_agent::sync::Mutex`: may block, held with interrupts on):
-    `STORAGE`, `GPU`. Never taken under any spinlock, never from IRQ context, never nested in
-    each other, and never held together with `LINUX`.
+    `KV`, `ACCEL`, `STORAGE`, `GPU`. Never taken under any spinlock, never from IRQ context, and
+    never held together with `LINUX`. `STORAGE` and `GPU` are never nested in each other.
+    `KV` is the only one taken *before* another: `KV` before `GPU` or `STORAGE` (one at a time,
+    never both: a tier move takes exactly one for one device call). Nothing takes `KV` while
+    holding `GPU`, `STORAGE`, `ACCEL` or a spinlock, so the DRM path (which runs under `GPU`)
+    reports pressure with atomics + a wake-up only (`kv::gpu_pressure`). `ACCEL` is never held
+    with `KV`, `GPU` or `STORAGE` (operands are pinned `KvMem` handles, not the pool).
+  - `KV` / `ACCEL` before the registry and `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
+    `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
+    dropping its mutex, then wakes).
   - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
     `STORAGE` before `RINGS` / `BUS` before the registry. `SCHED` is a leaf (the tick and the
     GPU's MSI-X handler take it from IRQ context, via `sched::wake`).
@@ -266,9 +286,16 @@ crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained aud
                         dispatched again after the wake-up), preempted by the timer and the wake IPI;
                         sync.rs: sleeping Mutex (contenders block in the scheduler); objects include
                         Object::Volume/File/Ring/Namespace/Intent and Object::Gpu (READ open/query,
-                        WRITE buffers/framebuffers/mode set/flush lanes, EXECUTE 3D), Object::NtSync
-                        and Object::BlockLane; ntsync.rs: NT semaphores/mutexes (owner, abandonment)/
-                        events with atomic wait-any/wait-all queues (host-tested)
+                        WRITE buffers/framebuffers/mode set/flush lanes, EXECUTE 3D), Object::NtSync,
+                        Object::BlockLane, Object::KvPool (READ status/read, WRITE alloc/write/free,
+                        EXECUTE evict/restore) and Object::Accel (READ results, EXECUTE submit);
+                        budgets: CPU slices, tokens, RAM, spawns, VramBytes, AccelMicros (Budget::new
+                        leaves the last two at 0; Budget::with sets them); ntsync.rs: NT semaphores/
+                        mutexes (owner, abandonment)/events with atomic wait-any/wait-all queues;
+                        cores.rs: gaming-core policy (plan whole cores on one L3 domain, V-Cache first,
+                        never CPU 0; admits/migrate_target/foreground_target/keeps); sched.rs also has
+                        EDF urgency (set_urgency) and reservations (reserve_cores/set_foreground/
+                        release_cores/gaming_stats) (host-tested)
 crates/popcorn-ring     safe zero-copy rings over shared memory: cache-line-padded SPSC + Vyukov MPSC
                         queues (acquire/release, free-running u64 indices, peer indices validated ->
                         Corrupt), io_uring-style Sqe(4 words)/Cqe(2 words), IoRing (SQ + optional CQ)
@@ -285,8 +312,10 @@ crates/popcorn-gpu      safe GPU stack (host-tested): VirtIO-GPU 1.x protocol en
                         negotiation requires VERSION_1 + ACCESS_PLATFORM, one controlq command in flight,
                         MSI-X or polling waits, timeouts break the device); kms.rs = device-agnostic
                         GpuDevice/RenderQueue traits + the DRM/KMS core (clients, master, dumb buffers,
-                        framebuffers, CRTC/encoder/connector, capability rights); soft.rs = in-memory
-                        GpuDevice; hw.rs binds frame virtio + IOMMU DmaSpace + MSI-X (PciGpu)
+                        framebuffers, CRTC/encoder/connector, capability rights, master_owner, buffer
+                        bytes; GpuDevice::map_window/unmap_window/window_pages = pinned device-visible
+                        windows for popcorn-kv's hot tier); soft.rs = in-memory GpuDevice; hw.rs binds
+                        frame virtio + IOMMU DmaSpace + MSI-X (PciGpu)
 crates/popcorn-nvme     safe NVMe driver: spec encoding, admin + per-CPU I/O queue pairs (phase tags, PRP
                         lists, timeouts), Identify/Read/Write/Flush, shutdown; generic over Registers/
                         DmaMemory/InterruptRouter (host-tested against a simulated controller); hw.rs binds
@@ -306,6 +335,19 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         ~130 syscalls; signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
                         prctl), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
                         popcorn-ring); Linux<S>::syscall is the dispatcher, Host is the kernel side
+crates/popcorn-npu      safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
+                        (kind NPU/GPU/CPU, cost model, engines, start/poll/next_event), Op::{Gemv, Present},
+                        TensorMemory operands, software int8 GEMV; soft.rs = SoftDevice (modelled clock: the
+                        simulated NPU under QEMU); unified.rs = Unified: exact non-preemptive EDF admission
+                        per device, cheapest feasible placement (ties NPU < GPU < CPU), best-effort jobs
+                        behind admitted ones, AccelMicros charged up front + refunds settled later,
+                        per-agent results, cancel_agent
+crates/popcorn-kv       safe KV-cache page pool (host-tested): pool.rs = KvManager over Tiers (hot/warm/cold)
+                        + Accounting (Registry: hot -> VramBytes, warm -> MemoryBytes): pools per agent,
+                        allocations (<= 512 pages), first-fit cold extents, all-or-nothing tier moves,
+                        keyed BLAKE3 per cold page (bound to alloc, epoch, page), rebalance (vacate hot LRU
+                        first, flush warm overflow to cold, restore MRU first), pins, parking; service.rs =
+                        kv.status / kv.evict / kv.restore intents (capability-gated, audited)
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), storage (storage.rs:
                         NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
@@ -314,9 +356,14 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects 
                         Windows primitives in wintest.rs; NvmeLanes in storage.rs),
                         linux.rs (KSpace = frame AddressSpace + mm frames, KernelHost, LINUX lock, one
                         floating scheduler thread per Linux thread), gpu.rs (boot GPU, GPU sleeping mutex,
-                        MSI-X wake-ups; selftest gputest.rs), linker.ld
-user/linux-test         static musl multi-call test program (init, sh, suite, drm, tools); not a workspace
-                        member; depends on Smithay's `drm` crate (safe DRM/KMS bindings) for `lxtest drm`
+                        MSI-X wake-ups; selftest gputest.rs), kv.rs (KV sleeping mutex: KvManager on the
+                        GPU window / DDR / NVMe ns3 tiers, kv.* intents, the gaming pressure governor, the
+                        agent API), accel.rs (ACCEL sleeping mutex: Unified scheduler + executor thread;
+                        selftest kvtest.rs), linker.ld
+user/linux-test         static musl multi-call test program (init, sh, suite, drm, game, tools); not a
+                        workspace member; depends on Smithay's `drm` crate (safe DRM/KMS bindings) for
+                        `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers, render + logic
+                        threads: the foreground workload of the kv self-test)
 user/nt-test            static musl Ring-3 test of the Windows primitives (ntsync stress, SUD -> SIGSYS ->
                         rt_sigreturn, per-thread GS TEBs, block + GPU lanes); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -336,13 +383,15 @@ cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--smp 4] [-- 
                                # QEMU q35 + OVMF pflash, serial on stdio
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
 cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland: boots /sbin/init
-                               # (namespace 2 = a 16 MiB lane.img served to /dev/nvme-lane)
+                               # (namespace 2 = a 16 MiB lane.img served to /dev/nvme-lane, namespace 3 =
+                               # a 16 MiB kv.img, the KV cold tier: with a GPU attached, kv + accel start)
 cargo xtask disk [PATH]        # build user/linux-test + user/nt-test, write target/popcorn/linux.img
                                # (PopcornFS: /bin/lxtest = /sbin/init = /bin/sh, /bin/nt-test, /etc/rc,
                                # /etc/motd, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
-                               # PopcornFS, Linux ABI incl. DRM ioctls, ntsync, signals/SUD, lanes)
+                               # PopcornFS, Linux ABI incl. DRM ioctls, ntsync, signals/SUD, lanes, gaming
+                               # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
@@ -357,7 +406,12 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # win/win-amd (Linux image + 16 MiB lane namespace + virtio-gpu under VT-d/
                                # AMD-Vi: `nt-test` ntsync 8-thread stress, SUD SIGSYS round trips + FS/GS
                                # under preemption, NVMe + GPU lanes, read-only lane; 3 runs with zero
-                               # leaks, then block-lane revocation -> EACCES from Ring 3)
+                               # leaks, then block-lane revocation -> EACCES from Ring 3),
+                               # kv/kv-amd (Linux image + lane ns2 + 16 MiB KV ns3 + virtio-gpu under VT-d/
+                               # AMD-Vi, -smp 4 on one L3: agent llm's 6 MiB of KV caches in the VRAM window,
+                               # NPU/CPU GEMV, `lxtest game 600` as DRM master -> VRAM -> DDR -> NVMe and gaming
+                               # cores, background threads kept off them, lossless BLAKE3-verified restore,
+                               # kv.* intents incl. corrupted cold copy -> -74; 3 runs with zero leaks)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
@@ -445,6 +499,41 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     `EACCES` from then on): destroy the ring (endpoints revoked), unmap the data area from the
     IOMMU domain (IOTLB invalidated), and only then free the memory, as `Deferred` work.
   - `Linux::lane_residue()` must be `(0, 0)` after every process is gone.
+- **AI memory (`popcorn-kv` + `kernel/kv.rs`):**
+  - An allocation is in exactly one state: hot (pages + a device window), warm (pages), cold
+    (an NVMe extent + per-page keyed BLAKE3 digests, no pages) or lost. Every move is all or
+    nothing: the old state is released only after the new one is complete (a hot -> warm move
+    has its pages back only once `unmap_window` returned, i.e. the IOTLB invalidation completed;
+    a cold restore verifies *every* page before the allocation becomes resident).
+  - A digest mismatch on restore makes the allocation **lost** (`KvError::Corrupt`, -EBADMSG on
+    the bus, `KvCorrupt` audited) and frees its extent; it never hands back unverified data and
+    never kills the owner. Digests are keyed with a per-boot random key and bound to (allocation,
+    epoch, page index), so swapped or replayed pages fail too.
+  - Residency is charged to the pool owner's budget (hot -> `VramBytes`, warm -> `MemoryBytes`;
+    cold is free) before the move and refunded after it; a move the budget refuses does not
+    happen (hot -> cold directly if RAM is refused). Pinned allocations (accelerator jobs) never
+    move; parked ones (`kv.evict`) are never auto-restored.
+  - The governor is the only thing that changes capacities. A DRM master is a foreground
+    workload: hot capacity 0, warm `WARM_FOREGROUND_BYTES`, gaming cores reserved for its agent;
+    the master gone -> cores released, capacity back (`VRAM_BYTES` minus graphics buffers), caches
+    restored most recently used first. Readers of an evicted allocation wait (`kv::read_wait`).
+  - KV pages are kernel-only `SharedMemory`: never mapped into Ring 3. The hot window is rw- in
+    the GPU's IOMMU domain only (no resource or scanout uses it); cold I/O maps pages into the
+    NVMe domain only for the transfer (one IOTLB invalidation each way).
+- **Accelerators (`popcorn-npu` + `kernel/accel.rs`):** a job is admitted only if every queued
+  and running job on its device still meets its deadline (or it is `best_effort`); its cost is
+  charged to `AccelMicros` up front. Devices never run under the registry lock (refunds are
+  queued and settled after). The executor sets its own `sched::set_urgency` to the earliest
+  pending deadline, so device and CPU deadline work share one EDF clock. A finished-late job is
+  audited `AccelMissed`. Results belong to the submitting agent only.
+- **Gaming cores (`popcorn-agent::cores` + `sched.rs`):** a reservation is whole cores of one L3
+  domain (V-Cache domains first), never CPU 0. While it is active, only the foreground agents'
+  threads (and home contexts) run on reserved CPUs: background threads are never placed or
+  stolen there, are moved off when they yield or are preempted, and pinned ones are re-pinned to
+  an open CPU and put back at release. Open CPUs do not steal a reserved CPU's foreground thread
+  unless that CPU has two or more queued (`cores::keeps`). `GamingStats::bg_reserved` must stay 0.
+  Kernel threads are cooperative: a background kernel thread must block, not only yield, or it
+  starves its CPU's home context.
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
   own source. (`user/linux-test` is not in the workspace: it uses Smithay's `drm` crate so

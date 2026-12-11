@@ -15,6 +15,8 @@
 //!   interrupts on; contenders block in the scheduler instead of spinning).
 //! * [`ntsync`]: Windows NT semaphores, mutexes and events with atomic
 //!   wait-any / wait-all, for `/dev/ntsync` (blocking via the scheduler).
+//! * [`cores`]: isolated gaming-core reservations (policy; enforced by
+//!   [`sched::reserve_cores`]).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -24,6 +26,7 @@ extern crate alloc;
 pub mod agent;
 pub mod audit;
 pub mod budget;
+pub mod cores;
 pub mod ntsync;
 pub mod sched;
 pub mod sync;
@@ -31,7 +34,7 @@ pub mod user;
 
 pub use agent::{Agent, AgentCheckpoint, AgentError, AgentId, AgentState, Object, Registry};
 pub use audit::{AuditEntry, AuditKind, AuditLog};
-pub use budget::{Budget, BudgetExceeded, Resource};
+pub use budget::{Budget, BudgetExceeded, RESOURCES, Resource};
 pub use sched::{Pid, Placement, Process, ThreadInfo, ThreadState, Tid};
 pub use user::{Step, UserHandler, UserStats};
 

@@ -271,7 +271,10 @@ impl<S: UserSpace> Linux<S> {
                 // The process's GPU capability decides: READ to open at all;
                 // the client gets exactly the rights the capability carries.
                 let rights = self.authorize_gpu(host, pid, Rights::READ)?;
-                let crate::jobs::GpuVal::Client(client) = self.gpu(crate::jobs::GpuJob::Open { node, rights })? else {
+                let owner = self.procs.get(&pid).map_or(0, |p| p.agent.get());
+                let crate::jobs::GpuVal::Client(client) =
+                    self.gpu(crate::jobs::GpuJob::Open { node, rights, owner })?
+                else {
                     return Err(EIO);
                 };
                 Obj::Drm { client, node, rdev }

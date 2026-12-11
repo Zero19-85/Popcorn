@@ -13,11 +13,27 @@ pub enum Resource {
     MemoryBytes,
     /// Child agents / threads created.
     Spawns,
+    /// Bytes of device-visible accelerator memory held (GPU VRAM, or the
+    /// pinned window that stands in for it; popcorn-kv's hot tier).
+    VramBytes,
+    /// Accelerator time in microseconds (CPU / GPU / NPU jobs of the
+    /// unified deadline scheduler, popcorn-npu).
+    AccelMicros,
 }
+
+/// Number of [`Resource`]s.
+pub const RESOURCES: usize = 6;
 
 impl Resource {
     /// Every resource, in index order.
-    pub const ALL: [Resource; 4] = [Resource::CpuSlices, Resource::Tokens, Resource::MemoryBytes, Resource::Spawns];
+    pub const ALL: [Resource; RESOURCES] = [
+        Resource::CpuSlices,
+        Resource::Tokens,
+        Resource::MemoryBytes,
+        Resource::Spawns,
+        Resource::VramBytes,
+        Resource::AccelMicros,
+    ];
 
     const fn index(self) -> usize {
         self as usize
@@ -30,6 +46,8 @@ impl Resource {
             Resource::Tokens => "tokens",
             Resource::MemoryBytes => "memory",
             Resource::Spawns => "spawns",
+            Resource::VramBytes => "vram",
+            Resource::AccelMicros => "accel-us",
         }
     }
 }
@@ -60,22 +78,29 @@ impl fmt::Display for BudgetExceeded {
 /// Limits and usage per [`Resource`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    limit: [u64; 4],
-    used: [u64; 4],
+    limit: [u64; RESOURCES],
+    used: [u64; RESOURCES],
 }
 
 impl Budget {
     /// Nothing allowed.
-    pub const ZERO: Budget = Budget { limit: [0; 4], used: [0; 4] };
+    pub const ZERO: Budget = Budget { limit: [0; RESOURCES], used: [0; RESOURCES] };
 
-    /// A budget with these limits (cpu slices, tokens, memory bytes, spawns).
+    /// A budget with these limits (cpu slices, tokens, memory bytes, spawns)
+    /// and no VRAM or accelerator time (add them with [`with`](Self::with)).
     pub const fn new(cpu_slices: u64, tokens: u64, memory_bytes: u64, spawns: u64) -> Self {
-        Budget { limit: [cpu_slices, tokens, memory_bytes, spawns], used: [0; 4] }
+        Budget { limit: [cpu_slices, tokens, memory_bytes, spawns, 0, 0], used: [0; RESOURCES] }
+    }
+
+    /// This budget with the limit of `r` set to `limit`.
+    pub const fn with(mut self, r: Resource, limit: u64) -> Self {
+        self.limit[r.index()] = limit;
+        self
     }
 
     /// Effectively unlimited (for the boot agent).
     pub const fn unlimited() -> Self {
-        Budget { limit: [u64::MAX; 4], used: [0; 4] }
+        Budget { limit: [u64::MAX; RESOURCES], used: [0; RESOURCES] }
     }
 
     /// Limit of `r`.
@@ -130,7 +155,7 @@ impl Budget {
         for r in Resource::ALL {
             self.limit[r.index()] -= child.limit(r);
         }
-        Ok(Budget { limit: child.limit, used: [0; 4] })
+        Ok(Budget { limit: child.limit, used: [0; RESOURCES] })
     }
 
     /// Add `amount` of `r` to the limit (receiving side of [`split`](Self::split)).
@@ -201,5 +226,23 @@ mod tests {
         let mut c = child;
         c.grant(Resource::Spawns, 2);
         assert_eq!(c.remaining(Resource::Spawns), 3);
+    }
+
+    #[test]
+    fn vram_and_accelerator_time_are_budgeted_like_the_rest() {
+        let b = Budget::new(1, 1, 1, 1);
+        assert_eq!((b.limit(Resource::VramBytes), b.limit(Resource::AccelMicros)), (0, 0), "opt-in");
+        let mut b = b.with(Resource::VramBytes, 8 << 20).with(Resource::AccelMicros, 1000);
+        assert!(b.charge(Resource::VramBytes, 9 << 20).is_err());
+        b.charge(Resource::VramBytes, 8 << 20).unwrap();
+        b.charge(Resource::AccelMicros, 600).unwrap();
+        assert_eq!(
+            b.charge(Resource::AccelMicros, 500),
+            Err(BudgetExceeded { resource: Resource::AccelMicros, requested: 500, remaining: 400 })
+        );
+        let mut parent = Budget::unlimited();
+        let child = parent.split_budget(&b).unwrap();
+        assert_eq!(child.remaining(Resource::VramBytes), 8 << 20, "a split child starts unused");
+        assert_eq!(parent.limit(Resource::VramBytes), u64::MAX - (8 << 20));
     }
 }

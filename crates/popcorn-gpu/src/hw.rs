@@ -313,4 +313,13 @@ impl<P: Platform> GpuDevice for PciGpu<P> {
     fn render(&mut self) -> Option<&mut dyn RenderQueue> {
         self.gpu.render()
     }
+    fn map_window(&mut self, memory: &SharedMemory) -> Result<u64, GpuError> {
+        self.gpu.map_window(memory)
+    }
+    fn unmap_window(&mut self, window: u64, pages: usize) -> Result<(), GpuError> {
+        self.gpu.unmap_window(window, pages)
+    }
+    fn window_pages(&self) -> usize {
+        self.gpu.window_pages()
+    }
 }

@@ -135,6 +135,8 @@ pub struct VirtioGpu<T: Transport, D: Dma, P: Platform> {
     next_resource: u32,
     next_ctx: u32,
     resources: BTreeMap<u32, Resource>,
+    /// Pinned windows: IOVA -> pages.
+    windows: BTreeMap<u64, usize>,
     stats: Stats,
 }
 
@@ -182,6 +184,7 @@ impl<T: Transport, D: Dma, P: Platform> VirtioGpu<T, D, P> {
             next_resource: 1,
             next_ctx: 1,
             resources: BTreeMap::new(),
+            windows: BTreeMap::new(),
             stats: Stats::default(),
         };
         match g.bring_up(router, cfg) {
@@ -651,6 +654,32 @@ impl<T: Transport, D: Dma, P: Platform> GpuDevice for VirtioGpu<T, D, P> {
 
     fn render(&mut self) -> Option<&mut dyn RenderQueue> {
         if self.features & F_VIRGL != 0 { Some(self) } else { None }
+    }
+
+    fn map_window(&mut self, memory: &D::Memory) -> Result<u64, GpuError> {
+        if self.broken {
+            return Err(GpuError::DeviceFailed);
+        }
+        let iova = self.dma.map_memory(memory, true).ok_or(GpuError::Dma)?;
+        self.windows.insert(iova, memory.pages());
+        Ok(iova)
+    }
+
+    fn unmap_window(&mut self, window: u64, pages: usize) -> Result<(), GpuError> {
+        if self.windows.get(&window) != Some(&pages) {
+            return Err(GpuError::Invalid);
+        }
+        // On failure the domain keeps the pages (and its handle): the window
+        // stays recorded as mapped.
+        if !self.dma.unmap_memory(window, pages) {
+            return Err(GpuError::Dma);
+        }
+        self.windows.remove(&window);
+        Ok(())
+    }
+
+    fn window_pages(&self) -> usize {
+        self.windows.values().sum()
     }
 }
 

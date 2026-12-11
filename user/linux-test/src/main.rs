@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 mod drm;
+mod game;
 
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -63,6 +64,7 @@ fn main() -> ExitCode {
         "true" => 0,
         "false" => 1,
         "drm" => drm::run(rest),
+        "game" => game::run(rest),
         other => {
             eprintln!("lxtest: unknown command '{other}'");
             127
