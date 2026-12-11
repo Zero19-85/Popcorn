@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "popcorn-agent"
+version = "3.0.0"
+dependencies = [
+ "popcorn-cap",
+ "popcorn-frame",
+]
+
+[[package]]
+name = "popcorn-cap"
+version = "3.0.0"
+
+[[package]]
 name = "popcorn-console"
 version = "3.0.0"
 
@@ -21,6 +33,8 @@ dependencies = [
 name = "popcorn-kernel"
 version = "3.0.0"
 dependencies = [
+ "popcorn-agent",
+ "popcorn-cap",
  "popcorn-console",
  "popcorn-frame",
  "popcorn-hal",

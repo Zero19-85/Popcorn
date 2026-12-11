@@ -8,23 +8,38 @@
 //!   [`PhysFrame`] into the dynamic window (one top-level slot), never
 //!   executable. [`unmap`] consumes the [`KernelMapping`] and gives the frame
 //!   back, so a mapping can never outlive its handle or alias a page table.
+//!   Window addresses are recycled, and page tables that become empty are
+//!   freed (except those hanging directly off the root, see below).
+//! * Two more frame-managed regions get their own top-level slots: the kernel
+//!   heap ([`HEAP_SLOT`], grown by `frame::heap`) and kernel thread stacks
+//!   ([`STACK_SLOT`], `frame::stack::KernelStack`). Both are rw- NX only.
+//! * [`AddressSpace`]: per-process roots sharing the kernel half. Every
+//!   kernel top-level entry is created by [`init_kernel_space`] and frozen
+//!   afterwards, so copies of the kernel half never go stale.
 //!
-//! Page-table frames come from a [`FrameSource`] (popcorn-mm's allocator) and
-//! become frame-owned on use.
+//! Page-table frames come from the [`FrameSource`] registered at init
+//! (popcorn-mm's allocator); they become frame-owned on use and go back to it
+//! when freed.
 
+use alloc::sync::Arc;
 use core::fmt;
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::addr::{PageSize, PagingMode, align_up, best_page_size, table_index};
+use crate::addr::{PageSize, PagingMode, best_page_size, table_index};
 use crate::cpu;
-use crate::mem::PhysFrame;
+use crate::mem::{self, PhysFrame};
 use crate::pte::{self, CacheMode, PageFlags, bits};
 use crate::sync::SpinLock;
 
-/// Supplies physical frames (e.g. `popcorn_mm::FrameAllocator`).
-pub trait FrameSource {
+/// Supplies physical frames (e.g. `popcorn_mm::FrameAllocator`). Registered
+/// once by [`init_kernel_space`]; the frame uses it for page tables, heap
+/// pages and thread stacks, and gives frames back through it.
+pub trait FrameSource: Sync {
     /// Allocate a block of `size`.
     fn allocate_frame(&self, size: PageSize) -> Option<PhysFrame>;
+    /// Take back a block the frame no longer needs.
+    fn release_frame(&self, frame: PhysFrame);
 }
 
 /// Mapping failures.
@@ -55,6 +70,29 @@ pub enum MapError {
 /// Top-level slot reserved for dynamic kernel mappings (in both modes:
 /// 4-level `0xffff_e000_0000_0000`, 5-level `0xffc0_0000_0000_0000`).
 pub const WINDOW_SLOT: usize = 448;
+/// Top-level slot of the kernel heap.
+pub const HEAP_SLOT: usize = 449;
+/// Top-level slot of kernel thread stacks.
+pub const STACK_SLOT: usize = 450;
+
+/// Window layout (offsets inside [`WINDOW_SLOT`]): one sub-area per page size,
+/// each a recycled array of naturally aligned slots.
+const WINDOW_AREAS: [(PageSize, u64, usize); 3] = [
+    (PageSize::Size4K, 0, 1 << 18),        // 1 GiB of 4 KiB slots
+    (PageSize::Size2M, 64 << 30, 1 << 15), // 64 GiB of 2 MiB slots
+    (PageSize::Size1G, 128 << 30, 64),     // 64 GiB of 1 GiB slots
+];
+/// Bytes of [`WINDOW_SLOT`] in use by the areas.
+const WINDOW_SPAN: u64 = 192 << 30;
+
+/// Thread stack slots: 128 KiB apart, 4096 of them.
+pub(crate) const STACK_SLOT_BYTES: u64 = 128 << 10;
+const STACK_SLOTS: usize = 4096;
+
+/// Page-table frames freed because they became empty.
+static TABLES_FREED: AtomicU64 = AtomicU64::new(0);
+/// Popcorn's kernel root, once active (0 before).
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// Paging mode currently active on this CPU (CR4.LA57).
 pub fn current_mode() -> PagingMode {
@@ -122,11 +160,11 @@ struct Tables {
     root: u64,
     mode: PagingMode,
     hhdm: u64,
+    /// Refuse to create new top-level entries (set once the kernel half is built).
+    frozen: bool,
 }
 
 struct Walk {
-    table: u64,
-    index: usize,
     size: PageSize,
     entry: u64,
     writable: bool,
@@ -135,7 +173,7 @@ struct Walk {
 
 impl Tables {
     fn current(hhdm: u64) -> Self {
-        Self { root: cpu::read_cr3() & bits::ADDR, mode: current_mode(), hhdm }
+        Self { root: cpu::read_cr3() & bits::ADDR, mode: current_mode(), hhdm, frozen: false }
     }
 
     fn slot(&self, table: u64, index: usize) -> *mut u64 {
@@ -172,7 +210,7 @@ impl Tables {
             let leaf = level == 1 || (level <= 3 && entry & bits::HUGE != 0);
             if leaf {
                 let size = PageSize::from_leaf_level(level)?;
-                return Some(Walk { table, index, size, entry, writable, executable });
+                return Some(Walk { size, entry, writable, executable });
             }
             table = entry & bits::ADDR;
         }
@@ -212,6 +250,9 @@ impl Tables {
             let index = table_index(va, level);
             let entry = self.read(table, index);
             if entry & bits::PRESENT == 0 {
+                if self.frozen && level == self.mode.levels() {
+                    return Err(MapError::Unsupported("new kernel top-level entry after init"));
+                }
                 let frame = src.allocate_frame(PageSize::Size4K).ok_or(MapError::OutOfFrames)?;
                 let next = frame.into_page_table().ok_or(MapError::Unsupported("page-table frame not owned"))?;
                 self.write(table, index, pte::encode_table(next));
@@ -233,14 +274,59 @@ impl Tables {
     }
 
     /// Remove the `size` leaf at `va`; returns its physical base.
-    fn unmap(&self, va: u64, size: PageSize) -> Result<u64, MapError> {
-        let w = self.walk(va).ok_or(MapError::NotMapped)?;
-        if w.size != size || !size.is_aligned(va) {
-            return Err(MapError::HugePageConflict);
+    ///
+    /// With `src`, page tables left empty are unlinked and given back, except
+    /// the root and the tables directly under it (shared kernel-half entries
+    /// must never change once address spaces have copied them).
+    fn unmap(&self, va: u64, size: PageSize, src: Option<&dyn FrameSource>) -> Result<u64, MapError> {
+        if !self.mode.is_canonical(va) {
+            return Err(MapError::NotMapped);
         }
-        self.write(w.table, w.index, 0);
-        cpu::invlpg(va);
-        Ok(pte::decode_leaf(w.entry, w.size).pa)
+        let top = self.mode.levels();
+        // path[l - 1] = (table at level l, index used in it)
+        let mut path = [(0u64, 0usize); 5];
+        let mut table = self.root;
+        for level in (1..=top).rev() {
+            let index = table_index(va, level);
+            let entry = self.read(table, index);
+            path[usize::from(level) - 1] = (table, index);
+            if entry & bits::PRESENT == 0 {
+                return Err(MapError::NotMapped);
+            }
+            if level == 1 || (level <= 3 && entry & bits::HUGE != 0) {
+                let found = PageSize::from_leaf_level(level).ok_or(MapError::NotMapped)?;
+                if found != size || !size.is_aligned(va) {
+                    return Err(MapError::HugePageConflict);
+                }
+                self.write(table, index, 0);
+                cpu::invlpg(va);
+                if let Some(src) = src {
+                    self.prune(&path, usize::from(level), usize::from(top), va, src);
+                }
+                return Ok(pte::decode_leaf(entry, found).pa);
+            }
+            table = entry & bits::ADDR;
+        }
+        Err(MapError::NotMapped)
+    }
+
+    /// Free empty tables from `level` upwards, stopping below the root's children.
+    fn prune(&self, path: &[(u64, usize); 5], level: usize, top: usize, va: u64, src: &dyn FrameSource) {
+        for l in level..top.saturating_sub(1) {
+            let (t, _) = path[l - 1];
+            if (0..512).any(|i| self.read(t, i) != 0) {
+                break;
+            }
+            let (parent, index) = path[l];
+            self.write(parent, index, 0);
+            // INVLPG also drops every paging-structure-cache entry, so no
+            // stale pointer to `t` survives before it is reused.
+            cpu::invlpg(va);
+            if let Some(frame) = mem::from_page_table(t) {
+                src.release_frame(frame);
+                TABLES_FREED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Map `[va, va+len) -> [pa, pa+len)` with the largest fitting pages up to
@@ -275,28 +361,202 @@ impl Tables {
     }
 }
 
-struct Vm {
-    tables: Option<Tables>,
-    window_next: u64,
-    window_end: u64,
+/// Fixed-capacity slot allocator (1 bit per slot, 1 = in use), first fit
+/// from a rotating hint. Used under the VM lock.
+#[derive(Debug)]
+pub(crate) struct SlotBitmap<const W: usize> {
+    words: [u64; W],
+    limit: usize,
+    hint: usize,
+    used: usize,
 }
 
-static VM: SpinLock<Vm> = SpinLock::new(Vm { tables: None, window_next: 0, window_end: 0 });
+impl<const W: usize> SlotBitmap<W> {
+    pub(crate) const fn new(limit: usize) -> Self {
+        assert!(limit <= W * 64);
+        Self { words: [0; W], limit, hint: 0, used: 0 }
+    }
+
+    pub(crate) fn alloc(&mut self) -> Option<usize> {
+        let words = self.limit.div_ceil(64);
+        for k in 0..words {
+            let i = (self.hint + k) % words;
+            let free = !self.words[i];
+            if free == 0 {
+                continue;
+            }
+            let slot = i * 64 + free.trailing_zeros() as usize;
+            if slot >= self.limit {
+                continue;
+            }
+            self.words[i] |= 1 << (slot % 64);
+            self.hint = i;
+            self.used += 1;
+            return Some(slot);
+        }
+        None
+    }
+
+    /// `false` if the slot was not in use.
+    pub(crate) fn free(&mut self, slot: usize) -> bool {
+        if slot >= self.limit {
+            return false;
+        }
+        let (w, b) = (slot / 64, 1u64 << (slot % 64));
+        if self.words[w] & b == 0 {
+            return false;
+        }
+        self.words[w] &= !b;
+        self.used -= 1;
+        true
+    }
+
+    pub(crate) fn used(&self) -> usize {
+        self.used
+    }
+}
+
+struct Vm {
+    tables: Option<Tables>,
+    src: Option<&'static dyn FrameSource>,
+    win_4k: SlotBitmap<4096>,
+    win_2m: SlotBitmap<512>,
+    win_1g: SlotBitmap<1>,
+    stacks: SlotBitmap<{ STACK_SLOTS / 64 }>,
+}
+
+impl Vm {
+    fn area(&mut self, size: PageSize) -> (u64, &mut dyn SlotAlloc) {
+        let offset = WINDOW_AREAS.iter().find(|a| a.0 == size).map_or(0, |a| a.1);
+        match size {
+            PageSize::Size4K => (offset, &mut self.win_4k),
+            PageSize::Size2M => (offset, &mut self.win_2m),
+            PageSize::Size1G => (offset, &mut self.win_1g),
+        }
+    }
+}
+
+trait SlotAlloc {
+    fn alloc(&mut self) -> Option<usize>;
+    fn free(&mut self, slot: usize) -> bool;
+}
+
+impl<const W: usize> SlotAlloc for SlotBitmap<W> {
+    fn alloc(&mut self) -> Option<usize> {
+        SlotBitmap::alloc(self)
+    }
+    fn free(&mut self, slot: usize) -> bool {
+        SlotBitmap::free(self, slot)
+    }
+}
+
+static VM: SpinLock<Vm> = SpinLock::new(Vm {
+    tables: None,
+    src: None,
+    win_4k: SlotBitmap::new(WINDOW_AREAS[0].2),
+    win_2m: SlotBitmap::new(WINDOW_AREAS[1].2),
+    win_1g: SlotBitmap::new(WINDOW_AREAS[2].2),
+    stacks: SlotBitmap::new(STACK_SLOTS),
+});
 
 /// Whether Popcorn's own page tables are active.
 pub fn is_active() -> bool {
-    VM.lock().tables.is_some()
+    KERNEL_ROOT.load(Ordering::Acquire) != 0
 }
 
 /// Physical address of Popcorn's root table, once active.
 pub fn kernel_root() -> Option<u64> {
-    VM.lock().tables.as_ref().map(|t| t.root)
+    Some(KERNEL_ROOT.load(Ordering::Acquire)).filter(|&r| r != 0)
 }
 
 /// `[start, end)` of the dynamic mapping window, once active.
 pub fn window() -> Option<(u64, u64)> {
     let vm = VM.lock();
-    vm.tables.as_ref().map(|t| (t.mode.top_slot_base(WINDOW_SLOT), vm.window_end))
+    vm.tables.as_ref().map(|t| {
+        let base = t.mode.top_slot_base(WINDOW_SLOT);
+        (base, base + WINDOW_SPAN)
+    })
+}
+
+/// Usage of the frame-managed kernel regions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegionStats {
+    /// Live window mappings per size (4K, 2M, 1G).
+    pub window: [usize; 3],
+    /// Thread stack slots in use.
+    pub stacks: usize,
+    /// Page-table frames freed because they became empty (cumulative).
+    pub tables_freed: u64,
+}
+
+/// Current usage of the window and stack regions.
+pub fn region_stats() -> RegionStats {
+    let vm = VM.lock();
+    RegionStats {
+        window: [vm.win_4k.used(), vm.win_2m.used(), vm.win_1g.used()],
+        stacks: vm.stacks.used(),
+        tables_freed: TABLES_FREED.load(Ordering::Relaxed),
+    }
+}
+
+/// The registered frame source, once paging is active.
+pub(crate) fn frame_source() -> Option<&'static dyn FrameSource> {
+    VM.lock().src
+}
+
+/// Base VA of a frame-managed top-level slot in the active mode.
+pub(crate) fn slot_base(slot: usize) -> u64 {
+    current_mode().top_slot_base(slot)
+}
+
+/// Map one owned 4 KiB frame rw- NX at `va` inside the heap or stack slot.
+/// The frame becomes region-owned (no token) until [`unmap_region_page`].
+pub(crate) fn map_region_page(va: u64, frame: PhysFrame) -> Result<(), (MapError, PhysFrame)> {
+    let vm = VM.lock();
+    let (Some(tables), Some(src)) = (vm.tables.as_ref(), vm.src) else { return Err((MapError::NotActive, frame)) };
+    let slot = table_index(va, tables.mode.levels());
+    if (slot != HEAP_SLOT && slot != STACK_SLOT) || frame.size() != PageSize::Size4K {
+        return Err((MapError::Unsupported("not a region page"), frame));
+    }
+    if let Err(e) =
+        tables.map(va, frame.start(), PageSize::Size4K, PageFlags::READ_WRITE, src, &mut MapStats::default())
+    {
+        return Err((e, frame));
+    }
+    // A live token is always OWNED, so this cannot fail.
+    frame.into_kernel().expect("owned frame refused region ownership");
+    Ok(())
+}
+
+/// Unmap a region page mapped by [`map_region_page`] and mint its frame again.
+///
+/// Callers guarantee nothing will access `va` any more (heap pages whose
+/// granules are all reserved, stacks no context runs on).
+pub(crate) fn unmap_region_page(va: u64) -> Result<PhysFrame, MapError> {
+    let vm = VM.lock();
+    let (Some(tables), Some(src)) = (vm.tables.as_ref(), vm.src) else { return Err(MapError::NotActive) };
+    let slot = table_index(va, tables.mode.levels());
+    if slot != HEAP_SLOT && slot != STACK_SLOT {
+        return Err(MapError::Unsupported("not a region page"));
+    }
+    let pa = tables.unmap(va, PageSize::Size4K, Some(src))?;
+    mem::from_kernel(pa).ok_or(MapError::Unsupported("region page not kernel-owned"))
+}
+
+/// Reserve a thread-stack slot; returns its base VA.
+pub(crate) fn alloc_stack_slot() -> Result<u64, MapError> {
+    let mut vm = VM.lock();
+    let mode = vm.tables.as_ref().ok_or(MapError::NotActive)?.mode;
+    let slot = vm.stacks.alloc().ok_or(MapError::WindowExhausted)?;
+    Ok(mode.top_slot_base(STACK_SLOT) + slot as u64 * STACK_SLOT_BYTES)
+}
+
+/// Return a thread-stack slot (all its pages already unmapped).
+pub(crate) fn free_stack_slot(base: u64) {
+    let mut vm = VM.lock();
+    let Some(mode) = vm.tables.as_ref().map(|t| t.mode) else { return };
+    let slot = (base - mode.top_slot_base(STACK_SLOT)) / STACK_SLOT_BYTES;
+    vm.stacks.free(slot as usize);
 }
 
 /// Translate `va` through the page tables currently loaded in CR3.
@@ -313,7 +573,7 @@ pub fn translate(va: u64) -> Option<Translation> {
 /// may be running.
 #[cfg(target_os = "none")]
 pub(crate) unsafe fn unmap_boot_page(hhdm: u64, va: u64) -> Result<(), MapError> {
-    Tables::current(hhdm).unmap(va, PageSize::Size4K).map(|_| ())
+    Tables::current(hhdm).unmap(va, PageSize::Size4K, None).map(|_| ())
 }
 
 /// Summary of the kernel address space built by [`init_kernel_space`].
@@ -375,9 +635,10 @@ mod layout {
 }
 
 /// Build Popcorn's kernel page tables and switch CR3 to them. Once only.
+/// `src` is kept for all later page-table, heap and stack frames.
 #[cfg(target_os = "none")]
-pub fn init_kernel_space(src: &dyn FrameSource) -> Result<KernelSpaceReport, MapError> {
-    use crate::addr::{PAGE_SIZE, align_down};
+pub fn init_kernel_space(src: &'static dyn FrameSource) -> Result<KernelSpaceReport, MapError> {
+    use crate::addr::{PAGE_SIZE, align_down, align_up};
     use crate::boot::MemoryKind;
     use crate::{boot, stack};
 
@@ -396,7 +657,7 @@ pub fn init_kernel_space(src: &dyn FrameSource) -> Result<KernelSpaceReport, Map
         .ok_or(MapError::OutOfFrames)?
         .into_page_table()
         .ok_or(MapError::Unsupported("root frame not owned"))?;
-    let new = Tables { root, mode, hhdm };
+    let mut new = Tables { root, mode, hhdm, frozen: false };
     let old = Tables::current(hhdm);
 
     let window_base = mode.top_slot_base(WINDOW_SLOT);
@@ -478,9 +739,26 @@ pub fn init_kernel_space(src: &dyn FrameSource) -> Result<KernelSpaceReport, Map
         let wc = PageFlags::READ_WRITE.with_cache(CacheMode::WriteCombining);
         new.map_range(va, va - hhdm, end - va, wc, max_huge, src, &mut report.framebuffer)?;
     }
-    report.table_frames += kstats.table_frames + report.hhdm.table_frames + report.framebuffer.table_frames;
+    // 4. Frame-managed regions: create their top-level entries now, so the
+    //    kernel half is complete and can be frozen and shared.
+    let mut region_tables = 0;
+    for slot in [WINDOW_SLOT, HEAP_SLOT, STACK_SLOT] {
+        if new.read(root, slot) != 0 {
+            return Err(MapError::Unsupported("region slot already in use"));
+        }
+        let table = src
+            .allocate_frame(PageSize::Size4K)
+            .ok_or(MapError::OutOfFrames)?
+            .into_page_table()
+            .ok_or(MapError::Unsupported("table frame not owned"))?;
+        new.write(root, slot, pte::encode_table(table));
+        region_tables += 1;
+    }
+    new.frozen = true;
+    report.table_frames +=
+        kstats.table_frames + report.hhdm.table_frames + report.framebuffer.table_frames + region_tables;
 
-    // 4. Switch.
+    // 5. Switch.
     // SAFETY: the new tables map, at unchanged virtual addresses, the entire
     // kernel image (code, rodata, data, bss, all stacks except their unused
     // guard pages, GDT/IDT/TSS), the HHDM over all RAM (page tables, frame
@@ -495,15 +773,15 @@ pub fn init_kernel_space(src: &dyn FrameSource) -> Result<KernelSpaceReport, Map
     }
     cpu::flush_tlb_all();
 
-    vm.window_next = window_base;
-    vm.window_end = window_base + mode.top_slot_size();
     vm.tables = Some(new);
+    vm.src = Some(src);
+    KERNEL_ROOT.store(root, Ordering::Release);
     Ok(report)
 }
 
 /// Host builds have no kernel image to map.
 #[cfg(not(target_os = "none"))]
-pub fn init_kernel_space(_src: &dyn FrameSource) -> Result<KernelSpaceReport, MapError> {
+pub fn init_kernel_space(_src: &'static dyn FrameSource) -> Result<KernelSpaceReport, MapError> {
     Err(MapError::Unsupported("not running on bare metal"))
 }
 
@@ -564,34 +842,137 @@ impl fmt::Debug for KernelMapping {
 }
 
 /// Map an owned frame into the dynamic window (never executable). On failure
-/// the frame is handed back.
-pub fn map_frame(
-    frame: PhysFrame,
-    writable: bool,
-    src: &dyn FrameSource,
-) -> Result<KernelMapping, (MapError, PhysFrame)> {
+/// the frame is handed back. Window addresses are recycled after [`unmap`].
+pub fn map_frame(frame: PhysFrame, writable: bool) -> Result<KernelMapping, (MapError, PhysFrame)> {
     let mut vm = VM.lock();
-    let Some(tables) = vm.tables.as_ref() else { return Err((MapError::NotActive, frame)) };
+    let (Some(mode), Some(src)) = (vm.tables.as_ref().map(|t| t.mode), vm.src) else {
+        return Err((MapError::NotActive, frame));
+    };
     let size = frame.size();
-    let va = align_up(vm.window_next, size.bytes());
-    if va.checked_add(size.bytes()).is_none_or(|end| end > vm.window_end) {
-        return Err((MapError::WindowExhausted, frame));
-    }
+    let (offset, area) = vm.area(size);
+    let Some(slot) = area.alloc() else { return Err((MapError::WindowExhausted, frame)) };
+    let va = mode.top_slot_base(WINDOW_SLOT) + offset + slot as u64 * size.bytes();
     let flags = if writable { PageFlags::READ_WRITE } else { PageFlags::READ_ONLY };
-    let mut stats = MapStats::default();
-    if let Err(e) = tables.map(va, frame.start(), size, flags, src, &mut stats) {
+    let tables = vm.tables.as_ref().expect("checked above");
+    if let Err(e) = tables.map(va, frame.start(), size, flags, src, &mut MapStats::default()) {
+        vm.area(size).1.free(slot);
         return Err((e, frame));
     }
-    vm.window_next = va + size.bytes();
     Ok(KernelMapping { va, writable, frame })
 }
 
-/// Remove a dynamic mapping and return its frame.
+/// Remove a dynamic mapping and return its frame. The window slot is
+/// recycled and page tables left empty are freed.
 pub fn unmap(mapping: KernelMapping) -> PhysFrame {
-    let vm = VM.lock();
+    let mut vm = VM.lock();
     let tables = vm.tables.as_ref().expect("KernelMapping exists without active tables");
+    let size = mapping.frame.size();
     // A handle's page is only ever removed here, so this cannot fail; if it
     // did, returning the frame while still mapped would be unsound.
-    tables.unmap(mapping.va, mapping.frame.size()).expect("dynamic mapping vanished");
+    tables.unmap(mapping.va, size, vm.src).expect("dynamic mapping vanished");
+    let base = tables.mode.top_slot_base(WINDOW_SLOT);
+    let (offset, area) = vm.area(size);
+    area.free(((mapping.va - base - offset) / size.bytes()) as usize);
     mapping.frame
+}
+
+/// A page-table root: the kernel's own, or a per-process root that shares
+/// the kernel half (top-level entries 256..512, frozen at init) and has an
+/// empty user half. Cheap to clone; a process root is freed with its last
+/// handle (never while loaded: the running context holds a handle).
+#[derive(Clone)]
+pub struct AddressSpace(Option<Arc<ProcessRoot>>);
+
+struct ProcessRoot {
+    root: u64,
+}
+
+impl Drop for ProcessRoot {
+    fn drop(&mut self) {
+        // The user half is empty in this phase, so the root is the only table
+        // this space owns; the kernel-half tables it points to are shared.
+        let src = frame_source();
+        if let (Some(src), Some(frame)) = (src, mem::from_page_table(self.root)) {
+            src.release_frame(frame);
+        }
+    }
+}
+
+impl AddressSpace {
+    /// The kernel's own address space.
+    pub fn kernel() -> Self {
+        Self(None)
+    }
+
+    /// A new process address space (kernel half shared, user half empty).
+    pub fn new() -> Result<Self, MapError> {
+        let vm = VM.lock();
+        let (Some(tables), Some(src)) = (vm.tables.as_ref(), vm.src) else { return Err(MapError::NotActive) };
+        let root = src
+            .allocate_frame(PageSize::Size4K)
+            .ok_or(MapError::OutOfFrames)?
+            .into_page_table()
+            .ok_or(MapError::Unsupported("root frame not owned"))?;
+        for i in 256..512 {
+            tables.write(root, i, tables.read(tables.root, i));
+        }
+        drop(vm);
+        Ok(Self(Some(Arc::new(ProcessRoot { root }))))
+    }
+
+    /// Physical address of the root table (what CR3 holds while it is active).
+    pub fn root(&self) -> u64 {
+        match &self.0 {
+            Some(p) => p.root,
+            None => KERNEL_ROOT.load(Ordering::Acquire),
+        }
+    }
+
+    /// Whether this is the kernel's own space.
+    pub fn is_kernel(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl fmt::Debug for AddressSpace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_kernel() { write!(f, "AddressSpace(kernel)") } else { write!(f, "AddressSpace({:#x})", self.root()) }
+    }
+}
+
+impl PartialEq for AddressSpace {
+    fn eq(&self, other: &Self) -> bool {
+        self.root() == other.root()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_bitmap_reuses_and_bounds() {
+        let mut b = SlotBitmap::<2>::new(70);
+        let slots: std::vec::Vec<_> = core::iter::from_fn(|| b.alloc()).collect();
+        assert_eq!(slots.len(), 70, "limit respected");
+        assert_eq!(b.used(), 70);
+        assert!(b.alloc().is_none());
+        assert!(b.free(33));
+        assert!(!b.free(33), "double free refused");
+        assert!(!b.free(70), "out of range refused");
+        assert_eq!(b.alloc(), Some(33), "freed slot is reused");
+    }
+
+    #[test]
+    fn window_areas_are_aligned_and_disjoint() {
+        let mut end = 0;
+        for (size, offset, slots) in WINDOW_AREAS {
+            assert!(size.is_aligned(offset), "{} area misaligned", size.label());
+            assert!(offset >= end, "areas overlap");
+            end = offset + slots as u64 * size.bytes();
+        }
+        assert!(end <= WINDOW_SPAN);
+        assert!(WINDOW_SPAN <= PagingMode::Level4.top_slot_size());
+        assert!(STACK_SLOTS as u64 * STACK_SLOT_BYTES <= PagingMode::Level4.top_slot_size());
+    }
 }

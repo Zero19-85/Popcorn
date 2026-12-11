@@ -26,11 +26,16 @@ selftest-paging = ["selftest"]          # CR3 switch, W^X layout, 4K/2M/1G dynam
 selftest-wx-rodata = ["selftest"]       # store to .rodata -> #PF (write, protection)
 selftest-wx-stack-exec = ["selftest"]   # execute from the stack -> #PF (fetch, protection)
 selftest-vm-unmap-fault = ["selftest"]  # touch a page after unmap -> #PF (not-present)
+selftest-heap = ["selftest"]            # Vec/Box/BTreeMap/Arc on the frame-validated heap; trim
+selftest-agents = ["selftest"]          # two agents in two processes: context switch, CR3, caps, budgets
+selftest-thread-stack-overflow = ["selftest"]  # kernel thread recursion -> guard -> #DF on IST1
 
 [dependencies]
 popcorn-frame.workspace = true
 popcorn-hal.workspace = true
 popcorn-mm.workspace = true
+popcorn-cap.workspace = true
+popcorn-agent.workspace = true
 popcorn-console.workspace = true
 
 [lints]

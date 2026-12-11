@@ -7,7 +7,11 @@
 //! diagnosable #DF dump instead of silent corruption or a triple fault.
 
 use core::cell::UnsafeCell;
+use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::addr::PageSize;
+use crate::paging::{self, MapError, STACK_SLOT_BYTES};
 
 /// Page size used for stacks and guards.
 pub const PAGE_SIZE: usize = 4096;
@@ -89,7 +93,13 @@ pub fn guards_active() -> bool {
 
 /// If `addr` lies in a stack guard page, the name of that stack.
 pub fn guard_hit(addr: u64) -> Option<&'static str> {
-    guards().into_iter().find(|&(_, g)| (g..g + PAGE_SIZE as u64).contains(&addr)).map(|(name, _)| name)
+    if let Some(name) = guards().into_iter().find(|&(_, g)| (g..g + PAGE_SIZE as u64).contains(&addr)).map(|(n, _)| n) {
+        return Some(name);
+    }
+    let base = crate::paging::slot_base(crate::paging::STACK_SLOT);
+    let off = addr.checked_sub(base)?;
+    (off < crate::paging::current_mode().top_slot_size() && off % STACK_SLOT_BYTES < THREAD_GUARD_BYTES)
+        .then_some("kernel thread")
 }
 
 /// Address of the boot stack's guard page.
@@ -105,4 +115,88 @@ pub const fn boot_stack_size() -> usize {
 /// Usable size of each IST stack in bytes.
 pub const fn ist_stack_size() -> usize {
     GuardedStack::<{ IST_STACK_PAGES + 1 }>::usable_bytes()
+}
+
+/// Usable pages of each kernel thread stack.
+pub const THREAD_STACK_PAGES: u64 = 16;
+/// Unmapped bytes below each thread stack (the rest of its 128 KiB slot).
+const THREAD_GUARD_BYTES: u64 = STACK_SLOT_BYTES - THREAD_STACK_PAGES * PAGE_SIZE as u64;
+
+/// A kernel thread stack in the frame's stack region: [`THREAD_STACK_PAGES`]
+/// rw- NX pages at the top of a 128 KiB slot, with the 64 KiB below it left
+/// unmapped as a guard, so an overflow faults (#PF -> #DF on IST1).
+///
+/// Dropping a `KernelStack` unmaps it and frees its frames. A stack inside a
+/// suspended `task::Task` is never dropped that way (see `task`).
+pub struct KernelStack {
+    base: u64,
+}
+
+impl KernelStack {
+    /// Map a fresh stack. Needs paging to be active.
+    pub fn new() -> Result<Self, MapError> {
+        let src = paging::frame_source().ok_or(MapError::NotActive)?;
+        let base = paging::alloc_stack_slot()?;
+        let stack = Self { base };
+        for i in 0..THREAD_STACK_PAGES {
+            let frame = src.allocate_frame(PageSize::Size4K).ok_or(MapError::OutOfFrames)?;
+            if let Err((e, frame)) = paging::map_region_page(stack.page(i), frame) {
+                src.release_frame(frame);
+                return Err(e); // `stack` drops: unmaps the pages mapped so far
+            }
+        }
+        Ok(stack)
+    }
+
+    /// Address of the i-th page from the top.
+    fn page(&self, i: u64) -> u64 {
+        self.top() - (i + 1) * PAGE_SIZE as u64
+    }
+
+    /// Initial stack pointer (one past the highest byte).
+    pub fn top(&self) -> u64 {
+        self.base + STACK_SLOT_BYTES
+    }
+
+    /// Lowest mapped address.
+    pub fn bottom(&self) -> u64 {
+        self.top() - Self::bytes()
+    }
+
+    /// The unmapped page directly below the stack.
+    pub fn guard(&self) -> u64 {
+        self.bottom() - PAGE_SIZE as u64
+    }
+
+    /// Usable bytes.
+    pub const fn bytes() -> u64 {
+        THREAD_STACK_PAGES * PAGE_SIZE as u64
+    }
+
+    /// Write a word on the stack (frame-internal: initial context frames).
+    pub(crate) fn write_word(&self, va: u64, value: u64) {
+        assert!(va >= self.bottom() && va + 8 <= self.top() && va.is_multiple_of(8));
+        // SAFETY: in bounds of this stack's mapped rw- pages (checked), which
+        // only this owner uses; no context runs on a stack being prepared.
+        unsafe { core::ptr::write_volatile(va as *mut u64, value) }
+    }
+}
+
+impl Drop for KernelStack {
+    fn drop(&mut self) {
+        let src = paging::frame_source();
+        for i in 0..THREAD_STACK_PAGES {
+            // Pages not mapped (partial construction) just report NotMapped.
+            if let (Ok(frame), Some(src)) = (paging::unmap_region_page(self.page(i)), src) {
+                src.release_frame(frame);
+            }
+        }
+        paging::free_stack_slot(self.base);
+    }
+}
+
+impl fmt::Debug for KernelStack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KernelStack({:#x}..{:#x}, guard {:#x})", self.bottom(), self.top(), self.guard())
+    }
 }

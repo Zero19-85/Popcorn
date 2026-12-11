@@ -5,7 +5,7 @@
 //! kernel's handler halts, and if a handler ever returned from these
 //! non-resumable vectors the frame's dispatcher would halt instead.
 
-use core::arch::asm;
+use core::arch::{asm, naked_asm};
 
 use crate::{cpu, port, stack};
 
@@ -125,4 +125,50 @@ pub fn read_and_halt(va: u64) -> ! {
     // SAFETY: never returns: either the load faults (expected) and the handler
     // halts, or it succeeds into a discarded register and `ud2` stops the CPU.
     unsafe { asm!("mov rax, qword ptr [{a}]", "ud2", a = in(reg) va, options(noreturn, nostack)) }
+}
+
+/// Call `f` with [`sentinel`]` ^ salt` in every callee-saved GPR (rbx, rbp,
+/// r12-r15) and check them afterwards. `f` may context-switch: this proves
+/// the switch path restores *this* context's registers (give each context a
+/// different `salt`, so another context's values cannot pass for ours).
+/// Returns `true` if all came back intact.
+pub fn callee_saved_round_trip(f: extern "C" fn(), salt: u64) -> bool {
+    // SAFETY: `check_callee_saved` saves and restores every callee-saved
+    // register it overwrites, keeps the stack aligned for the call, and
+    // returns per the C ABI; `f` is a valid `extern "C" fn()`.
+    unsafe { check_callee_saved(f, salt) == 0 }
+}
+
+/// Returns the OR of (expected XOR value) over the six registers: 0 = intact.
+///
+/// # Safety
+/// `f` must be a valid function following the C ABI.
+#[unsafe(naked)]
+unsafe extern "C" fn check_callee_saved(f: extern "C" fn(), salt: u64) -> u64 {
+    naked_asm!(
+        "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15",
+        "sub rsp, 8",
+        "mov [rsp], rsi",
+        "mov rax, rdi",
+        "mov rbx, {s3}", "xor rbx, rsi",
+        "mov rbp, {s5}", "xor rbp, rsi",
+        "mov r12, {s12}", "xor r12, rsi",
+        "mov r13, {s13}", "xor r13, rsi",
+        "mov r14, {s14}", "xor r14, rsi",
+        "mov r15, {s15}", "xor r15, rsi",
+        "call rax",
+        "mov rdx, [rsp]",
+        "xor eax, eax",
+        "mov rcx, {s3}", "xor rcx, rdx", "xor rcx, rbx", "or rax, rcx",
+        "mov rcx, {s5}", "xor rcx, rdx", "xor rcx, rbp", "or rax, rcx",
+        "mov rcx, {s12}", "xor rcx, rdx", "xor rcx, r12", "or rax, rcx",
+        "mov rcx, {s13}", "xor rcx, rdx", "xor rcx, r13", "or rax, rcx",
+        "mov rcx, {s14}", "xor rcx, rdx", "xor rcx, r14", "or rax, rcx",
+        "mov rcx, {s15}", "xor rcx, rdx", "xor rcx, r15", "or rax, rcx",
+        "add rsp, 8",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp",
+        "ret",
+        s3 = const sentinel(3), s5 = const sentinel(5),
+        s12 = const sentinel(12), s13 = const sentinel(13), s14 = const sentinel(14), s15 = const sentinel(15),
+    )
 }

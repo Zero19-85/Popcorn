@@ -4,6 +4,8 @@ members = [
     "crates/popcorn-frame",
     "crates/popcorn-hal",
     "crates/popcorn-mm",
+    "crates/popcorn-cap",
+    "crates/popcorn-agent",
     "crates/popcorn-console",
     "crates/popcorn-kernel",
     "xtask",
@@ -14,6 +16,8 @@ default-members = [
     "crates/popcorn-frame",
     "crates/popcorn-hal",
     "crates/popcorn-mm",
+    "crates/popcorn-cap",
+    "crates/popcorn-agent",
     "crates/popcorn-console",
     "crates/popcorn-kernel",
 ]
@@ -28,6 +32,8 @@ publish = false
 popcorn-frame = { path = "crates/popcorn-frame" }
 popcorn-hal = { path = "crates/popcorn-hal" }
 popcorn-mm = { path = "crates/popcorn-mm" }
+popcorn-cap = { path = "crates/popcorn-cap" }
+popcorn-agent = { path = "crates/popcorn-agent" }
 popcorn-console = { path = "crates/popcorn-console" }
 
 # Framekernel rule: every crate except popcorn-frame inherits these lints.

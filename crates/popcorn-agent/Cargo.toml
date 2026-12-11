@@ -1,0 +1,14 @@
+[package]
+name = "popcorn-agent"
+description = "Popcorn processes, threads and agents: budgets, audit logs, cooperative scheduling."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+popcorn-frame.workspace = true
+popcorn-cap.workspace = true
+
+[lints]
+workspace = true

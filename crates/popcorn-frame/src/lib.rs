@@ -23,11 +23,14 @@
 #![allow(internal_features)]
 #![feature(allow_internal_unsafe)]
 
+extern crate alloc;
+
 pub mod addr;
 pub mod boot;
 pub mod cpu;
 pub mod framebuffer;
 pub mod gdt;
+pub mod heap;
 pub mod idt;
 pub mod mem;
 pub mod paging;
@@ -38,6 +41,7 @@ pub mod selftest;
 pub mod serial;
 pub mod stack;
 pub mod sync;
+pub mod task;
 pub mod trap;
 
 #[cfg(target_os = "none")]

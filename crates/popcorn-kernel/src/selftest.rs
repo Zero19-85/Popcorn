@@ -83,6 +83,33 @@ pub fn run() {
         selftest::read_and_halt(va);
     }
 
+    #[cfg(feature = "selftest-heap")]
+    heap::run();
+
+    #[cfg(feature = "selftest-agents")]
+    agents::run();
+
+    #[cfg(feature = "selftest-thread-stack-overflow")]
+    {
+        let mut p = popcorn_agent::Process::kernel("overflow");
+        let tid = p
+            .spawn("recurse", None, || {
+                let depth = recurse(0);
+                kprintln!("selftest: recursion returned?! depth {}", depth);
+            })
+            .expect("selftest: spawn");
+        let info = popcorn_agent::sched::thread(tid).expect("thread");
+        kprintln!(
+            "selftest: thread {} stack {:#x}..{:#x}, guard {:#x}; recursing",
+            tid.0,
+            info.stack.1,
+            info.stack.2,
+            info.stack.0
+        );
+        popcorn_agent::sched::yield_now();
+        kprintln!("selftest: overflowing thread returned control?!");
+    }
+
     kprintln!("\x1b[96mselftest: end\x1b[0m");
 }
 
@@ -130,7 +157,7 @@ mod paging {
 
     fn map(size: PageSize, writable: bool) -> KernelMapping {
         let frame = frames().alloc(size).unwrap_or_else(|| panic!("selftest: no free {} frame", size.label()));
-        paging::map_frame(frame, writable, frames()).unwrap_or_else(|(e, _)| panic!("selftest: map {:?}", e))
+        paging::map_frame(frame, writable).unwrap_or_else(|(e, _)| panic!("selftest: map {:?}", e))
     }
 
     /// Map a block, prove the mapping and the HHDM alias hit the same RAM,
@@ -139,7 +166,7 @@ mod paging {
         let size = frame.size();
         let last = size.bytes() - 8;
         assert!(frame.write_u64(0, 0xfeed_face_0000_0001) && frame.write_u64(last, 0xfeed_face_0000_0002));
-        let m = paging::map_frame(frame, true, frames()).unwrap_or_else(|(e, _)| panic!("selftest: map {:?}", e));
+        let m = paging::map_frame(frame, true).unwrap_or_else(|(e, _)| panic!("selftest: map {:?}", e));
         let va = m.va();
         let t = paging::translate(va).expect("selftest: fresh mapping not present");
         assert_eq!((t.pa, t.size, t.writable, t.executable), (m.pa(), size, true, false));
@@ -180,6 +207,7 @@ mod paging {
         }
 
         // Dynamic mappings.
+        let freed_before = paging::region_stats().tables_freed;
         let pt_before = mem::census().page_tables;
         let free_before = frames().bitmap().free_frames();
 
@@ -199,11 +227,23 @@ mod paging {
             None => kprintln!("selftest: 1 GiB page skipped (no free 1 GiB-aligned RAM)"),
         }
 
-        let new_tables = mem::census().page_tables - pt_before;
-        let consumed = free_before - frames().bitmap().free_frames();
-        assert_eq!(consumed, new_tables, "selftest: frames leaked (beyond {} new page tables)", new_tables);
+        // Window slots are recycled: the same VA comes back every time.
+        let first = map_then_unmap();
+        for _ in 0..1000 {
+            assert_eq!(map_then_unmap(), first, "selftest: window slot not reused");
+        }
+        kprintln!("selftest: window slot {:#x} reused 1000x", first);
+
+        // Every intermediate table created for the window was freed again.
+        let stats = paging::region_stats();
+        assert_eq!(stats.window, [0, 0, 0], "selftest: window mappings left behind");
+        assert_eq!(mem::census().page_tables, pt_before, "selftest: page tables leaked");
+        assert_eq!(frames().bitmap().free_frames(), free_before, "selftest: frames leaked");
         assert_eq!(frames().claim_conflicts(), 0, "selftest: allocator/frame ownership conflicts");
-        kprintln!("selftest: {} new page-table frames, no leaks, no ownership conflicts", new_tables);
+        kprintln!(
+            "selftest: {} empty page tables freed, no leaks, no ownership conflicts",
+            stats.tables_freed - freed_before
+        );
         kprintln!("selftest: paging OK ({}-level)", mode.levels());
     }
 
@@ -217,7 +257,7 @@ mod paging {
 }
 
 /// Burns ~512 bytes of stack per level until it hits the guard page.
-#[cfg(feature = "selftest-stack-overflow")]
+#[cfg(any(feature = "selftest-stack-overflow", feature = "selftest-thread-stack-overflow"))]
 #[inline(never)]
 fn recurse(depth: u64) -> u64 {
     let frame = core::hint::black_box([depth; 64]);
@@ -225,4 +265,271 @@ fn recurse(depth: u64) -> u64 {
         return depth;
     }
     recurse(depth + 1).wrapping_add(frame[63])
+}
+
+#[cfg(feature = "selftest-heap")]
+mod heap {
+    use alloc::boxed::Box;
+    use alloc::collections::BTreeMap;
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use popcorn_frame::{mem, paging};
+    use popcorn_mm::Bytes;
+
+    use crate::kprintln;
+
+    #[repr(align(4096))]
+    struct PageAligned([u8; 4096]);
+
+    #[repr(align(64))]
+    struct CacheLine([u64; 8]);
+
+    fn in_heap(addr: u64) -> bool {
+        let a = popcorn_frame::heap::arena().expect("heap arena");
+        (a.base()..a.base() + a.pages() * 4096).contains(&addr)
+    }
+
+    pub fn run() {
+        let heap = popcorn_mm::heap().expect("selftest: heap not initialised");
+        let frames = popcorn_mm::frames().expect("frames");
+        heap.trim(0);
+        let base = heap.stats();
+        let (free0, pt0) = (frames.bitmap().free_frames(), mem::census().page_tables);
+        kprintln!(
+            "selftest: heap baseline {} claimed, {} pages backed",
+            Bytes(base.claimed_bytes),
+            base.provided_pages
+        );
+
+        // 1. A growing Vec: many reallocations, small slabs up to multi-MiB page runs.
+        let mut v: Vec<u64> = Vec::new();
+        for i in 0..200_000u64 {
+            v.push(i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        }
+        assert!(v.iter().enumerate().all(|(i, &x)| x == (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        let va = v.as_ptr() as u64;
+        let t = paging::translate(va).expect("selftest: Vec buffer not mapped");
+        assert!(in_heap(va) && t.writable && !t.executable, "selftest: Vec buffer is not heap rw- NX");
+        let peak = heap.stats();
+        kprintln!(
+            "selftest: Vec<u64> x{} ({}) at {:#x}: rw- NX, values verified; {} pages backed",
+            v.len(),
+            Bytes(v.capacity() as u64 * 8),
+            va,
+            peak.provided_pages
+        );
+        drop(v);
+
+        // 2. Thousands of mixed-size boxes, each filled with its own pattern.
+        let fill = |i: usize| vec![i as u8; 1 + (i * 37) % 700].into_boxed_slice();
+        let mut boxes: Vec<Box<[u8]>> = (0..3000).map(fill).collect();
+        for i in (0..boxes.len()).step_by(2) {
+            boxes[i] = fill(i + 7); // free + reallocate half of them
+        }
+        for (i, b) in boxes.iter().enumerate() {
+            let want = if i % 2 == 0 { (i + 7) as u8 } else { i as u8 };
+            assert!(b.iter().all(|&x| x == want), "selftest: box {} corrupted (overlapping allocation?)", i);
+        }
+        kprintln!("selftest: 3000 mixed boxes (1..700 B) churned, no corruption");
+        drop(boxes);
+
+        // 3. Alignment beyond the size class.
+        let page = Box::new(PageAligned([0x5a; 4096]));
+        let line = Box::new(CacheLine([7; 8]));
+        let (pa, la) = (&raw const *page as u64, &raw const *line as u64);
+        assert_eq!(pa % 4096, 0, "selftest: 4096-aligned box misaligned");
+        assert_eq!(la % 64, 0, "selftest: 64-aligned box misaligned");
+        assert!(page.0.iter().all(|&b| b == 0x5a) && line.0 == [7; 8]);
+        kprintln!("selftest: Box<align 4096> at {:#x}, Box<align 64> at {:#x}", pa, la);
+        drop((page, line));
+
+        // 4. Collections and shared ownership.
+        let mut map: BTreeMap<u64, String> = BTreeMap::new();
+        for i in 0..2000 {
+            map.insert(i, format!("agent-{i}"));
+        }
+        assert_eq!(map.get(&1234).map(String::as_str), Some("agent-1234"));
+        let shared = Arc::new(map);
+        let clones: Vec<_> = (0..64).map(|_| Arc::clone(&shared)).collect();
+        assert_eq!(Arc::strong_count(&shared), 65);
+        drop(clones);
+        assert_eq!(Arc::strong_count(&shared), 1);
+        kprintln!("selftest: BTreeMap<u64, String> x{} behind Arc x65", shared.len());
+        drop(shared);
+
+        // 5. Everything freed: accounting returns to baseline, pages go back.
+        let end = heap.stats();
+        assert_eq!(end.claimed_bytes, base.claimed_bytes, "selftest: heap bytes leaked");
+        assert_eq!(end.used_pages, base.used_pages, "selftest: heap pages leaked");
+        assert_eq!((end.failures, end.inconsistencies), (0, 0), "selftest: heap policy errors");
+        let retired = heap.trim(0);
+        assert_eq!(heap.stats().provided_pages, base.provided_pages);
+        assert_eq!(frames.bitmap().free_frames(), free0, "selftest: frames not returned by trim");
+        assert_eq!(mem::census().page_tables, pt0, "selftest: heap page tables not freed");
+        assert_eq!(frames.claim_conflicts(), 0, "selftest: allocator/frame ownership conflicts");
+        kprintln!(
+            "selftest: {} allocs / {} frees, {} pages retired ({} by trim), all frames returned",
+            end.allocs - base.allocs,
+            end.frees - base.frees,
+            heap.stats().retired_pages - base.retired_pages,
+            retired
+        );
+        kprintln!("selftest: heap OK");
+    }
+}
+
+#[cfg(feature = "selftest-agents")]
+mod agents {
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    use popcorn_agent::audit::AuditKind;
+    use popcorn_agent::{AgentError, AgentId, Budget, Object, Process, Resource, sched, with_registry};
+    use popcorn_cap::{CapError, Rights};
+    use popcorn_frame::pte::bits;
+    use popcorn_frame::sync::SpinLock;
+    use popcorn_frame::{cpu, mem, paging, selftest, task};
+
+    use crate::kprintln;
+
+    /// (agent, step, cr3, denied)
+    static TRACE: SpinLock<Vec<(u64, u32, u64, bool)>> = SpinLock::new(Vec::new());
+    static REGS_OK: AtomicU32 = AtomicU32::new(0);
+
+    fn worker(agent: AgentId, steps: u32) {
+        for i in 0..steps {
+            let charged = with_registry(|r| r.charge(agent, Resource::CpuSlices, 1));
+            TRACE.lock().push((agent.get(), i, cpu::read_cr3() & bits::ADDR, charged.is_err()));
+            if charged.is_err() {
+                return;
+            }
+            if i == 0 {
+                // Salted per agent: the other thread's register values can't pass for ours.
+                if selftest::callee_saved_round_trip(sched::yield_c, agent.get() << 32) {
+                    REGS_OK.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                sched::yield_now();
+            }
+        }
+    }
+
+    pub fn run() {
+        let kernel_root = paging::kernel_root().expect("paging active");
+        let switches0 = task::switch_count();
+        assert_eq!(
+            task::raw_switch_round_trip(0xabcd << 32),
+            Ok(true),
+            "selftest: raw_switch lost callee-saved registers"
+        );
+        kprintln!("selftest: raw context switch round trip preserved rbx/rbp/r12-r15");
+
+        // Capabilities: init spawns two agents with carved-out budgets.
+        let (init, alpha, beta, to_alpha, mem_cap, alpha_mem) = with_registry(|r| {
+            let init = r.agents().find(|a| a.name() == "init").expect("init agent").id();
+            let auth = r.agent(init).unwrap().self_cap();
+            let rights = Rights::READ | Rights::EXECUTE;
+            let (alpha, to_alpha) = r.spawn(init, auth, "alpha", Budget::new(4, 1000, 64 << 10, 0), rights).unwrap();
+            let (beta, _) = r.spawn(init, auth, "beta", Budget::new(2, 1000, 64 << 10, 0), rights).unwrap();
+            let mem_cap = r.grant_original(init, Object::Memory { bytes: 4096 }, Rights::ALL).unwrap();
+            let alpha_mem = r.delegate(init, mem_cap, to_alpha, Rights::READ).unwrap();
+            (init, alpha, beta, to_alpha, mem_cap, alpha_mem)
+        });
+        with_registry(|r| {
+            assert_eq!(r.lookup(alpha, alpha_mem, Rights::READ), Ok(Object::Memory { bytes: 4096 }));
+            assert!(matches!(
+                r.lookup(alpha, alpha_mem, Rights::WRITE),
+                Err(AgentError::Cap(CapError::MissingRights { .. }))
+            ));
+        });
+        kprintln!("selftest: init spawned {} (cpu 4) and {} (cpu 2); {} got memory cap r-- only", alpha, beta, alpha);
+
+        // Two processes, two address spaces, one thread each.
+        let mut pa = Process::new("alpha").expect("process alpha");
+        let mut pb = Process::new("beta").expect("process beta");
+        let (ra, rb) = (pa.space().root(), pb.space().root());
+        assert!(ra != rb && ra != kernel_root && rb != kernel_root, "selftest: roots not distinct");
+        let ta = pa.spawn("alpha-main", Some(alpha), move || worker(alpha, 4)).expect("spawn alpha");
+        let tb = pb.spawn("beta-main", Some(beta), move || worker(beta, 4)).expect("spawn beta");
+        let stacks = [ta, tb].map(|t| sched::thread(t).expect("thread").stack);
+        for (guard, bottom, top) in stacks {
+            assert!(paging::translate(guard).is_none(), "selftest: thread guard page mapped");
+            let t = paging::translate(top - 8).expect("thread stack mapped");
+            assert!(t.writable && !t.executable && paging::translate(bottom).is_some());
+        }
+        kprintln!(
+            "selftest: threads {} (pid {}, cr3 {:#x}) and {} (pid {}, cr3 {:#x}); stacks guarded",
+            ta.0,
+            pa.pid().0,
+            ra,
+            tb.0,
+            pb.pid().0,
+            rb
+        );
+
+        let yields = sched::run_until_idle();
+        assert_eq!(cpu::read_cr3() & bits::ADDR, kernel_root, "selftest: boot context not back on the kernel root");
+
+        let trace = core::mem::take(&mut *TRACE.lock());
+        for &(agent, step, cr3, denied) in &trace {
+            kprintln!(
+                "selftest:   {} step {} cr3 {:#x}{}",
+                if agent == alpha.get() { "alpha" } else { "beta " },
+                step,
+                cr3,
+                if denied { " DENIED (cpu budget exhausted)" } else { "" }
+            );
+            let root = if agent == alpha.get() { ra } else { rb };
+            assert_eq!(cr3, root, "selftest: thread ran with the wrong CR3");
+        }
+        let of = |id: AgentId, denied: bool| trace.iter().filter(|t| t.0 == id.get() && t.3 == denied).count();
+        assert_eq!((of(alpha, false), of(alpha, true)), (4, 0), "selftest: alpha should run 4 steps");
+        assert_eq!((of(beta, false), of(beta, true)), (2, 1), "selftest: beta should be stopped by its budget");
+        let order: Vec<u64> = trace.iter().take(4).map(|t| t.0).collect();
+        assert_eq!(order, [alpha.get(), beta.get(), alpha.get(), beta.get()], "selftest: not round-robin");
+        assert_eq!(REGS_OK.load(Ordering::Relaxed), 2, "selftest: callee-saved registers lost across a switch");
+        let switches = task::switch_count() - switches0;
+        kprintln!(
+            "selftest: {} context switches ({} boot yields), CR3 switched per process, rbx/rbp/r12-r15 preserved",
+            switches,
+            yields
+        );
+
+        // Budgets, audit, revocation, checkpoint/resume.
+        with_registry(|r| {
+            let b = r.agent(beta).unwrap();
+            assert_eq!(b.budget().used(Resource::CpuSlices), 2);
+            assert_eq!(b.audit().count(AuditKind::BudgetExceeded), 1);
+            assert!(b.audit().verify() && r.agent(alpha).unwrap().audit().verify(), "selftest: audit chain broken");
+            let beta_entries = b.audit().total();
+            assert_eq!(r.revoke(init, mem_cap), Ok(1));
+            assert_eq!(r.lookup(alpha, alpha_mem, Rights::NONE), Err(AgentError::Cap(CapError::Stale)));
+            let cp = r.suspend(init, to_alpha).unwrap();
+            r.resume(init, to_alpha, &cp).unwrap();
+            assert_eq!(r.agent(alpha).unwrap().epoch(), 1);
+            kprintln!(
+                "selftest: beta audit {} entries (1 budget denial, chain ok); revoked alpha's cap -> stale; alpha checkpointed + resumed (epoch 1)",
+                beta_entries
+            );
+            r.exit(alpha).unwrap();
+            r.exit(beta).unwrap();
+        });
+
+        // Teardown: exited threads' stacks were freed on the switch away;
+        // process roots go with their last handle.
+        for (_, _, top) in stacks {
+            assert!(paging::translate(top - 8).is_none(), "selftest: exited thread's stack still mapped");
+        }
+        assert_eq!(paging::region_stats().stacks, 0, "selftest: stack slots leaked");
+        assert_eq!(sched::reap(), 2);
+        let pt = mem::census().page_tables;
+        drop((pa, pb));
+        assert_eq!(mem::census().page_tables, pt - 2, "selftest: process roots not freed");
+        kprintln!("selftest: thread stacks unmapped, stack slots and process roots freed");
+        kprintln!("selftest: agents OK");
+    }
 }

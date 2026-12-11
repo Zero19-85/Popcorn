@@ -7,12 +7,15 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 mod console;
 mod panic;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod trap;
 
+use popcorn_agent::{Budget, Process};
 use popcorn_frame::boot::BootInfo;
 use popcorn_frame::{cpu, gdt, mem, paging, pte, stack};
 use popcorn_hal::fbcon::FbConsole;
@@ -58,12 +61,14 @@ fn kmain(boot: &'static BootInfo) -> ! {
     report_memory(boot);
     report_cpu_tables();
     init_memory();
+    init_heap();
+    init_agents();
 
     #[cfg(feature = "selftest")]
     selftest::run();
 
     kprintln!();
-    kprintln!("\x1b[92mPhase 2.1 complete.\x1b[0m Halting BSP.");
+    kprintln!("\x1b[92mPhase 2.2 complete.\x1b[0m Halting BSP.");
     stop(Outcome::Finished)
 }
 
@@ -204,5 +209,43 @@ fn init_memory() {
         r.table_frames,
         r.window_base,
         frames.bitmap().free_frames()
+    );
+}
+
+/// Bring up the kernel heap and prove `alloc` works.
+fn init_heap() {
+    let heap = popcorn_mm::init_heap().unwrap_or_else(|e| panic!("heap: {}", e));
+    let arena = heap.arena();
+    let probe: alloc::vec::Vec<u64> = (0..512).collect();
+    let t = paging::translate(probe.as_ptr() as u64).expect("heap memory is mapped");
+    assert!(t.writable && !t.executable, "heap must be rw- NX");
+    assert_eq!(probe.iter().sum::<u64>(), 511 * 512 / 2);
+    kprintln!(
+        "  heap        {} reserved at {:#x}, rw- NX, backed on demand; {} slab classes {}..{} B + page runs",
+        Bytes(arena.pages() * 4096),
+        arena.base(),
+        popcorn_mm::heap::CLASSES.len(),
+        popcorn_mm::heap::CLASSES[0],
+        popcorn_mm::heap::CLASSES[popcorn_mm::heap::CLASSES.len() - 1],
+    );
+}
+
+/// Create the root agent and the kernel process.
+fn init_agents() {
+    let init = popcorn_agent::with_registry(|r| r.bootstrap("init", Budget::unlimited()))
+        .unwrap_or_else(|e| panic!("agents: {:?}", e));
+    let kernel = Process::kernel("kernel");
+    let caps = popcorn_agent::with_registry(|r| {
+        let a = r.agent(init).expect("just created");
+        r.caps().len(a.caps())
+    });
+    kprintln!(
+        "  agents      {} 'init' (self-cap {}, {} cap); {} pid {}; cooperative scheduler, {} KiB guarded thread stacks",
+        init,
+        popcorn_agent::with_registry(|r| r.agent(init).map(|a| a.self_cap().rights())).expect("init"),
+        caps,
+        kernel.name(),
+        kernel.pid().0,
+        stack::KernelStack::bytes() / 1024,
     );
 }

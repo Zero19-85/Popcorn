@@ -1,0 +1,12 @@
+[package]
+name = "popcorn-cap"
+description = "Popcorn object capabilities: generation-tagged handles, attenuating derivation, cascading revocation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

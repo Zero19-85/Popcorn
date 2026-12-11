@@ -456,15 +456,26 @@ const PAGING_EXPECT: &[&str] = &[
     "selftest: 4K page mapped",
     "selftest: 2M page mapped",
     "selftest: 1 GiB page mapped and unmapped",
-    "no leaks, no ownership conflicts",
+    "reused 1000x",
+    "empty page tables freed, no leaks, no ownership conflicts",
     "stack guard pages unmapped",
+];
+
+const AGENTS_EXPECT: &[&str] = &[
+    "raw context switch round trip preserved rbx/rbp/r12-r15",
+    "DENIED (cpu budget exhausted)",
+    "CR3 switched per process, rbx/rbp/r12-r15 preserved",
+    "revoked alpha's cap -> stale",
+    "process roots freed",
+    "selftest: agents OK",
+    "Phase 2.2 complete",
 ];
 
 const SELFTESTS: &[SelfTest] = &[
     case(
         "bp",
         EXIT_FINISHED,
-        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 2.1 complete"],
+        &["[trap] #BP Breakpoint at rip", "selftest: #BP resumed with all registers preserved", "Phase 2.2 complete"],
     ),
     case("de", EXIT_TRAP_DUMPED, &["*** CPU EXCEPTION: #DE Divide Error (vector 0) ***"]),
     case(
@@ -533,6 +544,32 @@ const SELFTESTS: &[SelfTest] = &[
         EXIT_TRAP_DUMPED,
         &["*** CPU EXCEPTION: #PF Page Fault (vector 14) ***", "[read, not-present, supervisor]"],
     ),
+    case(
+        "heap",
+        EXIT_FINISHED,
+        &[
+            "rw- NX, values verified",
+            "3000 mixed boxes (1..700 B) churned, no corruption",
+            "Box<align 4096>",
+            "all frames returned",
+            "selftest: heap OK",
+            "Phase 2.2 complete",
+        ],
+    ),
+    case("agents", EXIT_FINISHED, AGENTS_EXPECT),
+    SelfTest {
+        name: "agents-4level",
+        feature: "agents",
+        memory: "512M",
+        no_la57: true,
+        exit: EXIT_FINISHED,
+        expect: AGENTS_EXPECT,
+    },
+    case(
+        "thread-stack-overflow",
+        EXIT_TRAP_DUMPED,
+        &["*** CPU EXCEPTION: #DF Double Fault (vector 8) ***", "cr2 lies in the kernel thread stack guard page"],
+    ),
 ];
 
 /// Never acceptable in any self-test log.
@@ -547,7 +584,7 @@ fn selftest_names() -> String {
 
 /// Paging depth the case must report, if it pins one.
 fn expected_levels(case: &SelfTest, la57_available: bool) -> Option<&'static str> {
-    if case.feature != "paging" {
+    if case.feature != "paging" && !case.no_la57 {
         None
     } else if case.no_la57 || !la57_available {
         Some("4-level")
@@ -725,6 +762,10 @@ fn test() -> Result {
         "popcorn-console",
         "-p",
         "popcorn-mm",
+        "-p",
+        "popcorn-cap",
+        "-p",
+        "popcorn-agent",
     ]))
 }
 

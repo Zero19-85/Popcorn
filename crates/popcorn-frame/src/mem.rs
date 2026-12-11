@@ -30,6 +30,9 @@ const OWNED: u8 = 2;
 const PAGE_TABLE: u8 = 3;
 /// Permanently owned by the frame (this metadata, boot allocations).
 const RESERVED: u8 = 4;
+/// Mapped into a frame-managed kernel region (heap page, thread stack page);
+/// no token exists while in this state.
+const KERNEL: u8 = 5;
 
 struct MemState {
     meta: &'static [AtomicU8],
@@ -169,6 +172,38 @@ impl PhysFrame {
         meta[self.pfn as usize].compare_exchange(OWNED, PAGE_TABLE, Ordering::AcqRel, Ordering::Relaxed).ok()?;
         Some(self.start())
     }
+
+    /// Hand a 4 KiB frame to a frame-managed kernel region (heap, stacks):
+    /// the token is consumed and only [`from_kernel`] can mint it again.
+    pub(crate) fn into_kernel(self) -> Option<u64> {
+        if self.size != PageSize::Size4K {
+            return None;
+        }
+        let meta = state()?.meta;
+        meta[self.pfn as usize].compare_exchange(OWNED, KERNEL, Ordering::AcqRel, Ordering::Relaxed).ok()?;
+        Some(self.start())
+    }
+}
+
+fn mint(pa: u64, from: u8) -> Option<PhysFrame> {
+    let meta = state()?.meta;
+    if !pa.is_multiple_of(PAGE_SIZE) {
+        return None;
+    }
+    let pfn = pa / PAGE_SIZE;
+    meta.get(pfn as usize)?.compare_exchange(from, OWNED, Ordering::AcqRel, Ordering::Relaxed).ok()?;
+    Some(PhysFrame { pfn, size: PageSize::Size4K })
+}
+
+/// Take back a frame from a kernel region once it is unmapped everywhere.
+pub(crate) fn from_kernel(pa: u64) -> Option<PhysFrame> {
+    mint(pa, KERNEL)
+}
+
+/// Take back a page-table frame once no table references it. The caller must
+/// have unlinked it and invalidated the paging-structure caches.
+pub(crate) fn from_page_table(pa: u64) -> Option<PhysFrame> {
+    mint(pa, PAGE_TABLE)
 }
 
 impl fmt::Debug for PhysFrame {
@@ -252,6 +287,8 @@ pub struct FrameCensus {
     pub owned: u64,
     pub page_tables: u64,
     pub reserved: u64,
+    /// Heap and thread-stack pages.
+    pub kernel: u64,
 }
 
 /// Count frames by state (linear scan).
@@ -264,6 +301,7 @@ pub fn census() -> FrameCensus {
                 OWNED => c.owned += 1,
                 PAGE_TABLE => c.page_tables += 1,
                 RESERVED => c.reserved += 1,
+                KERNEL => c.kernel += 1,
                 _ => {}
             }
         }

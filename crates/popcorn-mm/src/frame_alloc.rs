@@ -84,6 +84,24 @@ impl BitmapAllocator {
         added
     }
 
+    /// Mark `[start, end)` used (clipped to capacity). Returns frames removed.
+    pub fn remove_range(&self, start: u64, end: u64) -> u64 {
+        let end = end.min(self.capacity());
+        let mut removed = 0;
+        let mut pfn = start;
+        while pfn < end {
+            let word = (pfn / BITS) as usize;
+            let first = pfn % BITS;
+            let n = (BITS - first).min(end - pfn);
+            let mask = if n == BITS { u64::MAX } else { ((1u64 << n) - 1) << first };
+            let prev = self.words[word].fetch_and(!mask, Ordering::Acquire);
+            removed += u64::from((mask & prev).count_ones());
+            pfn += n;
+        }
+        self.free.fetch_sub(removed, Ordering::Relaxed);
+        removed
+    }
+
     /// Allocate a naturally aligned block; returns its first frame number.
     pub fn alloc(&self, size: PageSize) -> Option<u64> {
         let pfn = match size {
@@ -217,6 +235,18 @@ impl FrameAllocator {
         }
     }
 
+    /// Drop every frame popcorn-frame no longer considers FREE (e.g. its own
+    /// boot allocations made after [`crate::init`]) from the bitmap. Returns
+    /// frames removed.
+    pub fn reconcile(&self) -> u64 {
+        let (mut removed, mut prev_end) = (0, 0);
+        mem::for_each_free_range(|start, end| {
+            removed += self.bitmap.remove_range(prev_end, start);
+            prev_end = end;
+        });
+        removed + self.bitmap.remove_range(prev_end, self.bitmap.capacity())
+    }
+
     /// Return a block to the allocator.
     pub fn free(&self, frame: PhysFrame) {
         let (pfn, size) = mem::release(frame);
@@ -229,6 +259,10 @@ impl FrameAllocator {
 impl FrameSource for FrameAllocator {
     fn allocate_frame(&self, size: PageSize) -> Option<PhysFrame> {
         self.alloc(size)
+    }
+
+    fn release_frame(&self, frame: PhysFrame) {
+        self.free(frame)
     }
 }
 
@@ -301,6 +335,21 @@ mod tests {
         let m = b.alloc(PageSize::Size2M).unwrap();
         assert_eq!(m % 512, 0);
         assert!(m < per);
+    }
+
+    #[test]
+    fn remove_range_takes_frames_out() {
+        let b = bitmap(256);
+        b.add_free_range(0, 256);
+        assert_eq!(b.remove_range(60, 140), 80);
+        assert_eq!(b.remove_range(100, 200), 60, "already-removed frames not double-counted");
+        assert_eq!(b.free_frames(), 256 - 140);
+        let mut got = std::collections::HashSet::new();
+        while let Some(p) = b.alloc(PageSize::Size4K) {
+            assert!(!(60..200).contains(&p), "removed frame {p} handed out");
+            got.insert(p);
+        }
+        assert_eq!(got.len(), 116);
     }
 
     #[test]

@@ -9,8 +9,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - **`popcorn-frame` is the only crate permitted to contain `unsafe` code**: raw
   pointers, inline/naked asm, port I/O, MSRs, control registers, `link_section`,
   `no_mangle`/`export_name`, `UnsafeCell` + `unsafe impl Sync`, etc.
-- **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-mm`,
-  `popcorn-console`, `xtask`, and any new crate) MUST have:
+- **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-mm`, `popcorn-cap`,
+  `popcorn-agent`, `popcorn-console`, `xtask`, and any new crate) MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
 - Never weaken this: no `#[allow(unsafe_code)]`, no `allow_internal_unsafe`, no
@@ -46,9 +46,27 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - All page-table writes, CR3/CR0/CR4/EFER/PAT writes and `invlpg` stay in
   `frame::paging`/`frame::cpu`. The only safe mapping API is `paging::map_frame`
   (an owned `PhysFrame`, RO or RW, **never executable**, only into the dynamic window
-  slot 448); `paging::unmap` consumes the `KernelMapping`. Do not add a safe API that
-  maps an arbitrary physical address or VA, or edits a PTE directly.
+  slot 448, VA recycled); `paging::unmap` consumes the `KernelMapping`. Heap (slot 449)
+  and thread stacks (slot 450) are mapped only by `frame::heap` / `stack::KernelStack`,
+  rw- NX. Do not add a safe API that maps an arbitrary physical address or VA, or
+  edits a PTE directly.
+- Kernel top-level entries (256..511) are all created by `init_kernel_space` and then
+  frozen: `AddressSpace::new` copies them into every process root. Never add a kernel
+  top-level entry later, and never free a table that hangs directly off a root (empty
+  lower tables *are* freed on unmap).
 - W^X holds by construction: `PageFlags` has no RWX constructor. Keep it that way.
+- **Heap: frame validates, mm decides.** `frame::heap::Arena` keeps 2 bits per 16-byte
+  granule (allocated, end-of-block); unmapped pages are all-ones so nothing can be claimed
+  there. The mm policy only names ranges and calls `Arena::claim`, receiving an
+  unforgeable `HeapBlock`; the `GlobalAlloc` bridge in the frame turns only global-arena
+  blocks (checked align/size) into pointers, and `dealloc` re-derives the block from the
+  bitmaps. Never expose a safe way to mint a `HeapBlock` for an address (that would free
+  live memory), and keep the policy allocation-free.
+- **Contexts:** `frame::task` saves callee-saved GPRs + RFLAGS + RSP and switches CR3.
+  A suspended context is handed to safe code (`park`) only after it is fully saved, on
+  the next context's stack. A dropped suspended `Task` **leaks** its stack (pinned data
+  may live there); only a context whose entry function *returned* has its stack freed.
+  Single CPU; interrupts stay off across a switch.
 
 ### 3. Boot / execution model
 - Ring 0 is **64-bit long mode only**, entered via **UEFI + Limine Boot Protocol**.
@@ -70,6 +88,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   absent), HHDM rw- NX over RAM-like regions with 1G/2M pages (kernel frames aliased r--),
   framebuffer write-combining; then PAT (= Limine's layout), EFER.NXE, CR0.WP, CR3.
   Bootloader-reclaimable memory is not reclaimed yet; tables are BSP-only (no shootdown).
+  `kmain` then calls `popcorn_mm::init_heap()` (sizes the arena, registers the policy,
+  `reconcile`s the frame bitmap with the frame's boot allocations) and bootstraps the
+  `init` agent. Boot allocations taken after `popcorn_mm::init()` must be followed by
+  `FrameAllocator::reconcile()`.
 - Linker script section symbols (`__text_start`, `__text_end`, `__rodata_end`,
   `__kernel_end`) are page-aligned and drive W^X; keep every output section inside them.
 - Ring-0 code uses the target's soft-float ABI: **no SSE/AVX in the kernel**.
@@ -79,11 +101,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 ## Layout
 ```
 crates/popcorn-frame    unsafe TCB: Limine requests + _start, GDT/TSS/IST, IDT + entry stubs, trap
-                        dispatch, guard-paged stacks, frame ownership (mem), 4/5-level paging,
-                        PTE/W^X encoding, framebuffer mapping, COM1, cpuid/CRs/MSRs, selftest
+                        dispatch, guard-paged stacks + KernelStack, frame ownership (mem), 4/5-level
+                        paging, AddressSpace, PTE/W^X encoding, heap granule arena + GlobalAlloc
+                        bridge, context switch (task), framebuffer mapping, COM1, CPU regs, selftest
 crates/popcorn-hal      safe device services: lock-free framebuffer text console, Terminus 8x16 font
 crates/popcorn-mm       safe memory policy: memory-map validation, lock-free bitmap frame allocator
-                        (4K/2M/1G aligned), FrameSource for page tables
+                        (4K/2M/1G aligned, FrameSource), kernel heap policy (slabs + page runs)
+crates/popcorn-cap      safe object capabilities: generation-tagged CapIds, attenuating derivation,
+                        cascading revocation across tables (host-tested)
+crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained audit ring, Registry
+                        (capability-mediated), cooperative round-robin scheduler
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, trap policy (red register dump), panic, selftests, linker.ld
 xtask                   host build runner (std only, no crates.io deps)
@@ -99,7 +126,7 @@ cargo xtask iso                # target/popcorn/popcorn.iso (UEFI-only, xorriso)
 cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [-- <qemu args>]
                                # QEMU q35 + OVMF pflash, serial on stdio
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
-cargo xtask test               # host unit tests (descriptors, paging math/PTEs, allocator, ring)
+cargo xtask test               # host unit tests (descriptors, paging, heap arena/policy, caps, agents, ring)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases)
 cargo xtask check-unsafe       # framekernel guardrails only
 cargo clippy --workspace --exclude xtask && cargo fmt --all

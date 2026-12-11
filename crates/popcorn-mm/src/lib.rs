@@ -2,10 +2,13 @@
 //!
 //! * memory-map validation and accounting,
 //! * the lock-free physical frame allocator ([`FrameAllocator`]), which also
-//!   feeds popcorn-frame's page-table code through `FrameSource`.
+//!   feeds popcorn-frame's page-table, heap and stack code through `FrameSource`,
+//! * the kernel heap policy ([`heap::Heap`]: slabs + page runs) behind
+//!   `#[global_allocator]`.
 //!
-//! Ownership of physical memory and all page-table writes stay in
-//! popcorn-frame; this crate decides *which* frames and *where*.
+//! Ownership of physical memory, heap granules and all page-table writes stay
+//! in popcorn-frame; this crate decides *which* frames, *which* addresses and
+//! *when* to grow or shrink.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -16,10 +19,13 @@ pub use popcorn_frame::boot::{MemoryKind, MemoryRegion};
 use popcorn_frame::sync::InitOnce;
 
 pub mod frame_alloc;
+pub mod heap;
 
 pub use frame_alloc::{BitmapAllocator, FrameAllocator};
+pub use heap::{Heap, HeapStats};
 
 static FRAMES: InitOnce<FrameAllocator> = InitOnce::new(FrameAllocator::empty());
+static HEAP: InitOnce<Option<Heap>> = InitOnce::new(None);
 
 /// Build the global frame allocator from popcorn-frame's view of free RAM.
 /// Call once, after boot; returns the allocator.
@@ -38,6 +44,63 @@ pub fn init() -> Result<&'static FrameAllocator, &'static str> {
 /// The global frame allocator, once [`init`] has run.
 pub fn frames() -> Option<&'static FrameAllocator> {
     FRAMES.get()
+}
+
+/// Kernel heap pages come from the frame allocator and are mapped by the frame.
+struct KernelPages;
+
+impl heap::PageProvider for KernelPages {
+    fn provide(&self, _arena: &popcorn_frame::heap::Arena, page: u64) -> bool {
+        let Some(frames) = frames() else { return false };
+        let Some(frame) = frames.alloc(popcorn_frame::addr::PageSize::Size4K) else { return false };
+        match popcorn_frame::heap::grow(page, frame) {
+            Ok(()) => true,
+            Err((_, frame)) => {
+                frames.free(frame);
+                false
+            }
+        }
+    }
+
+    fn retire(&self, _arena: &popcorn_frame::heap::Arena, page: u64) -> bool {
+        let (Some(frames), Ok(frame)) = (frames(), popcorn_frame::heap::shrink(page)) else { return false };
+        frames.free(frame);
+        true
+    }
+}
+
+static KERNEL_PAGES: KernelPages = KernelPages;
+
+/// Heap address-space size: a quarter of free RAM, 4 MiB .. 64 GiB, in 2 MiB steps.
+pub fn heap_capacity_pages(free_frames: u64) -> u64 {
+    let max = popcorn_frame::heap::MAX_HEAP_BYTES / heap::PAGE;
+    (free_frames / 4 / 512 * 512).clamp(1024, max)
+}
+
+/// Bring up the kernel heap (after paging is active) and register it as the
+/// global allocator's policy. Pages are backed on demand.
+pub fn init_heap() -> Result<&'static Heap, &'static str> {
+    let frames = frames().ok_or("frame allocator not initialised")?;
+    let pages = heap_capacity_pages(frames.bitmap().free_frames());
+    let arena = popcorn_frame::heap::init(pages).map_err(|_| "frame refused to set up the heap arena")?;
+    let meta = popcorn_frame::mem::boot_alloc_atomics(pages as usize * heap::META_WORDS_PER_PAGE)
+        .ok_or("no memory for heap metadata")?;
+    let in_use =
+        popcorn_frame::mem::boot_alloc_atomics(pages.div_ceil(64) as usize).ok_or("no memory for heap bitmap")?;
+    // The arena bitmaps and this metadata were taken from frames the
+    // allocator still lists as free: drop them so it never offers them.
+    frames.reconcile();
+    let policy = Heap::new(arena, &KERNEL_PAGES, meta, in_use).ok_or("heap metadata too small")?;
+    let heap = HEAP.init(|h| *h = Some(policy)).and_then(Option::as_ref).ok_or("heap initialised twice")?;
+    if !popcorn_frame::heap::set_policy(heap) {
+        return Err("heap policy already registered");
+    }
+    Ok(heap)
+}
+
+/// The kernel heap policy, once [`init_heap`] has run.
+pub fn heap() -> Option<&'static Heap> {
+    HEAP.get().and_then(Option::as_ref)
 }
 
 /// Base page size.
@@ -181,6 +244,13 @@ mod tests {
         assert_eq!(validate(&overlap), Err(MapError::Overlap { index: 1 }));
         let unsorted = [r(0x2000, 0x10, MemoryKind::Reserved), r(0x1000, 0x10, MemoryKind::Reserved)];
         assert_eq!(validate(&unsorted), Err(MapError::Unsorted { index: 1 }));
+    }
+
+    #[test]
+    fn heap_capacity_policy() {
+        assert_eq!(heap_capacity_pages(0), 1024, "4 MiB floor");
+        assert_eq!(heap_capacity_pages(126_000), 31_232, "quarter of RAM, 2 MiB steps");
+        assert_eq!(heap_capacity_pages(u64::MAX / 2), (64 << 30) / 4096, "64 GiB cap");
     }
 
     #[test]
