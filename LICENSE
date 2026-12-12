@@ -1,27 +1,3 @@
-Popcorn Framekernel
-Copyright (C) 2026 Bobby "Zero" Spicer and The Popcorn Project Developers
-
-NOTE! The Popcorn kernel (the crates under crates/ and the xtask build
-tool, except popcorn-crypto and popcorn-attest) is licensed under the GNU
-General Public License, version 2 only (SPDX: GPL-2.0-only), reproduced in
-full below, together with the "Syscall, User-Space & Firmware Boundary
-Exception" set out in LICENSING.md. That exception is an additional
-permission from the copyright holders: user-space programs, proprietary
-user-space drivers, device firmware and sandboxed Wasm modules that talk
-to the kernel only through its system calls, /dev interfaces,
-popcorn-ring lanes, popcorn-bus intents, device firmware interfaces or
-Wasm host-call ABI are normal use of the kernel, not works derived from
-it. It does not change the text of the GPL below.
-
-The user-space programs and SDK material under user/, and the library
-crates popcorn-crypto and popcorn-attest, are licensed "MIT OR Apache-2.0"
-(LICENSE-MIT and LICENSE-APACHE in user/ and in each of those crates).
-Third-party material keeps its own license; see LICENSING.md.
-
-Only version 2 of the GPL applies, not "any later version".
-
-------------------------------------------------------------------------
-
                     GNU GENERAL PUBLIC LICENSE
                        Version 2, June 1991
 

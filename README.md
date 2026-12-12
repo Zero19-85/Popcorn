@@ -4,6 +4,12 @@
 
 Created by Bobby "Zero" Spicer.
 
+> **License:** the kernel is `GPL-2.0-only` **with the Syscall, User-Space & Firmware Boundary
+> Exception**: apps, games, anti-cheat clients, user-space drivers, device firmware and sandboxed
+> Wasm modules that use Popcorn through its documented interfaces are not derived works.
+> `popcorn-crypto`, `popcorn-attest` and `user/` are `MIT OR Apache-2.0`. GitHub's badge shows
+> only the GPL-2.0 base; the full terms are in **[LICENSING.md](LICENSING.md)**.
+
 Popcorn is a new kernel written from scratch in Rust for x86-64. It is not Linux, not a Unix
 derivative and not a microkernel wrapper around either. It is a *framekernel*: one small crate,
 `popcorn-frame`, holds every line of `unsafe` code (page tables, interrupts, DMA, context
@@ -136,10 +142,15 @@ A successful boot ends with `Popcorn v3.0 Framekernel: Boot complete. Halting BS
 
 ## License
 
-The Popcorn kernel is licensed under **GPL-2.0-only** with the **Syscall, User-Space & Firmware
-Boundary Exception**: programs, games, user-space drivers and device firmware that use Popcorn
+Copyright (C) 2026 Bobby "Zero" Spicer and The Popcorn Project Developers.
+
+The Popcorn kernel is licensed under **GPL-2.0-only** ([`LICENSE`](LICENSE), the verbatim GPL-2.0
+text) with the **Syscall, User-Space & Firmware Boundary Exception** set out in
+[LICENSING.md](LICENSING.md): programs, games, user-space drivers and device firmware that use Popcorn
 through its system calls, `/dev` nodes, rings or bus intents, and sandboxed Wasm extensions and
 shims that use only its Wasm host-call ABI, are not derived works and can be licensed however
 their authors choose. User-space SDK material under `user/` and the
 `popcorn-crypto` / `popcorn-attest` libraries (so quote verifiers and anti-cheat clients can link
-them freely) are **MIT OR Apache-2.0**. See [LICENSING.md](LICENSING.md) for details and third-party notices.
+them freely) are **MIT OR Apache-2.0** (`LICENSE-MIT` / `LICENSE-APACHE` in those directories). See
+[LICENSING.md](LICENSING.md) for the exception's full text, the plain-language summary and
+third-party notices.

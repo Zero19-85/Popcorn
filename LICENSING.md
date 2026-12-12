@@ -1,5 +1,15 @@
 # Licensing
 
+> **Copyright (C) 2026 Bobby "Zero" Spicer and The Popcorn Project Developers.**
+>
+> The Popcorn kernel is licensed under the GNU General Public License, **version 2 only**
+> (`GPL-2.0-only`, not "any later version"), **plus the
+> [Syscall, User-Space & Firmware Boundary Exception](#the-syscall-user-space--firmware-boundary-exception)**
+> below, an additional permission from the copyright holders. [`LICENSE`](LICENSE) holds the
+> verbatim GPL-2.0 text only; this file holds the exception, which applies to the kernel together
+> with it. `popcorn-crypto`, `popcorn-attest` and everything under `user/` are `MIT OR
+> Apache-2.0` instead.
+
 Popcorn uses two licenses, split at the same boundary that the kernel enforces in hardware:
 everything that runs **inside** the kernel is copyleft, everything **outside** it is yours. Two
 library crates that both sides need (the cryptography and the attestation verifier) are
@@ -12,7 +22,8 @@ permissive, so applications can link them too.
 | User-space programs, SDKs, headers and starter templates | `user/` (and future SDK crates outside the kernel) | `MIT OR Apache-2.0`, at your option |
 | Third-party material | see [below](#third-party-material) | its own license |
 
-The full texts are in [`LICENSE`](LICENSE) (GPL-2.0) and in `LICENSE-MIT` / `LICENSE-APACHE`
+The full texts are in [`LICENSE`](LICENSE) (the verbatim GPL-2.0, which GitHub shows as the
+repository's license) and in `LICENSE-MIT` / `LICENSE-APACHE`
 next to the permissive code ([`user/`](user/LICENSE-MIT),
 [`crates/popcorn-crypto/`](crates/popcorn-crypto/LICENSE-MIT),
 [`crates/popcorn-attest/`](crates/popcorn-attest/LICENSE-MIT)). Contributions are accepted under the
