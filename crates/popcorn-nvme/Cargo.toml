@@ -3,6 +3,8 @@ name = "popcorn-nvme"
 description = "Popcorn multi-queue NVMe driver (safe Rust; MMIO, DMA and MSI-X through popcorn-frame behind an IOMMU domain)."
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
 publish.workspace = true
 

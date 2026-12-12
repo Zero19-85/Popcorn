@@ -3,6 +3,8 @@ name = "popcorn-kernel"
 description = "Popcorn framekernel core (safe Rust only; hardware access via popcorn-frame)."
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
 publish.workspace = true
 

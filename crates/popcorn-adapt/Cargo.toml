@@ -3,6 +3,8 @@ name = "popcorn-adapt"
 description = "Popcorn 'Borg' speculative soft-start: missing Win32 symbols handled by checkpointing the process (popcorn-snap + PopcornFS), binding a provider's sandboxed shim (popcorn-ext Wasm or a safe-Rust handler), verifying it over a stability window, then rolling back or promoting it, plus signed anonymized shim bundles."
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
 publish.workspace = true
 

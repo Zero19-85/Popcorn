@@ -59,7 +59,13 @@ default-members = [
 [workspace.package]
 version = "3.0.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+authors = ["The Popcorn Project Developers"]
+repository = "https://github.com/Zero19-85/Popcorn"
+# Kernel crates: GPL-2.0-only plus the Syscall, User-Space & Firmware Boundary
+# Exception (an additional permission, see LICENSING.md; SPDX has no
+# identifier for it). popcorn-crypto, popcorn-attest and the user/ crates
+# override this with "MIT OR Apache-2.0".
+license = "GPL-2.0-only"
 publish = false
 
 [workspace.dependencies]

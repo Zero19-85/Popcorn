@@ -3,6 +3,8 @@ name = "popcorn-agent"
 description = "Popcorn processes, threads and agents: budgets, audit logs, cooperative scheduling."
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
 publish.workspace = true
 

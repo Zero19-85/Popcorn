@@ -3,6 +3,8 @@ name = "xtask"
 description = "Popcorn host build runner: build, package UEFI ISO, run in QEMU/OVMF, guardrails."
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
 publish.workspace = true
 

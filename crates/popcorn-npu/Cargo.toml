@@ -3,6 +3,8 @@ name = "popcorn-npu"
 description = "Popcorn accelerators: device-agnostic CPU / GPU / NPU queues under one deadline scheduler, plus a software NPU."
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
 publish.workspace = true
 

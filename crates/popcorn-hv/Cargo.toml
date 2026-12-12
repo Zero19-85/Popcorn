@@ -3,6 +3,8 @@ name = "popcorn-hv"
 description = "Popcorn Type-1 hypervisor (safe Rust): W^X guest memory, VM-exit decoding and dispatch, a deterministic emulated vCPU, an AMD-V (SVM) backend and VFIO-style PCIe passthrough behind isolated IOMMU domains (hardware through popcorn-frame), and the capability-gated hv.* intents."
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
 publish.workspace = true
 

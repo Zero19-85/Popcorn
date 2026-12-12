@@ -3,6 +3,8 @@ name = "popcorn-ext"
 description = "Popcorn sandboxed kernel extensions: a pure-Rust WebAssembly (integer subset) verifier and fuel-metered, resumable interpreter with capability-gated host functions, event hooks and the ext.* intents."
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
 publish.workspace = true
 
