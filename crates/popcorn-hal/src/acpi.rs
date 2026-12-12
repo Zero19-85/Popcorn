@@ -486,12 +486,58 @@ pub struct Ivhd {
     pub all_devices: bool,
     /// Device-ID ranges it translates.
     pub ranges: Vec<DeviceRange>,
+    /// ACPI namespace (HID) devices behind it (entry type 0xF0).
+    pub acpi_devices: usize,
+    /// Reserved/unknown fixed-size entries skipped.
+    pub unknown_entries: usize,
+    /// An entry of unknown length or overrunning the block ended the walk
+    /// early (the devices listed before it are kept).
+    pub truncated: bool,
 }
 
 impl Ivhd {
     /// Whether device `id` is behind this IOMMU.
     pub fn covers(&self, id: u16) -> bool {
         self.all_devices || self.ranges.iter().any(|r| r.contains(id))
+    }
+}
+
+/// Which devices an IVMD block applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IvmdScope {
+    /// Type 0x20: every device.
+    All,
+    /// Type 0x21: one device ID.
+    Device(u16),
+    /// Type 0x22: an inclusive device-ID range.
+    Range(DeviceRange),
+}
+
+/// An IVMD (I/O virtualization memory definition) block: memory a device
+/// needs identity-mapped (unity) or excluded from translation, the AMD
+/// counterpart of an Intel RMRR. Popcorn keeps every device in default deny
+/// and grants no unity mappings, so these are reported, never applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ivmd {
+    /// Devices it applies to.
+    pub scope: IvmdScope,
+    /// Flags (bit 0 unity, 1 read, 2 write, 3 exclusion range).
+    pub flags: u8,
+    /// First physical address.
+    pub start: u64,
+    /// Length in bytes.
+    pub length: u64,
+}
+
+impl Ivmd {
+    /// A unity (identity) mapping is requested.
+    pub fn unity(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    /// The range is excluded from translation.
+    pub fn exclusion(&self) -> bool {
+        self.flags & (1 << 3) != 0
     }
 }
 
@@ -502,8 +548,12 @@ pub struct Ivrs {
     pub info: u32,
     /// IOMMUs, one per base address.
     pub units: Vec<Ivhd>,
-    /// IVMD (memory definition) blocks, counted only.
-    pub memory_blocks: usize,
+    /// IVMD (memory definition) blocks.
+    pub memory: Vec<Ivmd>,
+    /// Blocks of a type this parser does not know (skipped by length).
+    pub unknown_blocks: usize,
+    /// A block header with an impossible length ended the walk early.
+    pub truncated: bool,
 }
 
 fn ivhd_entries(mut b: &[u8], unit: &mut Ivhd) {
@@ -513,16 +563,31 @@ fn ivhd_entries(mut b: &[u8], unit: &mut Ivhd) {
             0..=63 => 4,
             64..=127 => 8,
             0xF0 => 22 + usize::from(*b.get(21).unwrap_or(&0)),
-            _ => break, // unknown variable-length entry: stop safely
+            _ => {
+                unit.truncated = true; // reserved variable-length entry: stop safely
+                break;
+            }
         };
         if b.len() < len {
+            unit.truncated = true;
             break;
         }
         let id = u16_at(b, 1).unwrap_or(0);
+        let one = |id: u16| DeviceRange { start: id, end: id };
         match kind {
+            0 => {} // padding
             1 => unit.all_devices = true,
-            2 | 0x42 | 0x46 => unit.ranges.push(DeviceRange { start: id, end: id }),
-            3 | 0x43 | 0x47 => range_start = Some(id),
+            2 | 0x46 => unit.ranges.push(one(id)),
+            // Alias select: the device and the ID its requests carry.
+            0x42 => {
+                unit.ranges.push(one(id));
+                unit.ranges.push(one(u16_at(b, 5).unwrap_or(id)));
+            }
+            3 | 0x47 => range_start = Some(id),
+            0x43 => {
+                range_start = Some(id);
+                unit.ranges.push(one(u16_at(b, 5).unwrap_or(id)));
+            }
             4 => {
                 if let Some(start) = range_start.take()
                     && id >= start
@@ -532,24 +597,27 @@ fn ivhd_entries(mut b: &[u8], unit: &mut Ivhd) {
             }
             0x48 => {
                 // Special device (IOAPIC/HPET): its device ID is at offset 5.
-                let sid = u16_at(b, 5).unwrap_or(0);
-                unit.ranges.push(DeviceRange { start: sid, end: sid });
+                unit.ranges.push(one(u16_at(b, 5).unwrap_or(0)));
             }
-            _ => {}
+            0xF0 => unit.acpi_devices += 1,
+            _ => unit.unknown_entries += 1,
         }
         b = &b[len..];
     }
 }
 
-/// Parse an IVRS.
+/// Parse an IVRS. Never fails on odd firmware once the header is valid:
+/// unknown blocks are skipped by their length, a broken one ends the walk
+/// with `truncated`, and everything parsed before it is kept.
 pub fn parse_ivrs(bytes: &[u8]) -> Result<Ivrs, ParseError> {
     expect(bytes, b"IVRS", 48)?;
     let mut ivrs = Ivrs { info: u32_at(bytes, 36).unwrap_or(0), ..Ivrs::default() };
     let mut off = 48;
-    while off + 4 <= bytes.len() {
+    while off < bytes.len() {
         let kind = bytes[off];
         let len = usize::from(u16_at(bytes, off + 2).unwrap_or(0));
         if len < 4 || off + len > bytes.len() {
+            ivrs.truncated = true;
             break;
         }
         let b = &bytes[off..off + len];
@@ -566,6 +634,9 @@ pub fn parse_ivrs(bytes: &[u8]) -> Result<Ivrs, ParseError> {
                     efr: if kind == 0x10 { 0 } else { u64_at(b, 24).unwrap_or(0) },
                     all_devices: false,
                     ranges: Vec::new(),
+                    acpi_devices: 0,
+                    unknown_entries: 0,
+                    truncated: false,
                 };
                 if b.len() >= entries_at {
                     ivhd_entries(&b[entries_at..], &mut unit);
@@ -578,8 +649,24 @@ pub fn parse_ivrs(bytes: &[u8]) -> Result<Ivrs, ParseError> {
                     None => ivrs.units.push(unit),
                 }
             }
-            0x20..=0x22 => ivrs.memory_blocks += 1,
-            _ => {}
+            0x20..=0x22 if len >= 32 => {
+                let id = u16_at(b, 4).unwrap_or(0);
+                let scope = match kind {
+                    0x20 => IvmdScope::All,
+                    0x21 => IvmdScope::Device(id),
+                    _ => {
+                        let end = u16_at(b, 6).unwrap_or(id);
+                        IvmdScope::Range(DeviceRange { start: id.min(end), end: id.max(end) })
+                    }
+                };
+                ivrs.memory.push(Ivmd {
+                    scope,
+                    flags: b[1],
+                    start: u64_at(b, 16).unwrap_or(0),
+                    length: u64_at(b, 24).unwrap_or(0),
+                });
+            }
+            _ => ivrs.unknown_blocks += 1,
         }
         off += len;
     }
@@ -610,12 +697,24 @@ pub struct Fadt {
     pub flags: u32,
     /// HW_REDUCED_ACPI.
     pub hw_reduced: bool,
+    /// CENTURY: CMOS RAM index of the RTC century register (0: none).
+    pub century: u8,
 }
 
 impl Fadt {
     /// IAPC_BOOT_ARCH "MSI not supported".
     pub fn msi_unsupported(&self) -> bool {
         self.boot_arch & (1 << 3) != 0
+    }
+
+    /// IAPC_BOOT_ARCH "CMOS RTC not present" (ACPI 5.0+).
+    pub fn rtc_absent(&self) -> bool {
+        self.boot_arch & (1 << 5) != 0
+    }
+
+    /// The century register, if firmware names one.
+    pub fn century_register(&self) -> Option<u8> {
+        (self.century != 0).then_some(self.century)
     }
 }
 
@@ -640,6 +739,7 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, ParseError> {
         boot_arch: u16_at(bytes, 109).unwrap_or(0),
         flags,
         hw_reduced: flags & (1 << 20) != 0,
+        century: u8_at(bytes, 108).unwrap_or(0),
     })
 }
 
@@ -896,7 +996,9 @@ pub(crate) mod tests {
         let u = &v.units[0];
         assert_eq!((u.block_type, u.base, u.device_id, u.efr), (0x11, 0xfed8_0000, 0x0010, 0xa5c));
         assert!(u.all_devices && u.covers(0x1234));
-        assert_eq!(v.memory_blocks, 1);
+        assert_eq!(v.memory.len(), 1);
+        assert_eq!(v.memory[0].scope, IvmdScope::All);
+        assert!(!v.truncated && v.unknown_blocks == 0);
 
         // The type-0x10 block alone: explicit ranges only.
         let mut only10 = ivrs_body(0xfed8_0000);
@@ -906,6 +1008,101 @@ pub(crate) mod tests {
         assert!(!u.all_devices);
         assert!(u.covers(0x0000) && u.covers(0x0100) && u.covers(0x01ff) && u.covers(0x00a0));
         assert!(!u.covers(0x0008) && !u.covers(0x0200));
+    }
+
+    fn ivhd(kind: u8, base: u64, segment: u16, entries: &[u8]) -> Vec<u8> {
+        let fixed = if kind == 0x10 { 24 } else { 40 };
+        let mut b = vec![kind, 0];
+        b.extend(le16((fixed + entries.len()) as u16));
+        b.extend(le16(0x0002)); // IOMMU at 00:00.2
+        b.extend(le16(0x40));
+        b.extend(le64(base));
+        b.extend(le16(segment));
+        b.resize(fixed, 0);
+        b.extend(entries);
+        b
+    }
+
+    fn ivmd(kind: u8, flags: u8, id: u16, aux: u16, start: u64, len: u64) -> Vec<u8> {
+        let mut b = vec![kind, flags];
+        b.extend(le16(32));
+        b.extend(le16(id));
+        b.extend(le16(aux));
+        b.extend([0; 8]);
+        b.extend(le64(start));
+        b.extend(le64(len));
+        b
+    }
+
+    /// An EPYC-like IVRS: two IOMMUs on two segments (one described by
+    /// 0x11 and 0x40 blocks), aliases, an ACPI HID device, padding and
+    /// reserved entries, three kinds of IVMD and blocks of unknown type.
+    #[test]
+    fn ivrs_real_board_shapes() {
+        let mut body = Vec::new();
+        body.extend(le32(0x0020_3043));
+        body.extend([0; 8]);
+        let acpi_hid = [&[0xF0u8, 0xa0, 0, 0][..], b"AMDI0020", &[0; 8], &[0, 4], b"ID00"].concat();
+        let e1: Vec<u8> = [
+            &[0u8, 0, 0, 0][..],                      // padding
+            &[0x42, 0x08, 0x01, 0, 0, 0x00, 0x02, 0], // alias select 01:01.0 -> 02:00.0
+            &[0x43, 0x00, 0x03, 0, 0, 0x10, 0x03, 0], // alias range start 03:00.0 (alias 03:02.0)
+            &[4, 0xff, 0x03, 0],                      // .. 03:1f.7
+            &[7, 0, 0, 0],                            // reserved 4-byte entry
+            &[0x50, 0, 0, 0, 0, 0, 0, 0],             // reserved 8-byte entry
+            &acpi_hid,
+            &[2, 0x00, 0x05, 0], // select 05:00.0
+        ]
+        .concat();
+        body.extend(ivhd(0x11, 0xfd20_0000, 0, &e1));
+        body.extend(ivhd(0x40, 0xfd20_0000, 0, &e1));
+        body.extend(ivhd(0x10, 0xfd30_0000, 1, &[3, 0x00, 0x40, 0, 4, 0xff, 0x7f, 0]));
+        body.extend(ivmd(0x21, 0b0111, 0x0010, 0, 0x9d00_0000, 0x10_0000));
+        body.extend(ivmd(0x22, 0b1000, 0x0300, 0x0100, 0xa000_0000, 0x1000)); // reversed range
+        body.extend(ivmd(0x20, 0b0001, 0, 0, 0xfe00_0000, 0x1000));
+        body.extend([0x41, 0, 8, 0, 0, 0, 0, 0]); // unknown block type, skipped by length
+        body.extend([0x99, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let v = parse_ivrs(&table(b"IVRS", 2, &body)).unwrap();
+        assert_eq!(v.units.len(), 2, "one per (base, segment)");
+        let (a, b) = (&v.units[0], &v.units[1]);
+        assert_eq!((a.block_type, a.segment, b.block_type, b.segment), (0x40, 0, 0x10, 1));
+        assert!(!a.all_devices && !a.truncated);
+        assert!(a.covers(0x0108) && a.covers(0x0200), "aliased device and its alias");
+        assert!(a.covers(0x0300) && a.covers(0x03ff) && a.covers(0x0310) && a.covers(0x0500));
+        assert!(!a.covers(0x0400) && !a.covers(0x0600));
+        assert_eq!((a.acpi_devices, a.unknown_entries), (1, 2));
+        assert!(b.covers(0x4000) && b.covers(0x7fff) && !b.covers(0x8000));
+        assert_eq!(v.memory.len(), 3);
+        assert_eq!(v.memory[0].scope, IvmdScope::Device(0x0010));
+        assert!(v.memory[0].unity() && !v.memory[0].exclusion());
+        assert_eq!(v.memory[1].scope, IvmdScope::Range(DeviceRange { start: 0x0100, end: 0x0300 }));
+        assert!(v.memory[1].exclusion());
+        assert_eq!((v.memory[2].start, v.memory[2].length), (0xfe00_0000, 0x1000));
+        assert_eq!(v.unknown_blocks, 2);
+        assert!(!v.truncated);
+    }
+
+    #[test]
+    fn ivrs_truncation_keeps_what_parsed() {
+        // An IVHD whose last entry overruns its block, an entry of reserved
+        // variable length, then a block header claiming more bytes than exist.
+        let mut body = Vec::new();
+        body.extend(le32(0));
+        body.extend([0; 8]);
+        body.extend(ivhd(0x10, 0xfeb8_0000, 0, &[2, 0x08, 0, 0, 0x48, 0, 0]));
+        body.extend(ivhd(0x10, 0xfeb9_0000, 0, &[2, 0x10, 0, 0, 0x80, 1, 2, 3]));
+        body.extend([0x10, 0, 0xff, 0x7f]);
+        let v = parse_ivrs(&table(b"IVRS", 2, &body)).unwrap();
+        assert!(v.truncated);
+        assert_eq!(v.units.len(), 2);
+        assert!(v.units[0].truncated && v.units[0].covers(0x0008));
+        assert!(v.units[1].truncated && v.units[1].covers(0x0010));
+        // A zero-length block header cannot loop forever.
+        let mut body = vec![0u8; 12];
+        body.extend([0x10, 0, 0, 0]);
+        assert!(parse_ivrs(&table(b"IVRS", 2, &body)).unwrap().truncated);
+        // Header only: no units, nothing truncated.
+        assert_eq!(parse_ivrs(&table(b"IVRS", 2, &[0; 12])).unwrap(), Ivrs::default());
     }
 
     #[test]
@@ -927,6 +1124,12 @@ pub(crate) mod tests {
         // No timer at all.
         let f = parse_fadt(&table(b"FACP", 6, &[0u8; 116 - HEADER_LEN])).unwrap();
         assert_eq!(f.pm_timer, None);
+        assert_eq!((f.century_register(), f.rtc_absent()), (None, false));
+        // Century register and "CMOS RTC not present".
+        body[at(108)] = 0x32;
+        body[at(109)..at(111)].copy_from_slice(&le16(1 << 5));
+        let f = parse_fadt(&table(b"FACP", 6, &body)).unwrap();
+        assert_eq!((f.century_register(), f.rtc_absent()), (Some(0x32), true));
     }
 
     #[test]

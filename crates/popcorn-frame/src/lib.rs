@@ -33,6 +33,7 @@ pub mod cpu;
 pub mod framebuffer;
 pub mod gdt;
 pub mod heap;
+pub mod hpet;
 pub mod idt;
 pub mod ioapic;
 pub mod iommu;
@@ -44,6 +45,7 @@ pub mod pci;
 pub mod pmtimer;
 mod port;
 pub mod pte;
+pub mod rtc;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 pub mod serial;

@@ -144,6 +144,30 @@ pub struct Attest {
 
 /// The attestation subsystem (sleeping mutex; see the module docs).
 pub static ATTEST: Mutex<Option<Box<Attest>>> = Mutex::new(None);
+/// What the TPM probe found (for the hardware inventory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TpmStatus {
+    /// Not probed yet.
+    Unknown,
+    /// No ACPI `TPM2` table.
+    Absent,
+    /// A TPM 2.0 driven by Popcorn (measurements mirrored into its PCRs).
+    Active(Interface),
+    /// Described by firmware but not usable here (e.g. an AMD fTPM or Intel
+    /// PTT that needs ACPI start methods, or a CRB outside the PC-client
+    /// window).
+    Unusable(ftpm::TpmProbeError),
+    /// Found, but `TPM2_Startup` failed.
+    Failed(Interface),
+}
+
+static TPM_STATUS: SpinLock<TpmStatus> = SpinLock::new(TpmStatus::Unknown);
+
+/// The TPM probe result.
+pub fn tpm_status() -> TpmStatus {
+    *TPM_STATUS.lock()
+}
+
 static ATTESTD: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// `init`'s original `Object::Attest` capability.
@@ -261,15 +285,23 @@ fn probe_tpm() -> Option<Tpm<MmioTpm>> {
             };
             let mut t = Tpm::new(MmioTpm(w.regs), iface);
             match t.startup() {
-                Ok(()) => Some(t),
+                Ok(()) => {
+                    *TPM_STATUS.lock() = TpmStatus::Active(iface);
+                    Some(t)
+                }
                 Err(e) => {
+                    *TPM_STATUS.lock() = TpmStatus::Failed(iface);
                     kprintln!("  attest      \x1b[91mTPM 2.0 ({:?}) does not start: {:?}\x1b[0m", iface, e);
                     None
                 }
             }
         }
-        Err(ftpm::TpmProbeError::NoTable) => None,
+        Err(ftpm::TpmProbeError::NoTable) => {
+            *TPM_STATUS.lock() = TpmStatus::Absent;
+            None
+        }
         Err(e) => {
+            *TPM_STATUS.lock() = TpmStatus::Unusable(e);
             kprintln!("  attest      TPM 2.0 not usable: {:?}", e);
             None
         }

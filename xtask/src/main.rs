@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 mod disk;
 mod screen;
+mod usb;
 
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 const KERNEL_BIN: &str = "popcorn-kernel";
@@ -35,6 +36,11 @@ commands:
   disk [PATH]    build user/linux-test (x86_64-unknown-linux-musl) and write a
                  PopcornFS image with /sbin/init, /bin/sh, /etc/rc (default
                  target/popcorn/linux.img)
+  usb-image [PATH]
+                 build + write a raw GPT disk image with a FAT32 EFI System
+                 Partition (Limine BOOTX64.EFI, limine.conf, the kernel) for
+                 real UEFI machines (default target/popcorn/popcorn-usb.img;
+                 flash with `dd` or Rufus in DD mode, Secure Boot off)
   check-unsafe   verify framekernel unsafe-code guardrails
   fetch-limine   clone the Limine binary release into ./limine
 
@@ -49,6 +55,8 @@ options:
   --smp TOPOLOGY (run) QEMU -smp value, e.g. 8 or 4,cores=2,threads=2 (default 4)
   --linux        (run) attach a fresh Linux userland disk (NVMe behind an Intel
                  IOMMU); the kernel runs /sbin/init from it
+  --usb          (run) boot the USB image (as a USB stick on an xHCI
+                 controller) instead of the ISO
   -- <args>      (run) extra arguments passed straight to QEMU
 
 environment overrides:
@@ -67,6 +75,7 @@ struct Opts {
     smp: Option<String>,
     list: bool,
     linux: bool,
+    usb: bool,
     positional: Vec<String>,
     qemu_extra: Vec<OsString>,
 }
@@ -86,6 +95,7 @@ fn main() -> ExitCode {
             Some("--no-la57") => opts.no_la57 = true,
             Some("--list") => opts.list = true,
             Some("--linux") => opts.linux = true,
+            Some("--usb") => opts.usb = true,
             Some("--memory") => match args.next().and_then(|a| a.into_string().ok()) {
                 Some(m) => opts.memory = Some(m),
                 None => {
@@ -108,7 +118,7 @@ fn main() -> ExitCode {
                 }
             },
             Some("--") => opts.qemu_extra.extend(args.by_ref()),
-            Some(p) if (cmd == "selftest" || cmd == "disk") && !p.starts_with('-') => {
+            Some(p) if matches!(cmd.to_str(), Some("selftest" | "disk" | "usb-image")) && !p.starts_with('-') => {
                 opts.positional.push(p.to_owned())
             }
             _ => {
@@ -126,6 +136,15 @@ fn main() -> ExitCode {
         Some("disk") => {
             let img = opts.positional.first().map_or_else(|| out_dir().join("linux.img"), PathBuf::from);
             disk::make_linux_disk(&img, LINUX_DISK_MIB)
+        }
+        Some("usb-image") => {
+            let img = opts.positional.first().map_or_else(|| out_dir().join(USB_IMAGE), PathBuf::from);
+            usb_image(&opts, &img).map(|_| {
+                println!("xtask: write it to a USB stick (everything on the stick is lost):");
+                println!("         Linux:   sudo dd if={} of=/dev/sdX bs=4M conv=fsync status=progress", img.display());
+                println!("         Windows: Rufus -> select the image -> DD image mode");
+                println!("       boot it in UEFI mode with Secure Boot disabled (Limine is unsigned).");
+            })
         }
         Some("check-unsafe") => check_unsafe(),
         Some("fetch-limine") => fetch_limine(),
@@ -445,9 +464,48 @@ fn iso(opts: &Opts) -> Result<PathBuf> {
     Ok(iso)
 }
 
+/// Default file name of the USB image in `target/popcorn`.
+const USB_IMAGE: &str = "popcorn-usb.img";
+/// Smallest USB image (grown if the kernel needs more room).
+const USB_IMAGE_MIB: u64 = 64;
+
+/// Build the kernel and write a raw GPT + FAT32 ESP disk image to `img`
+/// with the same layout as the ISO: `/EFI/BOOT/BOOTX64.EFI` (Limine, the
+/// UEFI removable-media path), `/boot/limine/limine.conf` and
+/// `/boot/popcorn-kernel`. UEFI-only: no BIOS stage is installed.
+fn usb_image(opts: &Opts, img: &Path) -> Result {
+    let elf = build(opts)?;
+    let limine = limine_dir().join("BOOTX64.EFI");
+    let read = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    if !limine.exists() {
+        return Err(format!("{} not found; run `cargo xtask fetch-limine` or set LIMINE_DIR", limine.display()));
+    }
+    let files = [
+        ("EFI/BOOT/BOOTX64.EFI", read(&limine)?),
+        ("boot/limine/limine.conf", read(&root().join("boot/limine.conf"))?),
+        ("boot/popcorn-kernel", read(&elf)?),
+    ];
+    let bytes = usb::build_image(&files, USB_IMAGE_MIB)?;
+    if let Some(parent) = img.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(img, &bytes).map_err(|e| format!("{}: {e}", img.display()))?;
+    println!("xtask: image  {} ({} MiB, GPT + FAT32 ESP, UEFI only)", img.display(), bytes.len() >> 20);
+    Ok(())
+}
+
 // --------------------------------------------------------------------------
 // QEMU
 // --------------------------------------------------------------------------
+
+/// What QEMU boots from.
+enum Media<'a> {
+    /// The ISO as a CD-ROM.
+    Iso(&'a Path),
+    /// A raw disk image as a USB mass-storage stick on an xHCI controller,
+    /// the way a real desktop boots a flashed stick.
+    Usb(&'a Path),
+}
 
 fn find_firmware(env: &str, candidates: &[&str]) -> Result<PathBuf> {
     if let Some(p) = std::env::var_os(env) {
@@ -464,8 +522,9 @@ fn kvm_usable() -> bool {
     fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok()
 }
 
-/// QEMU invocation for `iso`: q35, OVMF pflash, UEFI CD boot, serial on stdio.
-fn qemu_command(opts: &Opts, iso: &Path) -> Result<Command> {
+/// QEMU invocation for `media`: q35, OVMF pflash, UEFI CD or USB boot,
+/// serial on stdio.
+fn qemu_command(opts: &Opts, media: &Media<'_>) -> Result<Command> {
     let code = find_firmware(
         "OVMF_CODE",
         &[
@@ -497,9 +556,20 @@ fn qemu_command(opts: &Opts, iso: &Path) -> Result<Command> {
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", code.display()))
         .arg("-drive")
-        .arg(format!("if=pflash,format=raw,unit=1,file={}", vars.display()))
-        .arg("-cdrom")
-        .arg(iso);
+        .arg(format!("if=pflash,format=raw,unit=1,file={}", vars.display()));
+    match media {
+        Media::Iso(iso) => {
+            cmd.arg("-cdrom").arg(iso);
+        }
+        Media::Usb(img) => {
+            cmd.arg("-drive").arg(format!("if=none,id=stick,format=raw,file={}", img.display())).args([
+                "-device",
+                "qemu-xhci,id=xhci",
+                "-device",
+                "usb-storage,bus=xhci.0,drive=stick,bootindex=0",
+            ]);
+        }
+    }
 
     let cpu_suffix = if opts.no_la57 { ",la57=off" } else { "" };
     if !opts.no_kvm && kvm_usable() {
@@ -525,8 +595,16 @@ fn qemu_command(opts: &Opts, iso: &Path) -> Result<Command> {
 }
 
 fn run(opts: &Opts) -> Result {
-    let iso = iso(opts)?;
-    let mut cmd = qemu_command(opts, &iso)?;
+    let (iso, img);
+    let media = if opts.usb {
+        img = out_dir().join(USB_IMAGE);
+        usb_image(opts, &img)?;
+        Media::Usb(&img)
+    } else {
+        iso = self::iso(opts)?;
+        Media::Iso(&iso)
+    };
+    let mut cmd = qemu_command(opts, &media)?;
     if opts.linux {
         let img = out_dir().join("linux.img");
         disk::make_linux_disk(&img, LINUX_DISK_MIB)?;
@@ -602,6 +680,10 @@ struct SelfTest {
     /// Attach a raw NVMe namespace 3 of this many MiB as the KV-cache cold
     /// tier (0: none; needs `lane_mib`).
     kv_mib: u64,
+    /// Boot the raw USB image (`cargo xtask usb-image`) from an emulated
+    /// xHCI USB stick instead of the ISO; the log's RTC date must be the
+    /// host's UTC date.
+    usb: bool,
 }
 
 const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
@@ -620,6 +702,7 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -732,6 +815,7 @@ const fn smp_case(
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -814,6 +898,7 @@ const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: 
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -858,6 +943,7 @@ const fn attest_case(name: &'static str, qemu: &'static [&'static str]) -> SelfT
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -943,6 +1029,7 @@ const fn mesh_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -965,6 +1052,7 @@ const fn hv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest 
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -986,6 +1074,7 @@ const fn ext_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -1022,6 +1111,7 @@ const fn snap_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -1063,6 +1153,7 @@ const fn adapt_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTe
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -1112,6 +1203,7 @@ const fn gpu_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         screenshot: true,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -1161,6 +1253,7 @@ const fn win_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         screenshot: false,
         lane_mib: 16,
         kv_mib: 0,
+        usb: false,
     }
 }
 
@@ -1205,6 +1298,7 @@ const fn kv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest 
         screenshot: false,
         lane_mib: 16,
         kv_mib: 16,
+        usb: false,
     }
 }
 
@@ -1225,10 +1319,31 @@ const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     }
 }
 
+/// Booted from the raw USB image on an xHCI stick, under AMD-Vi: the
+/// bare-metal bring-up path (RTC wall clock, HPET reference, inventory).
+const USB_EXPECT: &[&str] = &[
+    "selftest: rtc ",
+    "selftest: wall clock follows the CMOS RTC",
+    "selftest: HPET",
+    "selftest: xHCI USB controller 1b36:000d",
+    "selftest: usb OK",
+    "== hardware inventory",
+    "  time        ",
+    "  cores       ",
+    "  iommu       AMD-Vi default-deny on 1 unit(s)",
+    "  tpm         no TPM 2.0 table",
+    "  virt        AMD-V (SVM)",
+    "    USB   ",
+    " 0c:03 1b36:000d Red Hat (QEMU) xHCI",
+    BOOT_COMPLETE,
+];
+
 const SELFTESTS: &[SelfTest] = &[
+    SelfTest { qemu: &["-device", "amd-iommu,dma-remap=on"], usb: true, ..case("usb", EXIT_FINISHED, USB_EXPECT) },
     case(
         "bp",
         EXIT_FINISHED,
@@ -1285,6 +1400,7 @@ const SELFTESTS: &[SelfTest] = &[
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     },
     SelfTest {
         name: "paging-4level",
@@ -1301,6 +1417,7 @@ const SELFTESTS: &[SelfTest] = &[
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     },
     case(
         "wx-rodata",
@@ -1345,6 +1462,7 @@ const SELFTESTS: &[SelfTest] = &[
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     },
     case(
         "thread-stack-overflow",
@@ -1366,6 +1484,7 @@ const SELFTESTS: &[SelfTest] = &[
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     },
     SelfTest {
         name: "smp-4level",
@@ -1382,6 +1501,7 @@ const SELFTESTS: &[SelfTest] = &[
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     },
     SelfTest {
         name: "smp-topology",
@@ -1405,6 +1525,7 @@ const SELFTESTS: &[SelfTest] = &[
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     },
     SelfTest {
         name: "iommu",
@@ -1421,6 +1542,7 @@ const SELFTESTS: &[SelfTest] = &[
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     },
     SelfTest {
         name: "iommu-amd",
@@ -1437,6 +1559,7 @@ const SELFTESTS: &[SelfTest] = &[
         screenshot: false,
         lane_mib: 0,
         kv_mib: 0,
+        usb: false,
     },
     nvme_case("nvme", &["-device", "intel-iommu"]),
     nvme_case("nvme-amd", &["-device", "amd-iommu,dma-remap=on"]),
@@ -1664,6 +1787,11 @@ fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str) -> Vec<String> 
     if case.exit != EXIT_PANICKED && log.contains("KERNEL PANIC") {
         problems.push("unexpected kernel panic".into());
     }
+    if case.usb
+        && let Err(e) = check_rtc_date(log)
+    {
+        problems.push(e);
+    }
     // #PF must report exactly the address the test touched.
     if let Some(rest) = log.split("selftest: expected fault address ").nth(1) {
         let addr = rest.split_whitespace().next().unwrap_or("");
@@ -1672,6 +1800,38 @@ fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str) -> Vec<String> 
         }
     }
     problems
+}
+
+/// `(year, month, day)` of day `z` since 1970-01-01 (proleptic Gregorian).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// `YYYY-MM-DD` of `secs` since the Unix epoch (UTC).
+fn utc_date(secs: u64) -> String {
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// QEMU's CMOS clock starts at the host's UTC time: the kernel's `rtc` boot
+/// line must show today's date (or yesterday's, across midnight).
+fn check_rtc_date(log: &str) -> std::result::Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
+    let ok = [utc_date(now), utc_date(now.saturating_sub(86_400))];
+    let line = log.lines().find(|l| l.starts_with("  rtc ")).ok_or("no `rtc` boot line")?;
+    if ok.iter().any(|d| line.contains(d.as_str())) {
+        Ok(())
+    } else {
+        Err(format!("RTC line {:?} does not show the host's UTC date {}", line.trim(), ok[0]))
+    }
 }
 
 fn selftest(opts: &Opts) -> Result {
@@ -1746,10 +1906,18 @@ fn selftest(opts: &Opts) -> Result {
             qemu_extra,
             ..Opts::default()
         };
-        let iso = iso(&case_opts)?;
+        let (iso, img);
+        let media = if case.usb {
+            img = logs.join(format!("{}.img", case.name));
+            usb_image(&case_opts, &img)?;
+            Media::Usb(&img)
+        } else {
+            iso = self::iso(&case_opts)?;
+            Media::Iso(&iso)
+        };
         let started = Instant::now();
         let shot = case.screenshot.then_some((qmp.as_path(), ppm.as_path()));
-        let (code, raw, taken) = run_watched(qemu_command(&case_opts, &iso)?, SELFTEST_TIMEOUT, shot)?;
+        let (code, raw, taken) = run_watched(qemu_command(&case_opts, &media)?, SELFTEST_TIMEOUT, shot)?;
         let log = strip_ansi(&raw);
         let log_path = logs.join(format!("{}.log", case.name));
         fs::write(&log_path, &log).map_err(|e| e.to_string())?;
@@ -1774,7 +1942,7 @@ fn selftest(opts: &Opts) -> Result {
         if problems.is_empty() && !case.reboot_expect.is_empty() {
             // Same image, same kernel: what the first boot left must be found.
             let again = SelfTest { expect: case.reboot_expect, reboot_expect: &[], ..**case };
-            let (code, raw) = run_captured(qemu_command(&case_opts, &iso)?, SELFTEST_TIMEOUT)?;
+            let (code, raw) = run_captured(qemu_command(&case_opts, &media)?, SELFTEST_TIMEOUT)?;
             let log = strip_ansi(&raw);
             fs::write(logs.join(format!("{}-reboot.log", case.name)), &log).map_err(|e| e.to_string())?;
             problems.extend(check_selftest(&again, code, &log).into_iter().map(|p| format!("second boot: {p}")));
@@ -1857,6 +2025,8 @@ fn test() -> Result {
         "popcorn-hv",
         "-p",
         "popcorn-net-mesh",
+        "-p",
+        "xtask",
     ]))
 }
 
@@ -1867,4 +2037,19 @@ fn fetch_limine() -> Result {
         return Ok(());
     }
     status(Command::new("git").args(["clone", "--depth=1", "--branch", LIMINE_BRANCH, LIMINE_REPO]).arg(&dir))
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(utc_date(1_767_225_600), "2026-01-01");
+        assert_eq!(utc_date(951_782_400), "2000-02-29");
+        assert_eq!(utc_date(1_798_761_599), "2026-12-31");
+        assert!(check_rtc_date("  rtc         1999-01-01 00:00:00 UTC").is_err());
+        assert!(check_rtc_date("no clock").is_err());
+    }
 }

@@ -351,15 +351,26 @@ fn memory_kind(raw: u64) -> MemoryKind {
     }
 }
 
+/// Most framebuffers (monitors) looked at.
+const MAX_FRAMEBUFFERS: u64 = 8;
+
+/// The first framebuffer Popcorn can drive (32 bpp, direct RGB, sane
+/// geometry). With several monitors attached, firmware may list one in a
+/// format Popcorn cannot use first: skip it rather than run headless.
 fn parse_framebuffer() -> Option<Framebuffer> {
     let resp = response(&FRAMEBUFFER_REQUEST)?;
     if resp.framebuffer_count == 0 || resp.framebuffers.is_null() {
         return None;
     }
-    // SAFETY: `framebuffers` points to `framebuffer_count` (>= 1) valid
-    // pointers to framebuffer descriptors.
-    let fb = unsafe { &**resp.framebuffers };
+    (0..resp.framebuffer_count.min(MAX_FRAMEBUFFERS)).find_map(|i| {
+        // SAFETY: `framebuffers` points to `framebuffer_count` valid pointers
+        // to framebuffer descriptors, and `i < framebuffer_count`.
+        let fb = unsafe { &**resp.framebuffers.add(i as usize) };
+        usable_framebuffer(fb)
+    })
+}
 
+fn usable_framebuffer(fb: &LimineFramebuffer) -> Option<Framebuffer> {
     let format = PixelFormat {
         red_size: fb.red_mask_size,
         red_shift: fb.red_mask_shift,
@@ -382,7 +393,7 @@ fn parse_framebuffer() -> Option<Framebuffer> {
     if stride < width {
         return None;
     }
-    stride.checked_mul(height)?;
+    stride.checked_mul(height)?.checked_mul(4)?;
 
     // SAFETY: Limine maps the framebuffer (via the HHDM) as writable memory of
     // `pitch * height` bytes for the lifetime of the kernel. We checked 32-bpp,

@@ -64,9 +64,6 @@ use crate::{console, ipc, kprintln, platform};
 
 /// Scheduler process ids of Linux processes (kept apart from native ones).
 const PID_BASE: u64 = 1 << 32;
-/// Wall clock at boot: there is no RTC driver yet, so time starts at
-/// 2026-01-01T00:00:00Z.
-const EPOCH_NS: u64 = 1_767_225_600 * 1_000_000_000;
 
 /// A user address space of the frame, filled with popcorn-mm frames (a
 /// clone is another handle to the same space).
@@ -177,7 +174,8 @@ impl Host for KernelHost {
     }
 
     fn realtime_ns(&self) -> u64 {
-        EPOCH_NS + platform::now_ns()
+        // The CMOS RTC read at boot (UTC), or 2026-01-01 without one.
+        platform::realtime_ns()
     }
 
     fn random(&mut self, buf: &mut [u8]) {

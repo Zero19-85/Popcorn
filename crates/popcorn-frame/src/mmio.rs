@@ -38,6 +38,8 @@ pub enum Owner {
     Firmware,
     /// The TPM's locality-0 register window.
     Tpm,
+    /// The HPET register block (a calibration reference clock).
+    Hpet,
 }
 
 /// Why a claim was refused.

@@ -414,6 +414,71 @@ pub fn confidential() -> Confidential {
     c
 }
 
+/// AMD memory-encryption features of this *host* CPU (as opposed to
+/// [`Confidential`], which says whether Popcorn itself runs encrypted).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryEncryption {
+    /// CPUID 0x8000001F.EAX[0]: Secure Memory Encryption supported.
+    pub sme: bool,
+    /// EAX[1]: SEV supported.
+    pub sev: bool,
+    /// EAX[3]: SEV-ES supported.
+    pub sev_es: bool,
+    /// EAX[4]: SEV-SNP supported.
+    pub sev_snp: bool,
+    /// `SYSCFG.MemEncryptionModEn` (bit 23): firmware turned SME on.
+    pub sme_enabled: bool,
+    /// `SYSCFG.SNPEn` (bit 24): firmware set up SEV-SNP (RMP table).
+    pub snp_enabled: bool,
+    /// Encrypted guests supported at once (EAX[1] set: ECX).
+    pub max_guests: u32,
+}
+
+/// `SYSCFG` (AMD system configuration MSR).
+const MSR_SYSCFG: u32 = 0xC001_0010;
+
+fn is_amd() -> bool {
+    let v = cpuid(0, 0);
+    (v.ebx, v.edx, v.ecx) == (0x6874_7541, 0x6974_6e65, 0x444d_4163) // "AuthenticAMD"
+}
+
+/// Read the host's AMD memory-encryption capabilities (CPUID 0x8000001F)
+/// and, when CPUID reports SME or SEV, the `SYSCFG` enable bits. Read-only;
+/// nothing is enabled. All false on other vendors.
+pub fn memory_encryption() -> MemoryEncryption {
+    if !is_amd() || cpuid(0x8000_0000, 0).eax < 0x8000_001F {
+        return MemoryEncryption::default();
+    }
+    let f = cpuid(0x8000_001F, 0);
+    let mut m = MemoryEncryption {
+        sme: f.eax & 1 != 0,
+        sev: f.eax & (1 << 1) != 0,
+        sev_es: f.eax & (1 << 3) != 0,
+        sev_snp: f.eax & (1 << 4) != 0,
+        max_guests: if f.eax & (1 << 1) != 0 { f.ecx } else { 0 },
+        ..MemoryEncryption::default()
+    };
+    if m.sme || m.sev {
+        // SAFETY: SYSCFG exists on every AMD CPU that reports SME or SEV in
+        // CPUID 0x8000001F (it holds their enable bits); reading it has no
+        // side effects.
+        let syscfg = unsafe { read_msr(MSR_SYSCFG) };
+        m.sme_enabled = syscfg & (1 << 23) != 0;
+        m.snp_enabled = syscfg & (1 << 24) != 0;
+    }
+    m
+}
+
+/// CPUID vendor string ("AuthenticAMD", "GenuineIntel", ...), written into
+/// `buf`.
+pub fn vendor_string(buf: &mut [u8; 12]) -> &str {
+    let v = cpuid(0, 0);
+    buf[0..4].copy_from_slice(&v.ebx.to_le_bytes());
+    buf[4..8].copy_from_slice(&v.edx.to_le_bytes());
+    buf[8..12].copy_from_slice(&v.ecx.to_le_bytes());
+    core::str::from_utf8(buf).unwrap_or("unknown").trim_end_matches('\0')
+}
+
 /// CR4.SMEP / CR4.SMAP / EFER.NXE as they are on this CPU.
 pub fn protections() -> (bool, bool, bool) {
     let cr4 = read_cr4();

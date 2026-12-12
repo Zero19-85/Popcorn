@@ -4,7 +4,11 @@
 //! * `fbcon`/`font`: lock-free framebuffer text console;
 //! * `acpi`: ACPI table parsers over the frame's validated copies;
 //! * `topology`: CPUID cache/core topology and grouping;
-//! * `time`: clock calibration policy (CPUID, TSC, ACPI PM timer);
+//! * `time`: clock calibration policy (CPUID, TSC, ACPI PM timer, HPET);
+//! * `hpet`: the HPET main counter (calibration fallback);
+//! * `rtc`: CMOS wall-clock decoding (BCD/binary, 12/24 h, century);
+//! * `inventory`: compact hardware-summary formatting (vendor names, PCI
+//!   device kinds, pixel-format names);
 //! * `pci`: PCI bus enumeration over the frame's ECAM access;
 //! * `hid`: hardware input sources (simulated under QEMU) and their TSC
 //!   timestamping for signed input provenance.
@@ -19,6 +23,9 @@ pub mod fbcon;
 #[rustfmt::skip]
 pub mod font;
 pub mod hid;
+pub mod hpet;
+pub mod inventory;
 pub mod pci;
+pub mod rtc;
 pub mod time;
 pub mod topology;

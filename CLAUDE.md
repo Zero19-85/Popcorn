@@ -215,6 +215,24 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (read-only, allocation-free) counting W+X and USER leaves; `paging::kernel_image()` is a
   `'static` view of text..rodata_end (never writable, so never aliased by a writer). Keep these
   read-only: no safe API may write a PCR-relevant register, MSR or page-table entry here.
+- **Bare-metal clocks and CPU facts (mechanism only).**
+  - `rtc::read(century)` reads the CMOS RTC through ports 0x70/0x71 under the frame's `CMOS`
+    lock. It waits for status A's update-in-progress bit to clear and accepts only two identical
+    snapshots. It never sets the NMI-disable bit, never reads status C and writes no CMOS
+    register. It refuses a century index outside CMOS RAM (0x0E..=0x7F) and reports
+    `NotPresent` when status A and B both float to 0xFF. It returns raw register bytes:
+    BCD/binary, 12/24 h and range decoding are `popcorn_hal::rtc`'s policy.
+  - `hpet::probe()` claims only the ACPI `HPET` table's 1 KiB block (system-memory GAS,
+    non-zero, 1 KiB-aligned) as `MmioRegion` (`Owner::Hpet`). `MmioRegion::claim` stays
+    `pub(crate)`: safe crates get device windows only through frame probes like this and
+    `tpm::probe`.
+  - `cpu::memory_encryption()` reads CPUID 0x8000001F and, only when it reports SME or SEV on
+    an AMD CPU, `SYSCFG` (0xC0010010: SME enabled, SNPEn). It enables nothing.
+    `cpu::vendor_string` returns the CPUID vendor.
+  - `Framebuffer::from_static` builds a view over a caller-owned `'static [AtomicU32]` (host
+    tests, padded strides). It checks width <= stride, a valid pixel format (non-overlapping
+    channels) and `stride * height` <= the slice. Limine framebuffers are taken from the first
+    usable entry of up to 8, with overflow-checked sizes.
 
 ### 3. Boot / execution model
 - Ring 0 is **64-bit long mode only**, entered via **UEFI + Limine Boot Protocol**.
@@ -239,10 +257,19 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `kmain` then calls `popcorn_mm::init_heap()` (sizes the arena, registers the policy,
   `reconcile`s the frame bitmap with the frame's boot allocations) and bootstraps the
   `init` agent. Boot allocations taken after `popcorn_mm::init()` must be followed by
-  `FrameAllocator::reconcile()`. Then `platform`: ACPI walk (RSDP -> XSDT, checksums;
+  `FrameAllocator::reconcile()`. Then `platform`: ACPI walk (RSDP -> XSDT, falling back to the
+  RSDT; checksums; up to 256 tables, which may span adjacent memory-map regions of one kind;
   copies of MADT/MCFG/DMAR/IVRS/FADT/HPET), IOMMU default deny, PCI (ECAM, bus mastering
-  off), x2APIC + I/O APIC masking + LAPIC timer calibration (CPUID 0x15 / hypervisor
-  leaf / ACPI PM timer) + 100 Hz tick, AP start-up, CPU/cache topology.
+  off), x2APIC + I/O APIC masking + LAPIC timer calibration + 100 Hz tick. Calibration sources,
+  in order: CPUID 0x15 crystal (GenuineIntel only; AMD's LAPIC is always measured), the
+  hypervisor leaf, the ACPI PM timer, and the HPET when there is no PM timer (HW-reduced ACPI).
+  The HPET block is released after use. Then the **wall clock** (`platform::init_rtc`): the CMOS
+  RTC read as UTC (FADT century register when it names one; a bad one is retried without it),
+  unless the FADT says there is no CMOS RTC. An unreadable clock, an invalid date or a date
+  before 2026-01-01 (unset clock, flat battery) falls back to 2026-01-01 00:00:00 UTC
+  (`FALLBACK_EPOCH_SECS`). `platform::realtime_ns()` extrapolates it with the TSC, and the
+  personality's `CLOCK_REALTIME` uses it. Then AP start-up (its wait is spin-bounded even with
+  no clock) and CPU/cache topology.
 - `kmain` then brings up Ring 3 on every CPU (`platform::init_ring3`) and IPC (`ipc::init`):
   the `RINGS` table and the intent `BUS`, root namespace owned by `init`, top-level namespaces
   `file`, `window`, `agent`, `sys` and the kernel intents `sys.status` and `agent.query`.
@@ -253,11 +280,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   PCR 8, AK + key source -> PCR 11, security invariants -> PCR 10), agent `attest` (child of
   `init`) serving `attest.quote` / `attest.verify` / `attest.hid_batch` in a new `attest`
   namespace, thread `attestd`; `init` holds the original `Object::Attest(1)` capability.
-  Then `storage::init`: the first NVMe controller (class 01:08:02) is attached behind the
-  IOMMU (one I/O queue + MSI-X vector per CPU) and a PopcornFS volume on namespace 1 is
-  mounted if present (boot never formats), served by agent `popcorn-fs` (`file.open`,
+  Then `storage::init`: NVMe controllers (class 01:08:02, up to 8, address order) are attached
+  behind the IOMMU (one I/O queue + MSI-X vector per CPU), and the first PopcornFS volume on a
+  namespace 1 is mounted (boot never formats), served by agent `popcorn-fs` (`file.open`,
   `file.snapshot.create`, `file.snapshot.rollback` in the `file` namespace; `init` holds
-  the original `Object::Volume` capability). If the controller has namespace 2
+  the original `Object::Volume` capability). **Bare metal is non-destructive:** a controller
+  without a valid PopcornFS superblock is never written. Only its superblock slots are read,
+  nothing of it is served, and it is detached again; selftest builds keep the first one for
+  the NVMe self-test, which formats its own scratch image. Never serve a raw namespace of a
+  controller that does not hold the mounted volume: a desktop's Windows/Linux drive must never
+  reach a writer. If the mounted controller has namespace 2
   (`storage::LANE_NSID`, never the PopcornFS namespace), it is served raw to bypass lanes
   (`NvmeLanes`); `init` holds the original `Object::BlockLane(2)` capability. Namespace 3
   (`storage::KV_NSID`), if present, is reserved raw as the KV-cache cold tier
@@ -303,6 +335,21 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   of `init`) with a top-level `net` namespace serving `net.status` / `net.policy` / `net.stream`,
   thread `netd`; `init` holds the originals `Object::Net(1)` and `Object::NetPolicy(1)`. Without a
   NIC nothing starts (`net         no VirtIO-Net`).
+- Last, after the self-tests or `/sbin/init`, `inventory::print` writes the **hardware inventory**
+  to the framebuffer and serial, then `BOOT_COMPLETE`. A real desktop has no serial console,
+  so this is the diagnostic screen. It is one screen (sized from the console grid) with these
+  lines:
+  - UTC time and its source.
+  - CPU vendor and brand.
+  - Online cores vs. the MADT, packages, SMT, L3 domains with V-Cache, and 4/5-level paging.
+  - Usable RAM and the GOP mode, format and stride.
+  - IOMMU state, TPM 2.0 status (`attest::tpm_status`), and AMD-V/VT-x with SME/SEV/SEV-SNP.
+  - PCIe: GPU, NVMe, USB (0C:03) and network (02:00/02:80) functions highlighted, the rest
+    packed, then bridges whose secondary bus is unassigned or outside ECAM.
+
+  The IVRS parser handles several IVHDs (types 0x10/0x11/0x40), IVMD regions (0x20-0x22: logged,
+  **not applied**; default deny stays), alias/ACPI-HID/unknown entries and unknown or truncated
+  blocks, and logs instead of panicking.
 - **Lock order** (kernel; also in `kernel/linux.rs`):
   - Sleeping mutexes (`popcorn_agent::sync::Mutex`: may block, held with interrupts on):
     `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`. Never taken under any spinlock,
@@ -362,11 +409,16 @@ crates/popcorn-frame    unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IS
                         stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
                         context switch (task), Ring 3 entry/exit + SYSCALL/SYSRET (user), shared
                         memory (shm), user address spaces, signal frames + Syscall User Dispatch
-                        (signal), framebuffer mapping, COM1, CPU regs, hardware virtualization (svm:
+                        (signal), framebuffer mapping (+ from_static views), COM1, CPU regs (+ vendor,
+                        AMD memory encryption), CMOS RTC (rtc), HPET probe, hardware virtualization (svm:
                         EFER.SVME, VMCB, nested page tables, VMRUN; vmx: VT-x detection + VMCS/EPT
                         structures only), selftest (incl. the Ring-3 test program)
-crates/popcorn-hal      safe device services: framebuffer console + font, ACPI parsers (MADT, MCFG,
-                        DMAR, IVRS, FADT, HPET), CPUID topology + cache domains, timer calibration,
+crates/popcorn-hal      safe device services: framebuffer console + font (integer-scaled 2x/3x on
+                        >= 3200x1600 / 6400x3200 modes, any stride, BGRX/RGBX), ACPI parsers (MADT, MCFG,
+                        DMAR, IVRS incl. IVMD, FADT incl. century/RTC-absent, HPET), CPUID topology +
+                        cache domains, timer calibration (RefClock: PM timer, HPET), rtc.rs (CMOS
+                        decode: BCD/binary, 12/24 h, century, DateTime <-> Unix seconds), hpet.rs,
+                        inventory.rs (device kinds, vendor names, compact PCI lines, bridge checks),
                         PCI enumeration, hid.rs (HidSource trait, monotonic TSC Stamper (`tick` is the
                         shared clamp: HID stamps and mesh frame timestamps), SimulatedHid:
                         the deterministic keyboard/mouse/controller player under QEMU) (host-tested)
@@ -521,11 +573,13 @@ crates/popcorn-net-mesh safe streaming mesh (host-tested against sim.rs: a simul
                         pipeline); service.rs = net.status/net.policy/net.stream + stream Table; hw.rs = frame
                         binding (virtio windows, IOMMU DmaSpace, MSI-X)
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
-crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), storage (storage.rs:
-                        NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
+crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
+                        inventory.rs (the boot-time hardware inventory screen), IPC objects (ipc.rs), storage
+                        (storage.rs: NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
                         panic, selftests (selftest.rs; SMP/IOMMU in hwtest.rs, ring/bus in ipctest.rs,
                         Ring 3 in usertest.rs, NVMe/PopcornFS in storagetest.rs, Linux in linuxtest.rs,
-                        Windows primitives in wintest.rs; NvmeLanes in storage.rs),
+                        Windows primitives in wintest.rs, bare-metal bring-up in bringuptest.rs; NvmeLanes
+                        in storage.rs),
                         linux.rs (KSpace = frame AddressSpace + mm frames, KernelHost, LINUX lock, one
                         floating scheduler thread per Linux thread), gpu.rs (boot GPU, GPU sleeping mutex,
                         MSI-X wake-ups; selftest gputest.rs), kv.rs (KV sleeping mutex: KvManager on the
@@ -558,8 +612,9 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         (src/sys.rs only, see rule 1); no dependencies
 xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test for x86_64-unknown-linux-musl and writes
-                        PopcornFS images
-boot/limine.conf        Limine config (copied into the ISO)
+                        PopcornFS images; usb.rs builds raw GPT + FAT32 ESP images in pure Rust
+                        (host-tested, including an independent FAT reader)
+boot/limine.conf        Limine config (copied into the ISO and the USB image)
 limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fetch-limine`)
 ```
 
@@ -568,8 +623,12 @@ limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fe
 cargo build                    # kernel graph for x86_64-unknown-none (xtask excluded)
 cargo xtask build [--release]  # guardrails + kernel ELF + ELF sanity check
 cargo xtask iso                # target/popcorn/popcorn.iso (UEFI-only, xorriso)
-cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--smp 4] [-- <qemu args>]
-                               # QEMU q35 + OVMF pflash, serial on stdio
+cargo xtask usb-image [PATH]   # target/popcorn/popcorn-usb.img: raw 64 MiB GPT disk, one FAT32 ESP with
+                               # /EFI/BOOT/BOOTX64.EFI (Limine), /boot/limine/limine.conf, /boot/popcorn-kernel;
+                               # `dd` it to a stick or Rufus "DD image" mode; boot UEFI, Secure Boot off
+cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--smp 4] [--usb] [-- <qemu args>]
+                               # QEMU q35 + OVMF pflash, serial on stdio (--usb: boot the USB image
+                               # from a usb-storage stick on qemu-xhci instead of the ISO)
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
 cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland: boots /sbin/init
                                # (namespace 2 = a 16 MiB lane.img served to /dev/nvme-lane, namespace 3 =
@@ -638,7 +697,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # hub: PSK + ML-KEM session, 64 zero-copy video frames + 16 inputs, telemetry
                                # blackholed before DMA (built-ins, a net.policy rule inbound, a Wasm hook),
                                # NetBlocked audits, mismatched keys refused, refusals; 3 runs with zero frame/
-                               # page-table/heap/cap/thread/ring/IOVA/budget leaks)
+                               # page-table/heap/cap/thread/ring/IOVA/budget leaks),
+                               # usb (the USB image booted by OVMF from a qemu-xhci usb-storage stick under
+                               # AMD-Vi: wall clock from the CMOS RTC, which must show the host's UTC date and
+                               # agree with a re-read within 2 s, HPET rate vs. the TSC within 5%, xHCI
+                               # enumerated, hardware inventory lines checked)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
@@ -671,6 +734,13 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   bounce-buffered).
   QEMU's NVMe completes a command *successfully* when the IOMMU dropped its DMA (bounce
   buffer, write-back error ignored): prove confinement by checking memory + the fault log.
+- **Real hardware (USB boot):** Limine is unsigned, so Secure Boot must be off. An AMD fTPM whose
+  `TPM2` start method needs ACPI methods is reported as unusable on the inventory screen (software
+  PCR bank, per-boot keys), not fatal. Real-board firmware gets the same treatment: IVMD regions
+  are logged, never applied, and unknown ACPI/IVRS structures are counted and logged, never a
+  panic. Nothing on a non-Popcorn NVMe drive is ever written (see `storage::init`). Without
+  serial, the last screen (inventory + `BOOT_COMPLETE`) is the diagnostic, so keep it to one
+  screen.
 - PopcornFS volume key (xattr MACs) is `storage::volume_key(uuid)` = keyed derivation of
   (`attest::machine_key()`, uuid): sealed in TPM NV when a TPM is present, **per boot** otherwise
   (QEMU has no TPM here: attributes MAC'd in an earlier boot read as `Tampered` and must be
@@ -699,7 +769,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   `execve` clears the SUD configuration and resets handled signals. No
   shared file mappings, no `rename` (EXDEV). W^X is absolute: no W+X segment, mmap or
   mprotect, ever (DRM dumb buffers are `MAP_SHARED` rw-/r--, never executable, and cannot be
-  mprotect'ed or mremap'ed). Wall clock starts at 2026-01-01 (no RTC driver).
+  mprotect'ed or mremap'ed). `CLOCK_REALTIME` is `platform::realtime_ns()` (CMOS RTC at boot + TSC; 2026-01-01 fallback).
   Memory accounting in tests: run `PopcornFs::gc` + `drop_caches` before comparing heap counts.
 - **`/dev/dri`** (`linux-abi/drm.rs` over `popcorn_gpu::kms`): `card0` (primary) and `renderD128`
   are gated by the process's `Object::Gpu` capability (attenuated from the personality's at

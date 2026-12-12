@@ -46,6 +46,7 @@ selftest-adapt = ["selftest"]            # Native Win32 fast paths + Borg soft-s
 selftest-hv = ["selftest"]               # Type-1 hypervisor: hv.* intents, the same guest on AMD-V (VMRUN + nested paging) and the emulated vCPU, rogue guests stopped + audited, edu passed through behind its own IOMMU domain (rogue DMA to host RAM blocked), a spinning guest preempted, zero leaks
 selftest-mesh = ["selftest"]             # streaming mesh: two VirtIO-Net NICs behind the IOMMU on a QEMU hub, ML-KEM sessions, zero-copy TSC-stamped frames over ring lanes, telemetry blackholed in Ring 0 (policy + Wasm filter hook) and audited, refusals, zero leaks
 selftest-snap = ["selftest"]             # Live checkpoints: freeze a Ring-3 process, capture registers/pages/fds + a PopcornFS scope, mutate, rewind, fork, BLAKE3 tamper rejection, zero leaks
+selftest-usb = ["selftest"]              # bare-metal bring-up from the raw USB image (xHCI stick): CMOS RTC wall clock, HPET rate vs. TSC, xHCI enumerated, hardware inventory
 selftest-linux = ["selftest"]           # Linux personality: a static musl ELF from PopcornFS (execve, pipes, /proc, mmap, futex, threads), run twice, zero leaks
 
 [dependencies]

@@ -6,8 +6,14 @@
 //! lives in `popcorn-hal`, which only ever sees these copies.
 //!
 //! Firmware memory is read only where the memory map says ACPI tables may
-//! live (ACPI reclaimable / NVS through the HHDM; reserved ranges through a
-//! temporary uncached mapping), never RAM in use or unknown MMIO.
+//! live (ACPI reclaimable / NVS, and bootloader-reclaimable memory, which is
+//! never handed out, through the HHDM; reserved ranges through a temporary
+//! uncached mapping), never RAM in use or unknown MMIO. A table may span
+//! adjacent regions of one of those two classes.
+//!
+//! Real firmware is not always tidy: an XSDT that does not validate falls
+//! back to the RSDT, and a table that cannot be read is counted in
+//! `rejected` instead of failing the walk.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -17,8 +23,8 @@ use crate::sync::InitOnce;
 
 /// Upper bound for one table (sanity check against corrupt headers).
 pub const MAX_TABLE_BYTES: u32 = 1 << 20;
-/// Most tables the walker keeps.
-pub const MAX_TABLES: usize = 64;
+/// Most tables the walker keeps (desktop boards ship dozens of SSDTs).
+pub const MAX_TABLES: usize = 256;
 
 /// One validated ACPI table, copied out of firmware memory.
 pub struct AcpiTable {
@@ -93,20 +99,40 @@ pub enum AcpiError {
 }
 
 /// Where firmware bytes at `[pa, pa + len)` can be read from.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Hhdm(u64),
     Reserved,
 }
 
-fn classify(pa: u64, len: u64) -> Option<Source> {
-    let info = boot::info()?;
-    let end = pa.checked_add(len)?;
-    let r = info.memory_map().iter().find(|r| r.base <= pa && end <= r.end())?;
-    match r.kind {
-        MemoryKind::AcpiReclaimable | MemoryKind::AcpiNvs => Some(Source::Hhdm(info.hhdm_offset())),
+/// Where a region of `kind` can be read from, if tables may live there.
+fn source_of(kind: MemoryKind, hhdm: u64) -> Option<Source> {
+    match kind {
+        MemoryKind::AcpiReclaimable | MemoryKind::AcpiNvs | MemoryKind::BootloaderReclaimable => {
+            Some(Source::Hhdm(hhdm))
+        }
         MemoryKind::Reserved => Some(Source::Reserved),
         _ => None,
     }
+}
+
+/// `[pa, pa + len)` must be covered without gaps by memory-map regions of a
+/// single [`Source`] class.
+fn classify(pa: u64, len: u64) -> Option<Source> {
+    let info = boot::info()?;
+    let end = pa.checked_add(len)?;
+    let hhdm = info.hhdm_offset();
+    let (mut at, mut class) = (pa, None);
+    while at < end {
+        let r = info.memory_map().iter().find(|r| r.base <= at && at < r.end())?;
+        let src = source_of(r.kind, hhdm)?;
+        if class.is_some_and(|c| c != src) {
+            return None;
+        }
+        class = Some(src);
+        at = r.end();
+    }
+    class
 }
 
 /// Copy `len` firmware bytes at physical `pa`.
@@ -186,11 +212,14 @@ fn walk() -> Result<AcpiTables, AcpiError> {
     } else {
         (u64::from(u32_at(&v1, 16)), 4)
     };
-    let root = read_table(root_pa).map_err(|_| AcpiError::BadRootTable)?;
-    let expected: &[u8; 4] = if entry_size == 8 { b"XSDT" } else { b"RSDT" };
-    if &root.signature != expected {
-        return Err(AcpiError::BadRootTable);
-    }
+    let root_table = |pa: u64, sig: &[u8; 4]| read_table(pa).ok().filter(|t| &t.signature == sig);
+    let rsdt_pa = u64::from(u32_at(&v1, 16));
+    let (root, entry_size) = match (entry_size, root_table(root_pa, if entry_size == 8 { b"XSDT" } else { b"RSDT" })) {
+        (_, Some(t)) => (t, entry_size),
+        // A broken or missing XSDT: the ACPI 1.0 RSDT still lists the tables.
+        (8, None) if rsdt_pa != 0 => (root_table(rsdt_pa, b"RSDT").ok_or(AcpiError::BadRootTable)?, 4),
+        _ => return Err(AcpiError::BadRootTable),
+    };
     let mut tables = Vec::new();
     let mut rejected = 0;
     for chunk in root.bytes[36..].chunks_exact(entry_size) {

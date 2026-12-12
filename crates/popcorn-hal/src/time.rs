@@ -6,12 +6,60 @@
 //! 2. the hypervisor timing leaf 0x4000_0010 (TSC and APIC bus kHz);
 //! 3. a known TSC frequency (leaf 0x15 ratio or 0x16 base MHz): count LAPIC
 //!    ticks over a TSC interval;
-//! 4. the ACPI PM timer (3.579545 MHz): count LAPIC and TSC ticks over a
-//!    fixed PM-timer interval.
+//! 4. a reference clock: count LAPIC and TSC ticks over a fixed interval of
+//!    the ACPI PM timer (3.579545 MHz) or, on boards without one, the HPET.
+//!
+//! AMD CPUs report neither leaf 0x15 nor 0x16, so on bare-metal AMD the
+//! TSC and the LAPIC timer are always measured against the reference.
 
 use core::fmt;
 
+use popcorn_frame::pmtimer::{self, PmTimer};
+
+use crate::hpet::Hpet;
 use crate::topology::Regs;
+
+/// A free-running counter of known frequency to measure other clocks with.
+pub trait RefClock {
+    /// Current counter value.
+    fn now(&self) -> u64;
+    /// Ticks from `earlier` to `later` (one wrap allowed).
+    fn ticks(&self, earlier: u64, later: u64) -> u64;
+    /// Frequency in Hz.
+    fn hz(&self) -> u64;
+    /// How a calibration against it is reported.
+    fn method(&self) -> Method;
+}
+
+impl RefClock for PmTimer {
+    fn now(&self) -> u64 {
+        u64::from(self.read())
+    }
+    fn ticks(&self, earlier: u64, later: u64) -> u64 {
+        self.delta(earlier as u32, later as u32)
+    }
+    fn hz(&self) -> u64 {
+        pmtimer::HZ
+    }
+    fn method(&self) -> Method {
+        Method::PmTimer
+    }
+}
+
+impl RefClock for Hpet {
+    fn now(&self) -> u64 {
+        self.read()
+    }
+    fn ticks(&self, earlier: u64, later: u64) -> u64 {
+        self.delta(earlier, later)
+    }
+    fn hz(&self) -> u64 {
+        Hpet::hz(self)
+    }
+    fn method(&self) -> Method {
+        Method::Hpet
+    }
+}
 
 /// How a frequency was obtained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +72,8 @@ pub enum Method {
     Tsc,
     /// Measured against the ACPI PM timer.
     PmTimer,
+    /// Measured against the HPET main counter.
+    Hpet,
 }
 
 impl fmt::Display for Method {
@@ -33,6 +83,7 @@ impl fmt::Display for Method {
             Self::Hypervisor => "hypervisor timing leaf",
             Self::Tsc => "TSC (known frequency)",
             Self::PmTimer => "ACPI PM timer",
+            Self::Hpet => "HPET",
         })
     }
 }
@@ -61,10 +112,15 @@ pub fn cpuid_clocks(cpuid: impl Fn(u32, u32) -> Regs) -> CpuidClocks {
         tsc_deadline: cpuid(1, 0).ecx & (1 << 24) != 0,
         ..CpuidClocks::default()
     };
+    let v = cpuid(0, 0);
+    let intel = (v.ebx, v.edx, v.ecx) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e); // GenuineIntel
     if max >= 0x15 {
         let r = cpuid(0x15, 0);
         if r.ecx != 0 {
-            c.crystal_hz = Some(u64::from(r.ecx));
+            // Only Intel clocks the LAPIC timer from the core crystal; an AMD
+            // part reporting leaf 0x15 still has its timer on the 100 MHz
+            // reference, so it must be measured.
+            c.crystal_hz = intel.then_some(u64::from(r.ecx));
             if r.eax != 0 && r.ebx != 0 {
                 c.tsc_hz = Some(u64::from(r.ecx) * u64::from(r.ebx) / u64::from(r.eax));
             }
@@ -121,30 +177,29 @@ pub fn periodic_count(lapic_hz: u64, divide: u64, hz: u64) -> Option<u32> {
 mod measure {
     use popcorn_frame::apic::{self, Divide};
     use popcorn_frame::cpu;
-    use popcorn_frame::pmtimer::{self, PmTimer};
 
     use super::*;
 
     const DIVIDE: Divide = Divide::By16;
-    /// 10 ms of PM timer.
-    const PM_WINDOW: u64 = pmtimer::HZ / 100;
 
     fn frame_cpuid(leaf: u32, sub: u32) -> Regs {
         let r = cpu::cpuid(leaf, sub);
         Regs { eax: r.eax, ebx: r.ebx, ecx: r.ecx, edx: r.edx }
     }
 
-    /// One window against the PM timer: (lapic ticks, tsc ticks, pm ticks).
-    fn pm_window(pm: &PmTimer) -> Option<(u64, u64, u64)> {
+    /// One 10 ms window against the reference: (lapic ticks, tsc ticks,
+    /// reference ticks).
+    fn ref_window(r: &dyn RefClock) -> Option<(u64, u64, u64)> {
+        let window = r.hz() / 100;
         apic::timer_start_masked(u32::MAX, DIVIDE).ok()?;
-        let (p0, l0, t0) = (pm.read(), apic::timer_current().ok()?, cpu::rdtsc());
+        let (p0, l0, t0) = (r.now(), apic::timer_current().ok()?, cpu::rdtsc());
         let mut p1 = p0;
-        while pm.delta(p0, p1) < PM_WINDOW {
-            p1 = pm.read();
+        while r.ticks(p0, p1) < window {
+            p1 = r.now();
         }
         let (l1, t1) = (apic::timer_current().ok()?, cpu::rdtsc());
         apic::timer_stop().ok()?;
-        Some((u64::from(l0 - l1) * DIVIDE.value(), t1 - t0, pm.delta(p0, p1)))
+        Some((u64::from(l0 - l1) * DIVIDE.value(), t1 - t0, r.ticks(p0, p1)))
     }
 
     /// One window against a TSC of known frequency (10 ms).
@@ -161,15 +216,16 @@ mod measure {
     }
 
     /// Calibrate on the calling CPU (x2APIC must be enabled; run with
-    /// interrupts off for stable windows).
-    pub fn calibrate(pm: Option<&PmTimer>) -> Option<Calibration> {
+    /// interrupts off for stable windows). `reference` is the ACPI PM timer
+    /// or the HPET, if the platform has one.
+    pub fn calibrate(reference: Option<&dyn RefClock>) -> Option<Calibration> {
         let clocks = cpuid_clocks(frame_cpuid);
-        // Always measure the TSC against the PM timer when we have one.
-        let pm_runs = pm.and_then(|pm| Some([pm_window(pm)?, pm_window(pm)?, pm_window(pm)?]));
-        let pm_rate = |sel: fn(&(u64, u64, u64)) -> u64| {
-            pm_runs.map(|r| median3(r.map(|w| rate(sel(&w), w.2, pmtimer::HZ).unwrap_or(0))))
+        // Always measure the TSC against the reference when we have one.
+        let runs = reference.and_then(|r| Some((r.hz(), r.method(), [ref_window(r)?, ref_window(r)?, ref_window(r)?])));
+        let ref_rate = |sel: fn(&(u64, u64, u64)) -> u64| {
+            runs.map(|(hz, _, w)| median3(w.map(|w| rate(sel(&w), w.2, hz).unwrap_or(0))))
         };
-        let tsc_hz = clocks.tsc_hz.or_else(|| pm_rate(|w| w.1))?;
+        let tsc_hz = clocks.tsc_hz.or_else(|| ref_rate(|w| w.1))?;
         if let Some(hz) = clocks.crystal_hz {
             return Some(Calibration { lapic_hz: hz, tsc_hz, method: Method::CpuidCrystal });
         }
@@ -181,7 +237,8 @@ mod measure {
             let lapic_hz = median3(runs.map(|(l, t)| rate(l, t, known).unwrap_or(0)));
             return Some(Calibration { lapic_hz, tsc_hz, method: Method::Tsc });
         }
-        Some(Calibration { lapic_hz: pm_rate(|w| w.0)?, tsc_hz, method: Method::PmTimer })
+        let method = runs.map(|(_, m, _)| m)?;
+        Some(Calibration { lapic_hz: ref_rate(|w| w.0)?, tsc_hz, method })
     }
 }
 
@@ -202,14 +259,40 @@ mod tests {
         Regs { eax, ebx, ecx, edx }
     }
 
+    const INTEL: (u32, u32, u32) = (0x756e_6547, 0x6c65_746e, 0x4965_6e69); // ebx, ecx, edx
+    const AMD: (u32, u32, u32) = (0x6874_7541, 0x444d_4163, 0x6974_6e65);
+
     #[test]
     fn crystal_clock_and_tsc_ratio() {
         // Intel client: 38.4 MHz crystal, TSC = crystal * 125 / 2 = 2.4 GHz.
-        let leaves = [((0, 0), r(0x16, 0, 0, 0)), ((0x15, 0), r(2, 125, 38_400_000, 0)), ((1, 0), r(0, 0, 1 << 24, 0))];
+        let leaves = [
+            ((0, 0), r(0x16, INTEL.0, INTEL.1, INTEL.2)),
+            ((0x15, 0), r(2, 125, 38_400_000, 0)),
+            ((1, 0), r(0, 0, 1 << 24, 0)),
+        ];
         let c = cpuid_clocks(fake(&leaves));
         assert_eq!(c.crystal_hz, Some(38_400_000));
         assert_eq!(c.tsc_hz, Some(2_400_000_000));
         assert!(c.tsc_deadline && !c.invariant_tsc);
+    }
+
+    #[test]
+    fn amd_lapic_is_always_measured() {
+        // Zen 4/5 desktop: no leaf 0x15/0x16, invariant TSC. Nothing is known
+        // up front, so both clocks are measured against the PM timer / HPET.
+        let zen = [
+            ((0, 0), r(0x10, AMD.0, AMD.1, AMD.2)),
+            ((0x8000_0000, 0), r(0x8000_0026, 0, 0, 0)),
+            ((0x8000_0007, 0), r(0, 0, 0, 1 << 8)),
+        ];
+        let c = cpuid_clocks(fake(&zen));
+        assert_eq!((c.crystal_hz, c.tsc_hz, c.hypervisor_apic_hz), (None, None, None));
+        assert!(c.invariant_tsc);
+        // Even if an AMD part reports leaf 0x15, its crystal does not drive
+        // the LAPIC timer (the TSC ratio is still architectural).
+        let odd = [((0, 0), r(0x15, AMD.0, AMD.1, AMD.2)), ((0x15, 0), r(2, 100, 48_000_000, 0))];
+        let c = cpuid_clocks(fake(&odd));
+        assert_eq!((c.crystal_hz, c.tsc_hz), (None, Some(2_400_000_000)));
     }
 
     #[test]

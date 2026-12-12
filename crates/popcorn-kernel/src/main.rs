@@ -16,6 +16,8 @@ mod adapttest;
 mod attest;
 #[cfg(feature = "selftest-attest")]
 mod attesttest;
+#[cfg(feature = "selftest-usb")]
+mod bringuptest;
 mod console;
 mod ext;
 #[cfg(feature = "selftest-ext")]
@@ -28,6 +30,7 @@ mod hv;
 mod hvtest;
 #[cfg(feature = "selftest")]
 mod hwtest;
+mod inventory;
 mod ipc;
 #[cfg(feature = "selftest")]
 mod ipctest;
@@ -112,6 +115,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
     platform::init_iommu();
     platform::init_pci();
     platform::init_apic();
+    platform::init_rtc();
     platform::init_smp();
     platform::init_ring3();
     ipc::init();
@@ -132,6 +136,9 @@ fn kmain(boot: &'static BootInfo) -> ! {
     #[cfg(not(feature = "selftest"))]
     linux::run_init();
 
+    // Last thing on screen before the BSP halts: on a real desktop (no
+    // serial console) this is the diagnostic view.
+    inventory::print(boot);
     kprintln!();
     kprintln!("\x1b[92m{}.\x1b[0m Halting BSP.", BOOT_COMPLETE);
     stop(Outcome::Finished)

@@ -1,10 +1,19 @@
 //! Storage: NVMe controllers behind the IOMMU, PopcornFS on namespace 1,
 //! served under capabilities on the intent bus.
 //!
-//! Boot ([`init`]) attaches the first NVMe controller (an enforcing IOMMU
-//! must guard it, else it is left with bus mastering off) and mounts a
-//! PopcornFS volume if namespace 1 holds one. It never formats: a blank
-//! disk is reported and left alone. A mounted volume is served by the
+//! Boot ([`init`]) attaches the NVMe controllers in address order (an
+//! enforcing IOMMU must guard each, else it is left with bus mastering off)
+//! and mounts the first PopcornFS volume found on a namespace 1.
+//!
+//! **Bare metal is non-destructive.** Boot never formats, and a controller
+//! whose namespace 1 holds no valid PopcornFS superblock is never written:
+//! only its superblock slots are read, nothing of it is served (no volume,
+//! no raw lane namespace, no KV cold tier), and it is shut down again (in
+//! self-test builds the first one is kept for the NVMe self-test, which
+//! formats its scratch image). The raw namespaces 2 and 3 are served only
+//! on the controller that holds the mounted PopcornFS volume, so a desktop's
+//! Windows or Linux drive is never handed to a writer. A mounted volume is
+//! served by the
 //! `popcorn-fs` agent: `init` delegates the `file` namespace to it, it
 //! registers `file.open`, `file.snapshot.create` and
 //! `file.snapshot.rollback`, and `init` holds the original volume
@@ -341,6 +350,7 @@ pub static STORAGE: Mutex<Storage> = Mutex::new(Storage {
 });
 
 /// The first NVMe controller (class 01:08:02) found on PCI.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))] // the NVMe self-test
 pub fn find_nvme() -> Option<PciDevice> {
     pcidev::find_class(platform::devices(), pcidev::NVME_CLASS).next()
 }
@@ -479,20 +489,9 @@ fn report_volume(fs: &PopcornFs<NvmeDisk>) {
     );
 }
 
-/// Find, attach and mount; report.
-pub fn init() {
-    let Some(dev) = find_nvme() else {
-        kprintln!("  storage     no NVMe controller");
-        return;
-    };
-    let nvme = match attach(&dev) {
-        Ok(n) => n,
-        Err(e) => {
-            kprintln!("  storage     NVMe {} not attached: {} (bus mastering stays off)", dev.addr, e.describe());
-            return;
-        }
-    };
-    report_controller(&nvme);
+/// Serve the raw namespaces of the controller holding the boot volume:
+/// [`LANE_NSID`] to bypass lanes, [`KV_NSID`] as the KV-cache cold tier.
+fn serve_raw_namespaces(nvme: &Arc<PciNvme>) {
     if let Some(lanes) = NvmeLanes::new(nvme.clone(), LANE_NSID) {
         let init = ipc::init_agent();
         let cap = with_registry(|r| {
@@ -518,22 +517,91 @@ pub fn init() {
         );
         STORAGE.lock().kv_cold = Some(cold);
     }
-    match mount(nvme) {
-        Ok(fs) => {
-            report_volume(&fs);
-            serve(fs);
-            kprintln!(
-                "              served by agent 'popcorn-fs': file.open, file.snapshot.create, file.snapshot.rollback"
-            );
+}
+
+/// A controller without a PopcornFS volume: nothing of it is served. The
+/// self-test build keeps the first one (its scratch disk gets formatted by
+/// the NVMe self-test); otherwise it is shut down untouched.
+fn leave_untouched(nvme: Arc<PciNvme>) {
+    #[cfg(feature = "selftest")]
+    {
+        let mut st = STORAGE.lock();
+        if st.nvme.is_none() {
+            st.nvme = Some(nvme);
+            return;
         }
-        Err((e, nvme)) => {
-            match e {
-                FsError::NotFormatted => {
-                    kprintln!("  popcornfs   ns{} holds no PopcornFS volume (not formatting)", NSID)
-                }
-                e => kprintln!("  popcornfs   \x1b[91mmount failed: {:?}\x1b[0m", e),
+    }
+    match Arc::try_unwrap(nvme) {
+        Ok(n) => {
+            let addr = n.addr();
+            if let Err(e) = n.detach() {
+                kprintln!("              \x1b[91m{} shutdown: {}\x1b[0m", addr, e.describe());
             }
-            STORAGE.lock().nvme = Some(nvme);
         }
+        // Still referenced (cannot happen after a failed mount): keep it
+        // attached but unserved.
+        Err(n) => {
+            let mut st = STORAGE.lock();
+            if st.nvme.is_none() {
+                st.nvme = Some(n);
+            }
+        }
+    }
+}
+
+/// Most NVMe controllers probed for a PopcornFS volume.
+const MAX_CONTROLLERS: usize = 8;
+
+/// Find, attach and mount; report.
+pub fn init() {
+    let controllers: Vec<PciDevice> = pcidev::find_class(platform::devices(), pcidev::NVME_CLASS).collect();
+    if controllers.is_empty() {
+        kprintln!("  storage     no NVMe controller");
+        return;
+    }
+    for dev in controllers.iter().take(MAX_CONTROLLERS) {
+        let nvme = match attach(dev) {
+            Ok(n) => n,
+            Err(e) => {
+                kprintln!("  storage     NVMe {} not attached: {} (bus mastering stays off)", dev.addr, e.describe());
+                continue;
+            }
+        };
+        report_controller(&nvme);
+        let keep = nvme.clone();
+        match mount(nvme) {
+            Ok(fs) => {
+                report_volume(&fs);
+                // Only the controller holding the volume gets its raw
+                // namespaces served (and so ever written).
+                serve_raw_namespaces(&keep);
+                drop(keep);
+                serve(fs);
+                kprintln!(
+                    "              served by agent 'popcorn-fs': file.open, file.snapshot.create, file.snapshot.rollback"
+                );
+                return;
+            }
+            Err((e, nvme)) => {
+                drop(keep);
+                match e {
+                    FsError::NotFormatted => kprintln!(
+                        "  popcornfs   {} ns{} holds no PopcornFS volume (not formatting): not a Popcorn disk, left untouched (never written)",
+                        dev.addr,
+                        NSID
+                    ),
+                    e => kprintln!(
+                        "  popcornfs   \x1b[91m{} ns{}: mount failed: {:?}; left untouched\x1b[0m",
+                        dev.addr,
+                        NSID,
+                        e
+                    ),
+                }
+                leave_untouched(nvme);
+            }
+        }
+    }
+    if controllers.len() > MAX_CONTROLLERS {
+        kprintln!("  storage     {} more NVMe controller(s) not probed", controllers.len() - MAX_CONTROLLERS);
     }
 }
