@@ -41,6 +41,8 @@ selftest-win = ["selftest"]             # Windows primitives from Ring 3: ntsync
 selftest-attest = ["selftest"]           # Measured boot + attestation: ML-DSA quotes over the bus and /dev/popcorn-attest, a sealed Ring-3 game (nonce-bound quote, tampered/wrong-nonce rejected, signed HID), an intruder blocked + audited, zero leaks
 selftest-ext = ["selftest"]              # Wasm extensions in Ring 0: ext.* intents, a packet-filter hook, an infinite loop trapped on fuel without stalling the kernel, unauthorized loads/host calls refused + audited, zero leaks
 selftest-adapt = ["selftest"]            # Native Win32 fast paths + Borg soft-start: a Ring-3 program's QPC/NT-sync/W^X VM/NtCreateFile calls, a missing symbol checkpointed, a faulting Wasm shim rewound (RAM + PopcornFS), a good one promoted, an anonymous signed bundle exported, zero leaks
+selftest-hv = ["selftest"]               # Type-1 hypervisor: hv.* intents, the same guest on AMD-V (VMRUN + nested paging) and the emulated vCPU, rogue guests stopped + audited, edu passed through behind its own IOMMU domain (rogue DMA to host RAM blocked), a spinning guest preempted, zero leaks
+selftest-mesh = ["selftest"]             # streaming mesh: two VirtIO-Net NICs behind the IOMMU on a QEMU hub, ML-KEM sessions, zero-copy TSC-stamped frames over ring lanes, telemetry blackholed in Ring 0 (policy + Wasm filter hook) and audited, refusals, zero leaks
 selftest-snap = ["selftest"]             # Live checkpoints: freeze a Ring-3 process, capture registers/pages/fds + a PopcornFS scope, mutate, rewind, fork, BLAKE3 tamper rejection, zero leaks
 selftest-linux = ["selftest"]           # Linux personality: a static musl ELF from PopcornFS (execve, pipes, /proc, mmap, futex, threads), run twice, zero leaks
 
@@ -66,6 +68,8 @@ popcorn-ext.workspace = true
 popcorn-snap.workspace = true
 popcorn-win32-rs.workspace = true
 popcorn-adapt.workspace = true
+popcorn-hv.workspace = true
+popcorn-net-mesh.workspace = true
 
 [lints]
 workspace = true

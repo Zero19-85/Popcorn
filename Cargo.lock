@@ -102,6 +102,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "popcorn-hv"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-bus",
+ "popcorn-cap",
+ "popcorn-frame",
+ "popcorn-ring",
+]
+
+[[package]]
 name = "popcorn-iommu"
 version = "3.0.0"
 dependencies = [
@@ -124,10 +135,12 @@ dependencies = [
  "popcorn-fs",
  "popcorn-gpu",
  "popcorn-hal",
+ "popcorn-hv",
  "popcorn-iommu",
  "popcorn-kv",
  "popcorn-linux-abi",
  "popcorn-mm",
+ "popcorn-net-mesh",
  "popcorn-npu",
  "popcorn-nvme",
  "popcorn-ring",
@@ -167,6 +180,20 @@ name = "popcorn-mm"
 version = "3.0.0"
 dependencies = [
  "popcorn-frame",
+]
+
+[[package]]
+name = "popcorn-net-mesh"
+version = "3.0.0"
+dependencies = [
+ "popcorn-agent",
+ "popcorn-bus",
+ "popcorn-cap",
+ "popcorn-crypto",
+ "popcorn-frame",
+ "popcorn-hal",
+ "popcorn-iommu",
+ "popcorn-ring",
 ]
 
 [[package]]

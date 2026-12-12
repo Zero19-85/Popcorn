@@ -1,0 +1,543 @@
+//! The streaming mesh ([`popcorn_net_mesh`]).
+//!
+//! * Every modern VirtIO-Net function (up to [`MAX_NICS`]) is attached
+//!   behind its own IOMMU domain (refused without an enforcing IOMMU or
+//!   without `VIRTIO_F_ACCESS_PLATFORM`; fresh default-deny domain *before*
+//!   bus mastering; receive and transmit MSI-X entries on CPU 0) and given
+//!   the address `10.77.0.(i + 1)`. Its receive area (64 slots of 2 KiB,
+//!   `SharedMemory`) is mapped rw- into its domain and posted to the device.
+//! * Agent `net` (child of `init`) serves `net.status`, `net.policy` and
+//!   `net.stream` in a new top-level `net` namespace; `init` holds the
+//!   originals `Object::Net(1)` and `Object::NetPolicy(1)`. The policy table
+//!   starts with the built-in telemetry blackhole.
+//! * Thread `netd` serves the intents and runs the data plane in rounds:
+//!   collect (under `NET`), the `popcorn-ext` filter hook on every packet
+//!   (`NET` dropped: `EXT` is never held with another sleeping mutex), then
+//!   settle (under `NET`). Blackholed packets are audited `NetBlocked` in the
+//!   stream owner's chain (the `net` agent's for packets of no stream),
+//!   refused frames `StreamRejected`. MSI-X completions and lane submitters
+//!   (`kick`) wake it; streams whose capability is gone are closed.
+//! * Frame timestamps come from the mesh's monotonic [`Stamper`] over the
+//!   TSC, the HID provenance clock of `attest`. Session randomness (ML-KEM
+//!   seeds) comes from a DRBG seeded once at init from the attestation
+//!   entropy (so `ATTEST` is never taken under `NET`).
+//!
+//! Lock order: `NET` is a sleeping mutex, never taken under a spinlock and
+//! never held with another sleeping mutex or `LINUX`; it is taken before the
+//! `RINGS` / `BUS` / registry / `SCHED` spinlocks.
+//!
+//! [`Stamper`]: popcorn_hal::hid::Stamper
+
+#![cfg_attr(not(feature = "selftest-mesh"), allow(dead_code))] // inspection API: first user is the mesh self-test
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use popcorn_agent::sched::{self, Placement, Process, Tid};
+use popcorn_agent::sync::Mutex;
+use popcorn_agent::{AgentId, Budget, Object, Resource, with_registry};
+use popcorn_bus::{BusError, Inbound, Listener, SchemaId};
+use popcorn_cap::{CapId, Rights};
+use popcorn_crypto::rand::Drbg;
+use popcorn_ext::runtime::Verdict;
+use popcorn_frame::cpu;
+use popcorn_frame::pci::PciAddress;
+use popcorn_frame::shm::SharedMemory;
+use popcorn_net_mesh::hw::{self, Binding, HwDma, MmioTransport};
+use popcorn_net_mesh::mesh::{Event, Mesh, Nic, NicInfo, StreamInfo};
+use popcorn_net_mesh::policy::{PolicyTable, Rule};
+use popcorn_net_mesh::service::{self, Entry, Grant, Request, Table};
+use popcorn_net_mesh::stream::Auth;
+use popcorn_net_mesh::{lane, virtio_net};
+use popcorn_ring::{Reaper, RingError, Submitter};
+
+use crate::{ext, ipc, kprintln, platform};
+
+/// NICs attached at most.
+pub const MAX_NICS: usize = 4;
+/// CPU the MSI-X entries target.
+const IRQ_CPU: usize = 0;
+/// `netd` period with streams open / idle.
+const ACTIVE_PERIOD_NS: u64 = 1_000_000;
+const IDLE_PERIOD_NS: u64 = 50_000_000;
+/// `HELLO` retransmission period.
+const HELLO_PERIOD_NS: u64 = 20_000_000;
+
+type KMesh = Mesh<MmioTransport, HwDma>;
+
+struct NetBus {
+    agent: AgentId,
+    listeners: Vec<Listener>,
+    inbound: Vec<Inbound>,
+}
+
+/// The mesh service's state.
+pub struct Net {
+    mesh: KMesh,
+    bindings: Vec<Binding>,
+    table: Table,
+    drbg: Drbg,
+    agent: AgentId,
+}
+
+/// The mesh (sleeping mutex; see the module docs).
+pub static NET: Mutex<Option<Net>> = Mutex::new(None);
+static NETD: AtomicU64 = AtomicU64::new(0);
+static IRQS: AtomicU64 = AtomicU64::new(0);
+
+/// The service's agent, `init`'s capability naming it, and its intents.
+pub type ServiceInfo = (AgentId, CapId, [(SchemaId, CapId); 3]);
+static SERVICE: popcorn_frame::sync::SpinLock<Option<ServiceInfo>> = popcorn_frame::sync::SpinLock::new(None);
+/// `init`'s originals: `Object::Net(1)`, `Object::NetPolicy(1)`.
+static INIT_CAPS: popcorn_frame::sync::SpinLock<Option<(CapId, CapId)>> = popcorn_frame::sync::SpinLock::new(None);
+
+/// MSI-X handler (interrupt context): wake `netd`.
+fn on_irq(_vector: u8, _cpu: usize) {
+    IRQS.fetch_add(1, Ordering::Relaxed);
+    kick();
+}
+
+fn find() -> Vec<PciAddress> {
+    platform::devices().iter().map(|d| d.addr).filter(|a| hw::is_virtio_net(*a)).take(MAX_NICS).collect()
+}
+
+fn session_seed() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    if crate::attest::with(|a| a.random(&mut seed)).is_none() {
+        crate::linux::random(&mut seed);
+    }
+    seed
+}
+
+/// Attach the NICs, start agent `net`, namespace `net`, thread `netd`.
+pub fn init() {
+    let Some(caps) = ipc::boot_caps() else { return };
+    let addrs = find();
+    if addrs.is_empty() {
+        kprintln!("  net         no VirtIO-Net");
+        return;
+    }
+    let Some(frames) = popcorn_mm::frames() else { return };
+    let mut nics = Vec::new();
+    let mut bindings = Vec::new();
+    for (i, addr) in addrs.iter().enumerate() {
+        let cfg = virtio_net::Config { fallback_mac: [0x02, 0x50, 0x43, 0x4e, 0, i as u8 + 1], ..Default::default() };
+        let (driver, binding) = match hw::attach(*addr, frames, on_irq, IRQ_CPU, cfg) {
+            Ok(x) => x,
+            Err(e) => {
+                kprintln!("  net         {}: not attached: {}", addr, e);
+                continue;
+            }
+        };
+        let ip = [10, 77, 0, nics.len() as u8 + 1];
+        match Nic::new(driver, ip) {
+            Ok(n) => {
+                nics.push(n);
+                bindings.push(binding);
+            }
+            Err(failed) => {
+                let (e, driver) = *failed;
+                kprintln!("  net         {}: receive area not set up: {}", addr, e);
+                let (t, d) = driver.shutdown();
+                binding.detach(t, d);
+            }
+        }
+    }
+    if nics.is_empty() {
+        return;
+    }
+    let started = {
+        let mut bus = ipc::BUS.lock();
+        with_registry(|r| {
+            let auth = r.agent(caps.init).expect("init").self_cap();
+            let (agent, to_agent) =
+                r.spawn(caps.init, auth, "net", Budget::ZERO, Rights::READ).map_err(BusError::Denied)?;
+            let ns = bus.create_namespace(r, caps.init, caps.root, "net")?;
+            let ns_svc = r.delegate(caps.init, ns, to_agent, Rights::WRITE).map_err(BusError::Denied)?;
+            let [status, policy, stream] = service::schemas();
+            let intents = [
+                bus.register(r, agent, ns_svc, status)?,
+                bus.register(r, agent, ns_svc, policy)?,
+                bus.register(r, agent, ns_svc, stream)?,
+            ];
+            let listeners = intents.iter().map(|&(_, c)| bus.listen(r, agent, c)).collect::<Result<Vec<_>, _>>()?;
+            let net = r.grant_original(caps.init, Object::Net(1), Rights::ALL).map_err(BusError::Denied)?;
+            let pol = r.grant_original(caps.init, Object::NetPolicy(1), Rights::ALL).map_err(BusError::Denied)?;
+            Ok::<_, BusError>((agent, to_agent, intents, listeners, net, pol))
+        })
+    };
+    let (agent, to_agent, intents, listeners, net, pol) = match started {
+        Ok(s) => s,
+        Err(e) => {
+            kprintln!("  net         \x1b[91mservice not started: {:?}\x1b[0m", e);
+            return;
+        }
+    };
+    *INIT_CAPS.lock() = Some((net, pol));
+    *SERVICE.lock() = Some((agent, to_agent, intents));
+    #[allow(clippy::type_complexity)]
+    let report: Vec<(PciAddress, u16, [Option<u8>; 2], [u8; 6])> = bindings
+        .iter()
+        .zip(&nics)
+        .map(|(b, n)| (b.addr(), b.domain(), n.driver().msix_vectors(), n.driver().mac()))
+        .collect();
+    let mesh = Mesh::new(nics, PolicyTable::with_defaults());
+    let rules = mesh.policy.rules().len();
+    let drbg = Drbg::new("popcorn-net-mesh session randomness", &session_seed());
+    *NET.lock() = Some(Net { mesh, bindings, table: Table::default(), drbg, agent });
+    let mut p = Process::kernel("net");
+    let bus = NetBus { agent, listeners, inbound: Vec::new() };
+    match p.spawn_on("netd", Some(agent), Placement::Any, move || netd(bus)) {
+        Ok(t) => NETD.store(t.0, Ordering::Release),
+        Err(e) => kprintln!("  net         \x1b[91mnetd not started: {:?}\x1b[0m", e),
+    }
+    for (i, (addr, domain, msix, mac)) in report.iter().enumerate() {
+        kprintln!(
+            "  net         {} virtio-net {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} = 10.77.0.{}: IOMMU domain {}, bus mastering on, MSI-X rx {:?} tx {:?}, {} receive slots posted",
+            addr,
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5],
+            i + 1,
+            domain,
+            msix[0],
+            msix[1],
+            lane::RX_SLOTS
+        );
+    }
+    kprintln!(
+        "  net         agent {} serves net.status/net.policy/net.stream: {} NIC(s), {} telemetry blackhole rules",
+        agent,
+        report.len(),
+        rules
+    );
+}
+
+fn netd(mut bus: NetBus) {
+    let mut last_hello = platform::now_ns();
+    loop {
+        for l in &bus.listeners {
+            while let Some(i) = l.accept() {
+                bus.inbound.push(i);
+            }
+        }
+        for inbound in &mut bus.inbound {
+            let _ = inbound.serve(8, serve);
+        }
+        let work = round(bus.agent);
+        sweep();
+        let now = platform::now_ns();
+        if now - last_hello > HELLO_PERIOD_NS {
+            last_hello = now;
+            if let Some(n) = NET.lock().as_mut() {
+                n.mesh.retransmit(cpu::rdtsc());
+            }
+        }
+        let active = NET.lock().as_ref().is_some_and(|n| n.mesh.streams() > 0);
+        let period = if work > 0 {
+            1
+        } else if active {
+            ACTIVE_PERIOD_NS
+        } else {
+            IDLE_PERIOD_NS
+        };
+        sched::block(Some(platform::now_ns() + period));
+    }
+}
+
+/// One data-plane round (see the module docs); returns packets handled.
+fn round(svc: AgentId) -> usize {
+    let (pending, mut events) = {
+        let mut g = NET.lock();
+        let Some(n) = g.as_mut() else { return 0 };
+        let Net { mesh, drbg, .. } = n;
+        mesh.collect(cpu::rdtsc(), &mut |b| drbg.fill(b))
+    };
+    let count = pending.len();
+    // The filter hook, with `NET` dropped.
+    let verdicts: Vec<bool> = pending.iter().map(|p| ext::filter(p.event()).verdict == Verdict::Pass).collect();
+    if count > 0 {
+        let mut g = NET.lock();
+        if let Some(n) = g.as_mut() {
+            for (p, pass) in pending.into_iter().zip(verdicts) {
+                if let Some(e) = n.mesh.settle(p, pass) {
+                    events.push(e);
+                }
+            }
+        }
+    }
+    let lost: Vec<u64> =
+        events.iter().filter_map(|e| if let Event::LaneLost { stream } = e { Some(*stream) } else { None }).collect();
+    if !events.is_empty() {
+        with_registry(|r| {
+            for e in &events {
+                service::audit_event(r, svc, e);
+            }
+        });
+    }
+    for id in lost {
+        close(id);
+    }
+    count
+}
+
+/// Close streams whose capability is gone.
+fn sweep() {
+    let dead = {
+        let mut g = NET.lock();
+        let Some(n) = g.as_mut() else { return };
+        if n.table.is_empty() {
+            return;
+        }
+        with_registry(|r| n.table.sweep(r))
+    };
+    for (id, e) in dead {
+        let (closed, svc) = {
+            let mut g = NET.lock();
+            let Some(n) = g.as_mut() else { return };
+            (n.mesh.close(id), n.agent)
+        };
+        finish_close(svc, id, e, closed.map_or(0, |c| c.2.sent));
+    }
+}
+
+/// Close stream `id`: the mesh stops it, the ring is destroyed, the budget
+/// refunded and the owner's capabilities deleted. `-ENOENT` if not open.
+fn close(id: u64) -> i64 {
+    let (entry, closed, svc) = {
+        let mut g = NET.lock();
+        let Some(n) = g.as_mut() else { return -38 };
+        (n.table.remove(id), n.mesh.close(id), n.agent)
+    };
+    let Some(e) = entry else { return -service::ENOENT };
+    finish_close(svc, id, e, closed.map_or(0, |c| c.2.sent));
+    0
+}
+
+fn finish_close(svc: AgentId, id: u64, e: Entry, sent: u64) {
+    let mut rings = ipc::RINGS.lock();
+    with_registry(|r| {
+        let _ = rings.destroy(r, svc, e.ring.1);
+        let _ = r.refund(e.owner, Resource::MemoryBytes, e.charged);
+        let _ = r.delete(e.owner, e.cap);
+        service::audit_close(r, e.owner, id, sent);
+    });
+}
+
+/// Bytes of lane memory a stream is charged.
+fn lane_bytes() -> u64 {
+    ((lane::ring_pages() + lane::TX_PAGES) * 4096) as u64
+}
+
+fn open(client: AgentId, parent: CapId, spec: popcorn_net_mesh::mesh::StreamSpec) -> i64 {
+    let svc = match NET.lock().as_ref() {
+        Some(n) => n.agent,
+        None => return -38,
+    };
+    let bytes = lane_bytes();
+    if let Err(e) = with_registry(|r| service::charge(r, client, bytes)) {
+        return e;
+    }
+    let refund = |errno: i64| {
+        with_registry(|r| {
+            let _ = r.refund(client, Resource::MemoryBytes, bytes);
+            service::denied(r, client, 0, errno)
+        })
+    };
+    let (Ok(ring_mem), Ok(tx)) = (SharedMemory::new(lane::ring_pages()), SharedMemory::new(lane::TX_PAGES)) else {
+        return refund(service::ENOMEM);
+    };
+    let made = {
+        let mut rings = ipc::RINGS.lock();
+        with_registry(|r| {
+            let (rid, rcap) = rings.create(r, svc, lane::ring_config(), Arc::new(ring_mem))?;
+            match rings.server(r, svc, rcap) {
+                Ok(s) => Ok((rid, rcap, s)),
+                Err(e) => {
+                    let _ = rings.destroy(r, svc, rcap);
+                    Err(e)
+                }
+            }
+        })
+    };
+    let Ok((rid, rcap, server)) = made else { return refund(service::ENOMEM) };
+    let destroy_ring = || {
+        let mut rings = ipc::RINGS.lock();
+        with_registry(|r| {
+            let _ = rings.destroy(r, svc, rcap);
+        });
+    };
+    let opened = {
+        let mut g = NET.lock();
+        let Some(n) = g.as_mut() else { return -38 };
+        let id = n.table.next_id();
+        let Net { mesh, drbg, .. } = n;
+        mesh.open(id, client, spec, tx, server, &mut |b| drbg.fill(b), cpu::rdtsc()).map(|()| id)
+    };
+    let id = match opened {
+        Ok(id) => id,
+        Err(e) => {
+            destroy_ring();
+            return refund(e.errno());
+        }
+    };
+    match with_registry(|r| service::finish_open(r, client, parent, id, rid.get(), spec.auth != Auth::None)) {
+        Ok((cap, lane)) => {
+            if let Some(n) = NET.lock().as_mut() {
+                n.table.insert(id, Entry { owner: client, cap, lane, ring: (rid.get(), rcap), charged: bytes });
+            }
+            cap.handle() as i64
+        }
+        Err(e) => {
+            let closed = NET.lock().as_mut().and_then(|n| n.mesh.close(id));
+            drop(closed);
+            destroy_ring();
+            with_registry(|r| {
+                let _ = r.refund(client, Resource::MemoryBytes, bytes);
+            });
+            e
+        }
+    }
+}
+
+/// One `net.*` delivery: decode -> authorize (registry) -> act (under
+/// `NET`) -> audit (registry).
+fn serve(d: &popcorn_bus::Delivery<'_>) -> i64 {
+    let req = match service::decode(d) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let grant = match with_registry(|r| service::authorize(r, &req)) {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    match (req, grant) {
+        (Request::Status { lane: false, .. }, Grant::Net(_)) => NET
+            .lock()
+            .as_ref()
+            .map_or(-38, |n| service::net_status(n.mesh.nics(), n.mesh.streams(), n.mesh.policy.blocked)),
+        (Request::Status { lane: false, .. }, Grant::Policy(_)) => {
+            NET.lock().as_ref().map_or(-38, |n| n.mesh.policy.rules().len() as i64)
+        }
+        (Request::Status { client, lane, .. }, Grant::Stream { id, .. }) => {
+            let g = NET.lock();
+            let Some(n) = g.as_ref() else { return -38 };
+            match (n.table.get(id), n.mesh.stream_info(id)) {
+                (Some(e), _) if lane && e.owner == client => e.lane.handle() as i64,
+                (Some(_), _) if lane => -service::EACCES,
+                (Some(_), Some(i)) => service::stream_status(i.established, i.keyed, i.stats.received),
+                _ => -service::ENOENT,
+            }
+        }
+        (Request::AddRule { client, spec, first, .. }, Grant::Policy(_)) => {
+            let r = NET.lock().as_mut().map(|n| n.mesh.policy.add(spec, first));
+            with_registry(|reg| match r {
+                Some(Ok(id)) => {
+                    service::audit_policy(reg, client, id, 0);
+                    i64::from(id)
+                }
+                _ => service::denied(reg, client, 0, service::EINVAL),
+            })
+        }
+        (Request::RemoveRule { client, rule, .. }, Grant::Policy(_)) => {
+            let r = NET.lock().as_mut().map(|n| n.mesh.policy.remove(rule));
+            with_registry(|reg| match r {
+                Some(Ok(())) => {
+                    service::audit_policy(reg, client, rule, 1);
+                    0
+                }
+                _ => service::denied(reg, client, 0, service::ENOENT),
+            })
+        }
+        (Request::Open { client, spec, .. }, Grant::Net(parent)) => open(client, parent, spec),
+        (Request::Close { .. }, Grant::Stream { id, .. }) => close(id),
+        _ => -service::EINVAL,
+    }
+}
+
+/// Wake `netd` (an intent was sent, a lane submitted, a frame arrived).
+pub fn kick() {
+    let t = NETD.load(Ordering::Acquire);
+    if t != 0 {
+        sched::wake(Tid(t));
+    }
+}
+
+/// MSI-X interrupts taken.
+pub fn irqs() -> u64 {
+    IRQS.load(Ordering::Relaxed)
+}
+
+/// `init`'s originals: `Object::Net(1)`, `Object::NetPolicy(1)`.
+pub fn init_caps() -> Option<(CapId, CapId)> {
+    *INIT_CAPS.lock()
+}
+
+/// The service's agent, `init`'s capability naming it, and its intents.
+pub fn service() -> Option<ServiceInfo> {
+    *SERVICE.lock()
+}
+
+/// NICs attached.
+pub fn nics() -> usize {
+    NET.lock().as_ref().map_or(0, |n| n.mesh.nics())
+}
+
+/// Inspect NIC `i`.
+pub fn nic_info(i: usize) -> Option<NicInfo> {
+    NET.lock().as_ref().and_then(|n| n.mesh.nic_info(i))
+}
+
+/// IOMMU domain of NIC `i`.
+pub fn nic_domain(i: usize) -> Option<(PciAddress, u16)> {
+    NET.lock().as_ref().and_then(|n| n.bindings.get(i).map(|b| (b.addr(), b.domain())))
+}
+
+/// Streams open.
+pub fn streams() -> usize {
+    NET.lock().as_ref().map_or(0, |n| n.mesh.streams())
+}
+
+/// Inspect stream `id`.
+pub fn stream_info(id: u64) -> Option<StreamInfo> {
+    NET.lock().as_ref().and_then(|n| n.mesh.stream_info(id))
+}
+
+/// The policy table's rules and counters `(blocked, allowed)`.
+pub fn policy() -> Option<(Vec<Rule>, u64, u64)> {
+    NET.lock().as_ref().map(|n| (n.mesh.policy.rules().to_vec(), n.mesh.policy.blocked, n.mesh.policy.allowed))
+}
+
+/// The stream id `client`'s capability `handle` names, with `needed`.
+pub fn stream_id(client: AgentId, handle: u64, needed: Rights) -> Option<u64> {
+    with_registry(|r| {
+        let c = r.resolve_handle(client, handle).ok()?;
+        match r.lookup(client, c, needed) {
+            Ok(Object::Stream(id)) => Some(id),
+            _ => None,
+        }
+    })
+}
+
+/// A kernel client's view of its stream's memory: the transmit area and
+/// the NIC's receive area (READ | WRITE on the stream capability `handle`).
+/// Ring-3 clients would map the same regions `MAP_SHARED` rw- NX.
+pub fn areas(client: AgentId, handle: u64) -> Option<(SharedMemory, Option<SharedMemory>)> {
+    let id = stream_id(client, handle, Rights::READ | Rights::WRITE)?;
+    NET.lock().as_ref().and_then(|n| n.mesh.areas(id))
+}
+
+/// Attach a kernel client to its lane: the submitter and reaper endpoints
+/// of the ring its lane capability `handle` names (WRITE / READ checked by
+/// the ring table, audited).
+pub fn attach_lane(client: AgentId, handle: u64) -> Result<(Submitter, Reaper), RingError> {
+    let rings = ipc::RINGS.lock();
+    with_registry(|r| {
+        let cap = r.resolve_handle(client, handle).map_err(RingError::Denied)?;
+        Ok((rings.submitter(r, client, cap)?, rings.reaper(r, client, cap)?))
+    })
+}

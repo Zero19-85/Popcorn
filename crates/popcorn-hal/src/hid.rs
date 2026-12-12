@@ -73,6 +73,14 @@ pub struct Stamper {
 impl Stamper {
     /// Stamp `raw`, read at TSC `tsc`.
     pub fn stamp(&mut self, raw: RawInput, tsc: u64) -> HidEvent {
+        let t = self.tick(tsc);
+        HidEvent { tsc: t, device: raw.device, kind: raw.kind, code: raw.code, value: raw.value }
+    }
+
+    /// The monotonic stamp for a reading of TSC `tsc` (never behind the
+    /// previous one). The same clock stamps HID events and streamed frames
+    /// (popcorn-net-mesh), so their timestamps are comparable.
+    pub fn tick(&mut self, tsc: u64) -> u64 {
         let t = if tsc < self.last {
             self.clamped += 1;
             self.last
@@ -81,7 +89,7 @@ impl Stamper {
         };
         self.last = t;
         self.stamped += 1;
-        HidEvent { tsc: t, device: raw.device, kind: raw.kind, code: raw.code, value: raw.value }
+        t
     }
 }
 

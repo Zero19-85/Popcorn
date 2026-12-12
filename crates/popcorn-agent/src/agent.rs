@@ -114,6 +114,29 @@ pub enum Object {
     /// One installed Win32 shim (READ = status, EXECUTE = export its bundle,
     /// WRITE = retire it). Deleting or revoking it retires the shim.
     Shim(u64),
+    /// The hypervisor of popcorn-hv (READ = status, WRITE = create VMs:
+    /// each is minted as an [`Object::Vm`] child of this capability, so
+    /// revoking it destroys every VM created through it).
+    Hypervisor(u64),
+    /// One virtual machine (READ = status and guest-memory reads, EXECUTE =
+    /// run its vCPU, WRITE = map guest RAM, assign devices, destroy it).
+    Vm(u64),
+    /// One PCIe function, by bus/device/function (`bus << 8 | dev << 3 |
+    /// fn`) (WRITE = hand it to a VM for passthrough behind its own IOMMU
+    /// domain). Minted only for functions an enforcing IOMMU guards.
+    PciDevice(u64),
+    /// The streaming mesh of popcorn-net-mesh (READ = `net.status`;
+    /// READ | WRITE | EXECUTE = open streams: each is minted as an
+    /// [`Object::Stream`] child, so revoking it closes every stream opened
+    /// through it, and a lane needs READ | WRITE on its ring).
+    Net(u64),
+    /// The mesh's Ring-0 telemetry policy table (READ = list, WRITE = add
+    /// and remove rules).
+    NetPolicy(u64),
+    /// One zero-copy framed stream over a bypass lane (READ = status and
+    /// the lane's ring capability, WRITE = close it). Its lane is an
+    /// [`Object::Ring`] capability minted as its child (READ | WRITE).
+    Stream(u64),
     /// An open file or directory of a volume (popcorn-fs; READ = read,
     /// WRITE = write/truncate). Minted as a child of the volume capability
     /// it was opened through, so it dies with it.

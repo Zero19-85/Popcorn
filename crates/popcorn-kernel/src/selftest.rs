@@ -140,6 +140,10 @@ pub fn run() {
     crate::snaptest::run();
     #[cfg(feature = "selftest-adapt")]
     crate::adapttest::run();
+    #[cfg(feature = "selftest-hv")]
+    crate::hvtest::run();
+    #[cfg(feature = "selftest-mesh")]
+    crate::meshtest::run();
 
     #[cfg(feature = "selftest-thread-stack-overflow")]
     {

@@ -51,12 +51,14 @@ pub mod shm;
 pub mod signal;
 pub mod smp;
 pub mod stack;
+pub mod svm;
 pub mod sync;
 pub mod task;
 pub mod tpm;
 pub mod trap;
 pub mod user;
 pub mod virtio;
+pub mod vmx;
 
 #[cfg(target_os = "none")]
 mod entry;

@@ -129,6 +129,35 @@ pub enum AuditKind {
     AdaptRetired,
     /// An adapt request was refused (a = shim / incident id or 0, b = errno).
     AdaptDenied,
+    /// The agent created a virtual machine (a = VM id, b = guest RAM pages).
+    HvCreated,
+    /// A VM stopped on a guest fault or a forbidden access (a = VM id, b = exit code).
+    HvFault,
+    /// The agent destroyed a VM (a = VM id, b = vCPU exits handled).
+    HvDestroyed,
+    /// The agent handed a PCIe function to a VM behind its own IOMMU domain (a = VM id,
+    /// b = bus/device/function).
+    HvAssigned,
+    /// A DMA by a passthrough device outside its VM's memory was blocked by the IOMMU
+    /// (a = VM id, b = bus/device/function).
+    HvDmaBlocked,
+    /// A hypervisor request was refused (a = VM id or 0, b = errno).
+    HvDenied,
+    /// A packet was dropped in Ring 0 by the telemetry policy or a filter extension: an
+    /// outgoing one before any DMA, an incoming one before it reached a lane (a = rule id,
+    /// or u64::MAX for the extension hook, b = remote endpoint: IPv4 << 16 | port).
+    NetBlocked,
+    /// The agent changed the telemetry policy table (a = rule id, b = operation code).
+    NetPolicy,
+    /// A network request was refused (a = stream id or 0, b = errno).
+    NetDenied,
+    /// The agent opened a framed stream (a = stream id, b = 1 if authenticated).
+    StreamOpened,
+    /// A received stream frame failed its checks and was dropped (a = stream id, b = reason
+    /// code).
+    StreamRejected,
+    /// The agent closed a stream (a = stream id, b = frames sent).
+    StreamClosed,
 }
 
 /// One immutable log record.

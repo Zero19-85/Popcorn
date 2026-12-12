@@ -23,6 +23,9 @@ mod exttest;
 mod gpu;
 #[cfg(feature = "selftest-gpu")]
 mod gputest;
+mod hv;
+#[cfg(feature = "selftest-hv")]
+mod hvtest;
 #[cfg(feature = "selftest")]
 mod hwtest;
 mod ipc;
@@ -34,6 +37,9 @@ mod kvtest;
 mod linux;
 #[cfg(feature = "selftest-linux")]
 mod linuxtest;
+#[cfg(feature = "selftest-mesh")]
+mod meshtest;
+mod net;
 mod panic;
 mod platform;
 #[cfg(feature = "selftest")]
@@ -118,6 +124,8 @@ fn kmain(boot: &'static BootInfo) -> ! {
     ext::init();
     snap::init();
     adapt::init();
+    hv::init();
+    net::init();
 
     #[cfg(feature = "selftest")]
     selftest::run();

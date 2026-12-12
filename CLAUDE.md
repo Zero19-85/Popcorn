@@ -12,7 +12,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
   `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-gpu`, `popcorn-fs`,
   `popcorn-linux-abi`, `popcorn-console`, `popcorn-npu`, `popcorn-kv`, `popcorn-crypto`, `popcorn-attest`,
-  `popcorn-ext`, `popcorn-snap`, `popcorn-win32-rs`, `popcorn-adapt`, `xtask`, and any new crate)
+  `popcorn-ext`, `popcorn-snap`, `popcorn-win32-rs`, `popcorn-adapt`, `popcorn-hv`, `popcorn-net-mesh`,
+  `xtask`, and any new crate)
   MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
@@ -181,6 +182,29 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   its BAR (mapped once through `pci::map_bar`, so MSI-X tables stay holes) and exposes only
   bounds-checked `read*/write*(Window, offset)` and `notify`. Virtqueue rings and command
   buffers are ordinary DMA pages (`DmaSpace`), so the driver crate stays safe.
+- **Hardware virtualization (`frame::svm`, `frame::vmx`; mechanism only).** All of VMRUN, VMCBs,
+  nested page tables and the host save areas live in `svm.rs`; `popcorn-hv` only sets guest
+  registers and reads exits. Rules:
+  - `svm::enable_all` sets `EFER.SVME` on every online CPU (CPUID-gated, refused when
+    `VM_CR.SVMDIS`), with a per-CPU `VM_HSAVE_PA` page and a per-CPU host-state page; the I/O and
+    MSR permission maps (2 MiB, all ones: every port and MSR intercepted) are shared and never
+    freed.
+  - A guest reaches only pages of `SharedMemory` regions mapped into its `NestedSpace` (r--,
+    rw- NX or r-x, **never rwx**); the space holds each region until it is dropped, and its table
+    frames are never visible to safe code.
+  - Every VMCB intercepts VMRUN and the rest of SVM, every port and MSR, INTR/NMI/SMI/INIT,
+    HLT, CPUID, INVD, WBINVD, XSETBV, MONITOR/MWAIT, task switches, shutdown, every exception,
+    CR0/CR3/CR4/CR8 writes and every debug-register access; `Vcpu::run` re-asserts them. Safe
+    code cannot change intercepts, permission maps, nested paging, the nested root or the ASID.
+  - `run` flushes the guest TLB on every VMRUN, borrows the space for the whole run, runs with
+    interrupts off and GIF clear around VMRUN (`V_INTR_MASKING`: a host interrupt ends the
+    slice as `#VMEXIT(INTR)`), and saves the host's FS/GS/TR/LDTR/`KERNEL_GS_BASE`/SYSCALL MSRs
+    with VMSAVE before VMLOAD of the guest's (and back before STGI): a guest that reloads GS
+    can never leave its base on the host.
+  - `vmx.rs` is **detection and structures only**: CPUID + `IA32_FEATURE_CONTROL` /
+    `IA32_VMX_*` reads (only when CPUID reports VMX), VMCS field encodings, EPT entries (W^X)
+    and the EPT pointer, host-tested. Never issue VMXON/VMLAUNCH without an explicit design
+    change and a way to exercise it (QEMU's TCG has no VMX).
 - **TPM / measurement primitives (mechanism only).** `tpm::probe` finds a TPM 2.0 through the
   ACPI `TPM2` table (start method 6 = FIFO/TIS or 7 = CRB with the PC-client control area
   `0xFED40040`; anything needing ACPI methods is refused) and claims only the locality-0 window
@@ -270,9 +294,18 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   READ|WRITE|EXECUTE volume capability (working-directory snapshots), a per-boot secret bundle
   seed, thread `adaptd`; `init` holds the original `Object::Adapt(1)`; the personality is told
   to block missing Win32 symbols (`set_adapt`).
+- `hv::init` (after `adapt::init`): SVM enabled on every CPU when usable (`hw::bring_up`), agent
+  `hv` (child of `init`) with a new top-level `hv` namespace serving `hv.create` / `hv.run` /
+  `hv.destroy`, thread `hvd`; `init` holds the original `Object::Hypervisor(1)` and one
+  `Object::PciDevice(bdf)` per passthrough candidate. Then `net::init`: every modern VirtIO-Net
+  (1AF4:1041, up to 4) attached behind its own IOMMU domain (`popcorn_net_mesh::hw::attach`, same
+  order as the GPU) with address `10.77.0.(i + 1)` and its receive area posted; agent `net` (child
+  of `init`) with a top-level `net` namespace serving `net.status` / `net.policy` / `net.stream`,
+  thread `netd`; `init` holds the originals `Object::Net(1)` and `Object::NetPolicy(1)`. Without a
+  NIC nothing starts (`net         no VirtIO-Net`).
 - **Lock order** (kernel; also in `kernel/linux.rs`):
   - Sleeping mutexes (`popcorn_agent::sync::Mutex`: may block, held with interrupts on):
-    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`. Never taken under any spinlock,
+    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`. Never taken under any spinlock,
     never from IRQ context, and never held together with `LINUX`. `ATTEST` is never held with any other sleeping
     mutex (the personality reaches it only from jobs and deferred work, `Host::attest`; signing runs
     under it with no spinlock held). `STORAGE` and `GPU` are never nested in each other.
@@ -291,7 +324,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     into the personality or `snap`, and shim calls take it from personality jobs (`LINUX`
     dropped). Under it the registry and `BUS` are taken for short sections only (`popcorn_adapt::Reg`):
     no shim, test vector or ML-DSA signature runs under a spinlock.
-  - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` / `ADAPT` before the registry, `BUS` and `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
+    `HV` (VM table + hardware) is never held with another sleeping mutex; `hvd` drops it and
+    blocks on every guest yield / host interrupt (a spinning guest never starves its CPU), and
+    the frame's SVM and IOMMU locks are taken inside frame calls under it. `NET` (the mesh) is
+    never held with another sleeping mutex: `netd` collects a round under it, **drops it** to
+    run the `popcorn-ext` filter hook (`EXT`) on every packet, then settles the round under it.
+    The session DRBG is seeded once at init from `attest`, so `ATTEST` is never taken under
+    `NET`. Lane setup / teardown takes `RINGS` then the registry, under `NET` or with it dropped.
+  - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` / `ADAPT` / `HV` / `NET` before the registry, `BUS`, `RINGS` and
+    `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
     dropping its mutex, then wakes). `adapt.rs`'s `EVENTS` spinlock is a leaf (`with_linux`
     hands the personality's soft-start events over after `LINUX` drops).
@@ -321,11 +362,13 @@ crates/popcorn-frame    unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IS
                         stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
                         context switch (task), Ring 3 entry/exit + SYSCALL/SYSRET (user), shared
                         memory (shm), user address spaces, signal frames + Syscall User Dispatch
-                        (signal), framebuffer mapping, COM1, CPU regs, selftest (incl. the Ring-3
-                        test program)
+                        (signal), framebuffer mapping, COM1, CPU regs, hardware virtualization (svm:
+                        EFER.SVME, VMCB, nested page tables, VMRUN; vmx: VT-x detection + VMCS/EPT
+                        structures only), selftest (incl. the Ring-3 test program)
 crates/popcorn-hal      safe device services: framebuffer console + font, ACPI parsers (MADT, MCFG,
                         DMAR, IVRS, FADT, HPET), CPUID topology + cache domains, timer calibration,
-                        PCI enumeration, hid.rs (HidSource trait, monotonic TSC Stamper, SimulatedHid:
+                        PCI enumeration, hid.rs (HidSource trait, monotonic TSC Stamper (`tick` is the
+                        shared clamp: HID stamps and mesh frame timestamps), SimulatedHid:
                         the deterministic keyboard/mouse/controller player under QEMU) (host-tested)
 crates/popcorn-iommu    safe DMA-firewall policy: firewall state, IOVA allocator, DmaSpace, fault text
 crates/popcorn-mm       safe memory policy: memory-map validation, lock-free bitmap frame allocator
@@ -344,7 +387,8 @@ crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained aud
                         WRITE buffers/framebuffers/mode set/flush lanes, EXECUTE 3D), Object::NtSync,
                         Object::BlockLane, Object::KvPool (READ status/read, WRITE alloc/write/free,
                         EXECUTE evict/restore), Object::Accel (READ results, EXECUTE submit),
-                        Object::ExtRuntime/ExtHost/Extension and Object::Snap/Checkpoint;
+                        Object::ExtRuntime/ExtHost/Extension, Object::Snap/Checkpoint,
+                        Object::Hypervisor/Vm/PciDevice and Object::Net/NetPolicy/Stream;
                         budgets: CPU slices, tokens, RAM, spawns, VramBytes, AccelMicros (Budget::new
                         leaves the last two at 0; Budget::with sets them); ntsync.rs: NT semaphores/
                         mutexes (owner, abandonment)/events with atomic wait-any/wait-all queues;
@@ -457,6 +501,25 @@ crates/popcorn-adapt    safe "Borg" soft-start (host-tested): engine.rs = Engine
                         stripped) + Forbidden (identifier scan, ASCII + UTF-16) + SignedBundle (BLAKE3 digest,
                         fresh ML-DSA-65 key per bundle); service.rs = adapt.* intents + Adapt (audited,
                         capability-gated, outbox); Reg = registry access in short sections
+crates/popcorn-hv       safe Type-1 hypervisor (host-tested): mem.rs = GuestMemory (r--/rw-/r-x RAM regions,
+                        never rwx, below 4 GiB, MMIO windows trap and forward, nested-table plan); x86.rs =
+                        deterministic transactional interpreter of a 32-bit protected-mode subset (the
+                        emulated vCPU *and* the exit decoder); exit.rs = backend-neutral exits from AMD-V
+                        #VMEXIT codes / VT-x exit reasons; vcpu.rs = VcpuBackend (Emulated); vm.rs = Vm
+                        lifecycle, handle_vmexit (decoded instruction checked against the reported exit),
+                        VFIO-style assign/release; hw.rs = SVM backend over frame::svm + IOMMU-confined
+                        PCIe function; service.rs = hv.create/hv.run/hv.destroy + the VM Table; guest.rs =
+                        tiny guest assembler + sample guests
+crates/popcorn-net-mesh safe streaming mesh (host-tested against sim.rs: a simulated VirtIO-Net + IOMMU model):
+                        virtio_net.rs = VirtIO-Net 1.x driver (VERSION_1 + ACCESS_PLATFORM required, rxq 0 /
+                        txq 1, one MSI-X entry each, fixed per-head tables); virtqueue.rs; proto.rs = Ethernet/
+                        IPv4/UDP build + strict parse; policy.rs = telemetry blackhole rule table (first match,
+                        5 built-in rules); stream.rs = PCM1 frames (TSC-stamped, sequenced) + Session (ML-KEM-768
+                        handshake in-band, optional PSK, keyed-BLAKE3 encrypt-then-MAC, replay/clock/downgrade
+                        checks); lane.rs = bypass-lane protocol over popcorn-ring (OP_SEND/OP_RECYCLE, slot
+                        layouts); mesh.rs = Mesh (NICs + receive areas, streams + lanes, collect/filter/settle
+                        pipeline); service.rs = net.status/net.policy/net.stream + stream Table; hw.rs = frame
+                        binding (virtio windows, IOMMU DmaSpace, MSI-X)
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects (ipc.rs), storage (storage.rs:
                         NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
@@ -476,7 +539,10 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up, IPC objects 
                         intents, snapd thread, frame-backed PageStore; selftest snaptest.rs), adapt.rs (ADAPT
                         sleeping mutex: soft-start service, adapt.* intents, adaptd thread performing engine
                         actions through snap + the personality, shim calls for personality jobs, NATIVES;
-                        selftest adapttest.rs), linker.ld
+                        selftest adapttest.rs), hv.rs (HV sleeping mutex: SVM bring-up, VM table, hv.*
+                        intents, hvd thread, passthrough candidates; selftest hvtest.rs), net.rs (NET
+                        sleeping mutex: NIC attach, Mesh, net.* intents, netd thread running the data plane
+                        in collect/hook/settle rounds, lane setup; selftest meshtest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, suite, drm, game, enclave, intruder,
                         tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
@@ -522,7 +588,10 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # context images, PopcornFS subtree restore + tree digests, Win32 names/
                                # handles-as-capabilities/NT sync/QPC/W^X VM/files/DXGI lanes/MissingSymbol,
                                # WIN32_IMPORT/CALL from Ring 3 + soft-start blocking/containment/Win32
-                               # checkpoints, soft-start engine/shims/bundles/PII stripping/adapt.* intents)
+                               # checkpoints, soft-start engine/shims/bundles/PII stripping/adapt.* intents,
+                               # SVM/VMX structures, guest memory/x86 interpreter/exit decoding/passthrough/
+                               # hv.* intents, VirtIO-Net driver vs. a simulated device + IOMMU model, UDP
+                               # parsing, blackhole policy, stream sessions/tamper/replay, mesh + net.* intents)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
@@ -560,7 +629,16 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # events, W^X NtAllocate/NtProtect, NtCreateFile from Ring 3, then a missing
                                # XInput symbol: checkpoint + CoW snapshot, a faulting Wasm shim rewound (RAM +
                                # PopcornFS), a correct one promoted, a signed bundle exported with zero
-                               # identifiers, rogue refused; 3 runs with zero leaks)
+                               # identifiers, rogue refused; 3 runs with zero leaks),
+                               # hv/hv-amd (VT-d/AMD-Vi + edu: the same guest on AMD-V VMRUN with nested paging
+                               # (TCG offers SVM) and on the emulated vCPU, five rogue guests -> -14 + HvFault,
+                               # edu passed through behind its own domain with host-frame DMA blocked and
+                               # attributed (HvDmaBlocked), a spinning guest -> -11, refusals; 3 runs, zero leaks),
+                               # mesh/mesh-amd (VT-d/AMD-Vi + two virtio-net-pci,iommu_platform=on NICs on one
+                               # hub: PSK + ML-KEM session, 64 zero-copy video frames + 16 inputs, telemetry
+                               # blackholed before DMA (built-ins, a net.policy rule inbound, a Wasm hook),
+                               # NetBlocked audits, mismatched keys refused, refusals; 3 runs with zero frame/
+                               # page-table/heap/cap/thread/ring/IOVA/budget leaks)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
@@ -815,6 +893,57 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     a process that hit a case; ASCII and UTF-16) and signs a BLAKE3 digest with a **fresh**
     ML-DSA-65 key per bundle (from a ratcheted secret seed: never the AK, which would identify
     the machine). Bundles wait in the sender's outbox and are handed out once.
+- **Hypervisor (`popcorn-hv` + `kernel/hv.rs`):**
+  - Backends: AMD-V (`frame::svm`) when the CPU has SVM with nested paging, else the
+    deterministic emulated vCPU (a VM may ask for it). VT-x is **detection and structures only**:
+    Intel hosts run the emulated backend. Both backends run the same guest bytes and must agree on
+    every guest-visible result.
+  - Guest RAM is `SharedMemory` regions in a `GuestMemory`: r--, rw- or r-x, never rwx, below
+    4 GiB, never in the MSI window, never overlapping; MMIO windows are never mapped (every access
+    traps and is forwarded). A guest reaches exactly its own pages.
+  - Every exit leaves the vCPU at the trapping instruction; `Vm::handle_vmexit` decodes it from
+    guest memory and checks it against the exit before emulating. Anything unexpected (fetch/write
+    outside its RAM, unknown port, exception, CR/MSR write) stops the VM for good (`Faulted`,
+    `-EFAULT`, `HvFault` audited).
+  - Passthrough is VFIO-style: refused without an enforcing IOMMU (and twice: a function is
+    assigned to one VM at most); a fresh domain maps exactly the guest's RAM at IOVA = GPA
+    (read-only regions read-only to the device), attached *before* bus mastering; the BAR is never
+    mapped into the guest. Faults are attributed to the VM (`HvDmaBlocked`). Release is reverse
+    order. Candidates are only classes no host driver binds (0x00 non-VGA, 0x12, 0xFF).
+  - Authority: `hv.create` needs WRITE on `Object::Hypervisor` (guest RAM charged to
+    `MemoryBytes`) and WRITE on the `Object::PciDevice` it assigns; the `Object::Vm` is the
+    hypervisor capability's child (revoking it destroys every VM: `hvd` sweeps); `hv.run`
+    EXECUTE, `hv.destroy` WRITE. A run is bounded by an exit budget (`-EAGAIN`) and `hvd` blocks
+    on every host interrupt and `YIELD` hypercall.
+- **Streaming mesh (`popcorn-net-mesh` + `kernel/net.rs`):**
+  - NICs attach like the GPU: refused without an enforcing IOMMU or `ACCESS_PLATFORM`, fresh
+    default-deny domain *before* bus mastering, MSI-X; shutdown resets the device before its
+    areas are unmapped. The domain only ever holds the virtqueues, the driver's transmit pages and
+    the NIC's receive area.
+  - **Receive is zero-copy:** the device DMAs into the NIC's receive area (64 × 2 KiB slots,
+    mapped rw- in its domain) and only the one receiving stream of that NIC gets the slot through
+    its lane (one receiver per NIC: a second is `-EBUSY`). A slot is zeroed before every re-post,
+    so no stale payload leaks to the next frame. Dropped or refused packets never reach a lane.
+  - **Transmit is copy-once:** a lane `OP_SEND` slot is sealed and copied into the driver's DMA
+    page, and the policy judges exactly those bytes, before the descriptor is published (no TOCTOU
+    with the client's area). A blocked send completes `-EPERM` and is never DMA'd.
+  - **Blackhole:** the policy is first-match over direction, remote prefix, ports, protocol and an
+    ASCII case-insensitive payload pattern; the five built-in outbound rules (OTLP 4317-4318, StatsD
+    8125-8126, Zipkin 9411, `telemetry`, `analytics/collect`) cannot be removed. Then the
+    `popcorn-ext` filter hook runs with `NET` **dropped** and fails closed. Every drop is audited
+    `NetBlocked` (rule id, `u64::MAX` for the hook) in the stream owner's chain, the `net` agent's
+    for packets of no stream.
+  - **Sessions:** PCM1 frames carry a stream id, sequence number and a monotonic TSC timestamp
+    from the HID `Stamper` clock. The handshake is ML-KEM-768 in-band; keys come from BLAKE3
+    `derive_key` over the shared secret, the transcript and the PSK, one per direction, with keyed
+    BLAKE3 encrypt-then-MAC. Without a PSK a session has passive confidentiality only (an active
+    MITM is possible): authentication needs the PSK. Replays, clock regressions and downgrades
+    (a plaintext frame on a keyed session) are refused, audited `StreamRejected`.
+  - Authority: `Object::Net` READ = status, READ|WRITE|EXECUTE = open a stream; policy edits need
+    WRITE on the separate `Object::NetPolicy` (Net rights cannot edit it). A stream is an
+    `Object::Stream` derived from Net (READ status, WRITE close) and its lane's `Object::Ring`
+    capability is the stream's child, so revoking Net closes every stream (`netd` sweeps). Lane
+    memory is charged to `MemoryBytes`.
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
   own source. (`user/linux-test` is not in the workspace: it uses Smithay's `drm` crate so

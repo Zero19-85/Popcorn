@@ -879,6 +879,95 @@ const EXT_EXPECT: &[&str] = &[
     BOOT_COMPLETE,
 ];
 
+const HV_EXPECT: &[&str] = &[
+    "serves hv.create/hv.run/hv.destroy",
+    "selftest: hv hardware: SVM",
+    "selftest: hv guest on Emulated: \"Hello from a Popcorn guest\" printed, CPUID signature checked, VMCALL/VMMCALL hypercalls, exit 5050",
+    "selftest: hv rogue guest ReadOutside on",
+    "selftest: hv rogue guest WriteCode on",
+    "selftest: hv rogue guest ExecData on",
+    "selftest: hv rogue guest PortIo on",
+    "selftest: hv rogue guest Cr3 on",
+    "selftest: hv passthrough: edu",
+    "rogue DMA from/to host RAM blocked",
+    "host frame unchanged; destroy: bus mastering off, detached",
+    "selftest: hv spinning guest on",
+    "-EAGAIN at its budget, CPU handed back each time",
+    "selftest: hv refusals: rogue hv.create -13 (HvDenied audited)",
+    "second passthrough of edu -16",
+    "selftest: hv run 1: OK",
+    "selftest: hv run 2: OK",
+    "selftest: hv run 3: OK",
+    "selftest: hv third run left every count as the second: zero leaks",
+    "selftest: hv OK",
+    BOOT_COMPLETE,
+];
+
+const MESH_EXPECT: &[&str] = &[
+    "virtio-net 52:54:00:4d:00:01 = 10.77.0.1: IOMMU domain",
+    "virtio-net 52:54:00:4d:00:02 = 10.77.0.2: IOMMU domain",
+    "serves net.status/net.policy/net.stream: 2 NIC(s), 5 telemetry blackhole rules",
+    "selftest: mesh NIC 0 at",
+    "selftest: mesh NIC 1 at",
+    "selftest: mesh ML-KEM-768 + PSK handshake over the hub",
+    "64 video frames",
+    "zero-copy: read in NIC 1's receive slots, decrypted in place, keyed-BLAKE3 tags verified, sequence + TSC monotonic",
+    "16 input frames B -> A",
+    "selftest: mesh telemetry blackhole: telemetry payload (rule 4) and OTLP :4317 stream (rule 1) -> -EPERM before any DMA",
+    "Wasm filter hook (ext.load) dropped :6100; 4 NetBlocked audited in streamer's chain",
+    "selftest: mesh refusals: rogue net.stream/net.policy/net.status -13 (NetDenied audited)",
+    "selftest: mesh mismatched pre-shared keys: HELLO refused",
+    "selftest: mesh run 1: OK",
+    "selftest: mesh run 2: OK",
+    "selftest: mesh run 3: OK",
+    "selftest: mesh third run left every count as the second: zero leaks",
+    "selftest: mesh OK",
+    BOOT_COMPLETE,
+];
+
+/// The streaming mesh under the IOMMU `qemu` adds, with two VirtIO-Net NICs
+/// on one hub: ML-KEM sessions, zero-copy lanes, the telemetry blackhole.
+const fn mesh_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "mesh",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: MESH_EXPECT,
+        disk_mib: 0,
+        linux: false,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 0,
+        kv_mib: 0,
+    }
+}
+
+/// The Type-1 hypervisor under the IOMMU `qemu` adds, with an edu device to
+/// pass through: hardware (SVM under TCG) and emulated vCPUs, rogue guests,
+/// rogue DMA, a spinning guest, refusals.
+const fn hv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "hv",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: HV_EXPECT,
+        disk_mib: 0,
+        linux: false,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 0,
+        kv_mib: 0,
+    }
+}
+
 /// Wasm extensions in Ring 0 under the IOMMU `qemu` adds: a packet filter,
 /// an infinite loop trapped on fuel, gated host calls, refused loads.
 const fn ext_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
@@ -1372,6 +1461,38 @@ const SELFTESTS: &[SelfTest] = &[
     snap_case("snap-amd", &["-device", "amd-iommu,dma-remap=on"]),
     adapt_case("adapt", &["-device", "intel-iommu"]),
     adapt_case("adapt-amd", &["-device", "amd-iommu,dma-remap=on"]),
+    hv_case("hv", &["-device", "intel-iommu", "-device", "edu"]),
+    hv_case("hv-amd", &["-device", "amd-iommu,dma-remap=on", "-device", "edu"]),
+    mesh_case(
+        "mesh",
+        &[
+            "-device",
+            "intel-iommu",
+            "-netdev",
+            "hubport,id=n0,hubid=0",
+            "-device",
+            "virtio-net-pci,netdev=n0,mac=52:54:00:4d:00:01,iommu_platform=on,disable-legacy=on",
+            "-netdev",
+            "hubport,id=n1,hubid=0",
+            "-device",
+            "virtio-net-pci,netdev=n1,mac=52:54:00:4d:00:02,iommu_platform=on,disable-legacy=on",
+        ],
+    ),
+    mesh_case(
+        "mesh-amd",
+        &[
+            "-device",
+            "amd-iommu,dma-remap=on",
+            "-netdev",
+            "hubport,id=n0,hubid=0",
+            "-device",
+            "virtio-net-pci,netdev=n0,mac=52:54:00:4d:00:01,iommu_platform=on,disable-legacy=on",
+            "-netdev",
+            "hubport,id=n1,hubid=0",
+            "-device",
+            "virtio-net-pci,netdev=n1,mac=52:54:00:4d:00:02,iommu_platform=on,disable-legacy=on",
+        ],
+    ),
 ];
 
 /// QEMU arguments attaching `img` as an NVMe controller's namespace 1 (and
@@ -1732,6 +1853,10 @@ fn test() -> Result {
         "popcorn-win32-rs",
         "-p",
         "popcorn-adapt",
+        "-p",
+        "popcorn-hv",
+        "-p",
+        "popcorn-net-mesh",
     ]))
 }
 
