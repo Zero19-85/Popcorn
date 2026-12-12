@@ -1053,6 +1053,8 @@ const XHCI_EXPECT: &[&str] = &[
     "selftest: xhci input: typed \"hi!\\n\" = Linux keys [35, 23, 42, 2, 28]",
     "mouse dx 20 dy -10 + left click",
     "TSC-stamped on arrival (monotonic, 0 clamped) and handed to the attest HID pipeline",
+    "selftest: xhci ready for control keys, run 1",
+    "selftest: xhci control keys: Ctrl+C -> 0x03, Ctrl+D -> 0x04 (Linux keys [29, 46, 29, 32])",
     "selftest: xhci DMA firewall: rogue GET_DESCRIPTOR data stages at kernel page",
     "page unchanged",
     "selftest: xhci run 1: OK",
@@ -1083,13 +1085,17 @@ const DESKTOP_EXPECT: &[&str] = &[
     "TIOCSWINSZ round-trips",
     "desktop: input   ok ",
     "keys [35, 23, 42, 2, 28], dx 20 dy -10 + click), tty line \"hi!\"",
-    "desktop: run 1: all 6 tests passed",
+    "lxtest-desktop: ready for control keys",
+    // The terminal's echo of Ctrl+C (ECHOCTL), on the console.
+    "^C",
+    "desktop: ctrl    ok   Ctrl+C ended the foreground child with SIGINT; Ctrl+D on an empty line: end of file",
+    "desktop: run 1: all 7 tests passed",
     "nt-test: shared file: two MAP_SHARED views, read/write coherent, a child's store seen, written back by fsync",
     "nt-test: shared memfd: MAP_SHARED view coherent with read(), shared with a child through its stdin",
     "selftest: desktop run 1: OK",
-    "desktop: run 2: all 6 tests passed",
+    "desktop: run 2: all 7 tests passed",
     "selftest: desktop run 2: OK",
-    "desktop: run 3: all 6 tests passed",
+    "desktop: run 3: all 7 tests passed",
     "selftest: desktop run 3: OK",
     "selftest: desktop third run left every count as the second: zero leaks",
     "selftest: desktop OK",
@@ -1902,7 +1908,8 @@ type ShotResult = std::result::Result<(), String>;
 /// [`run_captured`]; with `shot`, take the screenshot as soon as the guest
 /// prints its ready line (the result: `None` if it never did); with
 /// `input` (a QMP socket), inject keyboard and mouse input each time the
-/// guest prints [`screen::HID_READY`].
+/// guest prints [`screen::HID_READY`], and Ctrl+C then Ctrl+D each time it
+/// prints [`screen::CTRL_READY`].
 fn run_watched(
     mut cmd: Command,
     timeout: Duration,
@@ -1921,7 +1928,7 @@ fn run_watched(
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut taken = None;
-        let mut injected = 0;
+        let (mut injected, mut ctrl_injected) = (0, 0);
         let mut chunk = [0u8; 4096];
         loop {
             match stdout.read(&mut chunk) {
@@ -1935,6 +1942,13 @@ fn run_watched(
                     injected += 1;
                     if let Err(e) = screen::inject_input(sock) {
                         eprintln!("xtask: QMP input injection {injected} failed: {e}");
+                    }
+                }
+                let ctrl = text.split(screen::CTRL_READY).skip(1).filter(|rest| rest.contains('\n')).count();
+                while ctrl_injected < ctrl {
+                    ctrl_injected += 1;
+                    if let Err(e) = screen::inject_ctrl(sock) {
+                        eprintln!("xtask: QMP Ctrl+C / Ctrl+D injection {ctrl_injected} failed: {e}");
                     }
                 }
             }

@@ -15,7 +15,8 @@
 //! * **The console terminal** (stdin of every process, `/dev/tty`,
 //!   `/dev/console`): keyboard text (ASCII / UTF-8 from the USB keyboard)
 //!   goes through a small line discipline. Canonical mode (the default)
-//!   edits a line (erase, kill, `^D` end of file), echoes it and hands it
+//!   edits a line (erase, kill, `^D` end of file), echoes it (control
+//!   characters as `^X` with `ECHOCTL`, on by default) and hands it
 //!   to readers when Enter is pressed; non-canonical mode hands every byte
 //!   over at once. `^C` (with `ISIG`) ends the foreground process group's
 //!   processes with `SIGINT` (unless they ignore it). `TCGETS` and the
@@ -107,10 +108,24 @@ const ISIG: u32 = 0x1;
 const ICANON: u32 = 0x2;
 const ECHO: u32 = 0x8;
 const ECHOE: u32 = 0x10;
+/// Echo control characters as `^X` (DEL as `^?`), as Linux does by default.
+const ECHOCTL: u32 = 0x200;
 const VINTR: usize = 0;
 const VERASE: usize = 2;
 const VKILL: usize = 3;
 const VEOF: usize = 4;
+
+/// Echo byte `b` under local modes `lflag` (with `ECHO` set): a control
+/// character other than Tab and newline as `^X` with `ECHOCTL` (so an ESC
+/// typed on a line never starts an escape sequence on the console), else
+/// the byte itself.
+fn echo_byte(echo: &mut Vec<u8>, lflag: u32, b: u8) {
+    if lflag & ECHOCTL != 0 && (b < 0x20 && b != b'\t' && b != b'\n' || b == 0x7f) {
+        echo.extend_from_slice(&[b'^', b ^ 0x40]);
+    } else {
+        echo.push(b);
+    }
+}
 
 impl Default for Termios {
     fn default() -> Self {
@@ -330,7 +345,7 @@ impl<S: UserSpace> Linux<S> {
                         _ => t.ready.push_back(alloc::vec![b]),
                     }
                     if tm.lflag & ECHO != 0 {
-                        echo.push(b);
+                        echo_byte(&mut echo, tm.lflag, b);
                     }
                     continue;
                 }
@@ -363,7 +378,7 @@ impl<S: UserSpace> Linux<S> {
                 } else {
                     t.line.push(b);
                     if tm.lflag & ECHO != 0 {
-                        echo.push(b);
+                        echo_byte(&mut echo, tm.lflag, b);
                     }
                 }
             }

@@ -34,6 +34,8 @@ use crate::{attest, kprintln, platform, usb};
 
 /// What `xtask` waits for before injecting input (then the run number).
 const READY: &str = "selftest: xhci ready for input, run";
+/// xtask presses Ctrl+C, then Ctrl+D, when it sees this line.
+const CTRL_READY: &str = "selftest: xhci ready for control keys, run";
 
 fn wait(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = platform::now_ns() + timeout_ms * 1_000_000;
@@ -245,6 +247,27 @@ fn one_run(run: u32) {
             stamper.clamped,
             irqs
         );
+    }
+
+    // 3b. Ctrl+letter types control characters: Ctrl+C -> 0x03 and
+    // Ctrl+D -> 0x04 (KEY_LEFTCTRL then the letter on the evdev side).
+    let _ = usb::tap(true);
+    kprintln!("{} {}", CTRL_READY, run);
+    let mut got = Vec::new();
+    let ok = wait(30_000, || {
+        got.extend(usb::tap_take());
+        got.iter().any(|(i, _)| i.ascii == Some(0x04))
+    });
+    let _ = usb::tap(false);
+    source.poll_timed(0, &mut drained);
+    assert!(ok, "selftest: Ctrl+C / Ctrl+D not seen in time: {:?}", got.iter().map(|(i, _)| i.raw).collect::<Vec<_>>());
+    let ctrl_text: Vec<u8> = got.iter().filter_map(|(i, _)| i.ascii).collect();
+    assert_eq!(ctrl_text, [0x03, 0x04], "selftest: Ctrl+C, Ctrl+D typed");
+    let presses: Vec<u16> =
+        got.iter().filter(|(i, _)| i.raw.kind == Kind::Key && i.raw.value == 1).map(|(i, _)| i.raw.code).collect();
+    assert_eq!(presses, [29, 46, 29, 32], "selftest: Ctrl key codes");
+    if run == 1 {
+        kprintln!("selftest: xhci control keys: Ctrl+C -> 0x03, Ctrl+D -> 0x04 (Linux keys {:?})", presses);
     }
 
     // 4. Rogue DMA.

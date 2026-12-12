@@ -52,6 +52,10 @@ fn command(stream: &mut UnixStream, reader: &mut impl BufRead, json: &str) -> Re
 /// one injection.
 pub const HID_READY: &str = "ready for input, run";
 
+/// What a self-test prints when it waits for Ctrl+C then Ctrl+D (the xHCI
+/// self-test and `lxtest desktop`). Each line gets one [`inject_ctrl`].
+pub const CTRL_READY: &str = "ready for control keys";
+
 fn connect(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>), String> {
     let mut stream = UnixStream::connect(socket).map_err(|e| format!("qmp connect {}: {e}", socket.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
@@ -88,6 +92,19 @@ pub fn inject_input(socket: &Path) -> Result<(), String> {
         let req = format!(r#"{{"execute":"send-key","arguments":{{"keys":[{}],"hold-time":60}}}}"#, list.join(","));
         command(&mut stream, &mut reader, &req)?;
         pause();
+    }
+    Ok(())
+}
+
+/// Press Ctrl+C, then Ctrl+D, on the guest's USB keyboard.
+pub fn inject_ctrl(socket: &Path) -> Result<(), String> {
+    let (mut stream, mut reader) = connect(socket)?;
+    for key in ["c", "d"] {
+        let req = format!(
+            r#"{{"execute":"send-key","arguments":{{"keys":[{{"type":"qcode","data":"ctrl"}},{{"type":"qcode","data":"{key}"}}],"hold-time":60}}}}"#
+        );
+        command(&mut stream, &mut reader, &req)?;
+        std::thread::sleep(Duration::from_millis(150));
     }
     Ok(())
 }

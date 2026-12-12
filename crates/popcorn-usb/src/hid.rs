@@ -1,7 +1,9 @@
 //! HID boot protocol: keyboard reports diffed into key presses and
 //! releases (Linux key codes, the codes `popcorn-attest` batches carry),
-//! mouse reports into buttons and relative motion, and a US-layout ASCII
-//! echo for the kernel console.
+//! mouse reports into buttons and relative motion, and the US-layout
+//! text typed (for the terminal and the kernel console's echo): printable
+//! ASCII, Enter, Backspace, Tab, Esc, and control characters for
+//! Ctrl+letter (`^C`, `^D`, `^U`, ...).
 
 use alloc::vec::Vec;
 
@@ -80,12 +82,38 @@ pub fn ascii(u: u8, shift: bool) -> Option<u8> {
     })
 }
 
+/// Modifier-byte bits of either Ctrl key (LCtrl, RCtrl).
+pub const CTRL: u8 = 0x11;
+/// Modifier-byte bits of either Shift key (LShift, RShift).
+pub const SHIFT: u8 = 0x22;
+
+/// The byte typed by usage `u` with the boot report's modifier byte `mods`
+/// held (US layout): with Ctrl, a letter gives its control character
+/// (Ctrl+A..Z -> 0x01..0x1a, with or without Shift) and `[`, `\`, `]` give
+/// ESC, 0x1c, 0x1d; any other key with Ctrl types what it types without
+/// it. Esc types ESC (0x1b). Everything else is [`ascii`].
+pub fn typed(u: u8, mods: u8) -> Option<u8> {
+    if mods & CTRL != 0 {
+        match u {
+            0x04..=0x1d => return Some(u - 0x04 + 1),
+            0x2f => return Some(0x1b), // [
+            0x31 => return Some(0x1c), // \
+            0x30 => return Some(0x1d), // ]
+            _ => {}
+        }
+    }
+    if u == 0x29 {
+        return Some(0x1b);
+    }
+    ascii(u, mods & SHIFT != 0)
+}
+
 /// One decoded input event plus its echo character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Input {
     /// The event as the attestor stamps and batches it.
     pub raw: RawInput,
-    /// Key presses only: the character typed (US layout).
+    /// Key presses only: the byte typed (US layout, see [`typed`]).
     pub ascii: Option<u8>,
 }
 
@@ -137,10 +165,9 @@ impl Keyboard {
                 out.push(key(code, 1, None));
             }
         }
-        let shift = mods & 0x22 != 0;
         for &k in &keys {
             if k >= 4 && !self.keys.contains(&k) && linux_key(k) != 0 {
-                out.push(key(linux_key(k), 1, ascii(k, shift)));
+                out.push(key(linux_key(k), 1, typed(k, mods)));
             }
         }
         self.modifiers = mods;

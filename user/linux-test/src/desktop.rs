@@ -54,7 +54,7 @@ fn io<T, E: std::fmt::Display>(what: &str, r: Result<T, E>) -> Result<T, String>
 /// `lxtest desktop [RUN]`.
 pub fn run(args: &[String]) -> i32 {
     let run = args.first().map_or("1", String::as_str);
-    let tests: &[Test] = &[("pie", t_pie), ("unix", t_unix), ("rename", t_rename), ("drm", t_drm), ("winsize", t_winsize), ("input", t_input)];
+    let tests: &[Test] = &[("pie", t_pie), ("unix", t_unix), ("rename", t_rename), ("drm", t_drm), ("winsize", t_winsize), ("input", t_input), ("ctrl", t_ctrl)];
     let mut failed = 0;
     for (name, t) in tests {
         let start = Instant::now();
@@ -509,4 +509,43 @@ pub fn reboot(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Ctrl+C and Ctrl+D from the USB keyboard (xtask presses them when it sees
+/// the ready line): a sleeping child in the terminal's foreground ends with
+/// `SIGINT`, then `^D` on an empty line gives this process end of file.
+fn t_ctrl() -> Outcome {
+    use std::os::unix::process::ExitStatusExt;
+    use rustix::process::{Pid, getpid};
+    use rustix::termios::{tcgetpgrp, tcsetpgrp};
+    let stdin = std::io::stdin();
+    let mut child = io("spawn sleep", Command::new(crate::SELF).args(["sleep", "60000"]).spawn())?;
+    let pid = Pid::from_child(&child);
+    let fg = tcsetpgrp(stdin.as_fd(), pid).and_then(|()| tcgetpgrp(stdin.as_fd()));
+    if fg != Ok(pid) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("TIOCSPGRP to the child: {fg:?}"));
+    }
+    println!("lxtest-desktop: ready for control keys");
+    let _ = std::io::stdout().flush();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match io("wait", child.try_wait())? {
+            Some(st) => break st,
+            None if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = tcsetpgrp(stdin.as_fd(), getpid());
+                return Err("Ctrl+C did not end the foreground child".into());
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    io("TIOCSPGRP back", tcsetpgrp(stdin.as_fd(), getpid()))?;
+    check!(status.signal() == Some(2), "foreground child ended with {status:?}, not SIGINT");
+    let mut line = String::new();
+    let n = io("read stdin", stdin.read_line(&mut line))?;
+    check!(n == 0, "Ctrl+D on an empty line read {line:?}, not end of file");
+    Ok("Ctrl+C ended the foreground child with SIGINT; Ctrl+D on an empty line: end of file".into())
 }

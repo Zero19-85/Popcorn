@@ -572,6 +572,51 @@ fn evdev_nodes_and_the_terminal_carry_keyboard_and_mouse_input() {
 }
 
 #[test]
+fn control_characters_from_the_keyboard_drive_the_line_discipline() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let buf = w.scratch(pid, 4096);
+    w.l.attach_tty();
+    // ESC on a line is echoed as ^[ (ECHOCTL), never as a raw escape.
+    w.h.console.clear();
+    w.l.tty_input(&mut w.h, b"a\x1bb");
+    assert_eq!(w.h.console, b"a^[b");
+    // ^U kills the line; the next one is read alone.
+    w.l.tty_input(&mut w.h, b"\x15ok\n");
+    w.pump();
+    assert_eq!(w.call(pid, nr::READ, &[0, buf, 64]), 3);
+    assert_eq!(w.peek(pid, buf, 3), b"ok\n");
+    // ^D on an empty line: end of file for the reader (not echoed).
+    w.h.console.clear();
+    w.l.tty_input(&mut w.h, &[4]);
+    w.pump();
+    assert_eq!(w.call(pid, nr::READ, &[0, buf, 64]), 0, "EOF");
+    assert!(w.h.console.is_empty());
+    // ^D after text hands the partial line over without a newline.
+    w.l.tty_input(&mut w.h, b"hi\x04");
+    w.pump();
+    assert_eq!(w.call(pid, nr::READ, &[0, buf, 64]), 2);
+    // ^C in canonical mode with ECHO: echoed as ^C, the foreground child
+    // ends with SIGINT, the half-typed line is gone.
+    let child = w.call(pid, nr::FORK, &[]) as Id;
+    let g = w.scratch(pid, 4096);
+    w.poke(pid, g, &(child as u32).to_le_bytes());
+    assert_eq!(w.call(pid, nr::IOCTL, &[0, 0x5410, g]), 0);
+    w.h.console.clear();
+    w.l.tty_input(&mut w.h, b"zz\x03");
+    w.pump();
+    assert!(w.h.console.ends_with(b"zz^C\n"), "echo {:?}", String::from_utf8_lossy(&w.h.console));
+    assert_eq!(w.sys(child, nr::GETPID, &[]), Out::Exit);
+    assert_eq!(w.l.exit_status(child), Some(ExitStatus::Signal(2)), "SIGINT");
+    w.l.reap(child);
+    assert_eq!(w.call(pid, nr::IOCTL, &[0, 0x541b, buf]), 0, "FIONREAD");
+    assert_eq!(w.peek(pid, buf, 4), [0; 4], "the interrupted line was discarded");
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
 fn the_terminal_reports_the_console_grid_as_its_window_size() {
     const TIOCGWINSZ: u64 = 0x5413;
     const TIOCSWINSZ: u64 = 0x5414;

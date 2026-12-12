@@ -24,9 +24,10 @@ drm = { version = "0.15", default-features = false }
 popcorn-attest = { path = "../../crates/popcorn-attest", default-features = false }
 popcorn-crypto = { path = "../../crates/popcorn-crypto" }
 # Safe wrappers for the desktop test's AF_UNIX ancillary data (SCM_RIGHTS),
-# memfd seals, renameat2, epoll, termios and reboot (already a dependency of
-# `drm`; no new crate).
-rustix = { version = "1", default-features = false, features = ["std", "net", "fs", "event", "pipe", "termios", "system"] }
+# memfd seals, renameat2, epoll, termios, the terminal's foreground process
+# group (`process`: Pid, getpid) and reboot (already a dependency of `drm`;
+# no new crate).
+rustix = { version = "1", default-features = false, features = ["std", "net", "fs", "event", "pipe", "termios", "process", "system"] }
 
 [lints.rust]
 unsafe_code = "forbid"

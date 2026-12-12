@@ -816,14 +816,17 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # the domain maps exactly the driver's pages, 300 No Ops wrap both rings,
                                # xtask injects `hi!` + Enter and mouse motion/click over QMP on each ready line:
                                # Linux key codes, text, dx/dy, monotonic TSC stamps, the same events from the
-                               # attest source, interrupts taken; rogue GET_DESCRIPTOR DMA to a kernel page and
+                               # attest source, interrupts taken; Ctrl+C / Ctrl+D on a second ready line
+                               # type 0x03 / 0x04; rogue GET_DESCRIPTOR DMA to a kernel page and
                                # an unmapped IOVA blocked + logged; 3 attach/detach runs with zero leaks),
                                # desktop/desktop-amd (Linux image under VT-d/AMD-Vi, no VirtIO-GPU: /dev/dri/card0
                                # is the GOP simpledrm fallback; qemu-xhci keyboard + mouse fed over QMP:
                                # `lxtest desktop` = /bin/pie through /lib/ld-popcorn-x86_64.so.1, AF_UNIX
                                # socketpair + SCM_RIGHTS (sealed memfd, pipe) to a child, named stream +
                                # datagram sockets, rename/renameat2, GOP page flip + vblank events read via
-                               # epoll, evdev keys/motion + the same keys as a tty line; `nt-test shared` =
+                               # epoll, evdev keys/motion + the same keys as a tty line, TIOCGWINSZ = the console
+                               # grid, Ctrl+C ends a foreground child with SIGINT (^C echoed) and Ctrl+D gives
+                               # EOF; `nt-test shared` =
                                # MAP_SHARED file + memfd coherence and write-back; 3 runs, zero leaks),
                                # reboot (lxtest reboot: EPERM without the power capability, then a real
                                # restart: volume committed, reset register; QEMU -no-reboot exits 0),
@@ -955,7 +958,9 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   (`Linux::attach_tty`) stdin reads EOF; then a line discipline (canonical with ICRNL/ECHO/ERASE/
   KILL/EOF, or raw), non-blocking reads, TCGETS/TCSETS*/TCFLSH/TIOCGWINSZ/TIOCSWINSZ/TIOCGPGRP/
   TIOCSPGRP/FIONREAD; readers wake only on a complete line in canonical mode. ^C (ISIG) ends the
-  foreground process with signal 2 unless it ignores SIGINT (no async handlers). TIOCGWINSZ reports
+  foreground process with signal 2 unless it ignores SIGINT (no async handlers). Echo follows
+  ECHOCTL (default on): control characters other than Tab/newline echo as `^X`, DEL as `^?`, so a
+  typed ESC never reaches the console raw; the kernel's after-boot key echo does the same. TIOCGWINSZ reports
   the framebuffer console's grid (`console::grid()`, handed over by `linux::init` through
   `Linux::set_console_size`; 80x25 on a serial-only boot) until TIOCSWINSZ sets another (no
   SIGWINCH); the desktop self-test checks it against the `console CxR cells` boot line.
@@ -1243,7 +1248,9 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     stalled endpoint is reset and its dequeue pointer moved past the abandoned TRBs. PORTSC writes
     never set PED (RW1C: it would disable the port) and keep only PP/PIC/wake bits.
   - Only HID boot interfaces are configured (keyboard: 8-byte reports diffed into Linux key
-    codes, error rollover ignored; mouse: buttons + relative motion + wheel). Other devices and
+    codes, error rollover ignored, typed text from `hid::typed`: US layout, Ctrl+letter as its
+    control character 0x01..0x1a, Ctrl+`[`/`\`/`]` and Esc as 0x1b/0x1c/0x1d/0x1b; mouse:
+    buttons + relative motion + wheel). Other devices and
     hubs are listed and their slots released. Unplugging releases held keys and buttons first.
   - Input reaches `HID_QUEUE` (bounded, oldest dropped; `attestd` drains it only while a sealed
     session has the focus), the Linux personality (`usb::to_linux`: evdev events on

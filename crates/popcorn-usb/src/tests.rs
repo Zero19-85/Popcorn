@@ -143,6 +143,39 @@ fn keyboard_reports_become_keys_and_text() {
 }
 
 #[test]
+fn ctrl_letters_type_control_characters() {
+    let sim = Sim::new();
+    let (mut x, _) = bring_up(&sim);
+    x.enumerate();
+    let mut out = Vec::new();
+    x.service(&mut out);
+    out.clear();
+    // LCtrl+c, RCtrl+d, LCtrl+LShift+u, Ctrl+[, Esc, then a plain c.
+    for r in [
+        [0x01, 0, 0, 0, 0, 0, 0, 0],
+        [0x01, 0, 0x06, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0x10, 0, 0x07, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0x03, 0, 0x18, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0x01, 0, 0x2f, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0x29, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0x06, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+    ] {
+        sim.report(1, 0x81, &r);
+        x.service(&mut out);
+    }
+    assert_eq!(text(&out), [0x03, 0x04, 0x15, 0x1b, 0x1b, b'c']);
+    // The evdev view is unchanged: KEY_LEFTCTRL then KEY_C, and so on.
+    let presses: Vec<u16> = keys(&out).into_iter().filter(|k| k.1 == 1).map(|k| k.0).collect();
+    assert_eq!(presses, [29, 46, 97, 32, 29, 42, 22, 29, 26, 1, 46]);
+}
+
+#[test]
 fn mouse_reports_become_motion_and_buttons() {
     let sim = Sim::new();
     let (mut x, _) = bring_up(&sim);
@@ -334,6 +367,17 @@ fn hid_tables() {
     assert_eq!(hid::ascii(0x34, true), Some(b'"'));
     assert_eq!(hid::ascii(0x2a, false), Some(0x08));
     assert_eq!(hid::ascii(0x3a, false), None);
+    assert_eq!(hid::typed(0x04, hid::CTRL & 0x01), Some(0x01)); // ^A
+    assert_eq!(hid::typed(0x1d, hid::CTRL & 0x10), Some(0x1a)); // ^Z
+    assert_eq!(hid::typed(0x06, hid::CTRL | hid::SHIFT), Some(0x03), "Ctrl+Shift+C is still ^C");
+    assert_eq!(hid::typed(0x30, 0x01), Some(0x1d)); // Ctrl+]
+    assert_eq!(hid::typed(0x31, 0x01), Some(0x1c)); // Ctrl+\
+    assert_eq!(hid::typed(0x1e, 0x01), Some(b'1'), "Ctrl+1 types 1");
+    assert_eq!(hid::typed(0x28, 0x01), Some(b'\n'));
+    assert_eq!(hid::typed(0x29, 0), Some(0x1b)); // Esc
+    assert_eq!(hid::typed(0x04, hid::SHIFT), Some(b'A'));
+    assert_eq!(hid::typed(0x04, 0x04), Some(b'a'), "Alt is not Ctrl");
+    assert_eq!(hid::typed(0x3a, 0x01), None);
 
     let mut k = Keyboard::default();
     let mut out = Vec::new();

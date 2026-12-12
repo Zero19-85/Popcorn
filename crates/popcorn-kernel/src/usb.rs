@@ -278,6 +278,9 @@ fn deliver(inputs: &[Input], tsc: u64) {
             match c {
                 0x08 => kprint!("\x08 \x08"),
                 b'\n' => kprintln!(),
+                // Ctrl+letter, Esc: shown as ^X, never sent raw (an ESC
+                // would start an escape sequence on the console).
+                c if (c < 0x20 && c != b'\t') || c == 0x7f => kprint!("^{}", (c ^ 0x40) as char),
                 c => kprint!("{}", c as char),
             }
         }
