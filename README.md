@@ -33,9 +33,13 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v3.0
+## Status: v3.1.1
 
-Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`). What exists today:
+Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
+kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
+system from a USB stick with no installed drive (a root volume shipped as a boot module and kept
+in RAM), makes Ctrl+C/Ctrl+D work from a USB keyboard, sizes the terminal to the screen, and
+reports its version and commit at boot. What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -53,9 +57,9 @@ Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`). What 
 
 Every change must pass:
 
-- **398 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **467 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA.
-- **47/47 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
+- **56/56 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
   workload (most of them three times) and require **zero leaks** between runs: frames, page tables, heap blocks,
   capabilities, threads, rings, IOMMU mappings and budgets must all return to the same counts.
@@ -66,8 +70,9 @@ Every change must pass:
 
 Popcorn is a research-grade kernel. Please read this list before building on it.
 
-- **Emulation only so far.** Everything is verified in QEMU (q35 + OVMF), mostly under TCG
-  software emulation. Bring-up on real UEFI hardware has not been done yet.
+- **Mostly emulation.** Everything is verified in QEMU (q35 + OVMF). Real UEFI hardware bring-up
+  has started (an AMD AM5 desktop booted from a USB stick), but it is one machine; other boards
+  and Intel platforms are untested.
 - **Virtualization:** real hardware virtualization is AMD-V only. Intel VT-x is detected and its
   structures are modelled and tested, but VMX is never entered: Intel hosts run guests on the
   deterministic emulated vCPU. Guests are a 32-bit protected-mode subset; there are no full OS
@@ -82,10 +87,10 @@ Popcorn is a research-grade kernel. Please read this list before building on it.
   storage, the NPU is simulated. No interrupt remapping yet (MSIs pass through untranslated). No
   RTC driver (the wall clock starts at 2026-01-01).
 - **Network:** a UDP streaming mesh, not a general TCP/IP stack. Mesh lanes serve kernel clients
-  (Ring-3 mapping is not implemented), one receiving stream per NIC, and sessions without a
+  and Ring 3 (`/dev/popcorn-net`), one receiving stream per NIC, and sessions without a
   pre-shared key are encrypted but not authenticated (an active man-in-the-middle is possible).
 
-Next on the roadmap: bare-metal UEFI bring-up, dynamic ELF loading, and drivers for real GPUs.
+Next on the roadmap: USB hubs and mass storage, and drivers for real GPUs.
 
 ## Quickstart
 
@@ -124,7 +129,8 @@ cargo xtask selftest mesh hv        # selected self-tests
 cargo xtask check-unsafe            # framekernel unsafe-code guardrails only
 ```
 
-A successful boot ends with `Popcorn v3.0 Framekernel: Boot complete. Halting BSP.` Other
+A successful boot prints its version and commit (`popcorn     v3.1.1 (<commit>)`) under the banner
+and ends with `Popcorn Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
 

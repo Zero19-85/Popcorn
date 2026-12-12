@@ -862,12 +862,17 @@ cargo clippy --workspace --exclude xtask && cargo fmt --all
 Before declaring kernel work done: `cargo xtask check-unsafe`, `cargo fmt --all --check`,
 clippy clean (workspace, all `popcorn-kernel/selftest-*` features together, xtask, and the host
 crates with `--tests`), `cargo xtask test`, `cargo xtask selftest` all PASS, and `cargo xtask run
---headless` boots to `Popcorn v3.0 Framekernel: Boot complete` without panic.
-**Boot messages are phase-neutral:** the kernel prints `BANNER` (`... Ring 0 Online`) at entry and
-`BOOT_COMPLETE` (`... Boot complete. Halting BSP.`) at the end; xtask matches both through its
-own `BANNER` / `BOOT_COMPLETE` constants (every finishing self-test expects `BOOT_COMPLETE`).
-Never put a phase number in a boot message or a self-test expectation; change the kernel and
-xtask constants together.
+--headless` boots to `Popcorn Framekernel: Boot complete` without panic.
+**Boot messages are version- and phase-neutral:** the kernel prints `BANNER` (`Popcorn
+Framekernel: Ring 0 Online`) at entry and `BOOT_COMPLETE` (`Popcorn Framekernel: Boot complete.
+Halting BSP.`) at the end; xtask matches both through its own `BANNER` / `BOOT_COMPLETE`
+constants (every finishing self-test expects `BOOT_COMPLETE`). The release is printed on its own
+line under the banner and on the inventory screen: `popcorn     v<version> (<commit>)`, the
+version from `workspace.package.version` (`env!("CARGO_PKG_VERSION")`), the commit from xtask
+(`POPCORN_COMMIT`: `git rev-parse --short=12`, `-dirty` with uncommitted changes; `unknown` for a
+plain `cargo build`); every self-test checks that line against xtask's own version. A release
+changes only the workspace version. Never put a version or phase number in a boot message or a
+self-test expectation; change the kernel and xtask constants together.
 Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-reboot.log`; disk images
 `<case>.img`). QEMU exit codes: 33 finished,
 35 trap dumped, 37 panic, 0 = VM reset (triple fault).

@@ -72,11 +72,21 @@ use popcorn_mm::{Bytes, MemoryStats};
 
 popcorn_frame::entry_point!(kmain);
 
-const BANNER: &str = "Popcorn v3.0 Framekernel: Ring 0 Online";
+/// Printed first. Version-free on purpose (the version has its own line);
+/// `xtask` matches it verbatim (`BANNER` there), so change both together.
+const BANNER: &str = "Popcorn Framekernel: Ring 0 Online";
 /// Printed once the boot sequence (and, in self-test builds, the self-test)
-/// has finished. Phase-neutral on purpose; `xtask` matches it verbatim
-/// (`BOOT_COMPLETE` there), so change both together.
-const BOOT_COMPLETE: &str = "Popcorn v3.0 Framekernel: Boot complete";
+/// has finished. Version- and phase-free on purpose; `xtask` matches it
+/// verbatim (`BOOT_COMPLETE` there), so change both together.
+const BOOT_COMPLETE: &str = "Popcorn Framekernel: Boot complete";
+/// The release: the workspace version (`workspace.package.version`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The commit `cargo xtask` built (`POPCORN_COMMIT`: short hash, `-dirty`
+/// with uncommitted changes); `unknown` for a plain `cargo build`.
+pub const COMMIT: &str = match option_env!("POPCORN_COMMIT") {
+    Some(c) => c,
+    None => "unknown",
+};
 
 fn kmain(boot: &'static BootInfo) -> ! {
     console::init(boot.framebuffer());
@@ -84,6 +94,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
 
     kprintln!("\x1b[93m{}\x1b[0m", BANNER);
     kprintln!();
+    kprintln!("  popcorn     v{} ({})", VERSION, COMMIT);
 
     let mut brand = [0u8; 48];
     kprintln!("  bootloader  {}", boot.bootloader());

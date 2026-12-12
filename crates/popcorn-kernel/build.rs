@@ -10,4 +10,6 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=linker.ld");
     println!("cargo:rerun-if-changed=build.rs");
+    // The commit `cargo xtask` builds (printed next to the version).
+    println!("cargo:rerun-if-env-changed=POPCORN_COMMIT");
 }

@@ -109,14 +109,14 @@ dependencies = [
 
 [[package]]
 name = "popcorn-attest"
-version = "3.0.0"
+version = "3.1.1"
 dependencies = [
  "popcorn-crypto",
 ]
 
 [[package]]
 name = "popcorn-crypto"
-version = "3.0.0"
+version = "3.1.1"
 
 [[package]]
 name = "proc-macro2"

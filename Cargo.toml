@@ -59,7 +59,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "3.0.0"
+version = "3.1.1"
 edition = "2024"
 authors = ["The Popcorn Project Developers"]
 repository = "https://github.com/Zero19-85/Popcorn"

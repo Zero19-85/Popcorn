@@ -44,6 +44,7 @@ pub fn print(boot: &BootInfo) {
     let rule = "-".repeat(cols.saturating_sub(4).min(100));
     kprintln!();
     kprintln!("\x1b[96m== {} {}\x1b[0m", HEADING, &rule[..rule.len().saturating_sub(HEADING.len() + 4)]);
+    kprintln!("  popcorn     v{} ({})", crate::VERSION, crate::COMMIT);
     time_line();
     cpu_lines();
     memory_line(boot);

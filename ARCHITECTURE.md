@@ -109,7 +109,8 @@ PopcornFS), the GPU, the KV and accelerator services, the Linux personality, ext
 checkpoints, soft-start, the hypervisor and the network mesh. Each service is an **agent** (a
 child of `init`) that serves typed intents in its own bus namespace from its own kernel thread;
 `init` holds the original capability for each service object and delegates attenuated copies.
-Boot ends with `Popcorn v3.0 Framekernel: Boot complete. Halting BSP.`
+Boot prints `Popcorn Framekernel: Ring 0 Online`, then the version line `popcorn     v<version>
+(<commit>)`, and ends with `Popcorn Framekernel: Boot complete. Halting BSP.`
 
 ## How the subsystems fit together
 

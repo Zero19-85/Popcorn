@@ -398,6 +398,7 @@ fn build(opts: &Opts) -> Result<PathBuf> {
     check_unsafe()?;
     let mut cmd = cargo();
     cmd.current_dir(root()).args(["build", "--package", KERNEL_BIN, "--target", KERNEL_TARGET]);
+    cmd.env("POPCORN_COMMIT", git_commit());
     if opts.release {
         cmd.arg("--release");
     }
@@ -1990,11 +1991,40 @@ fn nvme_args(img: &Path, lane: Option<&Path>, kv: Option<&Path>) -> Vec<OsString
 /// Never acceptable in any self-test log.
 const FORBIDDEN: &[&str] =
     &["nested CPU exception", "DOUBLE PANIC", "popcorn-frame: unhandled", "handler returned from"];
-const BANNER: &str = "Popcorn v3.0 Framekernel: Ring 0 Online";
+/// The kernel's `BANNER`, matched verbatim. Version-free: the version has
+/// its own line ([`version_line`]).
+const BANNER: &str = "Popcorn Framekernel: Ring 0 Online";
 /// What the kernel prints when it finished booting (and any self-test) and
-/// halts: the kernel's `BOOT_COMPLETE`, matched verbatim. Phase-neutral, so
-/// it never needs to change with a new phase.
-const BOOT_COMPLETE: &str = "Popcorn v3.0 Framekernel: Boot complete";
+/// halts: the kernel's `BOOT_COMPLETE`, matched verbatim. Version- and
+/// phase-free, so it never needs to change with a release.
+const BOOT_COMPLETE: &str = "Popcorn Framekernel: Boot complete";
+
+/// The start of the kernel's version line: the workspace version this xtask
+/// was built with (the kernel's is the same), then the commit.
+fn version_line() -> String {
+    format!("  popcorn     v{} (", env!("CARGO_PKG_VERSION"))
+}
+
+/// The commit being built, for the kernel's version line: the short hash,
+/// `-dirty` with uncommitted changes to tracked files; `unknown` without git.
+fn git_commit() -> String {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(root())
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    match git(&["rev-parse", "--short=12", "HEAD"]) {
+        Some(hash) if !hash.is_empty() => {
+            let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+            if dirty { format!("{hash}-dirty") } else { hash }
+        }
+        _ => "unknown".into(),
+    }
+}
 const SELFTEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn selftest_names() -> String {
@@ -2149,6 +2179,9 @@ fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str, la57: bool) -> 
         if !log.contains(want) {
             problems.push(format!("missing {want:?}"));
         }
+    }
+    if !log.contains(&version_line()) {
+        problems.push(format!("missing the version line {:?}", version_line()));
     }
     for bad in FORBIDDEN {
         if log.contains(bad) {
