@@ -41,6 +41,7 @@ use popcorn_frame::pci;
 use popcorn_frame::shm::SharedMemory;
 use popcorn_hv::guest::Image;
 use popcorn_hv::guest::samples;
+use popcorn_hv::guest::samples::IdCall;
 use popcorn_hv::vcpu::BackendKind;
 use popcorn_hv::vm::State;
 use popcorn_hv::{CODE_GPA, DATA_GPA};
@@ -176,10 +177,16 @@ fn hardware_backend() -> BackendKind {
 }
 
 /// 1. The same guest on the hardware and the emulated backend.
+///
+/// Both run it with `ID` through `VMMCALL`; the emulated backend also runs
+/// the `VMCALL` variant (`#UD` on AMD, taken as the hypercall). The hardware
+/// backend never runs that one: under nested KVM the instruction is
+/// rewritten in guest memory instead of raising `#UD` (see
+/// `samples::hello_with`).
 fn hello(run: u32, c: &mut Clients) {
-    let img = samples::hello();
     let mut seen = Vec::new();
-    for emulated in [false, true] {
+    for (emulated, call_insn) in [(false, IdCall::Vmmcall), (true, IdCall::Vmmcall), (true, IdCall::Vmcall)] {
+        let img = samples::hello_with(call_insn);
         let h = create(c, &img, emulated, 0);
         assert!(h > 0, "selftest: hv.create -> {h}");
         let id = vm_id(c, h);
@@ -198,9 +205,13 @@ fn hello(run: u32, c: &mut Clients) {
         seen.push(info.stats.guest_visible());
         if run == 1 {
             kprintln!(
-                "selftest: hv guest on {:?}: {:?} printed, CPUID signature checked, VMCALL/VMMCALL hypercalls, exit 5050 in {} us; exits {} (io {}, cpuid {}, hypercalls {}, host interrupts {})",
+                "selftest: hv guest on {:?}: {:?} printed, CPUID signature checked, {} hypercalls, exit 5050 in {} us; exits {} (io {}, cpuid {}, hypercalls {}, host interrupts {})",
                 info.backend,
                 core::str::from_utf8(&info.console).unwrap_or("?").trim_end(),
+                match call_insn {
+                    IdCall::Vmcall => "VMCALL/VMMCALL",
+                    IdCall::Vmmcall => "VMMCALL",
+                },
                 us,
                 info.stats.exits,
                 info.stats.io,
@@ -211,7 +222,7 @@ fn hello(run: u32, c: &mut Clients) {
         }
         assert_eq!(destroy(c, h), 0, "selftest: hv.destroy");
     }
-    assert_eq!(seen[0], seen[1], "selftest: backends disagree on guest-visible exits");
+    assert!(seen.iter().all(|s| *s == seen[0]), "selftest: backends disagree on guest-visible exits");
 }
 
 /// 2. Rogue guests stop on their first forbidden access.

@@ -238,10 +238,32 @@ pub mod samples {
         Image { code: a.finish().expect("sample labels bound"), data, data_pages }
     }
 
-    /// Print [`HELLO`] on the console port, check the hypervisor's CPUID
-    /// signature, call `ID` with `VMCALL` and an unknown hypercall with
-    /// `VMMCALL`, sum 1..=100 through a call, store and exit with it.
+    /// The instruction [`hello_with`] issues its `ID` hypercall with.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum IdCall {
+        /// `VMCALL`: Intel's encoding, `#UD` on AMD, taken as the hypercall
+        /// either way.
+        Vmcall,
+        /// `VMMCALL`: AMD's encoding.
+        Vmmcall,
+    }
+
+    /// [`hello_with`] calling `ID` with `VMCALL` (the cross-vendor path).
     pub fn hello() -> Image {
+        hello_with(IdCall::Vmcall)
+    }
+
+    /// Print [`HELLO`] on the console port, check the hypervisor's CPUID
+    /// signature, call `ID` with `id` and an unknown hypercall with
+    /// `VMMCALL`, sum 1..=100 through a call, store and exit with it.
+    ///
+    /// Under nested KVM (a VMRUN guest inside a KVM guest) `VMCALL` never
+    /// reaches the guest's hypervisor as `#UD`: KVM keeps the `#UD` it
+    /// intercepts for itself and rewrites the instruction into `VMMCALL` in
+    /// guest memory (`KVM_X86_QUIRK_FIX_HYPERCALL_INSN`). On r-x code that
+    /// write is a nested page fault, so hardware-backend tests use
+    /// [`IdCall::Vmmcall`].
+    pub fn hello_with(id: IdCall) -> Image {
         let d = DATA_GPA as u32;
         let mut a = Asm::new(CODE_GPA as u32);
         let (print, printed, fail, sum, add7) = (a.label(), a.label(), a.label(), a.label(), a.label());
@@ -250,7 +272,12 @@ pub mod samples {
         a.out_al(0xE9).inc(ESI).jmp(print);
         a.bind(printed).mov_ri(EAX, 0x4000_0000).cpuid();
         a.alu_ri(AluOp::Cmp, EBX, u32::from_le_bytes(*b"Popc")).jcc(cc::NE, fail);
-        a.mov_ri(EAX, hypercall::ID).vmcall().store(d + SUM_AT as u32 + 4, EAX);
+        a.mov_ri(EAX, hypercall::ID);
+        match id {
+            IdCall::Vmcall => a.vmcall(),
+            IdCall::Vmmcall => a.vmmcall(),
+        };
+        a.store(d + SUM_AT as u32 + 4, EAX);
         a.mov_ri(EAX, 99).vmmcall().alu_ri(AluOp::Cmp, EAX, hypercall::ENOSYS).jcc(cc::NE, fail);
         a.mov_ri(EAX, 0).mov_ri(ECX, 100);
         a.bind(sum).alu_rr(AluOp::Add, EAX, ECX).dec(ECX).jcc(cc::NE, sum);

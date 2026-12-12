@@ -222,17 +222,23 @@ fn interpreter_flags_and_branches() {
 
 #[test]
 fn guests_run_deterministically_on_every_backend() {
-    let img = samples::hello();
     let mut results = Vec::new();
-    for (svm, slice) in [(false, 20_000), (false, 7), (true, 20_000), (true, 3)] {
+    // `ID` through VMCALL (#UD on AMD) and through VMMCALL: both encodings are
+    // three bytes, so registers and exits must match exactly.
+    let ids = [samples::IdCall::Vmcall, samples::IdCall::Vmmcall];
+    for (id, (svm, slice)) in ids
+        .into_iter()
+        .flat_map(|id| [(false, 20_000), (false, 7), (true, 20_000), (true, 3)].into_iter().map(move |b| (id, b)))
+    {
+        let img = samples::hello_with(id);
         let mut v = vm(&img, svm, slice);
-        assert_eq!(run_to_end(&mut v), Outcome::Exited(samples::HELLO_RESULT), "svm {svm} slice {slice}");
+        assert_eq!(run_to_end(&mut v), Outcome::Exited(samples::HELLO_RESULT), "{id:?} svm {svm} slice {slice}");
         assert_eq!(v.console(), samples::HELLO.as_bytes());
         let mut sum = [0u8; 8];
         assert!(v.peek(DATA_GPA + samples::SUM_AT, &mut sum));
         assert_eq!(u32::from_le_bytes(sum[..4].try_into().unwrap()), 5050);
         assert_eq!(u32::from_le_bytes(sum[4..].try_into().unwrap()), 7, "hypercall ID");
-        // IO per character, one CPUID, three hypercalls (VMCALL ID, unknown, EXIT).
+        // IO per character, one CPUID, three hypercalls (ID, unknown, EXIT).
         assert_eq!(v.stats().guest_visible(), (samples::HELLO.len() as u64, 0, 1, 3));
         assert_eq!(v.state(), State::Exited(5050));
         assert_eq!(v.run(10), Outcome::Exited(5050), "a finished VM stays finished");

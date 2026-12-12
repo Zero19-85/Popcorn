@@ -801,8 +801,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # XInput symbol: checkpoint + CoW snapshot, a faulting Wasm shim rewound (RAM +
                                # PopcornFS), a correct one promoted, a signed bundle exported with zero
                                # identifiers, rogue refused; 3 runs with zero leaks),
-                               # hv/hv-amd (VT-d/AMD-Vi + edu: the same guest on AMD-V VMRUN with nested paging
-                               # (TCG offers SVM) and on the emulated vCPU, five rogue guests -> -14 + HvFault,
+                               # hv/hv-amd (VT-d/AMD-Vi + edu: the same guest (`ID` via VMMCALL) on AMD-V VMRUN with
+                               # nested paging and on the emulated vCPU, its VMCALL (#UD) variant on the emulated
+                               # vCPU (nested KVM rewrites VMCALL: see Conventions), five rogue guests -> -14 + HvFault,
                                # edu passed through behind its own domain with host-frame DMA blocked and
                                # attributed (HvDmaBlocked), a spinning guest -> -11, refusals; 3 runs, zero leaks),
                                # mesh/mesh-amd (VT-d/AMD-Vi + two virtio-net-pci,iommu_platform=on NICs on one
@@ -863,6 +864,15 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   bounce-buffered).
   QEMU's NVMe completes a command *successfully* when the IOMMU dropped its DMA (bounce
   buffer, write-back error ignored): prove confinement by checking memory + the fault log.
+  **Nested KVM rewrites `VMCALL`:** when Popcorn runs under KVM (WSL2: Hyper-V -> KVM -> Popcorn),
+  a Popcorn guest's `VMCALL` never reaches Popcorn as the `#UD` that AMD silicon raises. KVM
+  intercepts `#UD` itself, keeps exceptions it intercepts (`nested_svm_exit_special`) and
+  patches the instruction into `VMMCALL` in guest memory (`KVM_X86_QUIRK_FIX_HYPERCALL_INSN`);
+  on the guest's r-x code page that write arrives as a nested page fault (write, final
+  translation) at the `VMCALL`'s own address, and the VM is stopped (`-EFAULT`). Bare metal and
+  TCG deliver the `#UD`. So the hv self-test runs its hardware-backend guest with `VMMCALL`
+  (`samples::hello_with(IdCall::Vmmcall)`) and covers `VMCALL` via `#UD` on the emulated backend
+  and in host tests. Never relax the nested page protections to let the patch through.
 - **Real hardware (USB boot):** Limine is unsigned, so Secure Boot must be off. An AMD fTPM whose
   `TPM2` start method needs ACPI methods is reported as unusable on the inventory screen (software
   PCR bank, per-boot keys), not fatal. Real-board firmware gets the same treatment: IVMD regions

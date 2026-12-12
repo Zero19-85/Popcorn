@@ -85,7 +85,7 @@ impl KGpu {
     }
 
     /// The VirtIO-GPU, mutably.
-    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+    #[cfg_attr(not(feature = "selftest-gpu"), allow(dead_code))]
     pub fn virtio_mut(&mut self) -> Option<&mut PciGpu<KPlatform>> {
         match self {
             Self::Virtio(g) => Some(g),
@@ -94,7 +94,7 @@ impl KGpu {
     }
 
     /// Pages the device's IOMMU domain maps (0 for the GOP fallback).
-    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "selftest-gpu", feature = "selftest-kv", feature = "selftest-win")), allow(dead_code))]
     pub fn mapped_pages(&self) -> usize {
         self.virtio().map_or(0, PciGpu::mapped_pages)
     }
