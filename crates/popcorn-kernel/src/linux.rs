@@ -59,7 +59,7 @@ use popcorn_linux_abi::errno::{self, Errno};
 use popcorn_linux_abi::{Config, Deferred, Dispatch, ExitStatus, Host, Linux, Progress, Prot, SystemInfo, UserSpace};
 
 use crate::gpu::{GPU, KGpu};
-use crate::storage::{NvmeDisk, NvmeLanes, STORAGE};
+use crate::storage::{NvmeLanes, RootDisk, STORAGE};
 use crate::{console, ipc, kprintln, platform};
 
 /// Scheduler process ids of Linux processes (kept apart from native ones).
@@ -161,7 +161,7 @@ struct KernelHost;
 
 impl Host for KernelHost {
     type Space = KSpace;
-    type Disk = NvmeDisk;
+    type Disk = RootDisk;
     type Gpu = KGpu;
     type Blk = NvmeLanes;
 
@@ -190,7 +190,7 @@ impl Host for KernelHost {
         kprintln!("{}", msg);
     }
 
-    fn fs<R>(&mut self, f: impl FnOnce(&mut Volume<NvmeDisk>, &mut Registry) -> R) -> Option<R> {
+    fn fs<R>(&mut self, f: impl FnOnce(&mut Volume<RootDisk>, &mut Registry) -> R) -> Option<R> {
         let mut st = STORAGE.lock();
         let vol = st.volume.as_mut()?;
         Some(with_registry(|r| f(vol, r)))
@@ -268,10 +268,19 @@ impl Host for KernelHost {
 /// control block, the machine halts instead.
 fn power(cmd: popcorn_linux_abi::power::PowerCmd) -> Result<(), Errno> {
     use popcorn_linux_abi::power::PowerCmd;
-    let committed = STORAGE.lock().volume.as_mut().map(|v| v.fs().commit());
+    let (committed, ram) = {
+        let mut st = STORAGE.lock();
+        let ram = st.volume.as_mut().is_some_and(|v| v.fs().device().ram().is_some());
+        (st.volume.as_mut().map(|v| v.fs().commit()), ram)
+    };
     if let Some(Err(e)) = committed {
         kprintln!("  power       volume commit failed: {:?}; refusing", e);
         return Err(errno::EIO);
+    }
+    if ram {
+        // A RAM root (boot module) is committed to its RAM copy only: the
+        // module and the stick it came from are never written.
+        kprintln!("  power       RAM root: committed in RAM only; its contents end with this boot");
     }
     match cmd {
         PowerCmd::Restart => {

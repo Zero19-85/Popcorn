@@ -27,7 +27,7 @@ use popcorn_fs::service::{Volume, open};
 use popcorn_fs::{BlockDevice, FsError, PopcornFs, blake3};
 use popcorn_nvme::hw::PciNvme;
 
-use crate::storage::{self, NSID, NvmeDisk, STORAGE};
+use crate::storage::{self, NSID, NvmeDisk, RootDisk, STORAGE};
 use crate::{ipc, kprintln, platform};
 
 const MARKER: &str = "/selftest/marker";
@@ -63,7 +63,7 @@ fn wait_until(ms: u64, mut f: impl FnMut() -> bool) -> bool {
 }
 
 /// Run `f` on the served volume with the registry (lock order STORAGE -> registry).
-fn with_volume<R>(f: impl FnOnce(&mut Volume<NvmeDisk>, &mut Registry) -> R) -> R {
+fn with_volume<R>(f: impl FnOnce(&mut Volume<RootDisk>, &mut Registry) -> R) -> R {
     let mut st = STORAGE.lock();
     let vol = st.volume.as_mut().expect("selftest: no volume served");
     with_registry(|r| f(vol, r))
@@ -240,7 +240,7 @@ fn first_boot() {
     controller_checks(&nvme);
 
     // Format and serve.
-    let mut disk = NvmeDisk::new(nvme, NSID).expect("selftest: disk");
+    let mut disk = RootDisk::Nvme(NvmeDisk::new(nvme, NSID).expect("selftest: disk"));
     let uuid: [u8; 16] = blake3::hash(&platform::now_ns().to_le_bytes()).as_bytes()[..16].try_into().expect("16");
     PopcornFs::format(&mut disk, uuid).expect("selftest: format");
     let blocks = disk.block_count();
@@ -342,6 +342,7 @@ fn first_boot() {
         let obj = fs.lookup(DATA).expect("lookup");
         let (block, _) = fs.locate(obj, 0).expect("locate").expect("extent");
         let disk = fs.device();
+        let disk = disk.nvme().expect("selftest: NVMe root");
         let (lba, c) = (disk.lba(block), disk.nvme().controller());
         let mut raw = alloc::vec![0u8; 4096];
         c.read(0, NSID, lba, &mut raw).expect("raw read");
@@ -389,7 +390,7 @@ fn first_boot() {
         with_registry(|r| r.lookup(app, file, Rights::READ)).is_err(),
         "selftest: file capability outlived the volume"
     );
-    let nvme = fs.unmount().expect("selftest: unmount").into_nvme();
+    let nvme = fs.unmount().expect("selftest: unmount").into_nvme().expect("selftest: NVMe root").into_nvme();
     let nvme = Arc::try_unwrap(nvme).unwrap_or_else(|_| panic!("selftest: controller still shared"));
     let (addr, old_domain) = (nvme.addr(), nvme.domain());
     nvme.detach().expect("selftest: detach");
@@ -413,7 +414,7 @@ fn first_boot() {
 /// What boot 1 leaves on the volume. `same_key`: the volume key is the one
 /// boot 1 MAC'd the attribute with (always within a boot; across a reboot
 /// only if the machine key is persistent, i.e. sealed in TPM NV).
-fn verify_volume(fs: &mut PopcornFs<NvmeDisk>, digest: popcorn_fs::Digest, same_key: bool) {
+fn verify_volume(fs: &mut PopcornFs<RootDisk>, digest: popcorn_fs::Digest, same_key: bool) {
     assert_eq!(fs.read_file(MARKER).expect("selftest: marker"), MARKER_DATA);
     assert_eq!(fs.read_file(DATA).expect("selftest: data"), pattern(1, DATA_LEN));
     assert_eq!(fs.read_file(ROLLED).expect("selftest: rolled-back marker"), b"yes");

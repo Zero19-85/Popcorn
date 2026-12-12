@@ -79,6 +79,124 @@ impl MemoryRegion {
 
 const NAME_CAP: usize = 64;
 
+/// Most boot modules recorded (`module_path:` entries in `limine.conf`).
+pub const MAX_MODULES: usize = 8;
+/// Longest module path kept (longer paths are cut).
+const MODULE_PATH_CAP: usize = 128;
+
+/// A file the bootloader loaded next to the kernel (`module_path:` in
+/// `limine.conf`), e.g. a root volume image.
+///
+/// Its bytes stay where the bootloader put them: a range of
+/// [`MemoryKind::KernelAndModules`] memory, mapped read-only in the HHDM and
+/// never handed out as RAM. Safe code reads them only by copy
+/// ([`Module::read`]); nothing can write them.
+#[derive(Clone, Copy)]
+pub struct Module {
+    /// Physical start.
+    pa: u64,
+    /// Its HHDM address (`hhdm + pa`).
+    va: u64,
+    len: u64,
+    path: [u8; MODULE_PATH_CAP],
+    path_len: usize,
+}
+
+impl Module {
+    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+    const EMPTY: Self = Self { pa: 0, va: 0, len: 0, path: [0; MODULE_PATH_CAP], path_len: 0 };
+
+    /// A module at physical `[pa, pa + len)`, or `None` unless that range is
+    /// non-empty and covered, without gaps, by `KernelAndModules` regions of
+    /// `regions` (so it is mapped read-only in the HHDM and is never RAM
+    /// that the frame hands out).
+    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+    pub(crate) fn new(regions: &[MemoryRegion], hhdm: u64, pa: u64, len: u64, path: &[u8]) -> Option<Self> {
+        let end = pa.checked_add(len)?;
+        hhdm.checked_add(end)?;
+        if len == 0 {
+            return None;
+        }
+        let mut at = pa;
+        while at < end {
+            let r = regions.iter().find(|r| r.base <= at && at < r.end())?;
+            if r.kind != MemoryKind::KernelAndModules {
+                return None;
+            }
+            at = r.end();
+        }
+        let mut m = Self { pa, va: hhdm + pa, len, ..Self::EMPTY };
+        for &b in path.iter().take(MODULE_PATH_CAP) {
+            // Printable ASCII only, so `path()` is always valid UTF-8.
+            m.path[m.path_len] = if (0x20..0x7f).contains(&b) { b } else { b'?' };
+            m.path_len += 1;
+        }
+        Some(m)
+    }
+
+    /// The path it was loaded from, as the bootloader reports it (e.g.
+    /// `/boot/rootfs.img`).
+    pub fn path(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.path_len]).unwrap_or("?")
+    }
+
+    /// Size in bytes.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Never true: empty modules are not recorded.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Physical start address (for logs).
+    pub fn phys(&self) -> u64 {
+        self.pa
+    }
+
+    /// Copy the `out.len()` bytes at `offset` into `out`. `false` (and
+    /// nothing copied) if that range is not inside the module.
+    pub fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(out.len() as u64) else { return false };
+        if end > self.len {
+            return false;
+        }
+        if out.is_empty() {
+            return true;
+        }
+        #[cfg(target_os = "none")]
+        {
+            // SAFETY: `new` checked that `[pa, pa + len)` lies in
+            // KernelAndModules regions, which `paging` maps read-only in the
+            // HHDM at `va` and `mem` never hands out, so the source is mapped,
+            // initialised and never written while the kernel runs; `end <=
+            // len` keeps the copy inside it; `out` is a distinct, writable
+            // buffer of exactly the copied length.
+            unsafe {
+                core::ptr::copy_nonoverlapping((self.va + offset) as *const u8, out.as_mut_ptr(), out.len());
+            }
+            true
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            // Host builds never record a module (no bootloader).
+            let _ = self.va;
+            false
+        }
+    }
+}
+
+impl fmt::Debug for Module {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Module")
+            .field("path", &self.path())
+            .field("phys", &format_args!("{:#x}", self.pa))
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
 /// Everything the frame learned from the bootloader.
 pub struct BootInfo {
     pub(crate) hhdm_offset: u64,
@@ -88,6 +206,11 @@ pub struct BootInfo {
     pub(crate) framebuffer: Option<Framebuffer>,
     pub(crate) bootloader: [u8; NAME_CAP],
     pub(crate) bootloader_len: usize,
+    pub(crate) modules: [Module; MAX_MODULES],
+    pub(crate) module_count: usize,
+    /// Modules the bootloader reported but the frame refused (outside
+    /// KernelAndModules memory, empty, or beyond [`MAX_MODULES`]).
+    pub(crate) modules_refused: usize,
 }
 
 impl BootInfo {
@@ -101,6 +224,9 @@ impl BootInfo {
             framebuffer: None,
             bootloader: [0; NAME_CAP],
             bootloader_len: 0,
+            modules: [Module::EMPTY; MAX_MODULES],
+            module_count: 0,
+            modules_refused: 0,
         }
     }
 
@@ -123,6 +249,17 @@ impl BootInfo {
     /// The primary GOP linear framebuffer, if one was provided and is 32 bpp RGB.
     pub fn framebuffer(&self) -> Option<Framebuffer> {
         self.framebuffer
+    }
+
+    /// Files loaded next to the kernel (`module_path:`), in `limine.conf`
+    /// order.
+    pub fn modules(&self) -> &[Module] {
+        &self.modules[..self.module_count]
+    }
+
+    /// Modules reported by the bootloader but refused (see [`Module`]).
+    pub fn modules_refused(&self) -> usize {
+        self.modules_refused
     }
 
     /// Bootloader name and version, e.g. `"Limine 8.7.0"`.
@@ -150,6 +287,7 @@ impl fmt::Debug for BootInfo {
             .field("hhdm_offset", &format_args!("{:#x}", self.hhdm_offset))
             .field("regions", &self.region_count)
             .field("framebuffer", &self.framebuffer)
+            .field("modules", &self.modules())
             .finish()
     }
 }
@@ -196,4 +334,44 @@ pub fn info() -> Option<&'static BootInfo> {
     // SAFETY: `ready` is only set after the value was fully initialised, and it
     // is never written again (see `publish`).
     Some(unsafe { (*BOOT.info.get()).assume_init_ref() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HHDM: u64 = 0xffff_8000_0000_0000;
+
+    fn map() -> [MemoryRegion; 4] {
+        [
+            MemoryRegion { base: 0x10_0000, len: 0x70_0000, kind: MemoryKind::Usable },
+            MemoryRegion { base: 0x80_0000, len: 0x20_0000, kind: MemoryKind::KernelAndModules },
+            MemoryRegion { base: 0xa0_0000, len: 0x40_0000, kind: MemoryKind::KernelAndModules },
+            MemoryRegion { base: 0xe0_0000, len: 0x10_0000, kind: MemoryKind::BootloaderReclaimable },
+        ]
+    }
+
+    #[test]
+    fn modules_must_lie_in_kernel_and_modules_memory() {
+        let map = map();
+        let m = Module::new(&map, HHDM, 0x90_0000, 0x20_0000, b"/boot/rootfs.img").expect("spans two regions");
+        assert_eq!((m.phys(), m.len(), m.path()), (0x90_0000, 0x20_0000, "/boot/rootfs.img"));
+        assert!(!m.is_empty());
+        assert!(Module::new(&map, HHDM, 0x80_0000, 0x60_0000, b"x").is_some(), "exactly both regions");
+        assert!(Module::new(&map, HHDM, 0x80_0000, 0x60_0001, b"x").is_none(), "one byte into bootloader memory");
+        assert!(Module::new(&map, HHDM, 0x7f_f000, 0x2000, b"x").is_none(), "starts in usable RAM");
+        assert!(Module::new(&map, HHDM, 0x80_0000, 0, b"x").is_none(), "empty");
+        assert!(Module::new(&map, HHDM, 0x200_0000, 0x1000, b"x").is_none(), "outside the map");
+        assert!(Module::new(&map, HHDM, u64::MAX - 0xfff, 0x2000, b"x").is_none(), "wraps");
+        assert!(Module::new(&map, u64::MAX - 0x10_0000, 0x80_0000, 0x1000, b"x").is_none(), "HHDM address wraps");
+        let odd = Module::new(&map, HHDM, 0x80_0000, 0x1000, b"/a\x01\xffb").expect("module");
+        assert_eq!(odd.path(), "/a??b", "non-printable bytes replaced");
+        let long = [b'a'; 300];
+        assert_eq!(Module::new(&map, HHDM, 0x80_0000, 0x1000, &long).expect("module").path().len(), MODULE_PATH_CAP);
+        // Bounds of a read (host builds copy nothing, but refuse the same).
+        let mut buf = [0u8; 16];
+        assert!(!m.read(0x20_0000 - 8, &mut buf), "past the end");
+        assert!(!m.read(u64::MAX - 4, &mut buf), "offset overflow");
+        assert!(m.read(0x20_0000, &mut []), "empty read at the end");
+    }
 }

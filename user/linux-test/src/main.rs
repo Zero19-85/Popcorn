@@ -26,6 +26,9 @@
 //! * `snap DIR CTL`: the subject of the live-checkpoint self-test (memory,
 //!   a sleeping helper thread, files and an open descriptor; mutated and
 //!   verified on command, reports in `CTL/state.<pid>`).
+//! * `ramroot RUN`: on a RAM root (a boot module): writes
+//!   `/tmp/ramroot-marker` and reads it back; run 1 must find it absent
+//!   (nothing survives a boot), later runs of the same boot find it.
 //! * tools: `echo`, `cat`, `wc`, `upper`, `ls`, `ps`, `sleep`, `exit`,
 //!   `true`, `false`.
 
@@ -83,12 +86,44 @@ fn main() -> ExitCode {
         "unix-peer" => desktop::peer(),
         "unix-client" => desktop::client(rest),
         "reboot" => desktop::reboot(rest),
+        "ramroot" => ramroot(rest),
         other => {
             eprintln!("lxtest: unknown command '{other}'");
             127
         }
     };
     ExitCode::from(code as u8)
+}
+
+/// `ramroot RUN`: write a file under `/tmp` on the RAM root and read it
+/// back. Run 1 of a boot must not find it (the previous boot's copy is
+/// gone); later runs of the same boot must.
+fn ramroot(args: &[String]) -> i32 {
+    const MARK: &str = "/tmp/ramroot-marker";
+    let run: u32 = args.first().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let found = fs::metadata(MARK).is_ok();
+    if found != (run > 1) {
+        println!("lxtest-ramroot: run {run}: {MARK} {}", if found { "survived from earlier" } else { "missing" });
+        return 1;
+    }
+    let text = format!("lxtest ramroot run {run}\n");
+    if let Err(e) = fs::write(MARK, &text) {
+        println!("lxtest-ramroot: write {MARK}: {e}");
+        return 1;
+    }
+    match fs::read_to_string(MARK) {
+        Ok(t) if t == text => {
+            println!(
+                "lxtest-ramroot: run {run}: {MARK} {} at start; written and read back",
+                if found { "present (this boot)" } else { "absent" }
+            );
+            0
+        }
+        other => {
+            println!("lxtest-ramroot: read back {MARK}: {other:?}");
+            1
+        }
+    }
 }
 
 /// Shell-style status: the exit code, or 128 + the signal.

@@ -123,6 +123,9 @@ pub fn run() {
     #[cfg(feature = "selftest-linux")]
     crate::linuxtest::run();
 
+    #[cfg(feature = "selftest-ramroot")]
+    crate::linuxtest::ramroot();
+
     #[cfg(feature = "selftest-gpu")]
     crate::gputest::run();
 

@@ -60,6 +60,13 @@ options:
                  IOMMU); the kernel runs /sbin/init from it
   --usb          (run) boot the USB image (as a USB stick on an xHCI
                  controller) instead of the ISO
+  --rootfs       (iso/usb-image/run) build the Linux userland image (as
+                 `disk`) and ship it as the Limine module /boot/rootfs.img:
+                 without an NVMe PopcornFS volume the kernel mounts it in RAM
+                 (writable, volatile: nothing is written back)
+  --rootfs-image IMG
+                 (iso/usb-image/run) like --rootfs, with an existing PopcornFS
+                 image
   -- <args>      (run) extra arguments passed straight to QEMU
 
 environment overrides:
@@ -80,6 +87,10 @@ struct Opts {
     list: bool,
     linux: bool,
     usb: bool,
+    /// Ship the Linux userland image as the root module.
+    rootfs: bool,
+    /// Ship this PopcornFS image as the root module.
+    rootfs_image: Option<PathBuf>,
     positional: Vec<String>,
     qemu_extra: Vec<OsString>,
 }
@@ -101,6 +112,14 @@ fn main() -> ExitCode {
             Some("--list") => opts.list = true,
             Some("--linux") => opts.linux = true,
             Some("--usb") => opts.usb = true,
+            Some("--rootfs") => opts.rootfs = true,
+            Some("--rootfs-image") => match args.next() {
+                Some(p) => opts.rootfs_image = Some(PathBuf::from(p)),
+                None => {
+                    eprintln!("--rootfs-image needs a PopcornFS image path\n\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
             Some("--memory") => match args.next().and_then(|a| a.into_string().ok()) {
                 Some(m) => opts.memory = Some(m),
                 None => {
@@ -428,6 +447,52 @@ fn copy(from: &Path, to: &Path) -> Result {
     fs::copy(from, to).map(|_| ()).map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))
 }
 
+/// Where the root image module goes on the boot medium (ISO or ESP), and
+/// the path `limine.conf` loads it from.
+const ROOTFS_MODULE: &str = "boot/rootfs.img";
+
+/// The root image to ship as a Limine module, if any: `--rootfs-image`, or
+/// with `--rootfs` a freshly built Linux userland image.
+fn rootfs_image(opts: &Opts) -> Result<Option<PathBuf>> {
+    if let Some(p) = &opts.rootfs_image {
+        if !p.is_file() {
+            return Err(format!("--rootfs-image {}: no such file", p.display()));
+        }
+        return Ok(Some(p.clone()));
+    }
+    if !opts.rootfs {
+        return Ok(None);
+    }
+    let img = out_dir().join("rootfs.img");
+    disk::make_linux_disk(&img, LINUX_DISK_MIB)?;
+    Ok(Some(img))
+}
+
+/// `boot/limine.conf`, plus a `module_path:` line for [`ROOTFS_MODULE`]
+/// right after the kernel's `path:` when `module` (Limine refuses to boot
+/// an entry whose module file is missing, so the line is only added when the
+/// file is shipped).
+fn limine_conf(module: bool) -> Result<Vec<u8>> {
+    let conf = fs::read_to_string(root().join("boot/limine.conf")).map_err(|e| format!("boot/limine.conf: {e}"))?;
+    if module { with_module(&conf).map(String::into_bytes) } else { Ok(conf.into_bytes()) }
+}
+
+fn with_module(conf: &str) -> Result<String> {
+    let kernel = format!("path: boot():/boot/{KERNEL_BIN}");
+    let mut out = String::new();
+    let mut added = false;
+    for line in conf.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !added && line.trim() == kernel {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            out.push_str(&format!("{indent}module_path: boot():/{ROOTFS_MODULE}\n"));
+            added = true;
+        }
+    }
+    if added { Ok(out) } else { Err(format!("boot/limine.conf has no `{kernel}` line")) }
+}
+
 /// Package a UEFI-only El Torito ISO. No BIOS boot image is embedded and
 /// `limine bios-install` is never run.
 fn iso(opts: &Opts) -> Result<PathBuf> {
@@ -448,7 +513,12 @@ fn iso(opts: &Opts) -> Result<PathBuf> {
         fs::remove_dir_all(&iso_root).map_err(|e| e.to_string())?;
     }
     copy(&elf, &iso_root.join("boot").join(KERNEL_BIN))?;
-    copy(&root().join("boot/limine.conf"), &iso_root.join("boot/limine/limine.conf"))?;
+    let rootfs = rootfs_image(opts)?;
+    fs::create_dir_all(iso_root.join("boot/limine")).map_err(|e| e.to_string())?;
+    fs::write(iso_root.join("boot/limine/limine.conf"), limine_conf(rootfs.is_some())?).map_err(|e| e.to_string())?;
+    if let Some(img) = &rootfs {
+        copy(img, &iso_root.join(ROOTFS_MODULE))?;
+    }
     copy(&limine.join("limine-uefi-cd.bin"), &iso_root.join("boot/limine/limine-uefi-cd.bin"))?;
     copy(&limine.join("BOOTX64.EFI"), &iso_root.join("EFI/BOOT/BOOTX64.EFI"))?;
 
@@ -485,11 +555,15 @@ fn usb_image(opts: &Opts, img: &Path) -> Result {
     if !limine.exists() {
         return Err(format!("{} not found; run `cargo xtask fetch-limine` or set LIMINE_DIR", limine.display()));
     }
-    let files = [
+    let rootfs = rootfs_image(opts)?;
+    let mut files = vec![
         ("EFI/BOOT/BOOTX64.EFI", read(&limine)?),
-        ("boot/limine/limine.conf", read(&root().join("boot/limine.conf"))?),
+        ("boot/limine/limine.conf", limine_conf(rootfs.is_some())?),
         ("boot/popcorn-kernel", read(&elf)?),
     ];
+    if let Some(img) = &rootfs {
+        files.push((ROOTFS_MODULE, read(img)?));
+    }
     let bytes = usb::build_image(&files, USB_IMAGE_MIB)?;
     if let Some(parent) = img.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -701,6 +775,10 @@ struct SelfTest {
     /// Inject keyboard + mouse input over QMP whenever the guest prints
     /// [`screen::HID_READY`].
     hid_input: bool,
+    /// Ship a fresh Linux userland image as the root module (no NVMe):
+    /// both boots must report its BLAKE3 unchanged, and the boot medium must
+    /// hash the same after them.
+    ramroot: bool,
 }
 
 const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
@@ -722,6 +800,7 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -860,6 +939,7 @@ const fn smp_case(
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -926,6 +1006,43 @@ const LINUX_REBOOT_EXPECT: &[&str] = &[
 
 /// The Linux userland on NVMe behind the IOMMU `qemu` adds, booted twice
 /// (the boot counter on PopcornFS must survive).
+/// Every boot of a `ramroot` case starts from the same untouched module:
+/// the boot counter is at 1 again and the `/tmp` marker is gone.
+const RAMROOT_EXPECT: &[&str] = &[
+    "storage     no NVMe controller",
+    "rootfs.img in RAM (volatile, ",
+    "writes stay in RAM, the module is never written",
+    "linux       personality agent",
+    "selftest: ramroot root = module ",
+    "/tmp/ramroot-marker absent at boot",
+    "init: run 1 (counter persisted in /var/boot-count on PopcornFS)",
+    "suite: all 11 tests passed",
+    "lxtest-ramroot: run 1: /tmp/ramroot-marker absent at start; written and read back",
+    "init: run 2 (counter persisted",
+    "lxtest-ramroot: run 2: /tmp/ramroot-marker present (this boot) at start; written and read back",
+    "init: run 3 (counter persisted",
+    "lxtest-ramroot: run 3: /tmp/ramroot-marker present (this boot) at start; written and read back",
+    "selftest: ramroot third run left every count as the second: zero leaks",
+    "unchanged after writes and a commit",
+    "selftest: ramroot OK",
+    "  root        PopcornFS on module ",
+    BOOT_COMPLETE,
+];
+
+/// The Linux image as a Limine root module in RAM, no NVMe, under the IOMMU
+/// `qemu` names; booted from the USB image (`usb`) or the ISO, twice.
+const fn ramroot_case(name: &'static str, qemu: &'static [&'static str], usb: bool) -> SelfTest {
+    SelfTest {
+        qemu,
+        feature: "ramroot",
+        memory: "1G",
+        usb,
+        ramroot: true,
+        reboot_expect: RAMROOT_EXPECT,
+        ..case(name, EXIT_FINISHED, RAMROOT_EXPECT)
+    }
+}
+
 const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: bool) -> SelfTest {
     SelfTest {
         name,
@@ -945,6 +1062,7 @@ const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: 
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -992,6 +1110,7 @@ const fn attest_case(name: &'static str, qemu: &'static [&'static str]) -> SelfT
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -1167,6 +1286,7 @@ const fn mesh_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -1192,6 +1312,7 @@ const fn hv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest 
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -1216,6 +1337,7 @@ const fn ext_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -1255,6 +1377,7 @@ const fn snap_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -1299,6 +1422,7 @@ const fn adapt_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTe
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -1351,6 +1475,7 @@ const fn gpu_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -1403,6 +1528,7 @@ const fn win_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -1450,6 +1576,7 @@ const fn kv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest 
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -1473,6 +1600,7 @@ const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     }
 }
 
@@ -1556,6 +1684,7 @@ const SELFTESTS: &[SelfTest] = &[
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     },
     SelfTest {
         name: "paging-4level",
@@ -1575,6 +1704,7 @@ const SELFTESTS: &[SelfTest] = &[
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     },
     case(
         "wx-rodata",
@@ -1622,6 +1752,7 @@ const SELFTESTS: &[SelfTest] = &[
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     },
     case(
         "thread-stack-overflow",
@@ -1646,6 +1777,7 @@ const SELFTESTS: &[SelfTest] = &[
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     },
     SelfTest {
         name: "smp-4level",
@@ -1665,6 +1797,7 @@ const SELFTESTS: &[SelfTest] = &[
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     },
     SelfTest {
         name: "smp-topology",
@@ -1691,6 +1824,7 @@ const SELFTESTS: &[SelfTest] = &[
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     },
     SelfTest {
         name: "xapic",
@@ -1710,6 +1844,7 @@ const SELFTESTS: &[SelfTest] = &[
         usb: false,
         no_x2apic: true,
         hid_input: false,
+        ramroot: false,
     },
     SelfTest {
         name: "iommu",
@@ -1729,6 +1864,7 @@ const SELFTESTS: &[SelfTest] = &[
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     },
     SelfTest {
         name: "iommu-amd",
@@ -1748,6 +1884,7 @@ const SELFTESTS: &[SelfTest] = &[
         usb: false,
         no_x2apic: false,
         hid_input: false,
+        ramroot: false,
     },
     nvme_case("nvme", &["-device", "intel-iommu"]),
     nvme_case("nvme-amd", &["-device", "amd-iommu,dma-remap=on"]),
@@ -1758,6 +1895,8 @@ const SELFTESTS: &[SelfTest] = &[
     linux_case("linux", &["-device", "intel-iommu"], false),
     linux_case("linux-amd", &["-device", "amd-iommu,dma-remap=on"], false),
     linux_case("linux-4level", &["-device", "intel-iommu"], true),
+    ramroot_case("ramroot", &["-device", "intel-iommu"], true),
+    ramroot_case("ramroot-amd", &["-device", "amd-iommu,dma-remap=on"], false),
     gpu_case("gpu", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
     gpu_case("gpu-amd", &["-device", "amd-iommu,dma-remap=on", "-device", GPU_DEVICE]),
     win_case("win", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
@@ -2071,6 +2210,26 @@ fn check_rtc_date(log: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// Lower-case hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Both boots of a `ramroot` case must report the module's BLAKE3 as the
+/// root image file hashes on the host (the kernel hashes the module after
+/// its writes and a commit).
+fn check_ramroot(img: &Path, logs: &[&str]) -> std::result::Result<String, String> {
+    let bytes = fs::read(img).map_err(|e| format!("{}: {e}", img.display()))?;
+    let want =
+        format!("BLAKE3 {} unchanged after writes and a commit", hex(popcorn_fs::blake3::hash(&bytes).as_bytes()));
+    for (i, log) in logs.iter().enumerate() {
+        if !log.contains(&want) {
+            return Err(format!("boot {}: the module digest is not the image file's ({want:?})", i + 1));
+        }
+    }
+    Ok(format!("module BLAKE3 matches {} on both boots", img.display()))
+}
+
 /// The terminal's `TIOCGWINSZ` (`lxtest desktop`'s `winsize` line) must be
 /// the framebuffer console's grid from the kernel's `framebuffer` boot line
 /// (`console CxR cells`), on every run.
@@ -2156,7 +2315,15 @@ fn selftest(opts: &Opts) -> Result {
             qemu_extra.push("-qmp".into());
             qemu_extra.push(format!("unix:{},server=on,wait=off", qmp.display()).into());
         }
+        let rootfs = if case.ramroot {
+            let img = logs.join(format!("{}-rootfs.img", case.name));
+            disk::make_linux_disk(&img, LINUX_DISK_MIB)?;
+            Some(img)
+        } else {
+            None
+        };
         let case_opts = Opts {
+            rootfs_image: rootfs.clone(),
             release: opts.release,
             headless: true,
             no_kvm: opts.no_kvm,
@@ -2177,6 +2344,13 @@ fn selftest(opts: &Opts) -> Result {
             iso = self::iso(&case_opts)?;
             Media::Iso(&iso)
         };
+        let medium_digest = |m: &Media<'_>| -> Result<String> {
+            let path = match m {
+                Media::Iso(p) | Media::Usb(p) => p,
+            };
+            fs::read(path).map(|b| hex(popcorn_fs::blake3::hash(&b).as_bytes())).map_err(|e| e.to_string())
+        };
+        let medium_before = if case.ramroot { Some(medium_digest(&media)?) } else { None };
         let started = Instant::now();
         let shot = case.screenshot.then_some((qmp.as_path(), ppm.as_path()));
         let input = case.hid_input.then_some(qmp.as_path());
@@ -2211,6 +2385,23 @@ fn selftest(opts: &Opts) -> Result {
             problems.extend(
                 check_selftest(&again, code, &log, guest_la57(opts)).into_iter().map(|p| format!("second boot: {p}")),
             );
+            if let Some(img) = &rootfs {
+                let first = fs::read_to_string(&log_path).unwrap_or_default();
+                match check_ramroot(img, &[&first, &log]) {
+                    Ok(note) => notes.push(note),
+                    Err(e) => problems.push(e),
+                }
+            }
+        }
+        if let Some(before) = &medium_before
+            && problems.is_empty()
+        {
+            let after = medium_digest(&media)?;
+            if &after == before {
+                notes.push(format!("boot medium unchanged after both boots (BLAKE3 {}...)", &after[..16]));
+            } else {
+                problems.push(format!("the boot medium changed: BLAKE3 {before} -> {after}"));
+            }
         }
         let secs = started.elapsed().as_secs_f32();
         if problems.is_empty() {
@@ -2318,6 +2509,38 @@ mod date_tests {
         assert_eq!(utc_date(1_798_761_599), "2026-12-31");
         assert!(check_rtc_date("  rtc         1999-01-01 00:00:00 UTC").is_err());
         assert!(check_rtc_date("no clock").is_err());
+    }
+}
+
+#[cfg(test)]
+mod rootfs_tests {
+    use super::*;
+
+    #[test]
+    fn limine_conf_gains_the_module_after_the_kernel() {
+        let conf = "timeout: 0\n\n/Popcorn Framekernel\n    protocol: limine\n    path: boot():/boot/popcorn-kernel\n";
+        let out = with_module(conf).expect("kernel line");
+        assert!(out.ends_with("    path: boot():/boot/popcorn-kernel\n    module_path: boot():/boot/rootfs.img\n"));
+        assert!(with_module("timeout: 0\n").is_err(), "no kernel entry");
+        // The real file: exactly one module line.
+        let real = String::from_utf8(limine_conf(true).expect("conf")).expect("utf-8");
+        assert_eq!(real.matches("module_path:").count(), 1);
+        assert!(!String::from_utf8(limine_conf(false).expect("conf")).expect("utf-8").contains("module_path"));
+    }
+
+    #[test]
+    fn ramroot_digest_must_match_the_image() {
+        let dir = std::env::temp_dir().join(format!("popcorn-xtask-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let img = dir.join("rootfs.img");
+        fs::write(&img, b"not really a volume").expect("write");
+        let good = format!(
+            "BLAKE3 {} unchanged after writes and a commit",
+            hex(popcorn_fs::blake3::hash(b"not really a volume").as_bytes())
+        );
+        assert!(check_ramroot(&img, &[&good, &good]).is_ok());
+        assert!(check_ramroot(&img, &[&good, "BLAKE3 00 unchanged after writes and a commit"]).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

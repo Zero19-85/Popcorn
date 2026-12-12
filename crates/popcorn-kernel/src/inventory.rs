@@ -47,6 +47,7 @@ pub fn print(boot: &BootInfo) {
     time_line();
     cpu_lines();
     memory_line(boot);
+    root_line();
     security_lines();
     device_lines();
     pci_lines(cols);
@@ -113,6 +114,15 @@ fn memory_line(boot: &BootInfo) {
         None => "no usable GOP framebuffer (serial only)".into(),
     };
     kprintln!("  memory      {} usable RAM (top {:#x}); {}", Bytes(stats.usable), stats.top_of_ram, display);
+}
+
+/// Where the root volume came from (a RAM root from a boot module is
+/// volatile: say so).
+fn root_line() {
+    match crate::storage::root_source() {
+        Some(src) => kprintln!("  root        PopcornFS on {}", src),
+        None => kprintln!("  root        \x1b[93mno PopcornFS volume (no /sbin/init)\x1b[0m"),
+    }
 }
 
 fn security_lines() {

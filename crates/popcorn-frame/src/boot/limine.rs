@@ -4,7 +4,7 @@
 use core::cell::UnsafeCell;
 use core::ptr;
 
-use super::{BootInfo, MAX_MEMORY_REGIONS, MemoryKind, MemoryRegion};
+use super::{BootInfo, MAX_MEMORY_REGIONS, MAX_MODULES, MemoryKind, MemoryRegion, Module};
 use crate::framebuffer::{Framebuffer, PixelFormat};
 
 const BASE_REVISION: u64 = 3;
@@ -240,6 +240,39 @@ static MP_REQUEST: Bootloader<MpRequest> = Bootloader::new(MpRequest {
     flags: LIMINE_MP_X2APIC,
 });
 
+/// `struct limine_file` (the fields Popcorn reads come first).
+#[repr(C)]
+struct LimineFile {
+    revision: u64,
+    address: *const u8,
+    size: u64,
+    path: *const u8,
+    cmdline: *const u8,
+    media_type: u32,
+    unused: u32,
+    tftp_ip: u32,
+    tftp_port: u32,
+    partition_index: u32,
+    mbr_disk_id: u32,
+    gpt_disk_uuid: [u8; 16],
+    gpt_part_uuid: [u8; 16],
+    part_uuid: [u8; 16],
+}
+
+#[repr(C)]
+struct ModuleResponse {
+    revision: u64,
+    module_count: u64,
+    modules: *const *const LimineFile,
+}
+
+/// Files listed as `module_path:` in `limine.conf` (request revision 0: no
+/// internal modules).
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MODULE_REQUEST: Bootloader<Request<ModuleResponse>> =
+    Request::new(request_id(0x3e7e_2797_02be_32af, 0xca1c_4f3b_d128_0cee));
+
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END_MARKER: Bootloader<[u64; 2]> = Bootloader::new([0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62]);
@@ -402,12 +435,57 @@ fn usable_framebuffer(fb: &LimineFramebuffer) -> Option<Framebuffer> {
     Some(unsafe { Framebuffer::from_raw(base, width, height, stride, format) })
 }
 
+/// Longest module path read from bootloader memory.
+const MAX_PATH: usize = 256;
+
+/// Record the loaded modules whose bytes lie in KernelAndModules memory
+/// ([`Module::new`] checks it against the memory map, which must already be
+/// in `info`); count the rest as refused. Paths are copied: they live in
+/// bootloader-reclaimable memory.
+fn parse_modules(info: &mut BootInfo) {
+    let Some(resp) = response(&MODULE_REQUEST) else { return };
+    if resp.modules.is_null() {
+        return;
+    }
+    for i in 0..resp.module_count {
+        // SAFETY: `modules` points to `module_count` valid pointers, each to
+        // a valid `limine_file`; `i < module_count`.
+        let f = unsafe { &**resp.modules.add(i as usize) };
+        let mut path = [0u8; MAX_PATH];
+        let mut n = 0;
+        if !f.path.is_null() {
+            while n < MAX_PATH {
+                // SAFETY: Limine guarantees a NUL-terminated path; we stop at
+                // the terminator and never read more than MAX_PATH bytes.
+                let b = unsafe { f.path.add(n).read() };
+                if b == 0 {
+                    break;
+                }
+                path[n] = b;
+                n += 1;
+            }
+        }
+        let pa = (f.address as u64).wrapping_sub(info.hhdm_offset);
+        let module = (f.address as u64 >= info.hhdm_offset)
+            .then(|| Module::new(info.memory_map(), info.hhdm_offset, pa, f.size, &path[..n]))
+            .flatten();
+        match module {
+            Some(m) if info.module_count < MAX_MODULES => {
+                info.modules[info.module_count] = m;
+                info.module_count += 1;
+            }
+            _ => info.modules_refused += 1,
+        }
+    }
+}
+
 /// Parse all Limine responses into a frame-owned [`BootInfo`] and publish it.
 pub(crate) fn collect() -> Result<&'static BootInfo, &'static str> {
     // Touch the markers so they are clearly part of the request block even if a
     // future linker script stops KEEPing them.
     let _ = (REQUESTS_START_MARKER.read(), REQUESTS_END_MARKER.read(), PAGING_MODE_REQUEST.read().mode);
     let _ = MP_REQUEST.read().flags;
+    let _ = MODULE_REQUEST.read().revision;
 
     if BASE_REVISION_TAG.read()[2] != 0 {
         return Err("bootloader does not support Limine base revision 3");
@@ -438,6 +516,7 @@ pub(crate) fn collect() -> Result<&'static BootInfo, &'static str> {
     }
 
     info.framebuffer = parse_framebuffer();
+    parse_modules(&mut info);
 
     super::publish(info)
 }

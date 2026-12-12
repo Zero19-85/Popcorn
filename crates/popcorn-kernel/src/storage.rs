@@ -5,6 +5,16 @@
 //! enforcing IOMMU must guard each, else it is left with bus mastering off)
 //! and mounts the first PopcornFS volume found on a namespace 1.
 //!
+//! **RAM root from a boot module.** If no NVMe namespace 1 holds a valid
+//! PopcornFS volume and Limine loaded a module whose path ends in `.pfs` or
+//! `rootfs.img` (`module_path:` in `limine.conf`, e.g. `cargo xtask
+//! usb-image --rootfs`), that image is copied into owned 4 KiB frames
+//! ([`RamDisk`]) and mounted as the boot volume instead. It is writable in
+//! RAM and **volatile**: writes, commits and snapshots (including the commit
+//! `reboot` / `poweroff` performs) reach only the copy, which is discarded
+//! at power-off; the module bytes (read-only `KernelAndModules` memory) and
+//! the stick they came from are never written. An NVMe volume always wins.
+//!
 //! **Bare metal is non-destructive.** Boot never formats, and a controller
 //! whose namespace 1 holds no valid PopcornFS superblock is never written:
 //! only its superblock slots are read, nothing of it is served (no volume,
@@ -46,6 +56,9 @@ use popcorn_agent::sync::Mutex;
 use popcorn_agent::{AgentId, Budget, with_registry};
 use popcorn_bus::{BusError, SchemaId};
 use popcorn_cap::{CapId, Rights};
+use popcorn_frame::addr::PageSize;
+use popcorn_frame::boot::Module;
+use popcorn_frame::mem::PhysFrame;
 use popcorn_frame::shm::SharedMemory;
 use popcorn_frame::smp;
 use popcorn_fs::blake3;
@@ -88,6 +101,171 @@ pub fn volume_key(uuid: [u8; 16]) -> [u8; 32] {
     m[..32].copy_from_slice(&crate::attest::machine_key());
     m[32..].copy_from_slice(&uuid);
     blake3::derive_key(VOLUME_KEY_CONTEXT, &m)
+}
+
+/// A volatile RAM copy of a boot module: one owned 4 KiB frame per
+/// PopcornFS block (no large contiguous allocation), read and written by
+/// copy. Flushing has nothing to make durable. Dropping it gives every frame
+/// back.
+pub struct RamDisk {
+    blocks: Vec<PhysFrame>,
+    /// Where it came from (`limine.conf`'s module path).
+    path: alloc::string::String,
+    /// The module's size in bytes (the disk is that, rounded up to blocks).
+    bytes: u64,
+}
+
+impl core::fmt::Debug for RamDisk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "RamDisk({} {} blocks)", self.path, self.blocks.len())
+    }
+}
+
+impl RamDisk {
+    /// Copy `module` into fresh frames (the tail of its last block zeroed).
+    /// On failure every frame taken is given back.
+    pub fn copy_of(module: &Module) -> Result<Self, &'static str> {
+        let frames = popcorn_mm::frames().ok_or("no frame allocator")?;
+        let count = module.len().div_ceil(BLOCK_SIZE as u64);
+        let mut disk = Self { blocks: Vec::new(), path: module.path().into(), bytes: module.len() };
+        disk.blocks.try_reserve_exact(count as usize).map_err(|_| "out of memory")?;
+        let mut buf = alloc::vec![0u8; BLOCK_SIZE];
+        for b in 0..count {
+            let frame = frames.alloc(PageSize::Size4K).ok_or("out of memory")?;
+            let at = b * BLOCK_SIZE as u64;
+            let n = (module.len() - at).min(BLOCK_SIZE as u64) as usize;
+            buf.fill(0);
+            let ok = module.read(at, &mut buf[..n]) && frame.write_bytes(0, &buf);
+            disk.blocks.push(frame);
+            if !ok {
+                return Err("module read failed");
+            }
+        }
+        Ok(disk)
+    }
+
+    /// The module path it was copied from.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The module's size in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for RamDisk {
+    fn drop(&mut self) {
+        if let Some(frames) = popcorn_mm::frames() {
+            for f in self.blocks.drain(..) {
+                frames.free(f);
+            }
+        }
+    }
+}
+
+impl BlockDevice for RamDisk {
+    fn block_count(&self) -> u64 {
+        self.blocks.len() as u64
+    }
+
+    fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        ram_range(start, buf.len(), self.block_count())?;
+        for (i, chunk) in buf.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+            if !self.blocks[start as usize + i].read_bytes(0, chunk) {
+                return Err(IoError::Device(0));
+            }
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, start: u64, data: &[u8]) -> Result<(), IoError> {
+        ram_range(start, data.len(), self.block_count())?;
+        for (i, chunk) in data.as_chunks::<BLOCK_SIZE>().0.iter().enumerate() {
+            if !self.blocks[start as usize + i].write_bytes(0, chunk) {
+                return Err(IoError::Device(0));
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+fn ram_range(start: u64, len: usize, count: u64) -> Result<(), IoError> {
+    let n = (len / BLOCK_SIZE) as u64;
+    if len == 0 || !len.is_multiple_of(BLOCK_SIZE) || start.checked_add(n).is_none_or(|e| e > count) {
+        return Err(IoError::OutOfRange);
+    }
+    Ok(())
+}
+
+/// The device under the boot volume: an NVMe namespace, or the RAM copy of
+/// a boot module.
+#[derive(Debug)]
+pub enum RootDisk {
+    /// PopcornFS on an NVMe namespace 1 (persistent).
+    Nvme(NvmeDisk),
+    /// A boot module copied into RAM (volatile).
+    Ram(RamDisk),
+}
+
+impl RootDisk {
+    /// The NVMe namespace, if the root is on one.
+    #[cfg_attr(not(feature = "selftest-nvme"), allow(dead_code))]
+    pub fn nvme(&self) -> Option<&NvmeDisk> {
+        match self {
+            Self::Nvme(d) => Some(d),
+            Self::Ram(_) => None,
+        }
+    }
+
+    /// The NVMe namespace, giving up the rest.
+    #[cfg_attr(not(feature = "selftest-nvme"), allow(dead_code))]
+    pub fn into_nvme(self) -> Option<NvmeDisk> {
+        match self {
+            Self::Nvme(d) => Some(d),
+            Self::Ram(_) => None,
+        }
+    }
+
+    /// The RAM copy, if the root came from a boot module.
+    pub fn ram(&self) -> Option<&RamDisk> {
+        match self {
+            Self::Ram(r) => Some(r),
+            Self::Nvme(_) => None,
+        }
+    }
+}
+
+impl BlockDevice for RootDisk {
+    fn block_count(&self) -> u64 {
+        match self {
+            Self::Nvme(d) => d.block_count(),
+            Self::Ram(d) => d.block_count(),
+        }
+    }
+    fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        match self {
+            Self::Nvme(d) => d.read_blocks(start, buf),
+            Self::Ram(d) => d.read_blocks(start, buf),
+        }
+    }
+    fn write_blocks(&mut self, start: u64, data: &[u8]) -> Result<(), IoError> {
+        match self {
+            Self::Nvme(d) => d.write_blocks(start, data),
+            Self::Ram(d) => d.write_blocks(start, data),
+        }
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        match self {
+            Self::Nvme(d) => d.flush(),
+            Self::Ram(d) => d.flush(),
+        }
+    }
 }
 
 /// NVMe namespace as a PopcornFS block device: 4 KiB blocks map to whole
@@ -325,7 +503,7 @@ pub struct Storage {
     /// The NVMe controller, while no volume owns it.
     pub nvme: Option<Arc<PciNvme>>,
     /// The boot volume.
-    pub volume: Option<Volume<NvmeDisk>>,
+    pub volume: Option<Volume<RootDisk>>,
     /// `init`'s original capability to the volume (all rights).
     pub volume_cap: Option<CapId>,
     /// The file service, once a volume has been served.
@@ -371,25 +549,26 @@ pub fn attach(dev: &PciDevice) -> Result<Arc<PciNvme>, NvmeError> {
 
 /// Mount PopcornFS on namespace [`NSID`] of `nvme`. On failure the
 /// controller comes back with the error.
-pub fn mount(nvme: Arc<PciNvme>) -> Result<PopcornFs<NvmeDisk>, (FsError, Arc<PciNvme>)> {
-    let mut disk = match NvmeDisk::new(nvme.clone(), NSID) {
+pub fn mount(nvme: Arc<PciNvme>) -> Result<PopcornFs<RootDisk>, (FsError, Arc<PciNvme>)> {
+    let disk = match NvmeDisk::new(nvme.clone(), NSID) {
         Ok(d) => d,
         Err(e) => return Err((FsError::Io(io_error(e)), nvme)),
     };
-    // The key depends on the volume's UUID: read the superblocks first.
-    let Some(uuid) = superblock_uuid(&mut disk) else {
-        drop(disk);
-        return Err((FsError::NotFormatted, nvme));
-    };
     // A failed mount drops the disk; `nvme` keeps the controller.
-    match PopcornFs::mount(disk, volume_key(uuid)) {
-        Ok(fs) => Ok(fs),
-        Err(e) => Err((e, nvme)),
-    }
+    mount_disk(RootDisk::Nvme(disk)).map_err(|e| (e, nvme))
+}
+
+/// Mount PopcornFS on `disk` (never formatting it). The key depends on the
+/// volume's UUID: the superblocks are read first.
+fn mount_disk(mut disk: RootDisk) -> Result<PopcornFs<RootDisk>, FsError> {
+    let Some(uuid) = superblock_uuid(&mut disk) else {
+        return Err(FsError::NotFormatted);
+    };
+    PopcornFs::mount(disk, volume_key(uuid))
 }
 
 /// UUID of the newest valid superblock, if any.
-fn superblock_uuid(disk: &mut NvmeDisk) -> Option<[u8; 16]> {
+fn superblock_uuid(disk: &mut impl BlockDevice) -> Option<[u8; 16]> {
     let mut best: Option<popcorn_fs::format::Superblock> = None;
     let mut b = alloc::vec![0u8; BLOCK_SIZE];
     for slot in 0..popcorn_fs::format::RESERVED_BLOCKS {
@@ -406,7 +585,7 @@ fn superblock_uuid(disk: &mut NvmeDisk) -> Option<[u8; 16]> {
 /// Serve `fs` as the boot volume: (once) spawn the `popcorn-fs` agent,
 /// delegate it the `file` namespace and register the file intents; give
 /// `init` the original volume capability. Returns it.
-pub fn serve(fs: PopcornFs<NvmeDisk>) -> CapId {
+pub fn serve(fs: PopcornFs<RootDisk>) -> CapId {
     let mut st = STORAGE.lock();
     let volume = Volume::new(BOOT_VOLUME, fs);
     let caps = ipc::boot_caps().expect("boot namespaces");
@@ -438,7 +617,7 @@ pub fn serve(fs: PopcornFs<NvmeDisk>) -> CapId {
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 /// Stop serving the boot volume (revoking every capability to it and to
 /// files opened through it) and hand the filesystem back.
-pub fn unserve() -> Option<PopcornFs<NvmeDisk>> {
+pub fn unserve() -> Option<PopcornFs<RootDisk>> {
     let mut st = STORAGE.lock();
     let vol = st.volume.take()?;
     if let Some(cap) = st.volume_cap.take() {
@@ -477,7 +656,7 @@ fn report_controller(nvme: &PciNvme) {
     );
 }
 
-fn report_volume(fs: &PopcornFs<NvmeDisk>) {
+fn report_volume(fs: &PopcornFs<RootDisk>) {
     let i = fs.info();
     kprintln!(
         "  popcornfs   mounted ns{}: generation {}, {} of {} blocks in use, root {}",
@@ -552,8 +731,82 @@ fn leave_untouched(nvme: Arc<PciNvme>) {
 /// Most NVMe controllers probed for a PopcornFS volume.
 const MAX_CONTROLLERS: usize = 8;
 
-/// Find, attach and mount; report.
+/// Whether a boot module is a root volume image (`*.pfs`, `*rootfs.img`).
+pub fn is_root_image(path: &str) -> bool {
+    path.ends_with(".pfs") || path.ends_with("rootfs.img")
+}
+
+/// Where the boot volume came from, for the inventory screen.
+pub fn root_source() -> Option<alloc::string::String> {
+    let mut st = STORAGE.lock();
+    let vol = st.volume.as_mut()?;
+    Some(match vol.fs().device().ram() {
+        Some(r) => alloc::format!("module {} in RAM (volatile, {})", r.path(), Bytes(r.bytes())),
+        None => alloc::format!("NVMe ns{} (persistent)", NSID),
+    })
+}
+
+/// No NVMe volume: mount the first root image module in RAM, if any.
+fn mount_module_root() {
+    let Some(boot) = popcorn_frame::boot::info() else { return };
+    if boot.modules_refused() > 0 {
+        kprintln!(
+            "  popcornfs   \x1b[93m{} boot module(s) refused (outside kernel/module memory)\x1b[0m",
+            boot.modules_refused()
+        );
+    }
+    let Some(module) = boot.modules().iter().find(|m| is_root_image(m.path())) else {
+        if let Some(m) = boot.modules().first() {
+            kprintln!("  popcornfs   boot module {} is not a root image (*.pfs, rootfs.img): ignored", m.path());
+        }
+        return;
+    };
+    let disk = match RamDisk::copy_of(module) {
+        Ok(d) => d,
+        Err(e) => {
+            kprintln!(
+                "  popcornfs   \x1b[91mmodule {} ({}): not copied: {}\x1b[0m",
+                module.path(),
+                Bytes(module.len()),
+                e
+            );
+            return;
+        }
+    };
+    match mount_disk(RootDisk::Ram(disk)) {
+        Ok(fs) => {
+            let i = fs.info();
+            kprintln!(
+                "  popcornfs   mounted module {} in RAM (volatile, {}): generation {}, {} of {} blocks in use, root {}",
+                module.path(),
+                Bytes(module.len()),
+                i.generation,
+                i.used_blocks,
+                i.total_blocks,
+                i.root_digest.short(8),
+            );
+            serve(fs);
+            kprintln!(
+                "              served by agent 'popcorn-fs': file.open, file.snapshot.create, file.snapshot.rollback; writes stay in RAM, the module is never written"
+            );
+        }
+        // The copy's frames go back when the disk drops.
+        Err(e) => kprintln!("  popcornfs   \x1b[91mmodule {}: mount failed: {:?}\x1b[0m", module.path(), e),
+    }
+}
+
+/// Find, attach and mount; report. Without an NVMe volume, fall back to a
+/// root image module in RAM.
 pub fn init() {
+    probe_nvme();
+    if STORAGE.lock().volume.is_none() {
+        mount_module_root();
+    }
+}
+
+/// Attach every NVMe controller (class 01:08:02) and mount the first
+/// PopcornFS volume on a namespace 1.
+fn probe_nvme() {
     let controllers: Vec<PciDevice> = pcidev::find_class(platform::devices(), pcidev::NVME_CLASS).collect();
     if controllers.is_empty() {
         kprintln!("  storage     no NVMe controller");

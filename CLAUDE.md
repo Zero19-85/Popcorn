@@ -319,7 +319,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   nothing of it is served, and it is detached again; selftest builds keep the first one for
   the NVMe self-test, which formats its own scratch image. Never serve a raw namespace of a
   controller that does not hold the mounted volume: a desktop's Windows/Linux drive must never
-  reach a writer. If the mounted controller has namespace 2
+  reach a writer. **RAM root:** if no NVMe volume was mounted and Limine loaded a module whose
+  path ends in `.pfs` or `rootfs.img` (`module_path:`; `cargo xtask usb-image --rootfs`), it is
+  copied into owned 4 KiB frames (`storage::RamDisk`, one frame per block, never one large
+  allocation) and mounted as the boot volume (`RootDisk::Ram`), logged as `popcornfs   mounted
+  module /boot/rootfs.img in RAM (volatile, N MiB)` and shown as the inventory's `root` line. It is
+  writable and volatile: writes, commits, snapshots and the `reboot`/`poweroff` commit reach only
+  the copy; the module bytes are never written (the frame exposes them as `boot::Module`, a
+  KernelAndModules range checked against the memory map, mapped read-only in the HHDM, read only
+  by copy). An NVMe volume always wins, nothing is formatted, and the volume key stays per boot
+  without a TPM. If the mounted controller has namespace 2
   (`storage::LANE_NSID`, never the PopcornFS namespace), it is served raw to bypass lanes
   (`NvmeLanes`); `init` holds the original `Object::BlockLane(2)` capability. Namespace 3
   (`storage::KV_NSID`), if present, is reserved raw as the KV-cache cold tier
@@ -725,7 +734,11 @@ cargo xtask build [--release]  # guardrails + kernel ELF + ELF sanity check
 cargo xtask iso                # target/popcorn/popcorn.iso (UEFI-only, xorriso)
 cargo xtask usb-image [PATH]   # target/popcorn/popcorn-usb.img: raw 64 MiB GPT disk, one FAT32 ESP with
                                # /EFI/BOOT/BOOTX64.EFI (Limine), /boot/limine/limine.conf, /boot/popcorn-kernel;
-                               # `dd` it to a stick or Rufus "DD image" mode; boot UEFI, Secure Boot off
+                               # `dd` it to a stick or Rufus "DD image" mode; boot UEFI, Secure Boot off.
+                               # --rootfs: also ship the Linux userland image as /boot/rootfs.img (Limine
+                               # module_path; grows the image): with no NVMe volume it is the root, in RAM
+                               # (volatile). --rootfs-image IMG: ship an existing PopcornFS image instead.
+                               # `iso` and `run` take both options too.
 cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--no-x2apic] [--smp 4] [--usb] [-- <qemu args>]
                                # QEMU q35 + OVMF pflash, serial on stdio (--usb: boot the USB image
                                # from a usb-storage stick on qemu-xhci instead of the ISO; --no-x2apic:
@@ -775,6 +788,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # 3x with zero leaks, QMP screendump of gpu0 checked pixel for pixel),
                                # linux/linux-amd/linux-4level (Linux userland image under VT-d/AMD-Vi:
                                # /sbin/init run twice, refusals, zero-leak accounting, reboot persistence),
+                               # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
+                               # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
+                               # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
+                               # leaks, a commit, module BLAKE3 unchanged and equal to the image file's;
+                               # booted twice: init's counter and /tmp start over, boot medium unchanged),
                                # win/win-amd (Linux image + 16 MiB lane namespace + virtio-gpu under VT-d/
                                # AMD-Vi: `nt-test` ntsync 8-thread stress, SUD SIGSYS round trips + FS/GS
                                # under preemption, NVMe + GPU lanes, read-only lane; 3 runs with zero

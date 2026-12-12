@@ -7,6 +7,9 @@
 //! and missing authority are refused, and that the second run leaves the
 //! machine exactly as the first did: same frames owned, same page tables,
 //! same agents and capabilities, no personality residue.
+//!
+//! [`ramroot`] runs the same userland from a RAM root: the Linux image
+//! loaded by Limine as a boot module, no NVMe at all.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -16,7 +19,7 @@ use popcorn_cap::Rights;
 use popcorn_frame::mem;
 use popcorn_linux_abi::{ExitStatus, errno};
 
-use crate::storage::STORAGE;
+use crate::storage::{self, STORAGE};
 use crate::{kprintln, linux, platform};
 
 const ENV: &[&str] = &["HOME=/", "PATH=/bin:/sbin", "TERM=linux"];
@@ -81,11 +84,12 @@ fn wx_elf() -> Vec<u8> {
     f
 }
 
-fn with_fs<R>(f: impl FnOnce(&mut popcorn_fs::PopcornFs<crate::storage::NvmeDisk>) -> R) -> R {
+fn with_fs<R>(f: impl FnOnce(&mut popcorn_fs::PopcornFs<crate::storage::RootDisk>) -> R) -> R {
     let mut st = STORAGE.lock();
     f(st.volume.as_mut().expect("selftest: volume").fs())
 }
 
+#[cfg_attr(not(feature = "selftest-linux"), allow(dead_code))]
 fn refusals() {
     let rw = Rights::READ | Rights::WRITE;
     let spawn = |path: &str, rights| linux::spawn(path, &["x"], ENV, rights).expect_err("selftest: must be refused");
@@ -149,6 +153,7 @@ fn run_init(run: u32) {
 }
 
 /// Boot-time self-test entry.
+#[cfg_attr(not(feature = "selftest-linux"), allow(dead_code))]
 pub fn run() {
     assert!(linux::agent().is_some(), "selftest: no Linux personality (is a PopcornFS volume attached?)");
     refusals();
@@ -176,4 +181,84 @@ pub fn run() {
     assert_eq!(first, second, "selftest: resources leaked between runs");
     kprintln!("selftest: linux second run left every count unchanged: zero leaks");
     kprintln!("selftest: linux OK");
+}
+
+/// BLAKE3 of the root image module's bytes, read where Limine left them.
+#[cfg_attr(not(feature = "selftest-ramroot"), allow(dead_code))]
+fn module_digest(module: &popcorn_frame::boot::Module) -> popcorn_fs::Digest {
+    let mut h = popcorn_fs::blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut at = 0;
+    while at < module.len() {
+        let n = (module.len() - at).min(buf.len() as u64) as usize;
+        assert!(module.read(at, &mut buf[..n]), "selftest: module read at {at}");
+        h.update(&buf[..n]);
+        at += n as u64;
+    }
+    h.finalize()
+}
+
+/// The `ramroot` self-test: no NVMe controller, the root volume is the
+/// Linux image Limine loaded as `/boot/rootfs.img`, copied into RAM.
+/// `/sbin/init` runs from it three times (its boot counter starts at 1 again
+/// on every boot: nothing persists), `lxtest ramroot` writes and reads back a
+/// file under `/tmp`, the third run must leave every count as the second,
+/// and after the commit a reboot would make, the module's bytes must hash as
+/// they did at boot (xtask compares that digest with the image file's).
+#[cfg_attr(not(feature = "selftest-ramroot"), allow(dead_code))]
+pub fn ramroot() {
+    assert!(storage::find_nvme().is_none(), "selftest: ramroot must run without NVMe");
+    let boot = popcorn_frame::boot::info().expect("boot info");
+    let module = *boot.modules().iter().find(|m| storage::is_root_image(m.path())).expect("selftest: no root module");
+    let src = storage::root_source().expect("selftest: no root volume");
+    assert!(src.starts_with("module "), "selftest: root is {src}, not the boot module");
+    assert!(linux::agent().is_some(), "selftest: no Linux personality on the RAM root");
+    let before = module_digest(&module);
+    let absent = with_fs(|fs| fs.lookup("/tmp/ramroot-marker").is_err());
+    assert!(absent, "selftest: /tmp/ramroot-marker survived a boot");
+    kprintln!("selftest: ramroot root = {}; module at {:#x}; /tmp/ramroot-marker absent at boot", src, module.phys());
+    let ramroot_run = |run: u32| {
+        let n = alloc::format!("{run}");
+        let pid = linux::spawn("/bin/lxtest", &["lxtest", "ramroot", &n], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn lxtest ramroot");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: lxtest ramroot run {run} failed");
+        crate::selftest::wait_threads_gone();
+    };
+    run_init(1);
+    ramroot_run(1);
+    run_init(2);
+    ramroot_run(2);
+    let second = usage();
+    run_init(3);
+    ramroot_run(3);
+    let third = usage();
+    let snap = linux::snapshot().expect("personality");
+    assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: personality residue");
+    kprintln!(
+        "selftest: ramroot counts: frames {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, caps {} -> {}, threads {} -> {}",
+        second.owned_frames,
+        third.owned_frames,
+        second.page_tables,
+        third.page_tables,
+        second.heap_blocks,
+        third.heap_blocks,
+        second.agents,
+        third.agents,
+        second.personality_caps,
+        third.personality_caps,
+        second.sched_threads,
+        third.sched_threads,
+    );
+    assert_eq!(second, third, "selftest: ramroot resources leaked between runs");
+    kprintln!("selftest: ramroot third run left every count as the second: zero leaks");
+    // What reboot / poweroff do first: commit. It must reach only the copy.
+    with_fs(|fs| fs.commit().expect("selftest: commit"));
+    let after = module_digest(&module);
+    assert_eq!(before, after, "selftest: the boot module changed");
+    kprintln!(
+        "selftest: ramroot module {} BLAKE3 {} unchanged after writes and a commit",
+        module.path(),
+        after.short(32)
+    );
+    kprintln!("selftest: ramroot OK");
 }
