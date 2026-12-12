@@ -1,7 +1,8 @@
 //! ACPI table walker (mechanism only).
 //!
 //! The frame follows the bootloader's RSDP to the XSDT (RSDT on ACPI 1.0),
-//! validates every checksum and copies each table into the kernel heap.
+//! validates every checksum and copies each table into the kernel heap, plus
+//! the DSDT the FADT points at.
 //! Interpreting the tables (MADT, MCFG, DMAR, IVRS, FADT...) is policy and
 //! lives in `popcorn-hal`, which only ever sees these copies.
 //!
@@ -21,7 +22,8 @@ use core::fmt;
 use crate::boot::{self, MemoryKind};
 use crate::sync::InitOnce;
 
-/// Upper bound for one table (sanity check against corrupt headers).
+/// Upper bound for one table (sanity check against corrupt headers; desktop
+/// DSDTs run to a few hundred KiB).
 pub const MAX_TABLE_BYTES: u32 = 1 << 20;
 /// Most tables the walker keeps (desktop boards ship dozens of SSDTs).
 pub const MAX_TABLES: usize = 256;
@@ -231,6 +233,19 @@ fn walk() -> Result<AcpiTables, AcpiError> {
         match read_table(pa) {
             Ok(t) => tables.push(t),
             Err(_) => rejected += 1,
+        }
+    }
+    // The DSDT is not listed in the XSDT: the FADT points at it (X_DSDT at
+    // offset 140 wins over the 32-bit DSDT at 40). Copied like any other
+    // table so policy can read its `\_S5_` package for soft-off.
+    let dsdt_pa = tables.iter().find(|t| &t.signature == b"FACP").map(|f| {
+        let x = (f.bytes.len() >= 148).then(|| u64_at(&f.bytes, 140)).filter(|&a| a != 0);
+        x.unwrap_or_else(|| if f.bytes.len() >= 44 { u64::from(u32_at(&f.bytes, 40)) } else { 0 })
+    });
+    if let Some(pa) = dsdt_pa.filter(|&pa| pa != 0) {
+        match read_table(pa) {
+            Ok(t) if &t.signature == b"DSDT" && tables.len() < MAX_TABLES => tables.push(t),
+            _ => rejected += 1,
         }
     }
     Ok(AcpiTables { rsdp: rsdp_pa, revision, oem, tables, rejected })

@@ -13,6 +13,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 mod disk;
+mod dynelf;
 mod screen;
 mod usb;
 
@@ -654,7 +655,7 @@ fn describe_exit(code: i32) -> &'static str {
         EXIT_FINISHED => "kernel finished",
         EXIT_TRAP_DUMPED => "fatal CPU exception caught and dumped",
         EXIT_PANICKED => "kernel panic",
-        0 => "VM reset/shutdown: triple fault?",
+        0 => "VM reset/shutdown (triple fault, or a reboot the test asked for)",
         _ => "unexpected",
     }
 }
@@ -1068,6 +1069,52 @@ const XHCI_EXPECT: &[&str] = &[
 const fn xhci_case(name: &'static str, iommu: &'static [&'static str]) -> SelfTest {
     SelfTest { qemu: iommu, feature: "xhci", hid_input: true, ..case(name, EXIT_FINISHED, XHCI_EXPECT) }
 }
+
+const DESKTOP_EXPECT: &[&str] = &[
+    "gpu         GOP framebuffer ",
+    "as simpledrm (/dev/dri/card0, one fixed mode, CPU blits)",
+    "selftest: desktop: /dev/dri/card0 = GOP simpledrm, /dev/input from qemu-xhci, terminal on the USB keyboard",
+    "desktop: pie     ok   ld-popcorn: auxv ok (AT_BASE, AT_ENTRY, AT_PHDR, AT_PHENT, AT_PAGESZ, AT_RANDOM); entering the program -> pie: hello from a dynamic PIE",
+    "desktop: unix    ok   socketpair + SCM_RIGHTS (sealed memfd, pipe) to a child, named stream + datagram, epoll",
+    "desktop: rename  ok",
+    "desktop: drm     ok   simpledrm ",
+    "flip event frame ",
+    "desktop: input   ok ",
+    "keys [35, 23, 42, 2, 28], dx 20 dy -10 + click), tty line \"hi!\"",
+    "desktop: run 1: all 5 tests passed",
+    "nt-test: shared file: two MAP_SHARED views, read/write coherent, a child's store seen, written back by fsync",
+    "nt-test: shared memfd: MAP_SHARED view coherent with read(), shared with a child through its stdin",
+    "selftest: desktop run 1: OK",
+    "desktop: run 2: all 5 tests passed",
+    "selftest: desktop run 2: OK",
+    "desktop: run 3: all 5 tests passed",
+    "selftest: desktop run 3: OK",
+    "selftest: desktop third run left every count as the second: zero leaks",
+    "selftest: desktop OK",
+    BOOT_COMPLETE,
+];
+
+/// The OS-ready ABI from Ring 3 on a desktop-shaped VM: the Linux image on
+/// NVMe behind the IOMMU `iommu` names, no VirtIO-GPU (the GOP fallback
+/// drives `/dev/dri/card0`), qemu-xhci keyboard + mouse fed over QMP.
+const fn desktop_case(name: &'static str, iommu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        qemu: iommu,
+        feature: "desktop",
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        hid_input: true,
+        ..case(name, EXIT_FINISHED, DESKTOP_EXPECT)
+    }
+}
+
+const REBOOT_EXPECT: &[&str] = &[
+    "linux       personality agent",
+    "lxtest-reboot: without the power capability: EPERM",
+    "selftest: reboot refused without the power capability (EPERM); restarting from Ring 3",
+    "lxtest-reboot: restarting the machine",
+    "power       restarting (volume committed)",
+];
 
 const MESH_EXPECT: &[&str] = &[
     "virtio-net 52:54:00:4d:00:01 = 10.77.0.1: IOMMU domain",
@@ -1736,6 +1783,15 @@ const SELFTESTS: &[SelfTest] = &[
     ),
     xhci_case("xhci", &["-device", "intel-iommu"]),
     xhci_case("xhci-amd", &["-device", "amd-iommu,dma-remap=on"]),
+    desktop_case("desktop", &["-device", "intel-iommu"]),
+    desktop_case("desktop-amd", &["-device", "amd-iommu,dma-remap=on"]),
+    // `reboot(2)` resets the VM; QEMU runs with -no-reboot, so it exits 0.
+    SelfTest {
+        qemu: &["-device", "intel-iommu"],
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        ..case("reboot", 0, REBOOT_EXPECT)
+    },
     mesh_case(
         "mesh-amd",
         &[

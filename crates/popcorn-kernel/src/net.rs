@@ -34,7 +34,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use popcorn_agent::sched::{self, Placement, Process, Tid};
 use popcorn_agent::sync::Mutex;
@@ -46,6 +46,7 @@ use popcorn_ext::runtime::Verdict;
 use popcorn_frame::cpu;
 use popcorn_frame::pci::PciAddress;
 use popcorn_frame::shm::SharedMemory;
+use popcorn_frame::sync::SpinLock;
 use popcorn_net_mesh::hw::{self, Binding, HwNic};
 use popcorn_net_mesh::mesh::{Event, Mesh, Nic, NicInfo, StreamInfo};
 use popcorn_net_mesh::policy::{PolicyTable, Rule};
@@ -291,6 +292,11 @@ fn netd(mut bus: NetBus) {
         }
         let work = round(bus.agent);
         sweep();
+        // Ring-3 lanes: completions may be waiting for pollers (`LINUX` is
+        // taken with no sleeping mutex held).
+        if USER_LANES.load(Ordering::Acquire) > 0 {
+            crate::linux::net_wake();
+        }
         let now = platform::now_ns();
         if now - last_hello > HELLO_PERIOD_NS {
             last_hello = now;
@@ -380,6 +386,7 @@ fn close(id: u64) -> i64 {
 }
 
 fn finish_close(svc: AgentId, id: u64, e: Entry, sent: u64) {
+    release_claim(id);
     let mut rings = ipc::RINGS.lock();
     with_registry(|r| {
         let _ = rings.destroy(r, svc, e.ring.1);
@@ -395,14 +402,40 @@ fn lane_bytes() -> u64 {
 }
 
 fn open(client: AgentId, parent: CapId, spec: popcorn_net_mesh::mesh::StreamSpec) -> i64 {
+    match open_stream(client, parent, spec, false) {
+        Ok(o) => o.cap.handle() as i64,
+        Err(e) => e,
+    }
+}
+
+/// A stream [`open_stream`] opened.
+struct Opened {
+    /// The owner's stream capability.
+    cap: CapId,
+    /// The mesh stream id.
+    id: u64,
+    /// A handle to the lane's ring memory.
+    ring: SharedMemory,
+}
+
+/// Open a stream for `client` through its `Object::Net` capability `parent`.
+/// `user`: the lane is driven from Ring 3, so the ring's submit + reap roles
+/// are claimed here (held in [`USER_CLAIMS`] until the stream closes).
+fn open_stream(
+    client: AgentId,
+    parent: CapId,
+    spec: popcorn_net_mesh::mesh::StreamSpec,
+    user: bool,
+) -> Result<Opened, i64> {
     let svc = match NET.lock().as_ref() {
         Some(n) => n.agent,
-        None => return -38,
+        None => return Err(-38),
     };
-    let bytes = lane_bytes();
-    if let Err(e) = with_registry(|r| service::charge(r, client, bytes)) {
-        return e;
+    if user && USER_CLAIMS.lock().iter().all(Option::is_some) {
+        return Err(with_registry(|r| service::denied(r, client, 0, service::ENOMEM)));
     }
+    let bytes = lane_bytes();
+    with_registry(|r| service::charge(r, client, bytes))?;
     let refund = |errno: i64| {
         with_registry(|r| {
             let _ = r.refund(client, Resource::MemoryBytes, bytes);
@@ -410,14 +443,19 @@ fn open(client: AgentId, parent: CapId, spec: popcorn_net_mesh::mesh::StreamSpec
         })
     };
     let (Ok(ring_mem), Ok(tx)) = (SharedMemory::new(lane::ring_pages()), SharedMemory::new(lane::TX_PAGES)) else {
-        return refund(service::ENOMEM);
+        return Err(refund(service::ENOMEM));
     };
+    let ring_view = ring_mem.clone();
     let made = {
         let mut rings = ipc::RINGS.lock();
         with_registry(|r| {
             let (rid, rcap) = rings.create(r, svc, lane::ring_config(), Arc::new(ring_mem))?;
-            match rings.server(r, svc, rcap) {
-                Ok(s) => Ok((rid, rcap, s)),
+            let roles = rings.server(r, svc, rcap).and_then(|s| {
+                let claim = if user { Some(rings.attach_user(r, svc, rcap)?) } else { None };
+                Ok((s, claim))
+            });
+            match roles {
+                Ok((s, claim)) => Ok((rid, rcap, s, claim)),
                 Err(e) => {
                     let _ = rings.destroy(r, svc, rcap);
                     Err(e)
@@ -425,7 +463,7 @@ fn open(client: AgentId, parent: CapId, spec: popcorn_net_mesh::mesh::StreamSpec
             }
         })
     };
-    let Ok((rid, rcap, server)) = made else { return refund(service::ENOMEM) };
+    let Ok((rid, rcap, server, claim)) = made else { return Err(refund(service::ENOMEM)) };
     let destroy_ring = || {
         let mut rings = ipc::RINGS.lock();
         with_registry(|r| {
@@ -434,7 +472,7 @@ fn open(client: AgentId, parent: CapId, spec: popcorn_net_mesh::mesh::StreamSpec
     };
     let opened = {
         let mut g = NET.lock();
-        let Some(n) = g.as_mut() else { return -38 };
+        let Some(n) = g.as_mut() else { return Err(-38) };
         let id = n.table.next_id();
         let Net { mesh, drbg, .. } = n;
         mesh.open(id, client, spec, tx, server, &mut |b| drbg.fill(b), cpu::rdtsc()).map(|()| id)
@@ -442,8 +480,9 @@ fn open(client: AgentId, parent: CapId, spec: popcorn_net_mesh::mesh::StreamSpec
     let id = match opened {
         Ok(id) => id,
         Err(e) => {
+            drop(claim);
             destroy_ring();
-            return refund(e.errno());
+            return Err(refund(e.errno()));
         }
     };
     match with_registry(|r| service::finish_open(r, client, parent, id, rid.get(), spec.auth != Auth::None)) {
@@ -451,18 +490,93 @@ fn open(client: AgentId, parent: CapId, spec: popcorn_net_mesh::mesh::StreamSpec
             if let Some(n) = NET.lock().as_mut() {
                 n.table.insert(id, Entry { owner: client, cap, lane, ring: (rid.get(), rcap), charged: bytes });
             }
-            cap.handle() as i64
+            if let Some(c) = claim {
+                let mut claims = USER_CLAIMS.lock();
+                if let Some(slot) = claims.iter_mut().find(|s| s.is_none()) {
+                    *slot = Some((id, c));
+                    USER_LANES.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            Ok(Opened { cap, id, ring: ring_view })
         }
         Err(e) => {
+            drop(claim);
             let closed = NET.lock().as_mut().and_then(|n| n.mesh.close(id));
             drop(closed);
             destroy_ring();
             with_registry(|r| {
                 let _ = r.refund(client, Resource::MemoryBytes, bytes);
             });
-            e
+            Err(e)
         }
     }
+}
+
+/// Open a Ring-3 stream lane for process agent `client` through its
+/// `Object::Net` capability `net` (`/dev/popcorn-net`, READ | WRITE |
+/// EXECUTE, checked by the mesh service like `net.stream`).
+pub fn open_user(
+    client: AgentId,
+    net: CapId,
+    spec: &popcorn_linux_abi::netdev::NetSpec,
+) -> Result<popcorn_linux_abi::netdev::NetLane<SharedMemory>, i64> {
+    let needed = Rights::READ | Rights::WRITE | Rights::EXECUTE;
+    match with_registry(|r| r.lookup(client, net, needed)) {
+        Ok(Object::Net(_)) => {}
+        _ => return Err(with_registry(|r| service::denied(r, client, 0, service::EACCES))),
+    }
+    let auth = match spec.auth {
+        0 => Auth::None,
+        1 => Auth::Initiate(spec.psk),
+        _ => Auth::Respond(spec.psk),
+    };
+    let ms = popcorn_net_mesh::mesh::StreamSpec {
+        nic: spec.nic as usize,
+        local_port: spec.local_port,
+        remote: popcorn_net_mesh::proto::Endpoint { ip: spec.remote.0, port: spec.remote.1 },
+        auth,
+        receive: spec.receive,
+    };
+    let o = open_stream(client, net, ms, true)?;
+    let (tx, rx) = NET.lock().as_ref().and_then(|n| n.mesh.areas(o.id)).ok_or(-service::ENOENT)?;
+    kick();
+    Ok(popcorn_linux_abi::netdev::NetLane { stream: o.id, ring: o.ring, config: lane::ring_config(), tx, rx })
+}
+
+/// Close a Ring-3 stream lane (its last descriptor went away).
+pub fn close_user(stream: u64) {
+    close(stream);
+}
+
+/// Mesh status through `client`'s capability `net` (READ): NICs, streams,
+/// packets blackholed.
+pub fn status_for(client: AgentId, net: CapId) -> Option<[u64; 3]> {
+    match with_registry(|r| r.lookup(client, net, Rights::READ)) {
+        Ok(Object::Net(_)) => {}
+        _ => return None,
+    }
+    NET.lock().as_ref().map(|n| [n.mesh.nics() as u64, n.mesh.streams() as u64, n.mesh.policy.blocked])
+}
+
+/// Ring-3 lanes' ring claims (submit + reap held for the user mapping), by
+/// stream id. A fixed table: the leak checks compare heap blocks.
+static USER_CLAIMS: SpinLock<[Option<(u64, popcorn_ring::UserClaim)>; MAX_USER_LANES]> =
+    SpinLock::new([const { None }; MAX_USER_LANES]);
+/// Ring-3 lanes open (`netd` wakes the personality's pollers only then).
+static USER_LANES: AtomicUsize = AtomicUsize::new(0);
+/// Ring-3 lanes open at once, machine-wide.
+const MAX_USER_LANES: usize = 32;
+
+/// Drop the Ring-3 claim of stream `id`, if it has one.
+fn release_claim(id: u64) {
+    let claim = {
+        let mut claims = USER_CLAIMS.lock();
+        claims.iter_mut().find(|s| s.as_ref().is_some_and(|(i, _)| *i == id)).and_then(Option::take)
+    };
+    if claim.is_some() {
+        USER_LANES.fetch_sub(1, Ordering::AcqRel);
+    }
+    drop(claim);
 }
 
 /// One `net.*` delivery: decode -> authorize (registry) -> act (under

@@ -138,6 +138,24 @@ pub mod nr {
     pub const GETRANDOM: u64 = 318;
     pub const CLONE3: u64 = 435;
     pub const FACCESSAT2: u64 = 439;
+    pub const SOCKET: u64 = 41;
+    pub const CONNECT: u64 = 42;
+    pub const ACCEPT: u64 = 43;
+    pub const SENDTO: u64 = 44;
+    pub const RECVFROM: u64 = 45;
+    pub const SENDMSG: u64 = 46;
+    pub const RECVMSG: u64 = 47;
+    pub const SHUTDOWN: u64 = 48;
+    pub const BIND: u64 = 49;
+    pub const LISTEN: u64 = 50;
+    pub const GETSOCKNAME: u64 = 51;
+    pub const GETPEERNAME: u64 = 52;
+    pub const SOCKETPAIR: u64 = 53;
+    pub const SETSOCKOPT: u64 = 54;
+    pub const GETSOCKOPT: u64 = 55;
+    pub const REBOOT: u64 = 169;
+    pub const ACCEPT4: u64 = 288;
+    pub const MEMFD_CREATE: u64 = 319;
 }
 
 mod clone_flags {
@@ -266,7 +284,7 @@ impl<S: UserSpace> Linux<S> {
                 let at = (n == nr::PREAD64).then_some(a[3]);
                 match self.read_fd(host, tid, fd0, &[(a[1], a[2] as usize)], at)? {
                     Some(k) => v(k as i64),
-                    None => Ok(io_block(n)),
+                    None => Ok(Ret::Block(Pending { nr: n, deadline: self.block_until.take(), wait: Wait::Other })),
                 }
             }
             nr::WRITE | nr::PWRITE64 => {
@@ -301,7 +319,7 @@ impl<S: UserSpace> Linux<S> {
                 };
                 match r {
                     Some(k) => v(k as i64),
-                    None => Ok(io_block(n)),
+                    None => Ok(Ret::Block(Pending { nr: n, deadline: self.block_until.take(), wait: Wait::Other })),
                 }
             }
             nr::OPEN | nr::OPENAT | nr::CREAT => {
@@ -415,9 +433,25 @@ impl<S: UserSpace> Linux<S> {
                 self.put(tid, buf, &target.as_bytes()[..k])?;
                 v(k as i64)
             }
-            nr::RENAME | nr::RENAMEAT | nr::RENAMEAT2 => Err(EXDEV),
+            nr::RENAME | nr::RENAMEAT | nr::RENAMEAT2 => {
+                let (olddir, old, newdir, new, flags) = match n {
+                    nr::RENAME => (AT_FDCWD, a[0], AT_FDCWD, a[1], 0),
+                    nr::RENAMEAT => (a[0] as i32, a[1], a[2] as i32, a[3], 0),
+                    _ => (a[0] as i32, a[1], a[2] as i32, a[3], a[4] as u32),
+                };
+                let (from, to) = (self.user_str(tid, old)?, self.user_str(tid, new)?);
+                let from = self.abs_path(pid, olddir, &from)?;
+                let to = self.abs_path(pid, newdir, &to)?;
+                self.rename_path(host, pid, &from, &to, flags)?;
+                v(0)
+            }
             nr::FSYNC | nr::FDATASYNC => {
-                self.fd(pid, fd0)?;
+                let file = self.fd(pid, fd0)?;
+                if let Some(Obj::Vol { obj, .. }) = self.files.get(&file).map(|f| &f.obj)
+                    && let Some(c) = self.file_cache(*obj)
+                {
+                    self.shm_writeback(c)?;
+                }
                 self.commit()?;
                 v(0)
             }
@@ -482,12 +516,17 @@ impl<S: UserSpace> Linux<S> {
             // ---- memory ------------------------------------------------
             nr::BRK => v(self.mm(tid)?.set_brk(a[0]) as i64),
             nr::MMAP => self.mmap(host, tid, a),
-            nr::MUNMAP => self.mm(tid)?.munmap(a[0], a[1]).map(|()| Ret::Val(0)),
+            nr::MUNMAP => {
+                self.mm(tid)?.munmap(a[0], a[1])?;
+                self.shm_note();
+                v(0)
+            }
             nr::MPROTECT => {
                 let prot = Prot::from_linux(a[2])?;
                 self.mm(tid)?.mprotect(a[0], a[1], prot).map(|()| Ret::Val(0))
             }
-            nr::MADVISE | nr::MSYNC => v(0),
+            nr::MADVISE => v(0),
+            nr::MSYNC => self.sys_msync(tid, a),
             // Never moves (MREMAP_MAYMOVE callers fall back to copying).
             nr::MREMAP => {
                 if a[3] & !1 != 0 {
@@ -721,6 +760,26 @@ impl<S: UserSpace> Linux<S> {
                 let write = n == nr::PROCESS_VM_WRITEV;
                 self.process_vm(host, tid, pid, a[0] as Id, (a[1], a[2]), (a[3], a[4]), a[5], write)
             }
+            // ---- AF_UNIX sockets ----------------------------------------
+            nr::SOCKET => self.sys_socket(host, pid, a),
+            nr::SOCKETPAIR => self.sys_socketpair(host, tid, pid, a),
+            nr::BIND => self.sys_bind(host, tid, pid, a),
+            nr::LISTEN => self.sys_listen(pid, fd0, a[1] as i32),
+            nr::CONNECT => self.sys_connect(tid, pid, a),
+            nr::ACCEPT => self.sys_accept(host, tid, pid, n, [a[0], a[1], a[2], 0, 0, 0]),
+            nr::ACCEPT4 => self.sys_accept(host, tid, pid, n, a),
+            nr::SHUTDOWN => self.sys_shutdown(pid, fd0, a[1]),
+            nr::GETSOCKNAME => self.sys_sockname(tid, pid, a, false),
+            nr::GETPEERNAME => self.sys_sockname(tid, pid, a, true),
+            nr::GETSOCKOPT => self.sys_getsockopt(tid, pid, a),
+            nr::SETSOCKOPT => self.sys_setsockopt(tid, pid, a),
+            nr::SENDTO => self.sys_sendto(tid, pid, n, a),
+            nr::RECVFROM => self.sys_recvfrom(host, tid, pid, n, a),
+            nr::SENDMSG => self.sys_sendmsg(tid, pid, n, a),
+            nr::RECVMSG => self.sys_recvmsg(host, tid, pid, n, a),
+            // ---- shared memory, power ------------------------------------
+            nr::MEMFD_CREATE => self.sys_memfd_create(host, tid, pid, a),
+            nr::REBOOT => self.sys_reboot(host, pid, a),
             _ => {
                 let first = !self.stats.unknown.contains_key(&n);
                 *self.stats.unknown.entry(n).or_default() += 1;
@@ -757,6 +816,14 @@ impl<S: UserSpace> Linux<S> {
                 0
             }
             5..=7 | 36..=38 => 0, // record locks: no contention to arbitrate
+            1033 | 1034 => {
+                // F_ADD_SEALS / F_GET_SEALS: memfds only.
+                let Obj::Memfd(m) = self.file(pid, fd)?.obj else { return Err(EINVAL) };
+                if cmd == 1033 && self.file(pid, fd)?.flags & o::ACCMODE == o::RDONLY {
+                    return Err(EPERM);
+                }
+                return self.shm_seals(m, (cmd == 1033).then_some(arg as u32));
+            }
             1031 | 1032 => crate::linux::PIPE_BUF_BYTES as i64,
             _ => return Err(EINVAL),
         };
@@ -775,11 +842,15 @@ impl<S: UserSpace> Linux<S> {
         pending: Option<Pending>,
     ) -> SysResult {
         let file = self.fd(pid, fd)?;
+        let nr_here = pending.map_or(crate::syscalls::nr::IOCTL, |p| p.nr);
         match self.files[&file].obj {
             Obj::Drm { client, .. } if req == crate::lanes::ioc::DRM_LANE_CREATE => {
                 return self.drm_lane_create(host, tid, pid, client, arg);
             }
-            Obj::Drm { client, .. } => return self.drm_ioctl(tid, client, req, arg),
+            Obj::Drm { client, .. } => return self.drm_ioctl(tid, file, client, req, arg, nr_here, pending),
+            Obj::Input(_) => return self.input_ioctl(tid, file, req, arg),
+            Obj::NetDev => return self.netdev_ioctl(host, tid, pid, req, arg),
+            Obj::NetLane(l) => return self.netlane_ioctl(host, tid, l, req, arg),
             Obj::BlkLanes => return self.blk_lanes_ioctl(host, tid, pid, req, arg),
             Obj::Lane { lane } => return self.lane_ioctl(host, pid, lane, req, arg),
             Obj::NtSyncDev { dev } => return self.ntsync_dev_ioctl(host, tid, pid, dev, req, arg, pending),
@@ -787,33 +858,19 @@ impl<S: UserSpace> Linux<S> {
             _ => {}
         }
         let console = matches!(self.files[&file].obj, Obj::Dev(crate::vfs::Dev::Console, _));
+        if console
+            && req != 0x541b
+            && let Some(r) = self.tty_ioctl(tid, pid, req, arg)
+        {
+            return r;
+        }
         match req {
-            0x5401 if console => {
-                // TCGETS: a cooked 38400-8N1 terminal.
-                let mut t = [0u8; 60];
-                t[0..4].copy_from_slice(&0x0500u32.to_le_bytes()); // ICRNL | IXON
-                t[4..8].copy_from_slice(&0x0005u32.to_le_bytes()); // OPOST | ONLCR
-                t[8..12].copy_from_slice(&0x00bfu32.to_le_bytes()); // B38400 | CS8 | CREAD
-                t[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes()); // ISIG | ICANON | ECHO...
-                self.put(tid, arg, &t)?;
-                Ok(Ret::Val(0))
-            }
-            0x5402..=0x5404 if console => Ok(Ret::Val(0)),
-            0x5413 if console => {
-                let mut w = [0u8; 8];
-                w[0..2].copy_from_slice(&25u16.to_le_bytes());
-                w[2..4].copy_from_slice(&80u16.to_le_bytes());
-                self.put(tid, arg, &w)?;
-                Ok(Ret::Val(0))
-            }
-            0x540f if console => {
-                self.put(tid, arg, &pid.to_le_bytes())?;
-                Ok(Ret::Val(0))
-            }
             0x541b => {
                 let n = match &self.files[&file].obj {
                     Obj::PipeR(p) => self.pipes.get(p).map_or(0, |p| p.buf.len()),
                     Obj::Synth { data, .. } => data.len().saturating_sub(self.files[&file].off as usize),
+                    Obj::Unix(s) => self.unix.socks.get(s).map_or(0, |s| s.rx_bytes()),
+                    Obj::Dev(crate::vfs::Dev::Console, _) => self.tty_pending(),
                     _ => 0,
                 };
                 self.put(tid, arg, &(n as i32).to_le_bytes())?;
@@ -882,7 +939,7 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
-    fn mmap<H: Host<Space = S>>(&mut self, _host: &mut H, tid: Id, a: [u64; 6]) -> SysResult {
+    fn mmap<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, a: [u64; 6]) -> SysResult {
         const SHARED: u64 = 1;
         const FIXED: u64 = 0x10;
         const ANON: u64 = 0x20;
@@ -909,17 +966,33 @@ impl<S: UserSpace> Linux<S> {
         if let Obj::Lane { lane } = self.file(pid, fd)?.obj {
             return self.lane_mmap(tid, lane, addr, len, prot, flags & SHARED != 0, fixed, off);
         }
-        // A private copy of a file (a shared writable mapping cannot be kept
-        // coherent with PopcornFS).
-        if flags & SHARED != 0 && prot.contains(Prot::WRITE) {
-            return Err(ENODEV);
+        if let Obj::NetLane(lane) = self.file(pid, fd)?.obj {
+            return self.netlane_mmap(tid, lane, addr, len, prot, flags & SHARED != 0, fixed, off);
         }
-        if prot.is_wx() {
+        let shared = flags & SHARED != 0;
+        let f = self.file(pid, fd)?;
+        let acc = f.flags & o::ACCMODE;
+        if acc == o::WRONLY || (shared && prot.contains(Prot::WRITE) && acc == o::RDONLY) {
             return Err(EACCES);
         }
+        // A memfd: its pages.
+        if let Obj::Memfd(m) = f.obj {
+            return self.shm_mmap(host, tid, m, addr, len, prot, shared, fixed, off);
+        }
+        let file = self.fd(pid, fd)?;
         let f = self.file(pid, fd)?;
-        let Obj::Vol { cap, dir: false, .. } = f.obj else { return Err(ENODEV) };
-        if f.flags & o::ACCMODE == o::WRONLY {
+        let Obj::Vol { cap, obj, dir: false, .. } = f.obj else { return Err(ENODEV) };
+        // MAP_SHARED of a volume file: its shared cache (made on first use;
+        // read and written back through jobs). A private mapping of a
+        // cached file copies the cache.
+        if shared || self.file_cache(obj).is_some() {
+            if prot.contains(Prot::EXEC) {
+                return Err(EACCES);
+            }
+            let c = self.cache_for(host, file)?;
+            return self.shm_mmap(host, tid, c, addr, len, prot, shared, fixed, off);
+        }
+        if prot.is_wx() {
             return Err(EACCES);
         }
         // Read the file first (a job), then map: nothing changes before it.
@@ -1017,7 +1090,7 @@ impl<S: UserSpace> Linux<S> {
         // A new process: shared memory (vfork / CLONE_VM) or a copy (fork).
         let parent = &self.procs[&pid];
         let (comm, rights, parent_mm) = (parent.comm.clone(), parent.rights, parent.mm);
-        let crate::linux::NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest } =
+        let crate::linux::NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest, input, power, net } =
             match self.new_agent(host, &comm, rights) {
                 Ok(a) => a,
                 Err(e) => {
@@ -1068,6 +1141,9 @@ impl<S: UserSpace> Linux<S> {
             ntsync,
             blk,
             attest,
+            input,
+            power,
+            net,
             exe_digest: parent.exe_digest,
             session: None,
             actions: parent.actions.clone(),
@@ -1345,7 +1421,88 @@ impl<S: UserSpace> Linux<S> {
             return Ok(Ret::Val(ready));
         }
         self.wait_on(tid, &files);
-        Ok(Ret::Block(Pending { nr: n, deadline, wait: Wait::Other }))
+        Ok(Ret::Block(Pending { nr: n, deadline: self.wake_at(deadline, &files), wait: Wait::Other }))
+    }
+
+    /// A blocked poller's wake-up time: its own deadline, or earlier if a
+    /// timed event it watches becomes ready first. The pending deadline is
+    /// kept as the caller's (a timed event re-checks on wake-up).
+    fn wake_at(&self, deadline: Option<u64>, files: &[u64]) -> Option<u64> {
+        match (deadline, self.timed_deadline(files)) {
+            (Some(d), Some(t)) => Some(d.min(t)),
+            (d, t) => d.or(t),
+        }
+    }
+
+    /// `rename` / `renameat` / `renameat2` (`RENAME_NOREPLACE`,
+    /// `RENAME_EXCHANGE`): on the volume with the process's authority, then
+    /// every open description and working directory below the old path
+    /// follows. Bound socket names move in the personality's namespace.
+    fn rename_path<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        from: &str,
+        to: &str,
+        flags: u32,
+    ) -> Result<(), Errno> {
+        const NOREPLACE: u32 = 1;
+        const EXCHANGE: u32 = 2;
+        if flags & !(NOREPLACE | EXCHANGE) != 0 || flags == NOREPLACE | EXCHANGE {
+            return Err(EINVAL);
+        }
+        if vfs::route(from)? != Route::Volume || vfs::route(to)? != Route::Volume {
+            return Err(EXDEV);
+        }
+        if self.unix.names.contains_key(from.as_bytes()) {
+            if flags & EXCHANGE != 0 {
+                return Err(EINVAL);
+            }
+            if flags & NOREPLACE != 0 && self.unix.names.contains_key(to.as_bytes()) {
+                return Err(EEXIST);
+            }
+            self.authorize(host, pid, popcorn_cap::Rights::WRITE)?;
+            if let Some(sock) = self.unix.names.remove(from.as_bytes()) {
+                self.unix.names.insert(to.as_bytes().to_vec(), sock);
+                self.unix.rename_sock(sock, to.as_bytes());
+            }
+            return Ok(());
+        }
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+        let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+        self.fs(FsJob::Rename {
+            agent,
+            vol,
+            from: from.into(),
+            to: to.into(),
+            noreplace: flags & NOREPLACE != 0,
+            exchange: flags & EXCHANGE != 0,
+            commit,
+        })?;
+        // After the last job: paths follow the move.
+        let moved = |p: &str, a: &str, b: &str| -> Option<String> {
+            if p == a {
+                Some(b.into())
+            } else {
+                p.strip_prefix(a).filter(|r| r.starts_with('/') || a == "/").map(|r| alloc::format!("{b}{r}"))
+            }
+        };
+        let swap = flags & EXCHANGE != 0;
+        let fix = |p: &str| moved(p, from, to).or_else(|| if swap { moved(p, to, from) } else { None });
+        for f in self.files.values_mut() {
+            if let Obj::Vol { path, .. } = &mut f.obj
+                && let Some(n) = fix(path)
+            {
+                *path = n;
+            }
+        }
+        for p in self.procs.values_mut() {
+            if let Some(n) = fix(&p.cwd) {
+                p.cwd = n;
+            }
+        }
+        Ok(())
     }
 
     fn epoll_ctl(&mut self, tid: Id, pid: Id, epfd: i32, op: u32, fd: i32, event: u64) -> SysResult {
@@ -1429,6 +1586,6 @@ impl<S: UserSpace> Linux<S> {
             return Ok(Ret::Val((out.len() / 12) as i64));
         }
         self.wait_on(tid, &files);
-        Ok(Ret::Block(Pending { nr: n, deadline, wait: Wait::Other }))
+        Ok(Ret::Block(Pending { nr: n, deadline: self.wake_at(deadline, &files), wait: Wait::Other }))
     }
 }

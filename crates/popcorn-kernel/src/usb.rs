@@ -270,6 +270,9 @@ fn deliver(inputs: &[Input], tsc: u64) {
     if let Some(t) = TAP.lock().as_mut() {
         t.extend(inputs.iter().map(|i| (*i, tsc)));
     }
+    if !attest::input_sealed() {
+        to_linux(inputs);
+    }
     if ECHO.load(Ordering::Acquire) && !attest::input_sealed() {
         for c in inputs.iter().filter_map(|i| i.ascii) {
             match c {
@@ -278,6 +281,55 @@ fn deliver(inputs: &[Input], tsc: u64) {
                 c => kprint!("{}", c as char),
             }
         }
+    }
+}
+
+/// Whether Ring-3 stdin / `/dev/tty` follow the USB keyboard (self-test
+/// builds: only the `desktop` case, so other cases' programs keep reading
+/// EOF from stdin).
+const TTY_FOLLOWS_KEYBOARD: bool = cfg!(any(not(feature = "selftest"), feature = "selftest-desktop"));
+
+/// Hand input to the Linux personality (`USB` dropped; `LINUX` is taken
+/// with nothing held): evdev events on `/dev/input/event0` (keyboard) and
+/// `event1` (mouse), each run of one device's events closed by
+/// `SYN_REPORT`, and typed text for the terminal (Backspace as DEL, the
+/// terminal's VERASE). Never while a sealed session has the focus: its input
+/// goes only to it.
+fn to_linux(inputs: &[Input]) {
+    let mut events = Vec::with_capacity(inputs.len() * 2);
+    let mut text = Vec::new();
+    let mut keyboard = false;
+    for (n, i) in inputs.iter().enumerate() {
+        let dev = match i.raw.device {
+            popcorn_attest::hid::Device::Keyboard => 0u8,
+            popcorn_attest::hid::Device::Mouse => 1,
+            popcorn_attest::hid::Device::Gamepad => continue,
+        };
+        keyboard |= dev == 0;
+        events.push((dev, i.raw.kind as u16, i.raw.code, i.raw.value));
+        if inputs.get(n + 1).is_none_or(|next| next.raw.device != i.raw.device) {
+            events.push((dev, 0, 0, 0)); // EV_SYN / SYN_REPORT
+        }
+        if let Some(c) = i.ascii {
+            text.push(if c == 0x08 { 0x7f } else { c });
+        }
+    }
+    if keyboard && TTY_FOLLOWS_KEYBOARD {
+        crate::linux::attach_tty();
+    }
+    crate::linux::input(&events, &text);
+}
+
+/// Number of attached xHCI controllers.
+pub fn controllers() -> usize {
+    CONTROLLERS.load(Ordering::Acquire)
+}
+
+/// At personality start: Ring-3 stdin follows a keyboard that is already
+/// attached (one plugged later attaches the terminal on its first key).
+pub fn attach_tty_if_keyboard() {
+    if TTY_FOLLOWS_KEYBOARD && keyboard_attached() {
+        crate::linux::attach_tty();
     }
 }
 
@@ -338,7 +390,6 @@ pub fn summaries() -> Vec<Summary> {
     })
 }
 
-#[cfg_attr(feature = "selftest", allow(dead_code))]
 /// Whether a USB keyboard is attached (a normal boot then serves the
 /// console after boot instead of halting the BSP).
 pub fn keyboard_attached() -> bool {

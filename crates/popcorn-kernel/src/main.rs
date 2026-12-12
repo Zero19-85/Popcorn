@@ -19,6 +19,8 @@ mod attesttest;
 #[cfg(feature = "selftest-usb")]
 mod bringuptest;
 mod console;
+#[cfg(any(feature = "selftest-desktop", feature = "selftest-reboot"))]
+mod desktoptest;
 mod ext;
 #[cfg(feature = "selftest-ext")]
 mod exttest;
@@ -134,6 +136,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
     adapt::init();
     hv::init();
     net::init();
+    linux::attach_net();
 
     #[cfg(feature = "selftest")]
     selftest::run();

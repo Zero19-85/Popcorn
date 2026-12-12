@@ -16,9 +16,11 @@
 //!   **never executable**. They are not private pages (not counted in
 //!   [`Mm::pages`]), are shared with a forked child, cannot be re-protected
 //!   or resized, and are removed whole: an `munmap` touching any part of
-//!   one removes all of it. The kernel does not copy to or from them
-//!   (`EFAULT`), as the frame exposes shared memory to the kernel only as
-//!   atomics.
+//!   one removes all of it. Kernel copies (`read` into a mapped memfd,
+//!   `write` from a dumb buffer...) go through them as atomics, which is
+//!   how the frame exposes shared memory to the kernel. The same mappings
+//!   carry `memfd` pages, `MAP_SHARED` file caches ([`crate::shm`]) and
+//!   Ring-3 mesh lanes ([`crate::netdev`]).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -642,16 +644,94 @@ impl<S: UserSpace> Mm<S> {
         Ok(())
     }
 
-    /// Copy user memory into `buf` (`EFAULT` if not readable).
-    pub fn copy_in(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
-        self.ensure(addr, buf.len(), Access::Read)?;
-        self.space.read(addr, buf).map_err(|_| EFAULT)
+    /// The shared chunk mapped at `va`: (chunk, offset in it, writable,
+    /// end of the chunk's mapping).
+    fn device_at(&self, va: u64) -> Option<(S::Shared, u64, bool, u64)> {
+        let (_, d) = self.devices.range(..=va).next_back().filter(|(_, d)| d.end > va)?;
+        d.chunks.iter().find_map(|(cva, c)| {
+            let end = cva + popcorn_gpu::Memory::pages(c) as u64 * PAGE;
+            (*cva <= va && va < end).then(|| (c.clone(), va - cva, d.writable, end))
+        })
     }
 
-    /// Copy `data` to user memory (`EFAULT` if not writable).
+    /// Copy user memory into `buf` (`EFAULT` if not readable). Shared
+    /// mappings are read as atomics.
+    pub fn copy_in(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
+        let end = addr.checked_add(buf.len() as u64).ok_or(EFAULT)?;
+        if !self.touches_device(addr, end) {
+            self.ensure(addr, buf.len(), Access::Read)?;
+            return self.space.read(addr, buf).map_err(|_| EFAULT);
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let va = addr + done as u64;
+            let rest = buf.len() - done;
+            if let Some((c, off, _, cend)) = self.device_at(va) {
+                let k = ((cend - va) as usize).min(rest);
+                crate::shm::mem_read(core::slice::from_ref(&c), off, &mut buf[done..done + k]);
+                done += k;
+            } else {
+                let k = ((page_down(va) + PAGE - va) as usize).min(rest);
+                self.ensure(va, k, Access::Read)?;
+                self.space.read(va, &mut buf[done..done + k]).map_err(|_| EFAULT)?;
+                done += k;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy `data` to user memory (`EFAULT` if not writable). Shared
+    /// mappings are written as atomics.
     pub fn copy_out(&mut self, addr: u64, data: &[u8]) -> Result<(), Errno> {
-        self.ensure(addr, data.len(), Access::Write)?;
-        self.space.write(addr, data).map_err(|_| EFAULT)
+        let end = addr.checked_add(data.len() as u64).ok_or(EFAULT)?;
+        if !self.touches_device(addr, end) {
+            self.ensure(addr, data.len(), Access::Write)?;
+            return self.space.write(addr, data).map_err(|_| EFAULT);
+        }
+        // Check the whole range first: nothing is written on EFAULT.
+        let mut va = addr;
+        while va < end {
+            match self.device_at(va) {
+                Some((_, _, true, cend)) => va = cend.min(end),
+                Some(_) => return Err(EFAULT),
+                None => {
+                    let k = (page_down(va) + PAGE).min(end) - va;
+                    self.ensure(va, k as usize, Access::Write)?;
+                    va += k;
+                }
+            }
+        }
+        let mut done = 0;
+        while done < data.len() {
+            let va = addr + done as u64;
+            let rest = data.len() - done;
+            if let Some((c, off, _, cend)) = self.device_at(va) {
+                let k = ((cend - va) as usize).min(rest);
+                crate::shm::mem_write(core::slice::from_ref(&c), off, &data[done..done + k]);
+                done += k;
+            } else {
+                let k = ((page_down(va) + PAGE - va) as usize).min(rest);
+                self.space.write(va, &data[done..done + k]).map_err(|_| EFAULT)?;
+                done += k;
+            }
+        }
+        Ok(())
+    }
+
+    /// Identities ([`popcorn_gpu::Memory::id`]) of every shared chunk
+    /// mapped, with whether its mapping is writable.
+    pub fn device_ids(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
+        self.devices.values().flat_map(|d| d.chunks.iter().map(move |(_, c)| (popcorn_gpu::Memory::id(c), d.writable)))
+    }
+
+    /// Identities of the shared chunks mapped in `[start, end)`.
+    pub fn device_ids_in(&self, start: u64, end: u64) -> impl Iterator<Item = u64> + '_ {
+        self.devices.values().flat_map(move |d| {
+            d.chunks.iter().filter_map(move |(va, c)| {
+                let cend = va + popcorn_gpu::Memory::pages(c) as u64 * PAGE;
+                (*va < end && cend > start).then(|| popcorn_gpu::Memory::id(c))
+            })
+        })
     }
 
     /// Read a little-endian u64.
@@ -702,10 +782,24 @@ impl<S: UserSpace> Mm<S> {
     /// permissions, pages with file data populated now, `.bss`-only pages
     /// on demand. Sets the break after the image.
     pub fn load_image(&mut self, img: &Image, file: &[u8]) -> Result<(), Errno> {
+        self.load_segments(img, file)?;
+        let end = img.end();
+        self.brk_start = end;
+        self.brk = end;
+        Ok(())
+    }
+
+    /// Load an image's segments like [`load_image`](Self::load_image)
+    /// without touching the break (a program interpreter beside the
+    /// program). Refuses (`EEXIST`) an image overlapping existing areas.
+    pub fn load_segments(&mut self, img: &Image, file: &[u8]) -> Result<(), Errno> {
         let first = page_down(img.segments[0].vaddr);
+        let end = img.end();
+        if self.overlaps(first, end) {
+            return Err(EEXIST);
+        }
         let mut run: Option<(u64, Prot)> = None;
         let mut page = first;
-        let end = img.end();
         while page <= end {
             let prot = if page < end { img.page_prot(page) } else { Prot::NONE };
             let covered =
@@ -739,8 +833,6 @@ impl<S: UserSpace> Mm<S> {
             }
             page += PAGE;
         }
-        self.brk_start = end;
-        self.brk = end;
         Ok(())
     }
 

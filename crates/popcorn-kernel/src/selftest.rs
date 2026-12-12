@@ -148,6 +148,10 @@ pub fn run() {
     crate::bringuptest::run();
     #[cfg(feature = "selftest-xhci")]
     crate::usbtest::run();
+    #[cfg(feature = "selftest-desktop")]
+    crate::desktoptest::run();
+    #[cfg(feature = "selftest-reboot")]
+    crate::desktoptest::reboot();
 
     #[cfg(feature = "selftest-thread-stack-overflow")]
     {

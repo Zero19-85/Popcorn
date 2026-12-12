@@ -97,6 +97,64 @@ fn files_and_directories_persist_across_remount() {
 }
 
 #[test]
+fn rename_moves_replaces_exchanges_and_refuses() {
+    let mut fs = fresh(4096);
+    fs.mkdir("/a").unwrap();
+    fs.mkdir("/a/sub").unwrap();
+    fs.mkdir("/b").unwrap();
+    fs.write_file("/a/f", b"first").unwrap();
+    fs.write_file("/a/sub/deep", b"deep").unwrap();
+    fs.write_file("/b/g", b"second").unwrap();
+    fs.commit().unwrap();
+    let f_obj = fs.lookup("/a/f").unwrap();
+
+    // A plain move across directories keeps the object (open handles stay valid).
+    fs.rename("/a/f", "/b/f2", false, false).unwrap();
+    assert_eq!(fs.stat("/a/f"), Err(FsError::NotFound));
+    assert_eq!(fs.lookup("/b/f2").unwrap(), f_obj);
+    assert_eq!(fs.read_file("/b/f2").unwrap(), b"first");
+    // Onto itself: nothing changes.
+    fs.rename("/b/f2", "/b/f2", false, false).unwrap();
+    // Replacing a file: the old object is gone, its data unreachable.
+    let g_obj = fs.lookup("/b/g").unwrap();
+    fs.rename("/b/f2", "/b/g", false, false).unwrap();
+    assert_eq!(fs.lookup("/b/g").unwrap(), f_obj);
+    assert_eq!(fs.read_file("/b/g").unwrap(), b"first");
+    assert_eq!(fs.stat_obj(g_obj), Err(FsError::NotFound), "the replaced object is deleted");
+    assert_eq!(fs.readdir("/b").unwrap().len(), 1);
+    // NOREPLACE, kind mismatches, non-empty target directory.
+    fs.write_file("/b/h", b"h").unwrap();
+    assert_eq!(fs.rename("/b/g", "/b/h", true, false), Err(FsError::Exists));
+    assert_eq!(fs.rename("/a/sub", "/b/h", false, false), Err(FsError::NotDir));
+    assert_eq!(fs.rename("/b/h", "/a/sub", false, false), Err(FsError::IsDir));
+    fs.mkdir("/b/full").unwrap();
+    fs.write_file("/b/full/x", b"x").unwrap();
+    assert_eq!(fs.rename("/a/sub", "/b/full", false, false), Err(FsError::NotEmpty));
+    // A directory may not move below itself.
+    assert_eq!(fs.rename("/a", "/a/sub/a2", false, false), Err(FsError::InvalidMove));
+    assert_eq!(FsError::InvalidMove.errno(), -22);
+    assert_eq!(fs.rename("/none", "/b/z", false, false), Err(FsError::NotFound));
+    assert_eq!(fs.rename("/b/g", "/none/z", false, false), Err(FsError::NotFound));
+    // Directories move with their contents; an empty target dir is replaced.
+    fs.mkdir("/b/empty").unwrap();
+    fs.rename("/a/sub", "/b/empty", false, false).unwrap();
+    assert_eq!(fs.read_file("/b/empty/deep").unwrap(), b"deep");
+    // EXCHANGE swaps two entries (needs both).
+    fs.rename("/b/g", "/b/h", false, true).unwrap();
+    assert_eq!((fs.read_file("/b/g").unwrap(), fs.read_file("/b/h").unwrap()), (b"h".to_vec(), b"first".to_vec()));
+    assert_eq!(fs.rename("/b/g", "/b/nope", false, true), Err(FsError::NotFound));
+    assert_eq!(fs.rename("/b/empty", "/b/empty/deep", false, true), Err(FsError::InvalidMove));
+    assert_eq!(fs.rename("/b/g", "/b/h", true, true), Err(FsError::InvalidMove));
+    // Everything persists, and nothing is left for GC to find wrong.
+    fs.commit().unwrap();
+    let before = tree_state(&mut fs);
+    let mut fs = remount(fs);
+    assert_eq!(tree_state(&mut fs), before);
+    fs.gc().unwrap();
+    assert_eq!(fs.scrub().unwrap().corrupt, Vec::<u64>::new());
+}
+
+#[test]
 fn holes_truncation_and_extent_boundaries() {
     let mut fs = fresh(2048);
     let f = fs.create("/sparse").unwrap();

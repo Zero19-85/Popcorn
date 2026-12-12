@@ -75,7 +75,12 @@ fn usage() -> Usage {
         let g = GPU.lock();
         g.kms.as_ref().map_or((0, 0, 0, 0), |k| {
             let s = k.stats();
-            (k.device().mapped_pages(), k.device().driver_ref().stats().resources, s.clients, s.buffers)
+            (
+                k.device().mapped_pages(),
+                k.device().virtio().map_or(0, |v| v.driver_ref().stats().resources),
+                s.clients,
+                s.buffers,
+            )
         })
     };
     // Exited threads' scheduler records are dropped lazily.
@@ -105,7 +110,7 @@ fn driver_checks(addr: PciAddress) {
     assert!(iommu::guards(addr), "selftest: GPU not guarded by the IOMMU");
     let mut g = GPU.lock();
     let kms = g.kms.as_mut().expect("selftest: no GPU attached at boot");
-    let dev = kms.device_mut();
+    let dev = kms.device_mut().virtio_mut().expect("selftest: VirtIO-GPU");
     assert_eq!(dev.routes().len(), 1, "selftest: one MSI-X vector (controlq)");
     let domain = dev.domain();
     let drv = dev.driver();
@@ -230,7 +235,11 @@ fn kernel_client() {
     let s = kms.stats();
     assert_eq!((s.clients, s.buffers, s.framebuffers, s.active_crtcs), (0, 0, 0, 0), "selftest: KMS state left");
     assert_eq!(kms.device().mapped_pages(), base, "selftest: GPU DMA mappings left after close");
-    assert_eq!(kms.device().driver_ref().stats().resources, 0, "selftest: device resources left");
+    assert_eq!(
+        kms.device().virtio().map_or(0, |v| v.driver_ref().stats().resources),
+        0,
+        "selftest: device resources left"
+    );
     kprintln!(
         "selftest: kernel KMS client: {}x{} dumb buffer ({} pages mapped read-only for the device) on {} CRTC, flushed; close released every mapping, resource and handle",
         w,
@@ -275,7 +284,7 @@ fn refusal() {
 fn reattach(addr: PciAddress) {
     let kms = gpu::take().expect("selftest: GPU");
     let dev = kms.into_device();
-    let old = dev.domain();
+    let old = dev.virtio().expect("selftest: VirtIO-GPU").domain();
     dev.detach();
     let master = pci::command(addr).is_some_and(|c| c & 0x4 != 0);
     assert!(!master, "selftest: bus mastering still on after detach");
@@ -284,9 +293,15 @@ fn reattach(addr: PciAddress) {
     // (the first may grow lazily-sized kernel tables once).
     let cycle = || {
         let dev = gpu::attach(addr).expect("selftest: re-attach");
-        let domain = dev.domain();
+        let domain = dev.virtio().expect("selftest: VirtIO-GPU").domain();
         let mut kms = Kms::try_new(dev).map_err(|(e, _)| e).expect("selftest: KMS after re-attach");
-        let displays = kms.device_mut().driver().display_info().expect("selftest: display info after re-attach");
+        let displays = kms
+            .device_mut()
+            .virtio_mut()
+            .expect("selftest: VirtIO-GPU")
+            .driver()
+            .display_info()
+            .expect("selftest: display info after re-attach");
         kms.into_device().detach();
         (domain, displays.len())
     };

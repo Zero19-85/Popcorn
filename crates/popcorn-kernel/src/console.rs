@@ -26,7 +26,11 @@ struct Outputs {
 
 impl Outputs {
     fn current() -> Self {
-        let fb = if FB_READY.load(Ordering::Acquire) { boot::info().and_then(|b| b.framebuffer()) } else { None };
+        // A client scanning out on the GOP fallback owns the screen; a panic
+        // takes it back.
+        let shown = !crate::gpu::GOP_ACTIVE.load(Ordering::Acquire) || PANIC_MODE.load(Ordering::Acquire);
+        let fb =
+            if FB_READY.load(Ordering::Acquire) && shown { boot::info().and_then(|b| b.framebuffer()) } else { None };
         Self { fb }
     }
 }

@@ -67,8 +67,10 @@ fn main() -> ExitCode {
         Some("lanes") if args.get(2).is_some_and(|a| a == "denied") => lanes_denied(),
         Some("lanes") => lanes(args.get(2).is_some_and(|a| a == "ro")),
         Some("adapt") => adapt(args.get(2).map_or("/var/adapt", String::as_str)),
+        Some("shared") => shared(),
+        Some("shared-child") => shared_child(args.get(2).map_or("-", String::as_str)),
         _ => {
-            println!("usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR");
+            println!("usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared");
             Err(())
         }
     };
@@ -827,5 +829,86 @@ fn adapt(dir: &str) -> R {
     sys::nt_close(again).map_err(|_| ())?;
     check!(std::fs::read_to_string("canary").ok().as_deref() == Some(canary.as_str()), "canary");
     println!("nt-test: adapt ok ({} polls)", answers.len());
+    Ok(())
+}
+
+// ---- MAP_SHARED files and memfds ------------------------------------------------------
+
+/// What `shared-child` writes into word 3 of the mapping it makes.
+const CHILD_MARK: u64 = 0xc41d_0000_0000_0003;
+
+/// `MAP_SHARED` coherence: two mappings of one PopcornFS file, `read` /
+/// `write` against the mapping, another process mapping the same file, the
+/// pages written back by `fsync` and found again after every mapping and
+/// descriptor is gone; then the same for a memfd handed to a child as its
+/// stdin.
+fn shared() -> R {
+    use std::os::unix::fs::FileExt;
+    use std::process::{Command, Stdio};
+    let path = "/tmp/nt-shared.bin";
+    let ok = std::fs::write(path, vec![0u8; 8192]).is_ok();
+    check!(ok, "cannot create {path}");
+    let f = OpenOptions::new().read(true).write(true).open(path);
+    check!(f.is_ok(), "open {path}: {:?}", f.err());
+    let f = f.unwrap();
+    let (a, b) = (Mapping::new(&f, 0, 8192), Mapping::new(&f, 0, 8192));
+    check!(a.is_ok() && b.is_ok(), "mmap(MAP_SHARED) of a file: {:?} {:?}", a.as_ref().err(), b.as_ref().err());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    a.words()[1].store(0x1122_3344_5566_7788, Ordering::SeqCst);
+    check!(b.words()[1].load(Ordering::SeqCst) == 0x1122_3344_5566_7788, "second mapping does not see the first");
+    let mut w = [0u8; 8];
+    check!(f.read_exact_at(&mut w, 8).is_ok(), "pread");
+    check!(u64::from_le_bytes(w) == 0x1122_3344_5566_7788, "read() does not see the mapping: {w:x?}");
+    check!(f.write_all_at(&0xdead_beef_u64.to_le_bytes(), 16).is_ok(), "pwrite");
+    check!(a.words()[2].load(Ordering::SeqCst) == 0xdead_beef, "the mapping does not see write()");
+    let st = Command::new("/bin/nt-test").args(["shared-child", path]).status();
+    check!(st.as_ref().is_ok_and(|s| s.success()), "shared-child on the file: {st:?}");
+    check!(a.words()[3].load(Ordering::SeqCst) == CHILD_MARK, "another process's store is not visible");
+    check!(f.sync_all().is_ok(), "fsync");
+    drop((a, b, f));
+    let back = std::fs::read(path).unwrap_or_default();
+    let word = |i: usize| back.get(i * 8..i * 8 + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    check!(
+        (word(1), word(2), word(3)) == (Some(0x1122_3344_5566_7788), Some(0xdead_beef), Some(CHILD_MARK)),
+        "written back: {:x?} {:x?} {:x?}",
+        word(1),
+        word(2),
+        word(3)
+    );
+    let _ = std::fs::remove_file(path);
+    println!(
+        "nt-test: shared file: two MAP_SHARED views, read/write coherent, a child's store seen, written back by fsync"
+    );
+
+    let m = sys::memfd_create(c"nt-shared");
+    check!(m.is_ok(), "memfd_create: {:?}", m.err());
+    let m = std::fs::File::from(m.unwrap());
+    check!(m.set_len(4096).is_ok(), "ftruncate memfd");
+    let map = Mapping::new(&m, 0, 4096);
+    check!(map.is_ok(), "mmap memfd: {:?}", map.err());
+    let map = map.unwrap();
+    map.words()[0].store(0x0123_4567_89ab_cdef, Ordering::SeqCst);
+    check!(m.read_exact_at(&mut w, 0).is_ok() && u64::from_le_bytes(w) == 0x0123_4567_89ab_cdef, "memfd read vs map");
+    let dup = m.try_clone().map(OwnedFd::from);
+    check!(dup.is_ok(), "dup memfd");
+    let st = Command::new("/bin/nt-test").args(["shared-child", "-"]).stdin(Stdio::from(dup.unwrap())).status();
+    check!(st.as_ref().is_ok_and(|s| s.success()), "shared-child on the memfd: {st:?}");
+    check!(map.words()[3].load(Ordering::SeqCst) == CHILD_MARK, "the child's memfd store is not visible");
+    println!("nt-test: shared memfd: MAP_SHARED view coherent with read(), shared with a child through its stdin");
+    println!("nt-test: shared OK");
+    Ok(())
+}
+
+/// Map `path` (or stdin for `-`) shared and store [`CHILD_MARK`] in word 3.
+fn shared_child(path: &str) -> R {
+    let map = if path == "-" {
+        Mapping::new(&std::io::stdin(), 0, 4096)
+    } else {
+        let f = OpenOptions::new().read(true).write(true).open(path);
+        check!(f.is_ok(), "open {path}");
+        Mapping::new(&f.unwrap(), 0, 4096)
+    };
+    check!(map.is_ok(), "child mmap: {:?}", map.err());
+    map.unwrap().words()[3].store(CHILD_MARK, Ordering::SeqCst);
     Ok(())
 }

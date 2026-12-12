@@ -12,9 +12,24 @@
 //! `MODE_SETCRTC`, `MODE_GETENCODER`, `MODE_GETCONNECTOR`, `MODE_GETFB`,
 //! `MODE_ADDFB`, `MODE_RMFB`, `MODE_DIRTYFB`, `MODE_CREATE_DUMB`,
 //! `MODE_MAP_DUMB`, `MODE_DESTROY_DUMB`, `MODE_GETPLANERESOURCES` (no planes),
-//! `MODE_ADDFB2`. Dumb buffers are mapped with `mmap(MAP_SHARED)` at the
-//! `MAP_DUMB` offset, **rw- or r--, never executable**.
+//! `MODE_ADDFB2`, `MODE_PAGE_FLIP` and `WAIT_VBLANK`. Dumb buffers are
+//! mapped with `mmap(MAP_SHARED)` at the `MAP_DUMB` offset, **rw- or r--,
+//! never executable**.
+//!
+//! **Page flips and vblanks** work the same on VirtIO-GPU and on the GOP
+//! framebuffer ([`popcorn_gpu::gop`]): a flip shows the new framebuffer at
+//! once (scanout + full flush, one GPU job); its completion is timed on a
+//! **synthetic vblank clock** of the CRTC's refresh rate (boundaries every
+//! `1 s / vrefresh` from the personality's start, monotonic). With
+//! `DRM_MODE_PAGE_FLIP_EVENT` the description queues a 32-byte
+//! `drm_event_vblank` (`DRM_EVENT_FLIP_COMPLETE`) that becomes readable at
+//! the next boundary; another flip on that CRTC before then is `EBUSY`.
+//! `WAIT_VBLANK` (relative or absolute sequence, `NEXTONMISS`, `EVENT`)
+//! sleeps until the boundary or queues a `DRM_EVENT_VBLANK`. The DRM file
+//! is readable (`read`, `poll`, `epoll`) exactly when an event is due;
+//! poll and epoll deadlines include the next due event.
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use popcorn_gpu::kms::{ClientId, FbRequest, ModeInfo};
@@ -22,7 +37,7 @@ use popcorn_gpu::{Format, Rect};
 
 use crate::errno::*;
 use crate::jobs::{GpuJob, GpuVal};
-use crate::linux::{Id, Linux, Ret, SysResult};
+use crate::linux::{Id, Linux, Obj, Pending, Ret, SysResult, Wait};
 use crate::mm::{Prot, UserSpace};
 
 /// The DRM ioctl type (`'d'`).
@@ -49,6 +64,69 @@ const MAP_DUMB: (u32, u32) = (0xb3, 16);
 const DESTROY_DUMB: (u32, u32) = (0xb4, 4);
 const GETPLANERESOURCES: (u32, u32) = (0xb5, 16);
 const ADDFB2: (u32, u32) = (0xb8, 104);
+const WAIT_VBLANK: (u32, u32) = (0x3a, 24);
+const PAGE_FLIP: (u32, u32) = (0xb0, 24);
+
+/// `DRM_MODE_PAGE_FLIP_EVENT` / `_ASYNC`.
+const FLIP_EVENT: u32 = 1;
+const FLIP_ASYNC: u32 = 2;
+/// `DRM_EVENT_VBLANK` / `DRM_EVENT_FLIP_COMPLETE`.
+const EVENT_VBLANK: u32 = 1;
+const EVENT_FLIP: u32 = 2;
+/// `sizeof(struct drm_event_vblank)`.
+pub const EVENT_BYTES: usize = 32;
+/// Events one description may have queued.
+const MAX_EVENTS: usize = 64;
+/// `_DRM_VBLANK_*`.
+const VBL_RELATIVE: u32 = 0x1;
+const VBL_EVENT: u32 = 0x400_0000;
+const VBL_NEXTONMISS: u32 = 0x1000_0000;
+const VBL_SECONDARY: u32 = 0x2000_0000;
+const VBL_HIGH_CRTC_MASK: u32 = 0x3e;
+const VBL_FLAGS: u32 = VBL_EVENT | VBL_NEXTONMISS | VBL_SECONDARY | VBL_HIGH_CRTC_MASK | 0x8000_0000 | 0x4000_0000;
+
+/// Timed events of one DRM description.
+#[derive(Debug, Default)]
+pub(crate) struct DrmEvents {
+    /// (due, event bytes) in due order.
+    queue: VecDeque<(u64, [u8; EVENT_BYTES])>,
+    /// Per pipe: a flip completes at this time (later flips are `EBUSY`).
+    flip_due: [u64; 4],
+}
+
+impl DrmEvents {
+    /// An event is readable at `now`.
+    pub(crate) fn ready(&self, now: u64) -> bool {
+        self.queue.front().is_some_and(|e| e.0 <= now)
+    }
+
+    /// When the next queued event becomes readable.
+    pub(crate) fn next_due(&self) -> Option<u64> {
+        self.queue.front().map(|e| e.0)
+    }
+
+    fn push(&mut self, due: u64, e: [u8; EVENT_BYTES]) -> Result<(), Errno> {
+        if self.queue.len() >= MAX_EVENTS {
+            return Err(ENOMEM);
+        }
+        let at = self.queue.iter().position(|q| q.0 > due).unwrap_or(self.queue.len());
+        self.queue.insert(at, (due, e));
+        Ok(())
+    }
+}
+
+/// A `drm_event_vblank`.
+fn event(kind: u32, user_data: u64, at_ns: u64, seq: u64, crtc: u32) -> [u8; EVENT_BYTES] {
+    let mut e = [0u8; EVENT_BYTES];
+    w32(&mut e, 0, kind);
+    w32(&mut e, 4, EVENT_BYTES as u32);
+    w64(&mut e, 8, user_data);
+    w32(&mut e, 16, (at_ns / 1_000_000_000) as u32);
+    w32(&mut e, 20, ((at_ns % 1_000_000_000) / 1000) as u32);
+    w32(&mut e, 24, seq as u32);
+    w32(&mut e, 28, crtc);
+    e
+}
 
 /// Most connectors `SETCRTC` may name, clips `DIRTYFB` may pass.
 const MAX_CONNECTORS: u32 = 16;
@@ -156,8 +234,151 @@ impl<S: UserSpace> Linux<S> {
         Ok(())
     }
 
+    /// The vblank clock of a CRTC refreshing at `hz`: (period, epoch).
+    fn vblank_clock(&self, hz: u32) -> (u64, u64) {
+        (1_000_000_000 / u64::from(hz.max(1)), self.boot_ns)
+    }
+
+    /// `MODE_PAGE_FLIP` (`b`: `struct drm_mode_crtc_page_flip`).
+    fn drm_page_flip(&mut self, file: u64, client: ClientId, b: &[u8]) -> SysResult {
+        let (crtc, fb, flags, user_data) = (r32(b, 0), r32(b, 4), r32(b, 8), r64(b, 16));
+        if flags & !(FLIP_EVENT | FLIP_ASYNC) != 0 || r32(b, 12) != 0 {
+            return Err(EINVAL);
+        }
+        let pipe = crtc.wrapping_sub(popcorn_gpu::kms::CRTC_BASE);
+        if pipe >= 4 {
+            return Err(EINVAL);
+        }
+        let now = self.now;
+        let busy = match self.files.get(&file).map(|f| &f.obj) {
+            Some(Obj::Drm { events, .. }) => events.flip_due[pipe as usize] > now,
+            _ => return Err(EBADF),
+        };
+        if busy {
+            return Err(EBUSY);
+        }
+        let GpuVal::Value(hz) = self.gpu(GpuJob::PageFlip { client, crtc, fb })? else { return Err(EIO) };
+        // After the last job: time the completion on the next vblank.
+        let (period, epoch) = self.vblank_clock(hz as u32);
+        let seq = now.saturating_sub(epoch) / period + 1;
+        let due = epoch + seq * period;
+        if let Some(Obj::Drm { events, .. }) = self.files.get_mut(&file).map(|f| &mut f.obj) {
+            events.flip_due[pipe as usize] = due;
+            if flags & FLIP_EVENT != 0 {
+                events.push(due, event(EVENT_FLIP, user_data, due, seq, crtc))?;
+            }
+        }
+        Ok(Ret::Val(0))
+    }
+
+    /// `WAIT_VBLANK` (`b`: `union drm_wait_vblank`).
+    #[allow(clippy::too_many_arguments)]
+    fn drm_wait_vblank(
+        &mut self,
+        tid: Id,
+        file: u64,
+        client: ClientId,
+        b: &mut [u8],
+        arg: u64,
+        n: u64,
+        pending: Option<Pending>,
+    ) -> SysResult {
+        let (ty, seq_req, signal) = (r32(b, 0), r32(b, 4), r64(b, 8));
+        if ty & !(VBL_FLAGS | VBL_RELATIVE) != 0 {
+            return Err(EINVAL);
+        }
+        let pipe = if ty & VBL_SECONDARY != 0 { 1 } else { (ty & VBL_HIGH_CRTC_MASK) >> 1 };
+        let GpuVal::Value(hz) = self.gpu(GpuJob::Vblank { client, pipe })? else { return Err(EIO) };
+        let (period, epoch) = self.vblank_clock(hz as u32);
+        let now = self.now;
+        let seq_at = |t: u64| t.saturating_sub(epoch) / period;
+        let reply = |b: &mut [u8], seq: u64, t: u64| {
+            w32(b, 4, seq as u32);
+            w64(b, 8, t / 1_000_000_000);
+            w64(b, 16, (t % 1_000_000_000) / 1000);
+        };
+        // A blocked wait coming back: done once its boundary passed.
+        if let Some(Pending { deadline: Some(d), .. }) = pending {
+            if now < d {
+                return Ok(Ret::Block(Pending { nr: n, deadline: Some(d), wait: Wait::Other }));
+            }
+            reply(b, seq_at(d), d);
+            self.copy_out(tid, arg, b)?;
+            return Ok(Ret::Val(0));
+        }
+        let cur = seq_at(now);
+        let mut target = if ty & VBL_RELATIVE != 0 {
+            cur + u64::from(seq_req)
+        } else {
+            // Absolute 32-bit sequence: the nearest one at or after `cur`
+            // unless it is (by wrapping distance) in the past.
+            let diff = seq_req.wrapping_sub(cur as u32) as i32;
+            if diff >= 0 { cur + diff as u64 } else { cur.saturating_sub(diff.unsigned_abs() as u64) }
+        };
+        if target <= cur && ty & VBL_NEXTONMISS != 0 && ty & VBL_RELATIVE == 0 {
+            target = cur + 1;
+        }
+        let at = epoch + target * period;
+        if ty & VBL_EVENT != 0 {
+            let crtc = popcorn_gpu::kms::CRTC_BASE + pipe;
+            match self.files.get_mut(&file).map(|f| &mut f.obj) {
+                Some(Obj::Drm { events, .. }) => {
+                    events.push(at.max(now), event(EVENT_VBLANK, signal, at, target, crtc))?
+                }
+                _ => return Err(EBADF),
+            }
+            reply(b, target, at);
+            self.copy_out(tid, arg, b)?;
+            return Ok(Ret::Val(0));
+        }
+        if at <= now {
+            reply(b, cur, now);
+            self.copy_out(tid, arg, b)?;
+            return Ok(Ret::Val(0));
+        }
+        Ok(Ret::Block(Pending { nr: n, deadline: Some(at), wait: Wait::Other }))
+    }
+
+    /// `read` of a DRM file: whole due events. `Ok(None)`: would block
+    /// (until the next event is due, if one is queued: `block_until`).
+    pub(crate) fn drm_read(&mut self, tid: Id, file: u64, iov: &[(u64, usize)]) -> Result<Option<usize>, Errno> {
+        let room = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1));
+        let now = self.now;
+        let f = self.files.get(&file).ok_or(EBADF)?;
+        let nonblock = f.flags & crate::files::o::NONBLOCK != 0;
+        let Obj::Drm { events, .. } = &f.obj else { return Err(EBADF) };
+        let due: Vec<[u8; EVENT_BYTES]> =
+            events.queue.iter().take_while(|e| e.0 <= now).take(room / EVENT_BYTES).map(|e| e.1).collect();
+        if due.is_empty() {
+            if events.ready(now) {
+                return Err(EINVAL); // buffer smaller than one event
+            }
+            if nonblock {
+                return Err(EAGAIN);
+            }
+            self.block_until = events.next_due();
+            return Ok(None);
+        }
+        let data: Vec<u8> = due.iter().flatten().copied().collect();
+        let n = self.scatter(tid, iov, &data)? / EVENT_BYTES;
+        if let Some(Obj::Drm { events, .. }) = self.files.get_mut(&file).map(|f| &mut f.obj) {
+            events.queue.drain(..n);
+        }
+        Ok(Some(n * EVENT_BYTES))
+    }
+
     /// An ioctl on a `/dev/dri` file.
-    pub(crate) fn drm_ioctl(&mut self, tid: Id, client: ClientId, req: u32, arg: u64) -> SysResult {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn drm_ioctl(
+        &mut self,
+        tid: Id,
+        file: u64,
+        client: ClientId,
+        req: u32,
+        arg: u64,
+        n: u64,
+        pending: Option<Pending>,
+    ) -> SysResult {
         if (req >> 8) & 0xff != DRM_TYPE {
             return Err(ENOTTY);
         }
@@ -183,6 +404,8 @@ impl<S: UserSpace> Linux<S> {
             DESTROY_DUMB,
             GETPLANERESOURCES,
             ADDFB2,
+            WAIT_VBLANK,
+            PAGE_FLIP,
         ];
         let Some(&(nr, len)) = known.iter().find(|k| k.0 == nr) else { return Err(EINVAL) };
         if size != len {
@@ -356,6 +579,8 @@ impl<S: UserSpace> Linux<S> {
             GETPLANERESOURCES => {
                 w32(&mut b, 8, 0);
             }
+            PAGE_FLIP => return self.drm_page_flip(file, client, &b),
+            WAIT_VBLANK => return self.drm_wait_vblank(tid, file, client, &mut b, arg, n, pending),
             _ => return Err(EINVAL),
         }
         self.copy_out(tid, arg, &b)?;
@@ -423,5 +648,7 @@ mod tests {
         assert_eq!(iowr(MAP_DUMB), 0xc010_64b3);
         assert_eq!(iowr(DESTROY_DUMB), 0xc004_64b4);
         assert_eq!(iowr(ADDFB2), 0xc068_64b8);
+        assert_eq!(iowr(PAGE_FLIP), 0xc018_64b0);
+        assert_eq!(iowr(WAIT_VBLANK), 0xc018_643a);
     }
 }

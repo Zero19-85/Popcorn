@@ -146,6 +146,14 @@ pub enum Object {
         /// Object (inode) number inside the volume.
         node: u64,
     },
+    /// Human input devices (USB HID keyboards and mice) as Linux evdev nodes
+    /// `/dev/input/event*` (READ = open and read input events). The console
+    /// TTY's line input is not gated by it (stdin is the terminal's). Input
+    /// never reaches a holder while a sealed session has the input focus.
+    Input(u64),
+    /// Machine power control (EXECUTE = restart, halt or power off: the
+    /// Linux `reboot` system call).
+    Power(u64),
 }
 
 /// Lifecycle of a live agent.

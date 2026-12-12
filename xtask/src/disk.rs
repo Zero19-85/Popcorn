@@ -5,7 +5,9 @@
 //! The image holds the static musl binary `user/linux-test` under three
 //! names (`/bin/lxtest`, `/sbin/init`, `/bin/sh`; PopcornFS deduplicates
 //! their extents), `user/nt-test` as `/bin/nt-test` (the Windows-primitives
-//! test), plus `/etc/rc`, `/etc/motd` and empty `/tmp`, `/var`.
+//! test), the hand-assembled dynamic pair `/bin/pie` + its interpreter
+//! `/lib/ld-popcorn-x86_64.so.1` (`dynelf.rs`), plus `/etc/rc`, `/etc/motd`
+//! and empty `/tmp`, `/var`.
 
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
@@ -124,13 +126,17 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     // The MAC key only authenticates extended attributes; none are written here.
     let mut fs = PopcornFs::mount(disk, [0; 32]).map_err(|e| format!("mount: {e:?}"))?;
     let fail = |what: &str, e: popcorn_fs::FsError| format!("{what}: {e:?}");
-    for d in ["/bin", "/sbin", "/etc", "/tmp", "/var"] {
+    for d in ["/bin", "/sbin", "/etc", "/lib", "/tmp", "/var"] {
         fs.mkdir(d).map_err(|e| fail(d, e))?;
     }
     for p in ["/bin/lxtest", "/sbin/init", "/bin/sh"] {
         fs.write_file(p, &program).map_err(|e| fail(p, e))?;
     }
     fs.write_file("/bin/nt-test", &nt).map_err(|e| fail("/bin/nt-test", e))?;
+    // The dynamic-loading pair: a PIE and the interpreter its PT_INTERP names.
+    fs.write_file(crate::dynelf::INTERP_PATH, &crate::dynelf::interpreter())
+        .map_err(|e| fail(crate::dynelf::INTERP_PATH, e))?;
+    fs.write_file(crate::dynelf::PIE_PATH, &crate::dynelf::pie()).map_err(|e| fail(crate::dynelf::PIE_PATH, e))?;
     fs.write_file("/etc/rc", RC.as_bytes()).map_err(|e| fail("/etc/rc", e))?;
     fs.write_file("/etc/motd", MOTD.as_bytes()).map_err(|e| fail("/etc/motd", e))?;
     fs.commit().map_err(|e| fail("commit", e))?;

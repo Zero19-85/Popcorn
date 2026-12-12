@@ -46,9 +46,11 @@ fn command(stream: &mut UnixStream, reader: &mut impl BufRead, json: &str) -> Re
     }
 }
 
-/// What the xHCI self-test prints (then the run number) when it waits
-/// for input.
-pub const HID_READY: &str = "selftest: xhci ready for input, run";
+/// What a self-test prints when it waits for input: the xHCI self-test
+/// (`selftest: xhci ready for input, run N`) and `lxtest desktop`
+/// (`lxtest-desktop: ready for input, run (evdev + tty)`). Each line gets
+/// one injection.
+pub const HID_READY: &str = "ready for input, run";
 
 fn connect(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>), String> {
     let mut stream = UnixStream::connect(socket).map_err(|e| format!("qmp connect {}: {e}", socket.display()))?;

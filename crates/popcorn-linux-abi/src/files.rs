@@ -124,7 +124,16 @@ impl<S: UserSpace> Linux<S> {
         }
         let f = self.files.remove(&id).expect("present");
         match f.obj {
-            Obj::Vol { cap, written, .. } => self.close_vol(cap, written),
+            Obj::Vol { cap, written, obj, .. } => {
+                if self.file_cache(obj).is_some() {
+                    self.shm_note();
+                }
+                self.close_vol(cap, written)
+            }
+            Obj::Unix(sock) => self.close_sock(host, sock),
+            Obj::Memfd(_) => self.shm_note(),
+            Obj::Input(_) => self.input_closed(id),
+            Obj::NetLane(lane) => self.close_netlane(lane),
             Obj::Drm { client, .. } => self.deferred.close.push(crate::jobs::Close::Gpu { client }),
             Obj::NtObject { obj, .. } => {
                 self.ntsync.put(obj);
@@ -180,10 +189,15 @@ impl<S: UserSpace> Linux<S> {
     ) -> Result<StatBuf, Errno> {
         match vfs::route(path)? {
             Route::Volume => {
+                // A bound AF_UNIX name (the personality's namespace).
+                if let Some(&sock) = self.unix.names.get(path.as_bytes()) {
+                    return Ok(StatBuf::new(DEV_PROC + 7, sock, Kind::Sock, 0));
+                }
                 let p = self.procs.get(&pid).ok_or(ESRCH)?;
                 let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
                 let FsVal::Stat(st) = self.fs(FsJob::Stat { agent, vol, path: path.into() })? else { return Err(EIO) };
-                Ok(StatBuf::new(DEV_VOLUME, st.obj, kind_of(st.kind), st.size))
+                let size = self.file_cache(st.obj).map_or(st.size, |c| self.shm_size(c));
+                Ok(StatBuf::new(DEV_VOLUME, st.obj, kind_of(st.kind), size))
             }
             Route::Proc(rest) => {
                 let node = procfs::lookup(self, host, pid, &rest)?;
@@ -195,6 +209,7 @@ impl<S: UserSpace> Linux<S> {
             }
             Route::DevDir => Ok(StatBuf::new(DEV_PROC + 2, 1, Kind::Dir, 0)),
             Route::DriDir => Ok(StatBuf::new(DEV_PROC + 2, 2, Kind::Dir, 0)),
+            Route::InputDir => Ok(StatBuf::new(DEV_PROC + 2, 3, Kind::Dir, 0)),
             Route::Dev(_, rdev) | Route::Dri(_, rdev) => {
                 let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
                 st.rdev = rdev;
@@ -221,6 +236,7 @@ impl<S: UserSpace> Linux<S> {
         let status = flags & (o::ACCMODE | o::APPEND | o::NONBLOCK);
         let cloexec = flags & o::CLOEXEC != 0;
         let obj = match vfs::route(&path)? {
+            Route::Volume if self.unix.names.contains_key(path.as_bytes()) => return Err(ENXIO),
             Route::Volume => return self.open_volume(host, pid, path, flags),
             Route::Proc(rest) => {
                 // A sealed enclave's memory, layout and environment are not
@@ -264,6 +280,17 @@ impl<S: UserSpace> Linux<S> {
                     .map(|d| Dirent { ino: vfs::makedev(d.2, d.3), kind: Kind::Char, name: d.0.into() })
                     .collect();
                 entries.push(Dirent { ino: 2, kind: Kind::Dir, name: "dri".into() });
+                entries.push(Dirent { ino: 3, kind: Kind::Dir, name: "input".into() });
+                Obj::SynthDir { path, entries }
+            }
+            Route::InputDir => {
+                if wants_write {
+                    return Err(EISDIR);
+                }
+                let entries = vfs::INPUT_NODES
+                    .iter()
+                    .map(|d| Dirent { ino: vfs::makedev(d.2, d.3), kind: Kind::Char, name: d.0.into() })
+                    .collect();
                 Obj::SynthDir { path, entries }
             }
             Route::DriDir => {
@@ -289,7 +316,7 @@ impl<S: UserSpace> Linux<S> {
                 else {
                     return Err(EIO);
                 };
-                Obj::Drm { client, node, rdev }
+                Obj::Drm { client, node, rdev, events: Default::default() }
             }
             Route::Dev(d, rdev) => {
                 if flags & o::DIRECTORY != 0 {
@@ -301,6 +328,10 @@ impl<S: UserSpace> Linux<S> {
                     self.open_blk_lanes(host, pid)?
                 } else if d == Dev::Attest {
                     self.open_attest(host, pid)?
+                } else if d == Dev::Net {
+                    self.open_netdev(host, pid)?
+                } else if let Dev::Input(dev) = d {
+                    self.open_input(host, pid, dev)?
                 } else {
                     Obj::Dev(d, rdev)
                 }
@@ -335,6 +366,13 @@ impl<S: UserSpace> Linux<S> {
         else {
             return Err(EIO);
         };
+        // O_TRUNC of a file whose shared cache lives: the cache is the file.
+        if flags & o::TRUNC != 0
+            && acc != o::RDONLY
+            && let Some(c) = self.file_cache(stat.obj)
+        {
+            self.shm_truncate(host, c, 0)?;
+        }
         let obj = Obj::Vol { cap, obj: stat.obj, dir, path, written: changed };
         let id = self.new_file(obj, flags & (o::ACCMODE | o::APPEND | o::NONBLOCK));
         self.install_new(host, pid, id, flags & o::CLOEXEC != 0)
@@ -366,10 +404,30 @@ impl<S: UserSpace> Linux<S> {
             return Err(EBADF);
         }
         let off = at.unwrap_or(f.off);
+        let nonblock = f.flags & o::NONBLOCK != 0;
+        // Shared objects: a memfd, or a volume file with a shared cache.
+        let shared = match &f.obj {
+            Obj::Memfd(m) => Some(*m),
+            Obj::Vol { obj, dir: false, .. } => self.file_cache(*obj),
+            _ => None,
+        };
+        if let Some(m) = shared {
+            let n = self.shm_read(tid, m, off, iov)?;
+            if at.is_none()
+                && let Some(f) = self.files.get_mut(&id)
+            {
+                f.off = off + n as u64;
+            }
+            return Ok(Some(n));
+        }
         let data: Vec<u8> = match &f.obj {
             Obj::Vol { dir: true, .. } | Obj::SynthDir { .. } => return Err(EISDIR),
-            // DRM event reads: no events are ever queued (no page flips).
-            Obj::Drm { .. } => return Err(EAGAIN),
+            Obj::Drm { .. } => return if at.is_some() { Err(ESPIPE) } else { self.drm_read(tid, id, iov) },
+            Obj::Unix(_) => return if at.is_some() { Err(ESPIPE) } else { self.sock_read(host, tid, fd, iov) },
+            Obj::Input(_) => return if at.is_some() { Err(ESPIPE) } else { self.input_read(tid, id, iov) },
+            Obj::Dev(Dev::Console, _) => return self.tty_read(tid, iov, nonblock),
+            Obj::NetDev | Obj::NetLane(_) | Obj::Dev(Dev::Net | Dev::Input(_), _) => return Err(EINVAL),
+            Obj::Memfd(_) => return Err(EBADF),
             Obj::NtSyncDev { .. } | Obj::NtObject { .. } | Obj::Dev(Dev::NtSync, _) => return Err(EINVAL),
             Obj::BlkLanes | Obj::Lane { .. } | Obj::Dev(Dev::NvmeLane, _) => return Err(EINVAL),
             Obj::Dev(Dev::Attest, _) => return Err(EINVAL),
@@ -383,7 +441,7 @@ impl<S: UserSpace> Linux<S> {
                 let s = (off as usize).min(data.len());
                 data[s..(s + len).min(data.len())].to_vec()
             }
-            Obj::Dev(Dev::Null | Dev::Console, _) => Vec::new(),
+            Obj::Dev(Dev::Null, _) => Vec::new(),
             Obj::Dev(Dev::Zero | Dev::Full, _) => alloc::vec![0u8; len],
             Obj::Dev(Dev::Random, _) => {
                 let mut b = alloc::vec![0u8; len];
@@ -430,7 +488,7 @@ impl<S: UserSpace> Linux<S> {
 
     /// Copy `data` into the user buffers `iov` in order; returns the bytes
     /// copied (`EFAULT` only if the very first byte cannot be written).
-    fn scatter(&mut self, tid: Id, iov: &[(u64, usize)], data: &[u8]) -> Result<usize, Errno> {
+    pub(crate) fn scatter(&mut self, tid: Id, iov: &[(u64, usize)], data: &[u8]) -> Result<usize, Errno> {
         let mut done = 0;
         for &(addr, len) in iov {
             if done == data.len() {
@@ -447,7 +505,7 @@ impl<S: UserSpace> Linux<S> {
 
     /// Copy up to `max` bytes out of the user buffers `iov`, in order
     /// (`EFAULT` only if the very first byte cannot be read).
-    fn gather(&mut self, tid: Id, iov: &[(u64, usize)], max: usize) -> Result<Vec<u8>, Errno> {
+    pub(crate) fn gather(&mut self, tid: Id, iov: &[(u64, usize)], max: usize) -> Result<Vec<u8>, Errno> {
         let mut out = Vec::new();
         for &(addr, len) in iov {
             let k = len.min(max - out.len());
@@ -506,6 +564,37 @@ impl<S: UserSpace> Linux<S> {
             self.wake_all(waiters);
             return Ok(Some(data.len()));
         }
+        if matches!(f.obj, Obj::Unix(_)) {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            return self.sock_send(tid, pid, fd, iov, 0, None, Vec::new());
+        }
+        let shared = match &f.obj {
+            Obj::Memfd(m) => Some(*m),
+            Obj::Vol { obj, dir: false, .. } => self.file_cache(*obj),
+            _ => None,
+        };
+        if let Some(m) = shared {
+            let pos = match (at, f.flags & o::APPEND != 0) {
+                (Some(o), _) => Some(o),
+                (None, true) => None,
+                (None, false) => Some(f.off),
+            };
+            let (n, wrote_at) = self.shm_write(host, tid, m, pos, iov)?;
+            if let Some(f) = self.files.get_mut(&id) {
+                if at.is_none() {
+                    f.off = wrote_at + n as u64;
+                }
+                if let Obj::Vol { written, .. } = &mut f.obj {
+                    *written = true;
+                }
+            }
+            return Ok(Some(n));
+        }
+        if matches!(f.obj, Obj::Input(_) | Obj::NetDev | Obj::NetLane(_) | Obj::Drm { .. }) {
+            return Err(EINVAL);
+        }
         let data = self.gather(tid, iov, len)?;
         let f = self.files.get(&id).ok_or(EBADF)?;
         if matches!(f.obj, Obj::AttestDev { .. }) {
@@ -551,12 +640,25 @@ impl<S: UserSpace> Linux<S> {
     /// `fstat` of an open description.
     pub(crate) fn fstat_file<H: Host<Space = S>>(&mut self, _host: &mut H, pid: Id, fd: i32) -> Result<StatBuf, Errno> {
         let f = self.file(pid, fd)?;
+        let chardev = |rdev: u64| {
+            let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+            st.rdev = rdev;
+            st
+        };
         Ok(match &f.obj {
-            Obj::Vol { cap, dir, .. } => {
-                let (agent, cap, dir) = (self.cfg.agent, *cap, *dir);
+            Obj::Vol { cap, dir, obj, .. } => {
+                let (agent, cap, dir, obj) = (self.cfg.agent, *cap, *dir, *obj);
+                if let Some(c) = self.file_cache(obj) {
+                    return Ok(StatBuf::new(DEV_VOLUME, obj, Kind::File, self.shm_size(c)));
+                }
                 let FsVal::Stat(st) = self.fs(FsJob::Fstat { agent, cap })? else { return Err(EIO) };
                 StatBuf::new(DEV_VOLUME, st.obj, if dir { Kind::Dir } else { Kind::File }, st.size)
             }
+            Obj::Unix(s) => StatBuf::new(DEV_PROC + 7, *s, Kind::Sock, 0),
+            Obj::Memfd(m) => StatBuf::new(DEV_PROC + 8, *m, Kind::File, self.shm_size(*m)),
+            Obj::Input(r) => chardev(vfs::makedev(13, 64 + u32::from(r.dev))),
+            Obj::NetDev => chardev(vfs::makedev(10, 242)),
+            Obj::NetLane(l) => StatBuf::new(DEV_PROC + 9, *l, Kind::File, 0),
             Obj::Synth { data, path } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::File, data.len() as u64),
             Obj::SynthDir { path, .. } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::Dir, 0),
             Obj::Dev(_, rdev) | Obj::Drm { rdev, .. } => {
@@ -602,6 +704,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Vol { dir: false, .. } => self.fstat_file(host, pid, fd)?.size as i64,
             Obj::Vol { dir: true, .. } | Obj::SynthDir { .. } => 0,
             Obj::Synth { data, .. } => data.len() as i64,
+            Obj::Memfd(m) => self.shm_size(*m) as i64,
             Obj::Dev(..) | Obj::Drm { .. } => return Ok(0),
             _ => return Err(ESPIPE),
         };
@@ -771,21 +874,58 @@ impl<S: UserSpace> Linux<S> {
                 (if pipe.buf.len() < PIPE_BUF_BYTES { ev::OUT } else { 0 })
                     | (if pipe.readers == 0 { ev::ERR } else { 0 })
             }),
-            Obj::Dev(Dev::Console, _) => ev::OUT,
-            Obj::Epoll { .. } => 0,
+            Obj::Dev(Dev::Console, _) => self.tty_readiness(),
+            Obj::Epoll { .. } | Obj::NetDev => 0,
+            Obj::Unix(s) => self.sock_readiness(*s),
+            Obj::Input(_) => self.input_readiness(file),
+            Obj::NetLane(l) => self.netlane_readiness(*l),
+            Obj::Drm { events, .. } => {
+                if events.ready(self.now) {
+                    ev::IN
+                } else {
+                    0
+                }
+            }
             _ => ev::IN | ev::OUT,
         }
     }
 
-    /// Register `tid` as a waiter on every pipe behind `files`.
+    /// Register `tid` as a waiter on everything behind `files` that wakes
+    /// its waiters (pipes, sockets, evdev, the terminal, mesh lanes).
     pub(crate) fn wait_on(&mut self, tid: Id, files: &[u64]) {
-        for f in files {
-            if let Some(Obj::PipeR(p) | Obj::PipeW(p)) = self.files.get(f).map(|f| &f.obj)
-                && let Some(pipe) = self.pipes.get_mut(p)
-            {
-                pipe.waiters.insert(tid);
+        for &f in files {
+            match self.files.get(&f).map(|f| &f.obj) {
+                Some(Obj::PipeR(p) | Obj::PipeW(p)) => {
+                    let p = *p;
+                    if let Some(pipe) = self.pipes.get_mut(&p) {
+                        pipe.waiters.insert(tid);
+                    }
+                }
+                Some(Obj::Unix(s)) => {
+                    let s = *s;
+                    self.sock_wait(tid, s);
+                }
+                Some(Obj::Input(_)) => self.input_wait(tid, f),
+                Some(Obj::Dev(Dev::Console, _)) => self.tty_wait(tid),
+                Some(Obj::NetLane(l)) => {
+                    let l = *l;
+                    self.netlane_wait(tid, l);
+                }
+                _ => {}
             }
         }
+    }
+
+    /// The earliest time a timed event behind `files` becomes ready (DRM
+    /// page-flip / vblank completions): a poller's deadline.
+    pub(crate) fn timed_deadline(&self, files: &[u64]) -> Option<u64> {
+        files
+            .iter()
+            .filter_map(|f| match self.files.get(f).map(|f| &f.obj) {
+                Some(Obj::Drm { events, .. }) => events.next_due(),
+                _ => None,
+            })
+            .min()
     }
 
     /// `readlink`: only `/proc` has links.
@@ -815,6 +955,18 @@ impl<S: UserSpace> Linux<S> {
         if vfs::route(path)? != Route::Volume {
             return Err(if op == DirOp::Mkdir { EEXIST } else { EACCES });
         }
+        // A bound socket name lives in the personality, not on the volume.
+        if self.unix.names.contains_key(path.as_bytes()) {
+            return match op {
+                DirOp::Mkdir => Err(EEXIST),
+                DirOp::Rmdir => Err(ENOTDIR),
+                DirOp::Unlink => {
+                    self.authorize(_host, pid, Rights::WRITE)?;
+                    self.unbind_path(path);
+                    Ok(())
+                }
+            };
+        }
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
         let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
         let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
@@ -832,6 +984,20 @@ impl<S: UserSpace> Linux<S> {
         let f = self.file(pid, fd)?;
         if f.flags & o::ACCMODE == o::RDONLY {
             return Err(EINVAL);
+        }
+        let shared = match f.obj {
+            Obj::Memfd(m) => Some(m),
+            Obj::Vol { obj, dir: false, .. } => self.file_cache(obj),
+            _ => None,
+        };
+        if let Some(m) = shared {
+            self.shm_truncate(_host, m, size)?;
+            if let Ok(f) = self.file_mut(pid, fd)
+                && let Obj::Vol { written, .. } = &mut f.obj
+            {
+                *written = true;
+            }
+            return Ok(());
         }
         let Obj::Vol { cap, dir: false, .. } = f.obj else { return Err(EINVAL) };
         let agent = self.cfg.agent;
@@ -855,7 +1021,7 @@ impl<S: UserSpace> Linux<S> {
         match vfs::route(path)? {
             Route::Volume => {}
             Route::Proc(_) | Route::Sys(_) => return Err(EACCES),
-            Route::DevDir | Route::DriDir => return Err(EISDIR),
+            Route::DevDir | Route::DriDir | Route::InputDir => return Err(EISDIR),
             Route::Dev(..) | Route::Dri(..) => return Err(EINVAL),
         }
         self.authorize(host, pid, Rights::WRITE)?;

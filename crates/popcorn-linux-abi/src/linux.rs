@@ -79,6 +79,42 @@ pub trait Host {
         let _ = (pid, shim, args);
         Err(-38)
     }
+    /// Restart, halt or power off the machine for a `reboot` the
+    /// personality authorised (the process holds EXECUTE on its
+    /// `Object::Power` capability). Only from jobs (in the kernel this
+    /// commits the volume first, then does not return on success).
+    fn power(&mut self, cmd: crate::power::PowerCmd) -> Result<(), Errno> {
+        let _ = cmd;
+        Err(ENOSYS)
+    }
+    /// Open a stream lane of the streaming mesh for `agent` (a process
+    /// agent) through its `Object::Net` capability `net`, with Ring-3
+    /// mappings: the ring (the user claim taken: Ring 3 submits and reaps),
+    /// the stream's transmit area and the NIC's receive area. Only from jobs
+    /// (in the kernel this takes the mesh lock).
+    fn net_open(
+        &mut self,
+        agent: AgentId,
+        net: CapId,
+        spec: &crate::netdev::NetSpec,
+    ) -> Result<crate::netdev::NetLane<<Self::Space as UserSpace>::Shared>, Errno> {
+        let _ = (agent, net, spec);
+        Err(ENODEV)
+    }
+    /// Close a stream [`net_open`](Self::net_open) opened (its capability
+    /// handle in `agent`'s table). Only from deferred work.
+    fn net_close(&mut self, agent: AgentId, stream: u64) {
+        let _ = (agent, stream);
+    }
+    /// Mesh status through `agent`'s capability `net` (READ): NICs, streams,
+    /// packets blackholed. Only from jobs.
+    fn net_status(&mut self, agent: AgentId, net: CapId) -> Result<[u64; 3], Errno> {
+        let _ = (agent, net);
+        Err(ENODEV)
+    }
+    /// Wake the mesh's data plane (a Ring-3 lane submitted). Cheap: may be
+    /// called with the personality lock held.
+    fn net_kick(&mut self) {}
 }
 
 /// Machine facts.
@@ -115,6 +151,14 @@ pub struct Config {
     /// Attestation capability (`Object::Attest`, READ | EXECUTE | GRANT)
     /// behind `/dev/popcorn-attest`, if attestation runs.
     pub attest: Option<CapId>,
+    /// Input capability (`Object::Input`, READ | GRANT) behind
+    /// `/dev/input/event*`, if the machine has HID input.
+    pub input: Option<CapId>,
+    /// Power capability (`Object::Power`, EXECUTE | GRANT) for `reboot`.
+    pub power: Option<CapId>,
+    /// Mesh capability (`Object::Net`, READ | WRITE | EXECUTE | GRANT)
+    /// behind `/dev/popcorn-net`, if a NIC is attached.
+    pub net: Option<CapId>,
 }
 
 /// A thread the kernel must start.
@@ -270,6 +314,8 @@ pub(crate) enum Obj {
         client: ClientId,
         node: Node,
         rdev: u64,
+        /// Page-flip and vblank events ([`crate::drm`]).
+        events: crate::drm::DrmEvents,
     },
     /// A virtual directory (`/proc`, `/dev`, ...).
     SynthDir {
@@ -300,6 +346,17 @@ pub(crate) enum Obj {
         /// The unread part of the last command's reply.
         reply: Vec<u8>,
     },
+    /// An `AF_UNIX` socket ([`crate::unix`]).
+    Unix(u64),
+    /// A `memfd_create` file ([`crate::shm`]).
+    Memfd(u64),
+    /// An evdev node `/dev/input/eventN` ([`crate::input`]): this open
+    /// description's own event queue.
+    Input(crate::input::Reader),
+    /// An open `/dev/popcorn-net` ([`crate::netdev`]).
+    NetDev,
+    /// A Ring-3 mesh stream lane ([`crate::netdev`]).
+    NetLane(u64),
 }
 
 /// An open file description (shared by `dup` and `fork`).
@@ -403,6 +460,12 @@ pub(crate) struct Proc {
     pub blk: Option<CapId>,
     /// Attestation capability (`/dev/popcorn-attest`).
     pub attest: Option<CapId>,
+    /// Input capability (`/dev/input/event*`).
+    pub input: Option<CapId>,
+    /// Power capability (`reboot`).
+    pub power: Option<CapId>,
+    /// Mesh capability (`/dev/popcorn-net`).
+    pub net: Option<CapId>,
     /// SHA-256 of the running program (measured at load).
     pub exe_digest: [u8; 32],
     /// The sealed-enclave session this process holds (it sealed itself).
@@ -485,6 +548,20 @@ pub struct Linux<S: UserSpace> {
     pub(crate) adapt_on: bool,
     /// Events for the soft-start service.
     pub(crate) adapt_events: Vec<crate::win32::AdaptEvent>,
+    /// The clock at the start of the current dispatch (readiness of timed
+    /// events: DRM page-flip / vblank completions).
+    pub(crate) now: u64,
+    /// `AF_UNIX` sockets and their bound names.
+    pub(crate) unix: crate::unix::Sockets,
+    /// Shared memory objects (memfds, shared file caches).
+    pub(crate) shm: crate::shm::ShmTable<S::Shared>,
+    /// The console terminal (stdin line discipline) and the evdev devices.
+    pub(crate) input: crate::input::InputState,
+    /// Ring-3 mesh lanes.
+    pub(crate) net: crate::netdev::NetLanes<S::Shared>,
+    /// A handler that returned "would block" asks to be woken by then
+    /// (timed events: DRM reads).
+    pub(crate) block_until: Option<u64>,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Linux<S> {
@@ -529,12 +606,25 @@ impl<S: UserSpace> Linux<S> {
             win32: popcorn_win32_rs::Win32Registry::new(),
             adapt_on: false,
             adapt_events: Vec::new(),
+            now: 0,
+            unix: Default::default(),
+            shm: Default::default(),
+            input: Default::default(),
+            net: Default::default(),
+            block_until: None,
         }
     }
 
     /// The authority it acts with.
     pub fn config(&self) -> Config {
         self.cfg
+    }
+
+    /// Hand the personality the mesh capability late (the kernel starts the
+    /// mesh after the personality); processes spawned from then on get
+    /// attenuated copies.
+    pub fn set_net(&mut self, net: Option<CapId>) {
+        self.cfg.net = net;
     }
 
     /// Effects queued since the last call (threads to wake / start).
@@ -676,7 +766,16 @@ impl<S: UserSpace> Linux<S> {
             // for every process that may read at all.
             let att = if rights.contains(Rights::READ) { Rights::READ | Rights::EXECUTE } else { Rights::NONE };
             let attest = give(cfg.attest, att).ok().flatten();
-            Ok(NewAgent { agent: a, to, vol, gpu, ntsync, blk, attest })
+            // Input devices: READ for readers. Power (reboot) and the mesh's
+            // stream lanes only for processes that may also write; mesh
+            // status (READ) for every reader.
+            let input = give(cfg.input, rights & Rights::READ).ok().flatten();
+            let writer = rights.contains(Rights::READ | Rights::WRITE);
+            let power = give(cfg.power, if writer { Rights::EXECUTE } else { Rights::NONE }).ok().flatten();
+            let net_rights =
+                if writer { Rights::READ | Rights::WRITE | Rights::EXECUTE } else { rights & Rights::READ };
+            let net = give(cfg.net, net_rights).ok().flatten();
+            Ok(NewAgent { agent: a, to, vol, gpu, ntsync, blk, attest, input, power, net })
         })
     }
 
@@ -795,14 +894,14 @@ impl<S: UserSpace> Linux<S> {
         let loaded = self.load_job(job)?;
         let pid = self.alloc_id();
         let comm = comm_of(path);
-        let NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest } = match self.new_agent(host, &comm, rights)
-        {
-            Ok(a) => a,
-            Err(e) => {
-                self.deferred.release.push(loaded.mm);
-                return Err(e);
-            }
-        };
+        let NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest, input, power, net } =
+            match self.new_agent(host, &comm, rights) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.deferred.release.push(loaded.mm);
+                    return Err(e);
+                }
+            };
         let mut proc = Proc {
             ppid: 0,
             mm: 0,
@@ -821,6 +920,9 @@ impl<S: UserSpace> Linux<S> {
             ntsync,
             blk,
             attest,
+            input,
+            power,
+            net,
             exe_digest: [0; 32],
             session: None,
             actions: Default::default(),
@@ -880,6 +982,8 @@ impl<S: UserSpace> Linux<S> {
         if last && let Some(slot) = self.mms.remove(&id) {
             // Futex waiters keyed on this space are gone with their threads.
             self.futexes.retain(|k, _| k.0 != id);
+            // Shared objects it mapped may have lost their last user.
+            self.shm_note();
             if let Some(mm) = slot.mm {
                 self.deferred.release.push(mm);
             }
@@ -1026,6 +1130,7 @@ impl<S: UserSpace> Linux<S> {
     pub fn kill<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id, signo: i32) {
         self.stats.kills += 1;
         self.exit_group(host, pid, ExitStatus::Signal(signo), None);
+        self.shm_sweep();
     }
 
     /// Thread `tid` faulted: serve demand paging or kill the process.
@@ -1183,6 +1288,8 @@ impl<S: UserSpace> Linux<S> {
         let fresh = pending.is_none() && !self.replaying(tid);
         self.rewind_jobs(tid);
         self.caller = tid;
+        self.now = host.now_ns();
+        self.block_until = None;
         // Syscall User Dispatch first: a redirected call never runs.
         let redirected = if fresh { self.user_dispatch(host, tid, ctx) } else { None };
         let r = match redirected {
@@ -1206,6 +1313,9 @@ impl<S: UserSpace> Linux<S> {
             Ok(None) => {}
         }
         self.finish_jobs(tid);
+        // Shared memory that lost its last user (a close, an munmap, an
+        // exit) is released now.
+        self.shm_sweep();
         let r = match r {
             Err(EDEFER) => {
                 host.log(format_args!("linux: tid {tid}: system call {} deferred without a job", sc.nr));
@@ -1268,6 +1378,9 @@ pub(crate) struct NewAgent {
     pub ntsync: Option<CapId>,
     pub blk: Option<CapId>,
     pub attest: Option<CapId>,
+    pub input: Option<CapId>,
+    pub power: Option<CapId>,
+    pub net: Option<CapId>,
 }
 
 /// Queue the close of a volume file capability (committed first if it was

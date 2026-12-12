@@ -227,6 +227,18 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (read-only, allocation-free) counting W+X and USER leaves; `paging::kernel_image()` is a
   `'static` view of text..rodata_end (never writable, so never aliased by a writer). Keep these
   read-only: no safe API may write a PCR-relevant register, MSR or page-table entry here.
+- **Machine power (`frame::power`, mechanism only).** Safe code chooses only the transition
+  (`reset`, `power_off(slp_typ_a, slp_typ_b)`, `halt_all`) and the 3-bit S5 sleep types, never a
+  port or address: the registers come from the frame's own FADT copy (RESET_REG only with
+  RESET_REG_SUP, I/O or memory space; PM1a/PM1b control + status blocks in I/O space, none on a
+  HW-reduced platform) or are the fixed legacy reset ports. Every entry first stops the other
+  CPUs (`STOPPING` set, wake IPI to each; `irq::dispatch` halts any CPU that takes an interrupt
+  while it is set; the wait is bounded) and never returns. Reset order: FADT reset register,
+  0xCF9 (0x02 then 0x06), the 8042 pulse (0x64 <- 0xFE, only if IAPC_BOOT_ARCH says there is one
+  or the FADT predates the flag), then a triple fault (empty IDT + `int3`). Soft-off clears
+  WAK_STS, writes SLP_TYP to PM1a/PM1b, then SLP_TYP | SLP_EN; a machine that stays on halts.
+  `power_off` refuses (before stopping anything) without a PM1a control block. The ACPI walker
+  also copies the DSDT the FADT points at (X_DSDT over DSDT) so policy can read `\_S5_`.
 - **Bare-metal clocks and CPU facts (mechanism only).**
   - `rtc::read(century)` reads the CMOS RTC through ports 0x70/0x71 under the frame's `CMOS`
     lock. It waits for status A's update-in-progress bit to clear and accepts only two identical
@@ -317,6 +329,14 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (`popcorn_gpu::hw::attach`: refused without an enforcing IOMMU or without
   `VIRTIO_F_ACCESS_PLATFORM`, fresh domain *before* bus mastering, controlq completion on an MSI-X
   vector on CPU 0) under the KMS core; `init` holds the original `Object::Gpu` capability.
+  Without one (bare metal, an unsupported GPU) the **GOP fallback** drives `/dev/dri/card0`:
+  `kernel::gpu::KGpu` is `Virtio(PciGpu)` or `Gop(GopGpu)` (`popcorn_gpu::gop`, simpledrm-style:
+  one fixed mode = the framebuffer's resolution, dumb buffers in `SharedMemory`, flushes blit the
+  scanned-out buffer with format/stride conversion, no DMA and no IOMMU domain). While a client
+  scans out, `gpu::GOP_ACTIVE` is set and the console stops drawing on the framebuffer (serial
+  keeps everything; a panic takes the screen back). Self-test builds use the fallback only in the
+  `desktop` case (`GOP_FALLBACK`), so the other cases keep their device set. `kv::init` needs a
+  VirtIO-GPU (the GOP has no device window).
 - `kv::init` then `accel::init` (after the GPU, only if both the GPU and NVMe namespace 3 are
   up; otherwise nothing starts and no capability is minted): agent `kv` (child of `init`) with a
   new top-level `kv` namespace serving the `kv.status` / `kv.evict` / `kv.restore` intents, the
@@ -327,9 +347,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   up, a READ|WRITE|EXECUTE|GRANT GPU capability). It also gets a READ|WRITE|GRANT
   `Object::NtSync(1)` capability (minted for `init` here) and, if lanes are served, a
   READ|WRITE|GRANT block-lane capability, and if attestation runs a READ|EXECUTE|GRANT
-  `Object::Attest` capability (`/dev/popcorn-attest`). Processes get attenuated copies at spawn. Only the
+  `Object::Attest` capability (`/dev/popcorn-attest`). It also gets READ|GRANT on `Object::Input(1)`
+  (`/dev/input/event*`, minted when an xHCI is up) and EXECUTE|GRANT on `Object::Power(1)`
+  (`reboot`); `init` keeps both originals. The mesh starts later, so `linux::attach_net` (right
+  after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` to it
+  (`/dev/popcorn-net`, `Linux::set_net`). Processes get attenuated copies at spawn: Input READ;
+  Power EXECUTE and Net READ|WRITE|EXECUTE only for processes that may write the volume (Net READ
+  otherwise). Only the
   volume capability is required: a device capability that `init` has revoked is skipped, not
-  fatal. The idle hook
+  fatal. With a USB keyboard attached (normal builds; the `desktop` self-test) the terminal
+  follows it (`usb::attach_tty_if_keyboard`, or on a hot-plugged keyboard's first key). The idle hook
   is installed so APs run user threads. A normal boot then runs `/sbin/init` from the volume
   and waits for it.
 - `ext::init` (after `linux::init`): agent `ext` (child of `init`) with a new top-level `ext`
@@ -407,7 +434,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     The session DRBG is seeded once at init from `attest`, so `ATTEST` is never taken under
     `NET`. Lane setup / teardown takes `RINGS` then the registry, under `NET` or with it dropped.
     `USB` (the xHCI controllers) is never held with another sleeping mutex: `usbd` services the
-    controllers under it, **drops it**, then queues the stamped input and echoes.
+    controllers under it, **drops it**, then queues the stamped input, hands it to the personality
+    (`LINUX`, nothing else held) and echoes. `netd` takes `LINUX` (Ring-3 lane wake-ups) only with
+    `NET` dropped; `net.rs`'s `USER_CLAIMS` spinlock is a leaf.
   - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` / `ADAPT` / `HV` / `NET` before the registry, `BUS`, `RINGS` and
     `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
@@ -437,18 +466,21 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 crates/popcorn-frame    unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IST + GS (smp, AP entry,
                         cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, local APIC
                         (x2APIC or the xAPIC MMIO fallback: timer, IPIs), I/O APIC masking, PM timer,
-                        ACPI table walker, MMIO claims (+ the frame-internal xAPIC page claim),
+                        ACPI table walker (+ the DSDT), MMIO claims (+ the frame-internal xAPIC page claim),
                         PCI ECAM + MSI/MSI-X/BAR mapping, IOMMU engine (VT-d, AMD-Vi), guard-paged
                         stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
                         context switch (task), Ring 3 entry/exit + SYSCALL/SYSRET (user), shared
-                        memory (shm), user address spaces, signal frames + Syscall User Dispatch
+                        memory (shm), machine power (power: reset register / 0xCF9 / 8042 / triple
+                        fault, ACPI S5, stop every CPU), user address spaces, signal frames + Syscall
+                        User Dispatch
                         (signal), framebuffer mapping (+ from_static views), COM1, CPU regs (+ vendor,
                         AMD memory encryption), CMOS RTC (rtc), HPET probe, hardware virtualization (svm:
                         EFER.SVME, VMCB, nested page tables, VMRUN; vmx: VT-x detection + VMCS/EPT
                         structures only), selftest (incl. the Ring-3 test program)
 crates/popcorn-hal      safe device services: framebuffer console + font (integer-scaled 2x/3x on
                         >= 3200x1600 / 6400x3200 modes, any stride, BGRX/RGBX), ACPI parsers (MADT, MCFG,
-                        DMAR, IVRS incl. IVMD, FADT incl. century/RTC-absent, HPET), CPUID topology +
+                        DMAR, IVRS incl. IVMD, FADT incl. century/RTC-absent/reset support, DSDT
+                        `\_S5_` scan, HPET), CPUID topology +
                         cache domains, timer calibration (RefClock: PM timer, HPET), rtc.rs (CMOS
                         decode: BCD/binary, 12/24 h, century, DateTime <-> Unix seconds), hpet.rs,
                         inventory.rs (device kinds, vendor names, compact PCI lines, bridge checks),
@@ -500,8 +532,10 @@ crates/popcorn-gpu      safe GPU stack (host-tested): VirtIO-GPU 1.x protocol en
                         GpuDevice/RenderQueue traits + the DRM/KMS core (clients, master, dumb buffers,
                         framebuffers, CRTC/encoder/connector, capability rights, master_owner, buffer
                         bytes; GpuDevice::map_window/unmap_window/window_pages = pinned device-visible
-                        windows for popcorn-kv's hot tier); soft.rs = in-memory GpuDevice; hw.rs binds
-                        frame virtio + IOMMU DmaSpace + MSI-X (PciGpu)
+                        windows for popcorn-kv's hot tier; page_flip / vblank_hz; DeviceInfo::fixed_mode
+                        = only the native mode); soft.rs = in-memory GpuDevice; gop.rs = GopGpu, the
+                        simpledrm-style GOP framebuffer device; hw.rs binds frame virtio + IOMMU
+                        DmaSpace + MSI-X (PciGpu)
 crates/popcorn-nvme     safe NVMe driver: spec encoding, admin + per-CPU I/O queue pairs (phase tags, PRP
                         lists, timeouts), Identify/Read/Write/Flush, shutdown; generic over Registers/
                         DmaMemory/InterruptRouter (host-tested against a simulated controller); hw.rs binds
@@ -511,12 +545,13 @@ crates/popcorn-nvme     safe NVMe driver: spec encoding, admin + per-CPU I/O que
 crates/popcorn-fs       safe PopcornFS: pure-Rust BLAKE3 (hash/keyed/derive_key), CoW Merkle B+tree (digest-
                         carrying pointers, verify on every read), content-addressed deduplicated extents,
                         A/B superblocks, O(1) snapshots + rollback, mark-and-sweep GC, content-bound MAC'd
-                        xattrs; restore_subtree (rewind one directory from a snapshot) + tree_digest
+                        xattrs; rename (noreplace / exchange, no directory into itself); restore_subtree
+                        (rewind one directory from a snapshot) + tree_digest
                         (content digest of a directory, depth <= MAX_TREE_DEPTH); service.rs =
                         Object::Volume/Object::File capabilities + file.* intents; MemDisk with write cache +
                         power-loss model (host-tested)
-crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 loader (static + static-pie, strict
-                        W^X, no overlap), SysV initial stack (argc/argv/envp/auxv), VMAs over a UserSpace
+crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 loader (static, static-pie, PIE +
+                        PT_INTERP interpreter, strict W^X, no overlap), SysV initial stack (argc/argv/envp/auxv), VMAs over a UserSpace
                         (demand paging, brk/mmap/munmap/mprotect/mremap, PROT_NONE parking, fork copy, exact
                         page accounting), processes = agents holding an attenuated volume cap, threads,
                         fds/pipes/epoll/poll, futexes, clone/fork/vfork/execve/wait4, /proc /sys /dev,
@@ -525,8 +560,10 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         popcorn-ring), snap.rs (freeze/park threads, capture, restore, fork from a
                         checkpoint), win32.rs (native Win32 fast paths: WIN32_IMPORT / WIN32_CALL syscalls
                         into popcorn-win32-rs, LxEnv, soft-start blocking + sandbox containment +
-                        AdaptEvents, Win32 state in checkpoints); Linux<S>::syscall is the dispatcher, Host
-                        is the kernel side
+                        AdaptEvents, Win32 state in checkpoints), unix.rs (AF_UNIX stream/datagram,
+                        SCM_RIGHTS), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
+                        + the terminal line discipline), netdev.rs (/dev/popcorn-net Ring-3 mesh lanes),
+                        power.rs (reboot); Linux<S>::syscall is the dispatcher, Host is the kernel side
 crates/popcorn-npu      safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
                         (kind NPU/GPU/CPU, cost model, engines, start/poll/next_event), Op::{Gemv, Present},
                         TensorMemory operands, software int8 GEMV; soft.rs = SoftDevice (modelled clock: the
@@ -635,9 +672,10 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock
                         Ring 3 in usertest.rs, NVMe/PopcornFS in storagetest.rs, Linux in linuxtest.rs,
                         Windows primitives in wintest.rs, bare-metal bring-up in bringuptest.rs; NvmeLanes
                         in storage.rs),
-                        linux.rs (KSpace = frame AddressSpace + mm frames, KernelHost, LINUX lock, one
-                        floating scheduler thread per Linux thread), gpu.rs (boot GPU, GPU sleeping mutex,
-                        MSI-X wake-ups; selftest gputest.rs), kv.rs (KV sleeping mutex: KvManager on the
+                        linux.rs (KSpace = frame AddressSpace + mm frames, KernelHost incl. power + net
+                        lanes, LINUX lock, one floating scheduler thread per Linux thread; selftest
+                        desktoptest.rs: desktop + reboot), gpu.rs (boot GPU: KGpu = VirtIO or the GOP
+                        fallback, GPU sleeping mutex, MSI-X wake-ups, GOP_ACTIVE; selftest gputest.rs), kv.rs (KV sleeping mutex: KvManager on the
                         GPU window / DDR / NVMe ns3 tiers, kv.* intents, the gaming pressure governor, the
                         agent API), accel.rs (ACCEL sleeping mutex: Unified scheduler + executor thread;
                         selftest kvtest.rs), attest.rs (ATTEST sleeping mutex: TPM over MmioRegion, entropy,
@@ -662,14 +700,19 @@ user/linux-test         static musl multi-call test program (init, sh, suite, dr
                         enclave` (seals itself, verifies its quote, KEM secret and signed input in Ring 3)
                         and `lxtest intruder PID` (every attempt on the enclave must be refused); `lxtest snap
                         DIR CTL` is the live-checkpoint subject (memory, a sleeping TLS thread, files, an
-                        open descriptor; mutate/verify on command)
+                        open descriptor; mutate/verify on command); `lxtest desktop` (dynamic PIE, AF_UNIX +
+                        SCM_RIGHTS via `unix-peer`/`unix-client` children, rename/renameat2, DRM page flips +
+                        vblank through epoll, evdev + the terminal) and `lxtest reboot`; also depends on
+                        rustix (already drm's dependency) for safe sendmsg/recvmsg ancillary data, memfd
+                        seals, renameat2, epoll, termios, reboot
 user/nt-test            static musl Ring-3 test of the Windows primitives (ntsync stress, SUD -> SIGSYS ->
                         rt_sigreturn, per-thread GS TEBs, block + GPU lanes, `adapt DIR`: native Win32 fast
-                        paths + a game loop calling a missing XInput symbol); the one unsafe user program
+                        paths + a game loop calling a missing XInput symbol, `shared`: MAP_SHARED file +
+                        memfd coherence across processes and write-back); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
 xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test for x86_64-unknown-linux-musl and writes
-                        PopcornFS images; usb.rs builds raw GPT + FAT32 ESP images in pure Rust
+                        PopcornFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust
                         (host-tested, including an independent FAT reader)
 boot/limine.conf        Limine config (copied into the ISO and the USB image)
 limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fetch-limine`)
@@ -696,7 +739,9 @@ cargo xtask disk [PATH]        # build user/linux-test + user/nt-test, write tar
                                # /etc/motd, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
-                               # PopcornFS, Linux ABI incl. DRM ioctls, ntsync, signals/SUD, lanes, gaming
+                               # PopcornFS incl. rename, Linux ABI incl. DRM ioctls + page flip/vblank, dynamic
+                               # PIE + interpreter, AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
+                               # tty, /dev/popcorn-net lanes, reboot, ntsync, signals/SUD, lanes, gaming
                                # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF,
                                # SHA3/SHA-256/ML-KEM/ML-DSA incl. OpenSSL interop, PCRs/log/quotes/HID batches,
                                # TPM driver vs. SimTpm, attest.* intents, /dev/popcorn-attest + sealed enclaves,
@@ -714,7 +759,8 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # xHCI driver vs. a simulated controller + IOMMU model (handoff incl. forced,
                                # enumeration of keyboard/mouse/hub/combo/storage, EP0 size fix-up, stall
                                # recovery, ring wraps, hot plug, rogue DMA, wedged controller, shutdown), HID
-                               # boot report decoding, descriptor parsing)
+                               # boot report decoding, descriptor parsing, GOP simpledrm blits, FADT reset /
+                               # PM1 blocks + DSDT `\_S5_`, the hand-assembled dynamic pair)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), xapic (-smp 4 with
                                # -cpu ...,-x2apic: xAPIC MMIO page claimed, xAPIC timer on every CPU, IPIs +
@@ -771,6 +817,15 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # Linux key codes, text, dx/dy, monotonic TSC stamps, the same events from the
                                # attest source, interrupts taken; rogue GET_DESCRIPTOR DMA to a kernel page and
                                # an unmapped IOVA blocked + logged; 3 attach/detach runs with zero leaks),
+                               # desktop/desktop-amd (Linux image under VT-d/AMD-Vi, no VirtIO-GPU: /dev/dri/card0
+                               # is the GOP simpledrm fallback; qemu-xhci keyboard + mouse fed over QMP:
+                               # `lxtest desktop` = /bin/pie through /lib/ld-popcorn-x86_64.so.1, AF_UNIX
+                               # socketpair + SCM_RIGHTS (sealed memfd, pipe) to a child, named stream +
+                               # datagram sockets, rename/renameat2, GOP page flip + vblank events read via
+                               # epoll, evdev keys/motion + the same keys as a tty line; `nt-test shared` =
+                               # MAP_SHARED file + memfd coherence and write-back; 3 runs, zero leaks),
+                               # reboot (lxtest reboot: EPERM without the power capability, then a real
+                               # restart: volume committed, reset register; QEMU -no-reboot exits 0),
                                # usb (the USB image booted by OVMF from a qemu-xhci usb-storage stick under
                                # AMD-Vi: wall clock from the CMOS RTC, which must show the host's UTC date and
                                # agree with a re-read within 2 s, HPET rate vs. the TSC within 5%, xHCI
@@ -843,17 +898,80 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   mask and `sigaltstack` per thread; a blocked, ignored or default SIGSYS kills, as do an
   unreadable selector (SIGSEGV) and a refused `rt_sigreturn` frame (SIGSEGV)). Every other
   signal takes its default action (SIGCHLD/URG/WINCH/CONT ignored, everything else kills).
-  `execve` clears the SUD configuration and resets handled signals. No
-  shared file mappings, no `rename` (EXDEV). W^X is absolute: no W+X segment, mmap or
-  mprotect, ever (DRM dumb buffers are `MAP_SHARED` rw-/r--, never executable, and cannot be
-  mprotect'ed or mremap'ed). `CLOCK_REALTIME` is `platform::realtime_ns()` (CMOS RTC at boot + TSC; 2026-01-01 fallback).
+  `execve` clears the SUD configuration and resets handled signals. W^X is absolute: no W+X
+  segment, mmap or mprotect, ever (DRM dumb buffers, memfds and shared file mappings are
+  `MAP_SHARED` rw-/r--, never executable; device mappings cannot be mprotect'ed or mremap'ed).
+  Each syscall dispatch sets `Linux::now` (deadlines, the vblank clock) and ends with `shm_sweep`.
+  `rename`/`renameat`/`renameat2` (NOREPLACE, EXCHANGE) are one PopcornFS job (WRITE on the
+  volume; across `/proc`, `/sys`, `/dev` -> `EXDEV`; a directory into itself -> `EINVAL`); open
+  descriptions and working directories under the moved path follow it. `CLOCK_REALTIME` is `platform::realtime_ns()` (CMOS RTC at boot + TSC; 2026-01-01 fallback).
   Memory accounting in tests: run `PopcornFs::gc` + `drop_caches` before comparing heap counts.
+- **Dynamic programs** (`linux-abi/elf.rs`, `jobs.rs` `load`): static, static-pie, PIE and
+  `ET_EXEC` programs with or without `PT_INTERP`. A PIE loads at `DYN_BASE` (0x5555_5555_0000), its
+  interpreter at `INTERP_BASE` (0x7f00_0000_0000), each with strict W^X and no overlap; an
+  interpreter must be `ET_DYN` without its own `PT_INTERP`, and the whole load (both images,
+  measured into PCR 9) is one job. The auxv carries AT_PHDR/PHENT/PHNUM of the *program*, AT_BASE
+  (the interpreter's base, 0 without one), AT_ENTRY (the program's entry; execution starts at the
+  interpreter's), AT_PAGESZ and AT_RANDOM. Relocation is the interpreter's job: the kernel never
+  writes into a loaded image. The image ships `/bin/pie` + `/lib/ld-popcorn-x86_64.so.1`
+  (hand-assembled in `xtask/src/dynelf.rs`; the same pair runs on a host Linux kernel); real
+  ld-musl is not tested yet.
+- **AF_UNIX** (`linux-abi/unix.rs`): `SOCK_STREAM` and `SOCK_DGRAM`; socket/socketpair/bind/
+  listen/accept4/connect/send*/recv*/shutdown/get+setsockopt, epoll readiness. Bookkeeping only:
+  messages are byte vectors under `LINUX`, never shared memory. Limits: 256 KiB per stream
+  direction, 256 queued datagrams of at most 208 KiB, backlog 128, 253 descriptors per
+  `SCM_RIGHTS`. Names live in the personality, not on PopcornFS (`Kind::Sock` on stat): binding a
+  path needs WRITE on the volume and an existing parent; a path outlives its socket as a stale
+  name (connect -> `ECONNREFUSED`, bind -> `EADDRINUSE`) until unlinked, as on Linux; abstract
+  names go with the socket. Opening a socket name -> `ENXIO`; unlink/rename move the name.
+  `SCM_RIGHTS` passes open file descriptions (refcounts) and refuses an `AF_UNIX` socket
+  (`EOPNOTSUPP`: no in-flight cycles to collect); a stream never merges bytes across a later
+  segment that carries descriptors. `Linux::socket_residue()` must be `(0, 0)` once every
+  process is gone and every name unlinked.
+- **Shared memory** (`linux-abi/shm.rs`): `memfd_create` (seals: SEAL/SHRINK/GROW/WRITE) and
+  writable `MAP_SHARED` file mappings. A file mapped shared gets a page cache (1-page chunks,
+  64 MiB max) opened with the personality's own volume capability; `read`/`write`/`ftruncate`/
+  `fstat` of a cached file go through the cache, so mappings, descriptors and other processes see
+  one copy. Kernel copies into device mappings use atomics (`shm::mem_read`/`mem_write`).
+  Write-back (`Deferred` `Writeback`: truncate, write, sync jobs) happens on `fsync`/`msync` and
+  when the last descriptor and mapping are gone (`shm_sweep`, armed by `shm_note` from file
+  close, munmap and address-space teardown). Writable `MAP_SHARED` on an `O_RDONLY` descriptor
+  -> `EACCES`. `truncate(path)` of a cached file bypasses the cache (not coherent).
+  `Linux::shm_residue()` must be `(0, 0)` once every process is gone.
+- **Input** (`linux-abi/input.rs`): `/dev/input/event0` (keyboard) and `event1` (mouse), char
+  13:64/65, gated by `Object::Input` READ at open: 24-byte `input_event` reads (per-description
+  queues of 1024), epoll, `EVIOCGVERSION/ID/NAME/PHYS/UNIQ/PROP/BIT/KEY/LED/GRAB/SCLOCKID`. The
+  terminal (`/dev/tty`, stdin of console processes): until a keyboard is attached
+  (`Linux::attach_tty`) stdin reads EOF; then a line discipline (canonical with ICRNL/ECHO/ERASE/
+  KILL/EOF, or raw), non-blocking reads, TCGETS/TCSETS*/TCFLSH/TIOCGWINSZ/TIOCSWINSZ/TIOCGPGRP/
+  TIOCSPGRP/FIONREAD; readers wake only on a complete line in canonical mode. ^C (ISIG) ends the
+  foreground process with signal 2 unless it ignores SIGINT (no async handlers).
+- **`/dev/popcorn-net`** (`linux-abi/netdev.rs`, misc 10:242): Ring-3 stream lanes of the mesh for
+  a user-space network daemon. The NIC drivers stay in the kernel (`netd`); Ring 3 maps the lane's
+  ring (offset 0, rw-), transmit area (1<<32, rw-) and the NIC's receive area (2<<32, **r--**),
+  never executable, and drives the ring itself; `ENTER` kicks `netd`, epoll follows the CQ/SQ and
+  `netd` wakes pollers (`linux::net_wake`, `LINUX` taken with `NET` dropped). Opening a stream
+  needs READ|WRITE|EXECUTE on the process's `Object::Net`; the stream is minted in the process's
+  agent (budget charged, audited) by `net::open_user`, which also claims the ring's user roles
+  (`USER_CLAIMS`, a fixed table behind a leaf spinlock); the last close closes the stream.
+  `Linux::net_residue()` must be 0 once every process is gone. Not yet exercised under QEMU
+  (host-tested).
+- **`reboot`** (`linux-abi/power.rs`): magic checked first (`EINVAL`), then EXECUTE on the
+  process's `Object::Power` (`EPERM`, logged); RESTART/HALT/POWER_OFF run as a job: the kernel
+  commits the volume (a failed commit refuses with `EIO`), then `frame::power` (soft-off with the
+  DSDT/SSDT `\_S5_` sleep types from `popcorn_hal::acpi::parse_s5`; none -> halt). CAD_ON/OFF are
+  accepted no-ops.
 - **`/dev/dri`** (`linux-abi/drm.rs` over `popcorn_gpu::kms`): `card0` (primary) and `renderD128`
   are gated by the process's `Object::Gpu` capability (attenuated from the personality's at
   spawn: READ opens/queries, WRITE creates buffers/framebuffers and mode-sets, EXECUTE submits
   3D). The first primary writer is DRM master; mode setting and DIRTYFB are master-only; the
   render node has no KMS. Ioctl sizes are checked exactly against the uapi layouts; every
-  decision is the KMS core's. Each ioctl is one GPU job.
+  decision is the KMS core's. Each ioctl is one GPU job. `PAGE_FLIP` (master, `EBUSY` while one
+  is pending) and `WAIT_VBLANK` (relative/absolute, NEXTONMISS, blocking or as an event) run on a
+  synthetic vblank clock per CRTC (period 1e9 / the mode's refresh, epoch = the personality's first
+  spawn): completion events (`DRM_EVENT_FLIP_COMPLETE` / `DRM_EVENT_VBLANK`) are queued with their
+  due time; the card fd reads them (blocking or `O_NONBLOCK`) and polls readable once one is due.
+  The same on VirtIO-GPU and the GOP fallback.
 - **`/dev/ntsync`** (`linux-abi/ntsync.rs` over `popcorn_agent::ntsync`, Linux's ntsync uapi):
   gated by the process's `Object::NtSync` capability, re-checked on every ioctl (READ = open,
   wait, `*_READ`; WRITE = create objects, release/unlock/kill, event set/reset/pulse). Waits
@@ -1114,8 +1232,12 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   - Only HID boot interfaces are configured (keyboard: 8-byte reports diffed into Linux key
     codes, error rollover ignored; mouse: buttons + relative motion + wheel). Other devices and
     hubs are listed and their slots released. Unplugging releases held keys and buttons first.
-  - Input reaches nothing but `HID_QUEUE` (bounded, oldest dropped; `attestd` drains it only while
-    a sealed session has the focus) and, after boot, the console echo (never while sealed).
+  - Input reaches `HID_QUEUE` (bounded, oldest dropped; `attestd` drains it only while a sealed
+    session has the focus), the Linux personality (`usb::to_linux`: evdev events on
+    `/dev/input/event0` keyboard / `event1` mouse, each device's run closed by `SYN_REPORT`, and
+    typed text for the terminal, Backspace as DEL; taken by `usbd` with `USB` dropped) and, after
+    boot, the console echo. Never the personality or the echo while a sealed session has the
+    focus: its input goes only to it.
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
   own source. (`user/linux-test` is not in the workspace: it uses Smithay's `drm` crate so

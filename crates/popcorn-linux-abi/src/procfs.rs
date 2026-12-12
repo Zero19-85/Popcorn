@@ -231,6 +231,11 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
                 Some(Obj::BlkLanes) => "/dev/nvme-lane".into(),
                 Some(Obj::Lane { .. }) => "anon_inode:popcorn-lane".into(),
                 Some(Obj::AttestDev { .. }) => "/dev/popcorn-attest".into(),
+                Some(Obj::Unix(id)) => Linux::<S>::sock_link(*id),
+                Some(Obj::Memfd(id)) => l.memfd_link(*id),
+                Some(Obj::Input(r)) => format!("/dev/input/event{}", r.dev),
+                Some(Obj::NetDev) => "/dev/popcorn-net".into(),
+                Some(Obj::NetLane(_)) => "anon_inode:popcorn-net-lane".into(),
                 None => return Err(ENOENT),
             })
         }

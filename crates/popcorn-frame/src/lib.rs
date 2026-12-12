@@ -44,6 +44,7 @@ pub mod paging;
 pub mod pci;
 pub mod pmtimer;
 mod port;
+pub mod power;
 pub mod pte;
 pub mod rtc;
 #[cfg(feature = "selftest")]

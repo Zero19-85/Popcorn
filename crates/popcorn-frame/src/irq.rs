@@ -106,6 +106,9 @@ pub fn stats() -> IrqStats {
 
 /// Called from `trap::dispatch` for every vector >= 32.
 pub(crate) fn dispatch(vector: u8) {
+    if crate::power::stopping() {
+        crate::power::stop_this_cpu(); // the machine is going down
+    }
     smp::count_interrupt();
     let cpu = smp::cpu_index();
     match vector {

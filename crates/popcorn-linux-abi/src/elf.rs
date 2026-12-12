@@ -1,21 +1,37 @@
-//! Static ELF64 x86-64 executables: parse and validate.
+//! ELF64 x86-64 executables: parse and validate.
 //!
-//! Accepted: `ET_EXEC` (fixed addresses) and `ET_DYN` without `PT_INTERP`
-//! (static-pie, loaded at [`DYN_BASE`]; it relocates itself). Refused:
-//! anything that is not little-endian ELF64 for x86-64 version 1, program
-//! headers outside the file, segments whose file data lies outside the
-//! file, `p_filesz > p_memsz`, file offset and address that disagree modulo
-//! the page size, overlapping segments, a segment that is writable *and*
-//! executable, two segments with W and X sharing a page, an executable
-//! stack (`PT_GNU_STACK` with X), an entry point outside every executable
-//! segment, addresses outside the user range, and dynamic linking.
+//! Accepted: `ET_EXEC` (fixed addresses) and `ET_DYN` (position independent:
+//! static-pie, PIE, shared objects), each with or without a `PT_INTERP`
+//! naming a program interpreter (a dynamic linker such as
+//! `/lib/ld-musl-x86_64.so.1`). An `ET_DYN` image is loaded at the bias the
+//! caller chooses: [`DYN_BASE`] for programs, [`INTERP_BASE`] for the
+//! interpreter (which the loader then refuses to have a `PT_INTERP` of its
+//! own). Refused: anything that is not little-endian ELF64 for x86-64
+//! version 1, program headers outside the file, segments whose file data
+//! lies outside the file, `p_filesz > p_memsz`, file offset and address that
+//! disagree modulo the page size, overlapping segments, a segment that is
+//! writable *and* executable, two segments with W and X sharing a page, an
+//! executable stack (`PT_GNU_STACK` with X), an entry point outside every
+//! executable segment, addresses outside the user range, an `ET_DYN` image
+//! spanning more than [`MAX_DYN_SPAN`], and a malformed interpreter path
+//! (not absolute, not NUL-terminated inside the file, too long, or two of
+//! them).
 
 use alloc::vec::Vec;
 
 use crate::mm::{PAGE, Prot, page_down, page_up};
 
-/// Load bias for `ET_DYN` (static-pie) images.
+/// Load bias for `ET_DYN` programs (PIE / static-pie).
 pub const DYN_BASE: u64 = 0x5555_5555_0000;
+/// Load bias for an `ET_DYN` program interpreter (the dynamic linker): a
+/// clean base of its own, far from the program, its heap, the stack and
+/// the top-down `mmap` area.
+pub const INTERP_BASE: u64 = 0x7f00_0000_0000;
+/// Largest span (first to last byte) of an `ET_DYN` image: keeps a biased
+/// program clear of the interpreter and the interpreter clear of the stack.
+pub const MAX_DYN_SPAN: u64 = 1 << 30;
+/// Longest interpreter path (`PATH_MAX`).
+pub const MAX_INTERP: u64 = 4096;
 /// Highest address an image may occupy (exclusive): the 47-bit user half.
 pub const USER_TOP: u64 = 1 << 47;
 /// Lowest address an image may occupy.
@@ -47,7 +63,9 @@ pub enum ElfError {
     BadType,
     /// Bad header sizes or program-header table.
     BadHeader,
-    /// Needs a dynamic linker.
+    /// A malformed `PT_INTERP` (not absolute, not NUL-terminated inside the
+    /// file, not UTF-8, too long, two of them), or an interpreter that
+    /// itself asks for one.
     Interpreter,
     /// No loadable segment.
     NoSegments,
@@ -61,7 +79,8 @@ pub enum ElfError {
     WriteExecute,
     /// `PT_GNU_STACK` asks for an executable stack.
     ExecStack,
-    /// Addresses outside `[USER_BOTTOM, USER_TOP)` (after the load bias).
+    /// Addresses outside `[USER_BOTTOM, USER_TOP)` (after the load bias), or
+    /// an `ET_DYN` image wider than [`MAX_DYN_SPAN`].
     OutOfRange,
     /// Entry point is not in an executable segment.
     BadEntry,
@@ -129,8 +148,11 @@ pub struct Image {
     pub segments: Vec<Segment>,
     /// TLS template.
     pub tls: Option<Tls>,
-    /// Has a `PT_DYNAMIC` (static-pie self-relocation data).
+    /// Has a `PT_DYNAMIC` (relocation data: the program's own, for
+    /// static-pie, or the dynamic linker's to process).
     pub dynamic: bool,
+    /// The program interpreter (`PT_INTERP`), an absolute path.
+    pub interp: Option<alloc::string::String>,
 }
 
 impl Image {
@@ -168,8 +190,14 @@ struct Phdr {
     align: u64,
 }
 
-/// Parse and validate `file`.
+/// Parse and validate a program (`ET_DYN` biased by [`DYN_BASE`]).
 pub fn parse(file: &[u8]) -> Result<Image, ElfError> {
+    parse_at(file, DYN_BASE)
+}
+
+/// Parse and validate `file`, biasing an `ET_DYN` image by `dyn_bias`
+/// ([`INTERP_BASE`] for a program interpreter; `ET_EXEC` is never biased).
+pub fn parse_at(file: &[u8], dyn_bias: u64) -> Result<Image, ElfError> {
     if file.len() < 64 {
         return Err(ElfError::Truncated);
     }
@@ -202,7 +230,7 @@ pub fn parse(file: &[u8]) -> Result<Image, ElfError> {
     if table_end > file.len() as u64 {
         return Err(ElfError::Truncated);
     }
-    let bias = if pie { DYN_BASE } else { 0 };
+    let bias = if pie { dyn_bias } else { 0 };
     let phdrs: Vec<Phdr> = (0..usize::from(phnum))
         .map(|i| {
             let o = phoff as usize + i * 56;
@@ -219,10 +247,15 @@ pub fn parse(file: &[u8]) -> Result<Image, ElfError> {
         .collect();
 
     let mut segments = Vec::new();
-    let (mut tls, mut phdr_vaddr, mut dynamic) = (None, None, false);
+    let (mut tls, mut phdr_vaddr, mut dynamic, mut interp) = (None, None, false, None);
     for p in &phdrs {
         match p.kind {
-            PT_INTERP => return Err(ElfError::Interpreter),
+            PT_INTERP => {
+                if interp.is_some() {
+                    return Err(ElfError::Interpreter);
+                }
+                interp = Some(interp_path(file, p)?);
+            }
             PT_GNU_STACK if p.flags & PF_X != 0 => return Err(ElfError::ExecStack),
             PT_PHDR => phdr_vaddr = Some(p.vaddr),
             PT_DYNAMIC => dynamic = true,
@@ -263,6 +296,13 @@ pub fn parse(file: &[u8]) -> Result<Image, ElfError> {
         return Err(ElfError::NoSegments);
     }
     segments.sort_by_key(|s| s.vaddr);
+    if pie {
+        let lo = page_down(segments[0].vaddr);
+        let hi = segments.iter().map(Segment::end).max().unwrap_or(lo);
+        if hi - lo > MAX_DYN_SPAN {
+            return Err(ElfError::OutOfRange);
+        }
+    }
     for w in segments.windows(2) {
         if w[1].vaddr < w[0].end() {
             return Err(ElfError::Overlap);
@@ -287,7 +327,47 @@ pub fn parse(file: &[u8]) -> Result<Image, ElfError> {
             .map(|s| s.vaddr + (phoff - s.offset))
             .unwrap_or(0),
     };
-    Ok(Image { pie, bias, entry, phdr, phnum: u64::from(phnum), segments, tls, dynamic })
+    Ok(Image { pie, bias, entry, phdr, phnum: u64::from(phnum), segments, tls, dynamic, interp })
+}
+
+/// The interpreter path of a `PT_INTERP` header: absolute, NUL-terminated
+/// inside the header's file data, UTF-8, at most [`MAX_INTERP`] bytes.
+fn interp_path(file: &[u8], p: &Phdr) -> Result<alloc::string::String, ElfError> {
+    let end = p.offset.checked_add(p.filesz).ok_or(ElfError::Interpreter)?;
+    if p.filesz == 0 || p.filesz > MAX_INTERP || end > file.len() as u64 {
+        return Err(ElfError::Interpreter);
+    }
+    let raw = &file[p.offset as usize..end as usize];
+    let nul = raw.iter().position(|&b| b == 0).ok_or(ElfError::Interpreter)?;
+    let path = core::str::from_utf8(&raw[..nul]).map_err(|_| ElfError::Interpreter)?;
+    if !path.starts_with('/') || path.len() < 2 {
+        return Err(ElfError::Interpreter);
+    }
+    Ok(path.into())
+}
+
+/// Test helper: [`build`] plus a `PT_INTERP` naming `interp`, whose string
+/// is placed at file offset `at` (which must lie in the first segment's
+/// file data or past every segment).
+#[cfg(test)]
+pub(crate) fn build_dynamic(
+    e_type: u16,
+    entry: u64,
+    phdrs: &[(u32, u32, u64, u64, u64, u64)],
+    interp: &str,
+    at: u64,
+) -> Vec<u8> {
+    let mut all = phdrs.to_vec();
+    let len = interp.len() as u64 + 1;
+    all.push((PT_INTERP, PF_R, at, at, len, len));
+    let mut f = build(e_type, entry, &all);
+    let end = (at + len) as usize;
+    if f.len() < end {
+        f.resize(end, 0);
+    }
+    f[at as usize..end - 1].copy_from_slice(interp.as_bytes());
+    f[end - 1] = 0;
+    f
 }
 
 /// Test helper: build an ELF64 image from `(type, flags, offset, vaddr,
@@ -459,8 +539,40 @@ mod tests {
         );
         assert_eq!(parse(&f), Err(ElfError::BadEntry), "entry in a data segment");
         let f = build(2, 0x40_1000, &[(PT_LOAD, RX, 0x1000, 0x40_1000, 8, 8), (PT_INTERP, R, 0, 0, 0, 0)]);
-        assert_eq!(parse(&f), Err(ElfError::Interpreter));
+        assert_eq!(parse(&f), Err(ElfError::Interpreter), "empty interpreter path");
         let f = build(2, 0x40_1000, &[(PT_GNU_STACK, RW, 0, 0, 0, 0)]);
         assert_eq!(parse(&f), Err(ElfError::NoSegments));
+    }
+
+    #[test]
+    fn dynamic_programs_name_their_interpreter() {
+        let phdrs = [(PT_LOAD, R, 0, 0, 0x300, 0x300), (PT_LOAD, RX, 0x1000, 0x1000, 0x10, 0x10)];
+        let f = build_dynamic(3, 0x1000, &phdrs, "/lib/ld-musl-x86_64.so.1", 0x200);
+        let img = parse(&f).unwrap();
+        assert!(img.pie);
+        assert_eq!(img.interp.as_deref(), Some("/lib/ld-musl-x86_64.so.1"));
+        assert_eq!(img.entry, DYN_BASE + 0x1000);
+        // The interpreter itself is biased elsewhere.
+        let ld = build(3, 0x1000, &phdrs);
+        let li = parse_at(&ld, INTERP_BASE).unwrap();
+        assert_eq!((li.bias, li.entry, li.interp.clone()), (INTERP_BASE, INTERP_BASE + 0x1000, None));
+        // A dynamically linked fixed-address executable.
+        let e = build_dynamic(2, 0x40_1000, &[(PT_LOAD, RX, 0x1000, 0x40_1000, 8, 8)], "/lib/ld.so", 0x400);
+        assert_eq!(parse(&e).unwrap().interp.as_deref(), Some("/lib/ld.so"));
+        // Malformed paths.
+        assert_eq!(parse(&build_dynamic(3, 0x1000, &phdrs, "lib/ld.so", 0x200)), Err(ElfError::Interpreter));
+        let mut bad = build_dynamic(3, 0x1000, &phdrs, "/lib/ld.so", 0x200);
+        bad[0x200 + 10] = b'x'; // no NUL inside the header's bytes
+        assert_eq!(parse(&bad), Err(ElfError::Interpreter));
+        let mut two = phdrs.to_vec();
+        two.push((PT_INTERP, R, 0x200, 0x200, 4, 4));
+        two.push((PT_INTERP, R, 0x200, 0x200, 4, 4));
+        assert_eq!(parse(&build(3, 0x1000, &two)), Err(ElfError::Interpreter));
+        // W^X still holds for dynamic images.
+        let wx = build_dynamic(3, 0x1000, &[(PT_LOAD, PF_R | PF_W | PF_X, 0x1000, 0x1000, 8, 8)], "/lib/ld.so", 0x100);
+        assert_eq!(parse(&wx), Err(ElfError::WriteExecute));
+        // An ET_DYN image wider than the span limit.
+        let wide = build(3, 0x1000, &[(PT_LOAD, RX, 0x1000, 0x1000, 8, 8), (PT_LOAD, RW, 0x2000, 0x4000_2000, 8, 8)]);
+        assert_eq!(parse(&wide), Err(ElfError::OutOfRange));
     }
 }

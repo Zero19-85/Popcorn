@@ -603,6 +603,7 @@ impl<T: Transport, D: Dma, P: Platform> GpuDevice for VirtioGpu<T, D, P> {
             scanouts: self.scanouts,
             max_dimension: 8192,
             render: self.features & F_VIRGL != 0,
+            fixed_mode: false,
         }
     }
 

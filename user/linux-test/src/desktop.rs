@@ -1,0 +1,491 @@
+//! `lxtest desktop`: what a desktop session needs from the personality, from
+//! Ring 3, through the ordinary Linux ABI (rustix's safe wrappers and Smithay's
+//! `drm` bindings, so this file stays `forbid(unsafe_code)`):
+//!
+//! * `pie`: a dynamic PIE whose `PT_INTERP` names a separate interpreter
+//!   (`/bin/pie` + `/lib/ld-popcorn-x86_64.so.1`, hand-assembled by xtask).
+//! * `unix`: an `AF_UNIX` socketpair to a child process, `SCM_RIGHTS` passing a
+//!   sealed memfd and a pipe's write end; named stream and datagram sockets;
+//!   epoll readiness on them.
+//! * `rename`: `rename` of files, directories and open files,
+//!   `renameat2(RENAME_NOREPLACE / RENAME_EXCHANGE)`.
+//! * `drm`: on `/dev/dri/card0` (the GOP simpledrm fallback here), two dumb
+//!   buffers, `PAGE_FLIP` with an event read from the card once epoll says it
+//!   is readable, `WAIT_VBLANK` blocking and as an event.
+//! * `input`: `/dev/input/event0` / `event1` (`input_event` records, epoll,
+//!   `EVIOCGNAME` is host-tested) and the terminal: after the ready line the
+//!   harness types `hi!` + Enter and moves / clicks the mouse over QMP; the
+//!   keys must arrive as evdev events *and* as one canonical line on stdin.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{IoSlice, IoSliceMut, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use drm::buffer::DrmFourcc;
+use drm::control::{Device as _, Event, PageFlipFlags, connector};
+use drm::{Device as _, VblankWaitFlags, VblankWaitTarget};
+use rustix::event::epoll;
+use rustix::fs::{MemfdFlags, RenameFlags, SealFlags};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
+};
+
+type Outcome = Result<String, String>;
+/// A named test.
+type Test = (&'static str, fn() -> Outcome);
+
+macro_rules! check {
+    ($cond:expr, $($fmt:tt)+) => {
+        if !$cond {
+            return Err(format!($($fmt)+));
+        }
+    };
+}
+
+fn io<T, E: std::fmt::Display>(what: &str, r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{what}: {e}"))
+}
+
+/// `lxtest desktop [RUN]`.
+pub fn run(args: &[String]) -> i32 {
+    let run = args.first().map_or("1", String::as_str);
+    let tests: &[Test] = &[("pie", t_pie), ("unix", t_unix), ("rename", t_rename), ("drm", t_drm), ("input", t_input)];
+    let mut failed = 0;
+    for (name, t) in tests {
+        let start = Instant::now();
+        match t() {
+            Ok(detail) => println!("desktop: {name:<7} ok   {detail} [{} ms]", start.elapsed().as_millis()),
+            Err(e) => {
+                failed += 1;
+                println!("desktop: {name:<7} FAILED: {e}");
+            }
+        }
+    }
+    if failed == 0 {
+        println!("desktop: run {run}: all {} tests passed", tests.len());
+        0
+    } else {
+        println!("desktop: run {run}: {failed} of {} tests FAILED", tests.len());
+        1
+    }
+}
+
+/// One epoll wait for `fd` to be readable (true) or the timeout.
+fn readable(fd: BorrowedFd<'_>, ms: u64) -> Result<bool, String> {
+    let ep = io("epoll_create1", epoll::create(epoll::CreateFlags::CLOEXEC))?;
+    io("epoll_ctl(ADD)", epoll::add(&ep, fd, epoll::EventData::new_u64(7), epoll::EventFlags::IN))?;
+    let mut events = Vec::with_capacity(4);
+    let timeout = rustix::event::Timespec { tv_sec: (ms / 1000) as i64, tv_nsec: ((ms % 1000) * 1_000_000) as i64 };
+    let n = io("epoll_wait", epoll::wait(&ep, rustix::buffer::spare_capacity(&mut events), Some(&timeout)))?;
+    Ok(n > 0
+        && events.iter().any(|e| {
+            let (data, flags) = (e.data, e.flags); // copies: the record is packed
+            data.u64() == 7 && flags.contains(epoll::EventFlags::IN)
+        }))
+}
+
+// ---- dynamic PIE -----------------------------------------------------------------
+
+fn t_pie() -> Outcome {
+    let out = io("spawn /bin/pie", Command::new("/bin/pie").arg("from-lxtest").output())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    check!(out.status.code() == Some(0), "/bin/pie exit {:?}: {text}", out.status);
+    check!(text.contains("ld-popcorn: auxv ok"), "the interpreter did not run first: {text:?}");
+    check!(text.contains("pie: hello from a dynamic PIE"), "the program did not run: {text:?}");
+    let first = text.lines().next().unwrap_or("");
+    check!(first.starts_with("ld-popcorn:"), "the program ran before its interpreter: {text:?}");
+    Ok(format!("{first} -> {}", text.lines().nth(1).unwrap_or("")))
+}
+
+// ---- AF_UNIX -------------------------------------------------------------------------
+
+/// `lxtest unix-peer`: stdin is one end of a socketpair. Receive a sealed
+/// memfd and a pipe's write end with `SCM_RIGHTS`, read the memfd, answer
+/// through the pipe (its uppercased contents) and through the socket.
+pub fn peer() -> i32 {
+    let sock = std::io::stdin();
+    let mut data = [0u8; 64];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let got = match rustix::net::recvmsg(
+        sock.as_fd(),
+        &mut [IoSliceMut::new(&mut data)],
+        &mut control,
+        RecvFlags::CMSG_CLOEXEC,
+    ) {
+        Ok(m) => m.bytes,
+        Err(e) => {
+            eprintln!("unix-peer: recvmsg: {e}");
+            return 1;
+        }
+    };
+    let mut fds: Vec<OwnedFd> = Vec::new();
+    for msg in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(r) = msg {
+            fds.extend(r);
+        }
+    }
+    if &data[..got] != b"take these" || fds.len() != 2 {
+        eprintln!("unix-peer: got {:?} with {} descriptor(s)", String::from_utf8_lossy(&data[..got]), fds.len());
+        return 1;
+    }
+    let mut pipe = File::from(fds.pop().expect("2"));
+    let memfd = File::from(fds.pop().expect("2"));
+    let mut text = vec![0u8; 26];
+    if memfd.read_exact_at(&mut text, 0).is_err() {
+        eprintln!("unix-peer: cannot read the memfd");
+        return 1;
+    }
+    // The seals came along with the description: it cannot grow.
+    let grow = memfd.set_len(1 << 20).is_err();
+    text.make_ascii_uppercase();
+    if pipe.write_all(&text).is_err() || !grow {
+        eprintln!("unix-peer: pipe write failed or the sealed memfd grew");
+        return 1;
+    }
+    drop(pipe);
+    let _ = rustix::net::send(sock.as_fd(), b"done", SendFlags::empty());
+    0
+}
+
+/// `lxtest unix-client PATH`: connect to a named stream socket, echo one
+/// message uppercased; then send one datagram to `PATH.dgram`.
+pub fn client(args: &[String]) -> i32 {
+    let Some(path) = args.first() else { return 2 };
+    let mut s = match UnixStream::connect(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("unix-client: connect {path}: {e}");
+            return 1;
+        }
+    };
+    let mut buf = [0u8; 32];
+    let n = s.read(&mut buf).unwrap_or(0);
+    let reply = buf[..n].to_ascii_uppercase();
+    if s.write_all(&reply).is_err() {
+        return 1;
+    }
+    let d = match UnixDatagram::unbound() {
+        Ok(d) => d,
+        Err(_) => return 1,
+    };
+    if d.send_to(b"datagram from the client", format!("{path}.dgram")).is_err() {
+        return 1;
+    }
+    0
+}
+
+fn t_unix() -> Outcome {
+    // A socketpair to a child, a sealed memfd and a pipe across it.
+    let (mine, theirs) = io("socketpair", UnixStream::pair())?;
+    let mut child = io(
+        "spawn unix-peer",
+        Command::new("/bin/lxtest").arg("unix-peer").stdin(Stdio::from(OwnedFd::from(theirs))).spawn(),
+    )?;
+    let memfd = io(
+        "memfd_create",
+        rustix::fs::memfd_create("lxtest-desktop", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING),
+    )?;
+    let memfd = File::from(memfd);
+    io("memfd write", memfd.write_all_at(b"abcdefghijklmnopqrstuvwxyz", 0))?;
+    io("F_ADD_SEALS", rustix::fs::fcntl_add_seals(&memfd, SealFlags::GROW | SealFlags::SHRINK))?;
+    let seals = io("F_GET_SEALS", rustix::fs::fcntl_get_seals(&memfd))?;
+    check!(seals.contains(SealFlags::GROW | SealFlags::SHRINK), "seals {seals:?}");
+    check!(memfd.set_len(4).is_err(), "a sealed memfd shrank");
+    let (pipe_r, pipe_w) = io("pipe", rustix::pipe::pipe())?;
+    {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let fds = [memfd.as_fd(), pipe_w.as_fd()];
+        check!(control.push(SendAncillaryMessage::ScmRights(&fds)), "SCM_RIGHTS does not fit");
+        let n = io(
+            "sendmsg",
+            rustix::net::sendmsg(&mine, &[IoSlice::new(b"take these")], &mut control, SendFlags::empty()),
+        )?;
+        check!(n == 10, "sendmsg sent {n}");
+    }
+    drop(pipe_w); // the child holds the only write end now
+    let mut answer = String::new();
+    io("pipe read", File::from(pipe_r).read_to_string(&mut answer))?;
+    check!(answer == "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "the child answered {answer:?}");
+    check!(readable(mine.as_fd(), 5000)?, "epoll: the socket never became readable");
+    let mut done = [0u8; 8];
+    let n = io("recv", (&mine).read(&mut done))?;
+    check!(&done[..n] == b"done", "child said {:?}", &done[..n]);
+    let status = io("wait unix-peer", child.wait())?;
+    check!(status.code() == Some(0), "unix-peer exit {status:?}");
+
+    // Named sockets: a listener and a datagram socket on PopcornFS paths.
+    let path = "/tmp/desktop.sock";
+    let dpath = format!("{path}.dgram");
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(&dpath);
+    let listener = io("bind stream", UnixListener::bind(path))?;
+    let dgram = io("bind datagram", UnixDatagram::bind(&dpath))?;
+    let meta = io("stat socket", fs::metadata(path))?;
+    check!(std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()), "{path} is not a socket node");
+    let mut client = io("spawn unix-client", Command::new("/bin/lxtest").args(["unix-client", path]).spawn())?;
+    check!(readable(listener.as_fd(), 5000)?, "epoll: no pending connection");
+    let (mut conn, _) = io("accept", listener.accept())?;
+    io("send", conn.write_all(b"named stream"))?;
+    let mut buf = [0u8; 32];
+    let n = io("recv", conn.read(&mut buf))?;
+    check!(&buf[..n] == b"NAMED STREAM", "echo {:?}", &buf[..n]);
+    check!(readable(dgram.as_fd(), 5000)?, "epoll: no datagram");
+    let n = io("recv_from", dgram.recv(&mut buf))?;
+    check!(&buf[..n] == b"datagram from the client", "datagram {:?}", &buf[..n]);
+    let status = io("wait unix-client", client.wait())?;
+    check!(status.code() == Some(0), "unix-client exit {status:?}");
+    drop((listener, dgram, conn));
+    io("unlink socket", fs::remove_file(path))?;
+    io("unlink datagram socket", fs::remove_file(&dpath))?;
+    Ok("socketpair + SCM_RIGHTS (sealed memfd, pipe) to a child, named stream + datagram, epoll".into())
+}
+
+// ---- rename ----------------------------------------------------------------------------
+
+fn t_rename() -> Outcome {
+    let base = "/tmp/rename";
+    let _ = fs::remove_dir_all(base);
+    io("mkdir", fs::create_dir_all(format!("{base}/a/sub")))?;
+    io("write", fs::write(format!("{base}/a/sub/file"), b"payload"))?;
+    // An open file keeps working across the rename of its directory.
+    let mut open = io("open", OpenOptions::new().append(true).open(format!("{base}/a/sub/file")))?;
+    io("rename dir", fs::rename(format!("{base}/a"), format!("{base}/b")))?;
+    io("append after rename", open.write_all(b"+more"))?;
+    drop(open);
+    let got = io("read moved", fs::read(format!("{base}/b/sub/file")))?;
+    check!(got == b"payload+more", "moved file holds {:?}", String::from_utf8_lossy(&got));
+    check!(fs::metadata(format!("{base}/a")).is_err(), "old directory still there");
+    // Replace an existing file atomically.
+    io("write x", fs::write(format!("{base}/x"), b"x"))?;
+    io("write y", fs::write(format!("{base}/y"), b"y"))?;
+    io("rename over", fs::rename(format!("{base}/x"), format!("{base}/y")))?;
+    check!(io("read y", fs::read(format!("{base}/y")))? == b"x", "rename did not replace");
+    // renameat2: NOREPLACE refuses, EXCHANGE swaps.
+    io("write z", fs::write(format!("{base}/z"), b"z"))?;
+    let cwd = rustix::fs::CWD;
+    let r = rustix::fs::renameat_with(cwd, format!("{base}/z"), cwd, format!("{base}/y"), RenameFlags::NOREPLACE);
+    check!(r == Err(rustix::io::Errno::EXIST), "RENAME_NOREPLACE onto a file: {r:?}");
+    io(
+        "RENAME_EXCHANGE",
+        rustix::fs::renameat_with(cwd, format!("{base}/z"), cwd, format!("{base}/y"), RenameFlags::EXCHANGE),
+    )?;
+    check!(io("read y", fs::read(format!("{base}/y")))? == b"z", "exchange: y");
+    check!(io("read z", fs::read(format!("{base}/z")))? == b"x", "exchange: z");
+    // A directory cannot move into itself.
+    let r = fs::rename(format!("{base}/b"), format!("{base}/b/sub/inner"));
+    check!(r.as_ref().err().and_then(|e| e.raw_os_error()) == Some(22), "dir into itself: {r:?}");
+    io("cleanup", fs::remove_dir_all(base))?;
+    Ok("files, directories (open file kept), replace, RENAME_NOREPLACE -> EEXIST, RENAME_EXCHANGE, loops -> EINVAL"
+        .into())
+}
+
+// ---- DRM page flips + vblank -------------------------------------------------------------
+
+struct Card(File);
+
+impl AsFd for Card {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl drm::Device for Card {}
+impl drm::control::Device for Card {}
+
+fn t_drm() -> Outcome {
+    let file = io("open card0", OpenOptions::new().read(true).write(true).open("/dev/dri/card0"))?;
+    let card = Card(file);
+    let driver = io("VERSION", card.get_driver())?;
+    let name = driver.name().to_string_lossy().into_owned();
+    let res = io("GETRESOURCES", card.resource_handles())?;
+    let con = res
+        .connectors()
+        .iter()
+        .filter_map(|&c| card.get_connector(c, false).ok())
+        .find(|c| c.state() == connector::State::Connected && !c.modes().is_empty())
+        .ok_or("no connected connector")?;
+    let mode = con.modes()[0];
+    let (w, h) = mode.size();
+    let (w, h) = (u32::from(w), u32::from(h));
+    let crtc = *res.crtcs().first().ok_or("no crtc")?;
+    let mut bufs = Vec::new();
+    let mut fbs = Vec::new();
+    for shade in [0x0020_4080u32, 0x0080_4020] {
+        let mut db = io("CREATE_DUMB", card.create_dumb_buffer((w, h), DrmFourcc::Xrgb8888, 32))?;
+        {
+            let mut map = io("MAP_DUMB", card.map_dumb_buffer(&mut db))?;
+            for px in map.as_mut().as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&shade.to_le_bytes());
+            }
+        }
+        fbs.push(io("ADDFB", card.add_framebuffer(&db, 24, 32))?);
+        bufs.push(db);
+    }
+    io("SETCRTC", card.set_crtc(crtc, Some(fbs[0]), (0, 0), &[con.handle()], Some(mode)))?;
+
+    // A flip completes on the vblank clock: epoll first, then the event.
+    let t0 = Instant::now();
+    io("PAGE_FLIP", card.page_flip(crtc, fbs[1], PageFlipFlags::EVENT, None))?;
+    let again = card.page_flip(crtc, fbs[0], PageFlipFlags::EVENT, None);
+    check!(again.as_ref().err().and_then(|e| e.raw_os_error()) == Some(16), "second flip while pending: {again:?}");
+    check!(readable(card.as_fd(), 1000)?, "epoll: the card never became readable after PAGE_FLIP");
+    let flip_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut flipped = None;
+    for e in io("read events", card.receive_events())? {
+        if let Event::PageFlip(f) = e {
+            flipped = Some((f.frame, f.crtc));
+        }
+    }
+    let (frame, on) = flipped.ok_or("no page-flip event")?;
+    check!(on == crtc, "flip event for {on:?}");
+    let shown = io("GETCRTC", card.get_crtc(crtc))?;
+    check!(shown.framebuffer() == Some(fbs[1]), "the flip did not show the second buffer");
+
+    // WAIT_VBLANK: blocking, then as an event; ten blocking waits measure the rate.
+    // The rate comes from the sequence numbers, so a slow (emulated) CPU that
+    // misses frames between calls still measures the clock, not itself.
+    let start = io("WAIT_VBLANK", card.wait_vblank(VblankWaitTarget::Relative(1), VblankWaitFlags::empty(), 0, 0))?;
+    let t1 = Instant::now();
+    let mut last = start.frame();
+    for _ in 0..10 {
+        let r = io("WAIT_VBLANK", card.wait_vblank(VblankWaitTarget::Relative(1), VblankWaitFlags::empty(), 0, 0))?;
+        check!(r.frame() > last, "vblank sequence {} after {last}", r.frame());
+        last = r.frame();
+    }
+    let hz = f64::from(last - start.frame()) / t1.elapsed().as_secs_f64();
+    check!((40.0..=80.0).contains(&hz), "vblank rate {hz:.1} Hz");
+    io("WAIT_VBLANK(EVENT)", card.wait_vblank(VblankWaitTarget::Relative(2), VblankWaitFlags::EVENT, 0, 42))?;
+    check!(readable(card.as_fd(), 1000)?, "epoll: no vblank event");
+    let mut vblank = None;
+    for e in io("read events", card.receive_events())? {
+        if let Event::Vblank(v) = e {
+            vblank = Some(v.frame);
+        }
+    }
+    let vframe = vblank.ok_or("no vblank event")?;
+    check!(vframe >= last + 2, "vblank event for frame {vframe}, expected at least {}", last + 2);
+
+    io("SETCRTC(off)", card.set_crtc(crtc, None, (0, 0), &[], None))?;
+    for fb in fbs {
+        io("RMFB", card.destroy_framebuffer(fb))?;
+    }
+    for db in bufs {
+        io("DESTROY_DUMB", card.destroy_dumb_buffer(db))?;
+    }
+    Ok(format!(
+        "{name} {w}x{h}@{}: flip event frame {frame} after {flip_ms:.1} ms (busy while pending), vblank {hz:.0} Hz blocking + event",
+        mode.vrefresh()
+    ))
+}
+
+// ---- evdev + terminal ---------------------------------------------------------------------
+
+/// `struct input_event` (24 bytes): time, type, code, value.
+fn events(raw: &[u8]) -> Vec<(u16, u16, i32)> {
+    raw.as_chunks::<24>()
+        .0
+        .iter()
+        .map(|e| {
+            (
+                u16::from_le_bytes([e[16], e[17]]),
+                u16::from_le_bytes([e[18], e[19]]),
+                i32::from_le_bytes([e[20], e[21], e[22], e[23]]),
+            )
+        })
+        .collect()
+}
+
+/// Read evdev records from `f` until `done` says enough, or the deadline.
+fn collect(
+    f: &mut File,
+    deadline: Instant,
+    done: impl Fn(&[(u16, u16, i32)]) -> bool,
+) -> Result<Vec<(u16, u16, i32)>, String> {
+    let mut all = Vec::new();
+    while !done(&all) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        check!(!left.is_zero(), "timed out with {} event(s): {all:?}", all.len());
+        if !readable(f.as_fd(), left.as_millis() as u64)? {
+            continue;
+        }
+        let mut buf = [0u8; 24 * 32];
+        let n = io("read evdev", f.read(&mut buf))?;
+        check!(n % 24 == 0 && n > 0, "short evdev read {n}");
+        all.extend(events(&buf[..n]));
+    }
+    Ok(all)
+}
+
+fn t_input() -> Outcome {
+    const EV_SYN: u16 = 0;
+    const EV_KEY: u16 = 1;
+    const EV_REL: u16 = 2;
+    let mut kbd = io("open event0", File::open("/dev/input/event0"))?;
+    let mut mouse = io("open event1", File::open("/dev/input/event1"))?;
+    let stdin = std::io::stdin();
+    let t = io("TCGETS", rustix::termios::tcgetattr(stdin.as_fd()))?;
+    let canonical = t.local_modes.contains(rustix::termios::LocalModes::ICANON);
+    check!(canonical, "stdin is not in canonical mode");
+    // The harness injects input when it sees this line (the same line the
+    // xhci self-test prints).
+    println!("lxtest-desktop: ready for input, run (evdev + tty)");
+    let _ = std::io::stdout().flush();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let presses = |evs: &[(u16, u16, i32)]| -> Vec<u16> {
+        evs.iter().filter(|e| e.0 == EV_KEY && e.2 == 1).map(|e| e.1).collect()
+    };
+    let keys = collect(&mut kbd, deadline, |evs| presses(evs).contains(&28))?;
+    check!(presses(&keys) == [35, 23, 42, 2, 28], "keyboard presses {:?}", presses(&keys));
+    check!(keys.iter().any(|e| e.0 == EV_SYN), "no SYN_REPORT from the keyboard");
+    let moves = collect(&mut mouse, deadline, |evs| evs.iter().any(|e| e.0 == EV_KEY && e.1 == 0x110 && e.2 == 0))?;
+    let dx: i32 = moves.iter().filter(|e| e.0 == EV_REL && e.1 == 0).map(|e| e.2).sum();
+    let dy: i32 = moves.iter().filter(|e| e.0 == EV_REL && e.1 == 1).map(|e| e.2).sum();
+    check!((dx, dy) == (20, -10), "mouse moved ({dx}, {dy})");
+    // The same keys as one canonical line on the terminal.
+    let mut line = String::new();
+    io("read stdin", stdin.read_line(&mut line))?;
+    check!(line == "hi!\n", "terminal line {line:?}");
+    Ok(format!(
+        "{} keyboard + {} mouse events (keys [35, 23, 42, 2, 28], dx 20 dy -10 + click), tty line \"hi!\"",
+        keys.len(),
+        moves.len()
+    ))
+}
+
+/// `lxtest reboot`: `reboot(2)` refusals, then a real restart (never
+/// returns). Run by the reboot self-test only.
+pub fn reboot(args: &[String]) -> i32 {
+    use rustix::system::RebootCommand;
+    match args.first().map(String::as_str) {
+        // A process without the power capability (spawned read-only).
+        Some("denied") => match rustix::system::reboot(RebootCommand::Restart) {
+            Err(rustix::io::Errno::PERM) => {
+                println!("lxtest-reboot: without the power capability: EPERM");
+                0
+            }
+            other => {
+                println!("lxtest-reboot: unprivileged reboot gave {other:?}");
+                1
+            }
+        },
+        _ => {
+            // CAD_OFF is accepted (and changes nothing here); then restart.
+            if let Err(e) = rustix::system::reboot(RebootCommand::CadOff) {
+                println!("lxtest-reboot: CAD_OFF: {e}");
+                return 1;
+            }
+            println!("lxtest-reboot: restarting the machine");
+            let _ = std::io::stdout().flush();
+            let r = rustix::system::reboot(RebootCommand::Restart);
+            println!("lxtest-reboot: still running after RESTART: {r:?}");
+            1
+        }
+    }
+}

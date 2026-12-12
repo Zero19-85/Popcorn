@@ -117,12 +117,19 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
         Obj::Synth { path, .. } => (kind::SYNTH, path.as_str()),
         Obj::SynthDir { path, .. } => (kind::SYNTH_DIR, path.as_str()),
         Obj::Epoll { .. } => (kind::EPOLL, ""),
+        // Device state, shared memory and connections a checkpoint cannot
+        // own (sockets have peers; memfds and evdev queues are shared).
         Obj::Drm { .. }
         | Obj::BlkLanes
         | Obj::Lane { .. }
         | Obj::NtSyncDev { .. }
         | Obj::NtObject { .. }
-        | Obj::AttestDev { .. } => return None,
+        | Obj::AttestDev { .. }
+        | Obj::Unix(_)
+        | Obj::Memfd(_)
+        | Obj::Input(_)
+        | Obj::NetDev
+        | Obj::NetLane(_) => return None,
     })
 }
 
@@ -719,7 +726,7 @@ impl<S: UserSpace> Linux<S> {
                 return Err(e);
             }
         };
-        let NewAgent { agent, to, vol, gpu, ntsync, blk, attest } =
+        let NewAgent { agent, to, vol, gpu, ntsync, blk, attest, input, power, net } =
             match self.new_agent(host, &inst.proc.comm, inst.proc.rights) {
                 Ok(a) => a,
                 Err(e) => {
@@ -748,6 +755,9 @@ impl<S: UserSpace> Linux<S> {
             ntsync,
             blk,
             attest,
+            input,
+            power,
+            net,
             exe_digest: inst.proc.exe_digest,
             session: None,
             actions: inst.proc.actions.into_iter().collect(),

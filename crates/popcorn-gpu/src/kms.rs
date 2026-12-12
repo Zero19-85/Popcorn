@@ -356,6 +356,8 @@ pub struct KmsStats {
     pub flushes: u64,
     /// Mode sets.
     pub modesets: u64,
+    /// Page flips.
+    pub flips: u64,
     /// Bytes of buffer memory claimed by clients now (their share of the
     /// device's memory: what a gaming workload takes from the VRAM budget).
     pub buffer_bytes: u64,
@@ -645,6 +647,9 @@ impl<G: GpuDevice> Kms<G> {
         }
         let (w, h) = (d.width.min(u32::from(u16::MAX)) as u16, d.height.min(u32::from(u16::MAX)) as u16);
         let mut modes = alloc::vec![ModeInfo::new(w, h, true)];
+        if self.info.fixed_mode {
+            return modes;
+        }
         for (mw, mh) in STANDARD_MODES {
             if mw <= w && mh <= h && (mw, mh) != (w, h) {
                 modes.push(ModeInfo::new(mw, mh, false));
@@ -942,6 +947,50 @@ impl<G: GpuDevice> Kms<G> {
         self.crtcs[i] = Crtc { fb: Some(fb), x, y, mode: Some(mode) };
         self.stats.modesets += 1;
         Ok(())
+    }
+
+    /// `MODE_PAGE_FLIP`: show framebuffer `fb` on the active CRTC `crtc`
+    /// (same size as the one shown, the whole mode pushed to the device at
+    /// once). Returns the mode's refresh rate (Hz, at least 1): the caller
+    /// times the flip-complete event on the next vblank. Master only.
+    pub fn page_flip(&mut self, client: ClientId, crtc: u32, fb: u32) -> Result<u32, KmsError> {
+        self.master_only(client)?;
+        let i = self.index(crtc, CRTC_BASE)?;
+        let c = self.crtcs[i];
+        let mode = c.mode.ok_or(KmsError::Invalid)?;
+        let f = self.fbs.get(&fb).ok_or(KmsError::NoEntry)?;
+        let (w, h) = (u32::from(mode.hdisplay), u32::from(mode.vdisplay));
+        let rect = Rect::new(c.x, c.y, w, h);
+        if !rect.fits(f.width, f.height) {
+            return Err(KmsError::Invalid);
+        }
+        let (pitch, buffer) = (f.pitch, f.buffer);
+        let resource = self.buffers.get(&buffer).ok_or(KmsError::NoEntry)?.resource;
+        self.dev.scanout(i as u32, Some((resource, rect)))?;
+        self.dev.flush(resource, rect, pitch)?;
+        self.crtcs[i].fb = Some(fb);
+        self.stats.flips += 1;
+        self.stats.flushes += 1;
+        Ok(mode.vrefresh.max(1))
+    }
+
+    /// Refresh rate (Hz) of CRTC number `pipe` (0-based) for `WAIT_VBLANK`:
+    /// `Invalid` if it is off. Any client of the primary node may ask.
+    pub fn vblank_hz(&self, client: ClientId, pipe: u32) -> Result<u32, KmsError> {
+        self.kms(client, Rights::READ)?;
+        let c = self.crtcs.get(pipe as usize).ok_or(KmsError::Invalid)?;
+        Ok(c.mode.ok_or(KmsError::Invalid)?.vrefresh.max(1))
+    }
+
+    /// The CRTC id of pipe `pipe` (0-based).
+    pub fn crtc_id(pipe: u32) -> u32 {
+        CRTC_BASE + pipe
+    }
+
+    /// Whether any CRTC shows a framebuffer (the kernel console stays off
+    /// the screen meanwhile on devices that share it).
+    pub fn scanning_out(&self) -> bool {
+        self.crtcs.iter().any(|c| c.mode.is_some())
     }
 
     // ---- rendering -------------------------------------------------------

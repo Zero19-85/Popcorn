@@ -104,6 +104,7 @@ dependencies = [
  "drm",
  "popcorn-attest",
  "popcorn-crypto",
+ "rustix",
 ]
 
 [[package]]

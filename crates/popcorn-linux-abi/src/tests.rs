@@ -35,6 +35,12 @@ struct TestHost {
     /// The attestor, when a test starts one ([`World::start_attest`]).
     attest: Option<popcorn_attest::Attestor>,
     tsc: u64,
+    /// `reboot` requests the host carried out.
+    power: Vec<crate::power::PowerCmd>,
+    /// Ring-3 mesh streams open (stream id -> opening agent), and kicks.
+    net: BTreeMap<u64, AgentId>,
+    net_next: u64,
+    net_kicks: u64,
 }
 
 /// A memory-only block-lane device: "DMA" is a copy between its disk and
@@ -141,6 +147,52 @@ impl Host for TestHost {
     fn shim(&mut self, _pid: Id, shim: u64, args: &[u64]) -> Result<u64, i64> {
         if shim == 99 { Err(-62) } else { Ok(args.iter().sum::<u64>() + 1000 * shim) }
     }
+    fn power(&mut self, cmd: crate::power::PowerCmd) -> Result<(), Errno> {
+        self.power.push(cmd);
+        Ok(())
+    }
+    /// A mesh with one NIC: the stream's capability must be the process's
+    /// `Object::Net` with READ | WRITE | EXECUTE (as the kernel's service checks).
+    fn net_open(
+        &mut self,
+        agent: AgentId,
+        net: CapId,
+        spec: &crate::netdev::NetSpec,
+    ) -> Result<crate::netdev::NetLane<SoftMemory>, Errno> {
+        let needed = Rights::READ | Rights::WRITE | Rights::EXECUTE;
+        if !matches!(self.reg.lookup(agent, net, needed), Ok(Object::Net(_))) {
+            return Err(EACCES);
+        }
+        if spec.nic != 0 {
+            return Err(ENODEV);
+        }
+        self.net_next += 1;
+        self.net.insert(self.net_next, agent);
+        let config = popcorn_ring::RingConfig::new(16, Some(16), false).unwrap();
+        let ring = SoftMemory::new(1);
+        let words = popcorn_gpu::Memory::words(&ring);
+        popcorn_ring::RingView::new(&words[config.sq_offset()..], config.sq).unwrap().init();
+        popcorn_ring::RingView::new(&words[config.cq_offset()..], config.cq.unwrap()).unwrap().init();
+        Ok(crate::netdev::NetLane {
+            stream: self.net_next,
+            ring,
+            config,
+            tx: SoftMemory::new(4),
+            rx: spec.receive.then(|| SoftMemory::new(4)),
+        })
+    }
+    fn net_close(&mut self, _agent: AgentId, stream: u64) {
+        assert!(self.net.remove(&stream).is_some(), "stream {stream} closed twice");
+    }
+    fn net_status(&mut self, agent: AgentId, net: CapId) -> Result<[u64; 3], Errno> {
+        match self.reg.lookup(agent, net, Rights::READ) {
+            Ok(Object::Net(_)) => Ok([1, self.net.len() as u64, 0]),
+            _ => Err(EACCES),
+        }
+    }
+    fn net_kick(&mut self) {
+        self.net_kicks += 1;
+    }
 }
 
 // ---- programs -------------------------------------------------------------
@@ -235,6 +287,9 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
     let nt_cap = ntsync.then(|| reg.grant_original(me, Object::NtSync(1), nt_rights).unwrap());
     let blk_cap = reg.grant_original(me, Object::BlockLane(2), nt_rights).unwrap();
     let att_cap = reg.grant_original(me, Object::Attest(1), nt_rights | Rights::EXECUTE).unwrap();
+    let input_cap = reg.grant_original(me, Object::Input(1), Rights::READ | Rights::GRANT).unwrap();
+    let power_cap = reg.grant_original(me, Object::Power(1), Rights::EXECUTE | Rights::GRANT).unwrap();
+    let net_cap = reg.grant_original(me, Object::Net(1), Rights::ALL).unwrap();
     let l = Linux::new(Config {
         agent: me,
         auth,
@@ -243,6 +298,9 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         ntsync: nt_cap,
         blk: Some(blk_cap),
         attest: Some(att_cap),
+        input: Some(input_cap),
+        power: Some(power_cap),
+        net: Some(net_cap),
     });
     let agents0 = reg.agents().count();
     let caps0 = reg.caps().len(reg.agent(me).unwrap().caps());
@@ -258,6 +316,10 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         blk: Some(SoftBlk { disk: std::vec![0; 1 << 20], ..SoftBlk::default() }),
         attest: None,
         tsc: 1_000,
+        power: Vec::new(),
+        net: BTreeMap::new(),
+        net_next: 0,
+        net_kicks: 0,
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }
@@ -424,6 +486,13 @@ impl World {
         assert_eq!(self.l.residue(), (0, 0, 0), "files, pipes, address spaces");
         assert_eq!(self.l.ntsync_residue(), (0, 0), "NT-sync objects, queued waits");
         assert_eq!(self.l.lane_residue(), (0, 0), "lanes, rings");
+        self.l.shm_note();
+        self.l.shm_sweep();
+        self.pump();
+        assert_eq!(self.l.socket_residue(), (0, 0), "sockets, bound names");
+        assert_eq!(self.l.shm_residue(), (0, 0), "shared objects, pages");
+        assert_eq!(self.l.net_residue(), 0, "Ring-3 mesh lanes");
+        assert!(self.h.net.is_empty(), "mesh streams left open");
         assert_eq!(self.h.blk.as_ref().map_or(0, |b| b.attached.len()), 0, "lane memory still device-visible");
         assert_eq!(self.l.thread_count(), 0);
         assert_eq!(self.l.checkpoint_holds(), 0, "checkpoints still hold file descriptions");
@@ -535,7 +604,9 @@ fn errors_map_to_linux_errno_values() {
     assert_eq!(w.open(pid, "/bin/prog/x", 0), -ENOTDIR);
     assert_eq!(w.open(pid, "/bin/prog", O_CREAT | 0o200), -EEXIST);
     let p = w.cstr(pid, "/etc/motd");
-    assert_eq!(w.call(pid, nr::RENAME, &[p, p]), -EXDEV);
+    assert_eq!(w.call(pid, nr::RENAME, &[p, p]), 0, "renaming a file onto itself changes nothing");
+    let procp = w.cstr(pid, "/proc/motd");
+    assert_eq!(w.call(pid, nr::RENAME, &[p, procp]), -EXDEV, "across file systems");
     // W^X is absolute: no writable+executable mapping, ever.
     assert_eq!(w.call(pid, nr::MMAP, &[0, 4096, 7, 0x22, u64::MAX, 0]), -EACCES);
     assert_eq!(w.call(pid, nr::MMAP, &[0, 4096, 6, 0x22, u64::MAX, 0]), -EACCES);
@@ -1026,7 +1097,7 @@ fn mmap_of_a_file_is_a_private_copy() {
     let a = w.call(pid, nr::MMAP, &[0, 8192, 1, 2, fd, 0]) as u64;
     assert_eq!(w.peek(pid, a, 14), b"hello popcorn\n");
     assert_eq!(w.peek(pid, a + 14, 8), [0; 8], "zero past end of file");
-    assert_eq!(w.call(pid, nr::MMAP, &[0, 4096, 3, 1, fd, 0]), -ENODEV, "no shared writable file mappings");
+    assert_eq!(w.call(pid, nr::MMAP, &[0, 4096, 3, 1, fd, 0]), -EACCES, "shared writable needs a writable descriptor");
     // r-x private file mappings are allowed (code loaded by hand), rwx never.
     let x = w.call(pid, nr::MMAP, &[0, 4096, 5, 2, fd, 0]);
     assert!(x > 0, "{x}");
@@ -3216,3 +3287,6 @@ mod win32 {
         finish(&mut w, pid);
     }
 }
+
+#[path = "tests_desktop.rs"]
+mod desktop;

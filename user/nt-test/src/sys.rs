@@ -4,7 +4,8 @@
 //! (CLAUDE.md): Wine/Proton-style primitives need a `syscall` instruction at
 //! an address of our choosing (outside / inside the Syscall User Dispatch
 //! exclusion range), an `rt_sigreturn` restorer, a SIGSYS handler that edits
-//! the interrupted context, GS-relative loads and shared ring mappings.
+//! the interrupted context, GS-relative loads and shared ring mappings (and,
+//! for the `shared` test, `MAP_SHARED` mappings of files and memfds).
 //! `cargo xtask check-unsafe` checks that no other file of this crate uses
 //! `unsafe`, `asm!`/`global_asm!` or `allow(unsafe_code)`, and that every
 //! line here naming `unsafe` follows a `// SAFETY:` comment.
@@ -38,6 +39,7 @@ mod nr {
     pub const PRCTL: u64 = 157;
     pub const ARCH_PRCTL: u64 = 158;
     pub const CLOCK_GETTIME: u64 = 228;
+    pub const MEMFD_CREATE: u64 = 319;
 }
 
 /// One raw system call. Private: every caller in this module passes only
@@ -158,6 +160,14 @@ pub fn adopt(fd: u64) -> OwnedFd {
     // SAFETY: the kernel just created this descriptor for us (CREATE_* /
     // lane creation return value); nothing else in the program owns it.
     unsafe { OwnedFd::from_raw_fd(fd as i32) }
+}
+
+/// `memfd_create(name, MFD_CLOEXEC)`: the kernel only reads the
+/// NUL-terminated name.
+pub fn memfd_create(name: &std::ffi::CStr) -> Result<OwnedFd, Errno> {
+    const MFD_CLOEXEC: u64 = 1;
+    let fd = ret(raw(nr::MEMFD_CREATE, [name.as_ptr() as u64, MFD_CLOEXEC, 0, 0, 0, 0]))?;
+    Ok(adopt(fd))
 }
 
 /// A shared mapping of a device descriptor (rw-), seen as 64-bit atomics

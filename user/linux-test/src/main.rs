@@ -31,6 +31,7 @@
 
 #![forbid(unsafe_code)]
 
+mod desktop;
 mod drm;
 mod enclave;
 mod game;
@@ -78,6 +79,10 @@ fn main() -> ExitCode {
         "enclave" => enclave::enclave(rest),
         "intruder" => enclave::intruder(rest),
         "snap" => snap::run(rest),
+        "desktop" => desktop::run(rest),
+        "unix-peer" => desktop::peer(),
+        "unix-client" => desktop::client(rest),
+        "reboot" => desktop::reboot(rest),
         other => {
             eprintln!("lxtest: unknown command '{other}'");
             127

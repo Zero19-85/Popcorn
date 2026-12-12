@@ -6,7 +6,10 @@
 //! namespace is PopcornFS at `/`, with three kernel-backed trees mounted
 //! over it: `/proc` (processes and kernel state), `/sys` (CPU topology,
 //! PopcornFS info) and `/dev` (null, zero, full, console, tty, random,
-//! urandom, and the GPU nodes `dri/card0` and `dri/renderD128`).
+//! urandom, the GPU nodes `dri/card0` and `dri/renderD128`, the evdev
+//! nodes `input/event0` (keyboard) and `input/event1` (mouse), and the
+//! Popcorn devices `ntsync`, `nvme-lane`, `popcorn-attest` and
+//! `popcorn-net`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -74,6 +77,10 @@ pub enum Dev {
     NvmeLane,
     /// `/dev/popcorn-attest` (quotes, sealed enclaves, signed input).
     Attest,
+    /// `/dev/popcorn-net` (Ring-3 mesh stream lanes; opened as its own object).
+    Net,
+    /// `/dev/input/eventN` (evdev; opened as its own object).
+    Input(u8),
 }
 
 /// Device names and their (major, minor) numbers.
@@ -88,7 +95,12 @@ pub const DEVICES: &[(&str, Dev, u32, u32)] = &[
     ("ntsync", Dev::NtSync, 10, 125),
     ("nvme-lane", Dev::NvmeLane, 10, 240),
     ("popcorn-attest", Dev::Attest, 10, 241),
+    ("popcorn-net", Dev::Net, 10, 242),
 ];
+
+/// evdev nodes under `/dev/input`: (name, device, major, minor).
+pub const INPUT_NODES: &[(&str, Dev, u32, u32)] =
+    &[("event0", Dev::Input(crate::input::KEYBOARD), 13, 64), ("event1", Dev::Input(crate::input::MOUSE), 13, 65)];
 
 /// DRM nodes under `/dev/dri`: (name, node, major, minor).
 pub const DRI_NODES: &[(&str, popcorn_gpu::kms::Node, u32, u32)] =
@@ -116,6 +128,8 @@ pub enum Route {
     DriDir,
     /// A DRM node (with its device number).
     Dri(popcorn_gpu::kms::Node, u64),
+    /// `/dev/input`.
+    InputDir,
 }
 
 /// Route a normalised path.
@@ -140,6 +154,12 @@ pub fn route(path: &str) -> Result<Route, Errno> {
         if r == "dri" {
             return Ok(Route::DriDir);
         }
+        if r == "input" {
+            return Ok(Route::InputDir);
+        }
+        if let Some(name) = r.strip_prefix("input/") {
+            return INPUT_NODES.iter().find(|d| d.0 == name).map(|d| Route::Dev(d.1, makedev(d.2, d.3))).ok_or(ENOENT);
+        }
         if let Some(name) = r.strip_prefix("dri/") {
             return DRI_NODES.iter().find(|d| d.0 == name).map(|d| Route::Dri(d.1, makedev(d.2, d.3))).ok_or(ENOENT);
         }
@@ -161,6 +181,8 @@ pub enum Kind {
     Fifo,
     /// Symbolic link (only in `/proc`).
     Link,
+    /// A bound `AF_UNIX` socket name.
+    Sock,
 }
 
 impl Kind {
@@ -172,6 +194,7 @@ impl Kind {
             Kind::Dir => 4,
             Kind::File => 8,
             Kind::Link => 10,
+            Kind::Sock => 12,
         }
     }
     /// `st_mode`.
@@ -182,6 +205,7 @@ impl Kind {
             Kind::Dir => 0o040755,
             Kind::File => 0o100755,
             Kind::Link => 0o120777,
+            Kind::Sock => 0o140777,
         }
     }
 }

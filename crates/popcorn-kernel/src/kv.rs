@@ -390,7 +390,8 @@ fn governor() {
 /// Bring the KV subsystem up if the boot GPU and the KV namespace are both
 /// there: the `kv` agent, its intents in a new `kv` namespace, the governor.
 pub fn init() {
-    let gpu = GPU.lock().kms.is_some();
+    // The hot tier needs a device window: the GOP fallback has none.
+    let gpu = GPU.lock().kms.as_ref().is_some_and(|k| k.device().virtio().is_some());
     let cold = STORAGE.lock().kv_cold.as_ref().map(|c| {
         let g = c.geometry();
         g.blocks * u64::from(g.block)

@@ -189,6 +189,7 @@ impl GpuDevice for SoftGpu {
             scanouts: self.displays.len() as u32,
             max_dimension: 4096,
             render: false,
+            fixed_mode: false,
         }
     }
 

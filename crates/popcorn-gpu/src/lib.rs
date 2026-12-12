@@ -29,6 +29,7 @@
 
 extern crate alloc;
 
+pub mod gop;
 pub mod hw;
 pub mod kms;
 pub mod proto;
@@ -165,6 +166,9 @@ pub struct DeviceInfo {
     pub max_dimension: u32,
     /// 3D (VirGL) command submission is available.
     pub render: bool,
+    /// The display runs one fixed mode (firmware framebuffers): KMS offers
+    /// only the native resolution.
+    pub fixed_mode: bool,
 }
 
 /// Pixel formats the 2D path supports (DRM fourcc names).

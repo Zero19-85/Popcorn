@@ -235,9 +235,76 @@ impl Host for KernelHost {
     fn shim(&mut self, pid: i32, shim: u64, args: &[u64]) -> Result<u64, i64> {
         crate::adapt::call(pid, shim, args)
     }
+
+    fn power(&mut self, cmd: popcorn_linux_abi::power::PowerCmd) -> Result<(), Errno> {
+        power(cmd)
+    }
+
+    fn net_open(
+        &mut self,
+        agent: popcorn_agent::AgentId,
+        net: popcorn_cap::CapId,
+        spec: &popcorn_linux_abi::netdev::NetSpec,
+    ) -> Result<popcorn_linux_abi::netdev::NetLane<SharedMemory>, Errno> {
+        crate::net::open_user(agent, net, spec).map_err(|e| Errno::try_from(-e).unwrap_or(errno::EIO))
+    }
+
+    fn net_close(&mut self, _agent: popcorn_agent::AgentId, stream: u64) {
+        crate::net::close_user(stream);
+    }
+
+    fn net_status(&mut self, agent: popcorn_agent::AgentId, net: popcorn_cap::CapId) -> Result<[u64; 3], Errno> {
+        crate::net::status_for(agent, net).ok_or(errno::EACCES)
+    }
+
+    fn net_kick(&mut self) {
+        crate::net::kick();
+    }
+}
+
+/// `reboot(2)` the personality authorised (a job: no lock held). The volume
+/// is committed first; restart, halt and power-off never return. Soft-off
+/// reads `\_S5_` from the DSDT (or an SSDT); without it, or without a PM1
+/// control block, the machine halts instead.
+fn power(cmd: popcorn_linux_abi::power::PowerCmd) -> Result<(), Errno> {
+    use popcorn_linux_abi::power::PowerCmd;
+    let committed = STORAGE.lock().volume.as_mut().map(|v| v.fs().commit());
+    if let Some(Err(e)) = committed {
+        kprintln!("  power       volume commit failed: {:?}; refusing", e);
+        return Err(errno::EIO);
+    }
+    match cmd {
+        PowerCmd::Restart => {
+            kprintln!("  power       restarting (volume committed)");
+            popcorn_frame::power::reset()
+        }
+        PowerCmd::Halt => {
+            kprintln!("  power       halting every CPU (volume committed)");
+            popcorn_frame::power::halt_all()
+        }
+        PowerCmd::PowerOff => {
+            let s5 = popcorn_frame::acpi::tables().ok().and_then(|t| {
+                t.tables
+                    .iter()
+                    .filter(|x| matches!(&x.signature(), b"DSDT" | b"SSDT"))
+                    .find_map(|x| popcorn_hal::acpi::parse_s5(x.bytes()))
+            });
+            match s5 {
+                Some(t) => {
+                    kprintln!("  power       ACPI S5 (SLP_TYP {}/{}), volume committed", t.a, t.b);
+                    let Err(e) = popcorn_frame::power::power_off(t.a, t.b);
+                    kprintln!("  power       soft-off unavailable ({:?}): halting", e);
+                }
+                None => kprintln!("  power       no \\_S5_ package: halting"),
+            }
+            popcorn_frame::power::halt_all()
+        }
+    }
 }
 
 static LINUX: SpinLock<Option<Linux<KSpace>>> = SpinLock::new(None);
+/// `init`'s capability naming the personality's agent (late delegations).
+static TO_LINUX: SpinLock<Option<popcorn_cap::CapId>> = SpinLock::new(None);
 
 /// Run `f` on the personality, then start / wake the threads it asked for
 /// (still under the lock, so a new thread is attached before it can run),
@@ -399,6 +466,12 @@ pub struct Snapshot {
     pub lanes: (usize, usize),
     /// Native Win32 (processes with state, handles).
     pub win32: (usize, usize),
+    /// AF_UNIX (sockets, bound names).
+    pub sockets: (usize, usize),
+    /// Shared memory (memfds and file caches, pages).
+    pub shm: (usize, usize),
+    /// Ring-3 mesh lanes.
+    pub net_lanes: usize,
 }
 
 /// Current counters (`None`: no personality).
@@ -414,6 +487,9 @@ pub fn snapshot() -> Option<Snapshot> {
         ntsync: l.ntsync_residue(),
         lanes: l.lane_residue(),
         win32: l.win32_residue(),
+        sockets: l.socket_residue(),
+        shm: l.shm_residue(),
+        net_lanes: l.net_residue(),
     })
 }
 
@@ -459,11 +535,36 @@ pub fn init() -> bool {
             Some(c) => Some(r.delegate(init, c, to_linux, Rights::READ | Rights::EXECUTE | Rights::GRANT)?),
             None => None,
         };
+        // Input (`/dev/input/event*`, READ) when a USB controller is up (HID
+        // devices may be plugged later); power (`reboot`, EXECUTE) always.
+        // `init` keeps both originals. The mesh capability comes later
+        // (`attach_net`): the mesh starts after the personality.
+        let input = if crate::usb::controllers() > 0 {
+            let c = r.grant_original(init, Object::Input(1), Rights::ALL)?;
+            Some(r.delegate(init, c, to_linux, Rights::READ | Rights::GRANT)?)
+        } else {
+            None
+        };
+        let init_power = r.grant_original(init, Object::Power(1), Rights::ALL)?;
+        let power = Some(r.delegate(init, init_power, to_linux, Rights::EXECUTE | Rights::GRANT)?);
+        *TO_LINUX.lock() = Some(to_linux);
         let auth = r.agent(agent).expect("just spawned").self_cap();
-        Ok::<_, popcorn_agent::AgentError>(Config { agent, auth, vol: Some(vol), gpu, ntsync, blk, attest })
+        Ok::<_, popcorn_agent::AgentError>(Config {
+            agent,
+            auth,
+            vol: Some(vol),
+            gpu,
+            ntsync,
+            blk,
+            attest,
+            input,
+            power,
+            net: None,
+        })
     })
     .unwrap_or_else(|e| panic!("linux personality agent: {e:?}"));
     *LINUX.lock() = Some(Linux::new(cfg));
+    crate::usb::attach_tty_if_keyboard();
     sched::install_idle_hook();
     kprintln!(
         "  linux       personality agent {} (volume cap READ|WRITE|GRANT{}, NT-sync cap -> /dev/ntsync{}{}); x86-64 syscall ABI, static ELF64 + static-pie",
@@ -473,6 +574,47 @@ pub fn init() -> bool {
         if cfg.attest.is_some() { ", attest cap -> /dev/popcorn-attest" } else { "" },
     );
     true
+}
+
+/// Give the personality the mesh: a READ | WRITE | EXECUTE | GRANT copy of
+/// `init`'s `Object::Net` capability (`/dev/popcorn-net`), once `net::init`
+/// attached a NIC. Processes spawned from then on get attenuated copies.
+pub fn attach_net() {
+    let Some((init_net, _)) = crate::net::init_caps() else { return };
+    let Some(to_linux) = *TO_LINUX.lock() else { return };
+    let init = ipc::init_agent();
+    let rights = Rights::READ | Rights::WRITE | Rights::EXECUTE | Rights::GRANT;
+    let cap = with_registry(|r| r.delegate(init, init_net, to_linux, rights).ok());
+    if let Some(cap) = cap {
+        with_linux(|l, _| l.set_net(Some(cap)));
+        kprintln!("  linux       mesh cap -> /dev/popcorn-net (Ring-3 stream lanes)");
+    }
+}
+
+/// Wake pollers of Ring-3 mesh lanes (`netd` completed entries).
+pub fn net_wake() {
+    with_linux(|l, _| l.net_wake());
+}
+
+/// A keyboard is attached: Ring-3 stdin and `/dev/tty` read it from now on.
+pub fn attach_tty() {
+    with_linux(|l, _| l.attach_tty());
+}
+
+/// Deliver USB input: evdev events (`dev` 0 keyboard, 1 mouse) and typed
+/// text for the terminal. Called by `usbd` with `USB` dropped.
+pub fn input(events: &[(u8, u16, u16, i32)], text: &[u8]) {
+    if events.is_empty() && text.is_empty() {
+        return;
+    }
+    with_linux(|l, h| {
+        for &(dev, ty, code, value) in events {
+            l.input_event(h, dev, ty, code, value);
+        }
+        if !text.is_empty() && l.tty_attached() {
+            l.tty_input(h, text);
+        }
+    });
 }
 
 /// The personality's agent, once it is up.

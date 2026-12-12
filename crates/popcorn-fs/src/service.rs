@@ -131,6 +131,8 @@ pub mod op {
     pub const XATTR: u64 = 6;
     /// Committed.
     pub const SYNC: u64 = 7;
+    /// Object moved (`rename`).
+    pub const RENAME: u64 = 8;
 }
 
 /// A mounted volume served under capabilities.
@@ -327,6 +329,24 @@ impl<D: BlockDevice> Volume<D> {
         self.authorize(reg, agent, vol, Rights::WRITE)?;
         self.fs.unlink(path)?;
         self.modified(reg, agent, op::UNLINK);
+        Ok(())
+    }
+
+    /// Move `from` to `to` (WRITE), see [`PopcornFs::rename`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        from: &str,
+        to: &str,
+        noreplace: bool,
+        exchange: bool,
+    ) -> Result<(), ServiceError> {
+        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        self.fs.rename(from, to, noreplace, exchange)?;
+        self.modified(reg, agent, op::RENAME);
         Ok(())
     }
 

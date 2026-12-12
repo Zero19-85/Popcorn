@@ -10,7 +10,9 @@
 //! * DMAR: Intel VT-d remapping hardware units, reserved memory, scopes.
 //! * IVRS: AMD-Vi IOMMUs (IVHD 0x10/0x11/0x40, de-duplicated) and the
 //!   device-ID ranges behind each.
-//! * FADT (`FACP`): ACPI PM timer and boot-architecture flags.
+//! * FADT (`FACP`): ACPI PM timer, boot-architecture flags, reset support.
+//! * DSDT: the `\_S5_` (soft-off) sleep types, by a bounded scan for the one
+//!   AML package (no interpreter).
 //! * HPET.
 
 use alloc::vec::Vec;
@@ -716,6 +718,64 @@ impl Fadt {
     pub fn century_register(&self) -> Option<u8> {
         (self.century != 0).then_some(self.century)
     }
+
+    /// RESET_REG_SUP: the FADT's reset register may be used.
+    pub fn reset_register_supported(&self) -> bool {
+        self.flags & (1 << 10) != 0
+    }
+}
+
+/// The `\_S5_` sleep types (SLP_TYPa / SLP_TYPb, 3 bits each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SleepType {
+    /// For PM1a_CNT.
+    pub a: u8,
+    /// For PM1b_CNT.
+    pub b: u8,
+}
+
+/// One AML integer at `b[at..]` (ZeroOp, OneOp, OnesOp, Byte/Word/DWord/QWord
+/// prefixes) and its encoded length.
+fn aml_integer(b: &[u8], at: usize) -> Option<(u64, usize)> {
+    match *b.get(at)? {
+        0x00 => Some((0, 1)),
+        0x01 => Some((1, 1)),
+        0xFF => Some((u64::MAX, 1)),
+        0x0A => Some((u64::from(*b.get(at + 1)?), 2)),
+        0x0B => Some((u64::from(u16_at(b, at + 1)?), 3)),
+        0x0C => Some((u64::from(u32_at(b, at + 1)?), 5)),
+        0x0E => Some((u64_at(b, at + 1)?, 9)),
+        _ => None,
+    }
+}
+
+/// Find the `\_S5_` package in a DSDT (or SSDT): `NameOp '_S5_' PackageOp
+/// PkgLength NumElements SLP_TYPa SLP_TYPb ...`. The first well-formed match
+/// wins; a lookalike byte sequence inside another object is skipped when its
+/// package does not parse. Values are masked to the 3-bit field.
+pub fn parse_s5(table: &[u8]) -> Option<SleepType> {
+    let body = table.get(HEADER_LEN..)?;
+    let mut from = 0;
+    while let Some(rel) = body.get(from..)?.windows(4).position(|w| w == b"_S5_") {
+        let at = from + rel;
+        from = at + 1;
+        // NameOp directly before the name, optionally with a root prefix.
+        let named = at >= 1 && (body[at - 1] == 0x08 || (at >= 2 && body[at - 1] == b'\\' && body[at - 2] == 0x08));
+        if !named || body.get(at + 4) != Some(&0x12) {
+            continue;
+        }
+        let lead = *body.get(at + 5)?;
+        let follow = usize::from(lead >> 6);
+        let mut p = at + 6 + follow; // NumElements
+        if body.get(p).is_none_or(|&n| n < 1) {
+            continue;
+        }
+        p += 1;
+        let Some((a, len)) = aml_integer(body, p) else { continue };
+        let b = aml_integer(body, p + len).map_or(0, |(b, _)| b);
+        return Some(SleepType { a: (a & 7) as u8, b: (b & 7) as u8 });
+    }
+    None
 }
 
 /// Parse a FADT (`FACP`).
@@ -1130,6 +1190,28 @@ pub(crate) mod tests {
         body[at(109)..at(111)].copy_from_slice(&le16(1 << 5));
         let f = parse_fadt(&table(b"FACP", 6, &body)).unwrap();
         assert_eq!((f.century_register(), f.rtc_absent()), (Some(0x32), true));
+        assert!(!f.reset_register_supported());
+        body[at(112)..at(116)].copy_from_slice(&le32(1 << 10));
+        assert!(parse_fadt(&table(b"FACP", 6, &body)).unwrap().reset_register_supported());
+    }
+
+    #[test]
+    fn s5_sleep_types_from_aml() {
+        // Inside a Scope (\_SB_): Name (_S5, Package (0x04) { 0x05, 0x05, 0, 0 }).
+        let mut body = vec![0x10, 0x05, b'\\', b'_', b'S', b'B', b'_'];
+        body.extend([0x08, b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00]);
+        assert_eq!(parse_s5(&table(b"DSDT", 2, &body)), Some(SleepType { a: 5, b: 5 }));
+        // Root-prefixed name, Zero/One ops, a two-byte PkgLength.
+        let body = [0x08, b'\\', b'_', b'S', b'5', b'_', 0x12, 0x40, 0x00, 0x02, 0x01, 0x00];
+        assert_eq!(parse_s5(&table(b"DSDT", 2, &body)), Some(SleepType { a: 1, b: 0 }));
+        // A lookalike that is not a package is skipped for the real one.
+        let mut body = vec![b'_', b'S', b'5', b'_', 0x70];
+        body.extend([0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, 0x07, 0x0A, 0x0F]);
+        assert_eq!(parse_s5(&table(b"DSDT", 2, &body)), Some(SleepType { a: 7, b: 7 }));
+        // Missing or truncated.
+        assert_eq!(parse_s5(&table(b"DSDT", 2, &[0x08, b'_', b'S', b'5', b'_', 0x12])), None);
+        assert_eq!(parse_s5(&table(b"DSDT", 2, &[1, 2, 3])), None);
+        assert_eq!(parse_s5(&[0; 8]), None);
     }
 
     #[test]

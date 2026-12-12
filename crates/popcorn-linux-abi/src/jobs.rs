@@ -100,6 +100,36 @@ pub(crate) enum FsJob {
     /// `mkdir` / `unlink` / `rmdir` with the process's authority, then a
     /// commit with the personality's.
     Dir { agent: AgentId, vol: CapId, path: String, op: DirOp, commit: (AgentId, CapId) },
+    /// `rename` / `renameat2` with the process's authority, then a commit
+    /// with the personality's.
+    Rename {
+        agent: AgentId,
+        vol: CapId,
+        from: String,
+        to: String,
+        noreplace: bool,
+        exchange: bool,
+        commit: (AgentId, CapId),
+    },
+}
+
+/// Work on kernel services other than the volume and the GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HostJob {
+    /// `reboot`: restart, halt or power off.
+    Power(crate::power::PowerCmd),
+    /// Open a Ring-3 mesh stream lane for a process agent.
+    NetOpen { agent: AgentId, net: CapId, spec: crate::netdev::NetSpec },
+    /// Mesh status through a process's capability.
+    NetStatus { agent: AgentId, net: CapId },
+}
+
+/// What host work produced (`M`: shared memory).
+#[derive(Clone, Debug)]
+pub(crate) enum HostVal<M> {
+    Unit,
+    Status([u64; 3]),
+    Lane(crate::netdev::NetLane<M>),
 }
 
 /// Where a write goes.
@@ -220,6 +250,15 @@ pub(crate) enum GpuJob {
         offset: u64,
         len: u64,
     },
+    PageFlip {
+        client: ClientId,
+        crtc: u32,
+        fb: u32,
+    },
+    Vblank {
+        client: ClientId,
+        pipe: u32,
+    },
 }
 
 /// What GPU work produced (`M`: buffer memory).
@@ -269,6 +308,8 @@ pub(crate) enum Key {
         shim: u64,
         args: Vec<u64>,
     },
+    /// Power, mesh lanes.
+    Host(HostJob),
 }
 
 /// What lane work produced.
@@ -279,6 +320,7 @@ pub(crate) enum LaneVal {
 }
 
 type GpuResult<S> = Result<GpuVal<<S as UserSpace>::Shared>, Errno>;
+type HostResult<S> = Result<HostVal<<S as UserSpace>::Shared>, Errno>;
 
 /// A logged result.
 enum Out<S: UserSpace> {
@@ -290,6 +332,7 @@ enum Out<S: UserSpace> {
     Gpu(GpuResult<S>),
     Lane(Result<LaneVal, Errno>),
     Shim(Result<u64, i64>),
+    Host(HostResult<S>),
 }
 
 /// A result served to a handler.
@@ -301,6 +344,7 @@ pub(crate) enum Served<S: UserSpace> {
     Gpu(GpuResult<S>),
     Lane(Result<LaneVal, Errno>),
     Shim(Result<u64, i64>),
+    Host(HostResult<S>),
 }
 
 /// Per-thread (or kernel caller) record of the current call's jobs.
@@ -327,6 +371,7 @@ enum Work<S: UserSpace> {
     BlkGeometry,
     Present { core: Option<Arc<LaneCore<S::Shared>>>, fb: u32, rect: [u32; 4] },
     Shim { pid: Id, shim: u64, args: Vec<u64> },
+    Host(HostJob),
 }
 
 enum Done<S: UserSpace> {
@@ -337,6 +382,7 @@ enum Done<S: UserSpace> {
     Gpu(GpuResult<S>),
     Lane(Result<LaneVal, Errno>),
     Shim(Result<u64, i64>),
+    Host(HostResult<S>),
 }
 
 /// Slow work a system call needs, to be run without the personality lock
@@ -362,6 +408,7 @@ impl<S: UserSpace> core::fmt::Debug for JobOut<S> {
             Done::Gpu(_) => "gpu",
             Done::Lane(_) => "lane",
             Done::Shim(_) => "shim",
+            Done::Host(_) => "host",
         };
         write!(f, "JobOut({k})")
     }
@@ -388,6 +435,7 @@ impl<S: UserSpace> Job<S> {
             Work::Gpu(_) => "gpu",
             Work::Lane { .. } | Work::BlkGeometry | Work::Present { .. } => "lane",
             Work::Shim { .. } => "shim",
+            Work::Host(_) => "host",
         }
     }
 
@@ -411,6 +459,7 @@ impl<S: UserSpace> Job<S> {
                 Done::Lane(crate::lanes::run_present(host, core, fb, rect).map(LaneVal::Served))
             }
             Work::Shim { pid, shim, args } => Done::Shim(host.shim(pid, shim, &args)),
+            Work::Host(j) => Done::Host(run_host(host, j)),
         })
     }
 }
@@ -426,6 +475,18 @@ pub(crate) enum Close {
     Gpu { client: ClientId },
     /// End a sealed-enclave session (its keys and queued input are dropped).
     Unseal { session: u64 },
+    /// Close a Ring-3 mesh stream (the host's stream handle).
+    Net { agent: AgentId, stream: u64 },
+}
+
+/// A `MAP_SHARED` file cache to write back and drop ([`crate::shm`]).
+pub(crate) struct Writeback<M> {
+    pub agent: AgentId,
+    pub vol: Option<CapId>,
+    /// The personality's read-write handle (deleted after).
+    pub cap: CapId,
+    pub size: u64,
+    pub pages: Vec<M>,
 }
 
 /// Teardown to run after the personality lock is dropped.
@@ -434,28 +495,50 @@ pub struct Deferred<S: UserSpace> {
     pub(crate) close: Vec<Close>,
     /// Lanes to detach from their device and release.
     pub(crate) lanes: Vec<Arc<LaneCore<S::Shared>>>,
+    /// Shared file caches to write back.
+    pub(crate) writeback: Vec<Writeback<S::Shared>>,
 }
 
 impl<S: UserSpace> Default for Deferred<S> {
     fn default() -> Self {
-        Self { release: Vec::new(), close: Vec::new(), lanes: Vec::new() }
+        Self { release: Vec::new(), close: Vec::new(), lanes: Vec::new(), writeback: Vec::new() }
     }
 }
 
 impl<S: UserSpace> core::fmt::Debug for Deferred<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Deferred({} spaces, {} closes, {} lanes)", self.release.len(), self.close.len(), self.lanes.len())
+        write!(
+            f,
+            "Deferred({} spaces, {} closes, {} lanes, {} write-backs)",
+            self.release.len(),
+            self.close.len(),
+            self.lanes.len(),
+            self.writeback.len()
+        )
     }
 }
 
 impl<S: UserSpace> Deferred<S> {
     /// Nothing to do.
     pub fn is_empty(&self) -> bool {
-        self.release.is_empty() && self.close.is_empty() && self.lanes.is_empty()
+        self.release.is_empty() && self.close.is_empty() && self.lanes.is_empty() && self.writeback.is_empty()
     }
 
     /// Do it (no personality lock held).
     pub fn run<H: Host<Space = S>>(self, host: &mut H) {
+        // Write-backs first: a cache's handle may be the file's last.
+        for w in self.writeback {
+            let mut data = alloc::vec![0u8; w.size as usize];
+            crate::shm::mem_read(&w.pages, 0, &mut data);
+            host.fs(|v, r| {
+                let _ = v.truncate(r, w.agent, w.cap, w.size);
+                let _ = v.write(r, w.agent, w.cap, 0, &data);
+                if let Some(vol) = w.vol {
+                    let _ = v.sync(r, w.agent, vol);
+                }
+                let _ = r.delete(w.agent, w.cap);
+            });
+        }
         for c in self.close {
             match c {
                 Close::Vol { agent, sync, cap } => {
@@ -472,6 +555,7 @@ impl<S: UserSpace> Deferred<S> {
                 Close::Unseal { session } => {
                     host.attest(|a| a.unseal(session));
                 }
+                Close::Net { agent, stream } => host.net_close(agent, stream),
             }
         }
         for core in self.lanes {
@@ -526,14 +610,24 @@ fn gpu_op<G: GpuDevice>(k: &mut Kms<G>, j: GpuJob) -> Result<GpuVal<G::Memory>, 
         GpuJob::RmFb { client, fb } => k.rm_fb(client, fb).map(|()| V::Unit),
         GpuJob::DirtyFb { client, fb, clips } => k.dirty_fb(client, fb, &clips).map(|()| V::Unit),
         GpuJob::Mmap { client, offset, len } => k.mmap(client, offset, len).map(V::Memory),
+        GpuJob::PageFlip { client, crtc, fb } => k.page_flip(client, crtc, fb).map(|hz| V::Value(u64::from(hz))),
+        GpuJob::Vblank { client, pipe } => k.vblank_hz(client, pipe).map(|hz| V::Value(u64::from(hz))),
     };
     r.map_err(kms_errno)
+}
+
+fn run_host<H: Host>(host: &mut H, j: HostJob) -> HostResult<H::Space> {
+    match j {
+        HostJob::Power(cmd) => host.power(cmd).map(|()| HostVal::Unit),
+        HostJob::NetOpen { agent, net, spec } => host.net_open(agent, net, &spec).map(HostVal::Lane),
+        HostJob::NetStatus { agent, net } => host.net_status(agent, net).map(HostVal::Status),
+    }
 }
 
 fn run_fs<H: Host>(host: &mut H, j: FsJob) -> Result<FsVal, Errno> {
     let missing = match &j {
         FsJob::Stat { .. } | FsJob::Open { .. } => ENOENT,
-        FsJob::Dir { .. } => EROFS,
+        FsJob::Dir { .. } | FsJob::Rename { .. } => EROFS,
         FsJob::Sync { .. } => return host.fs(|v, r| sync(v, r, &j)).unwrap_or(Ok(FsVal::Unit)),
         _ => EIO,
     };
@@ -601,6 +695,10 @@ fn fs_op<D: popcorn_fs::BlockDevice>(
                 DirOp::Unlink | DirOp::Rmdir => v.unlink(r, agent, vol, &path),
             }
             .map_err(e)?;
+            v.sync(r, commit.0, commit.1).map(|_| FsVal::Unit).map_err(e)
+        }
+        FsJob::Rename { agent, vol, from, to, noreplace, exchange, commit } => {
+            v.rename(r, agent, vol, &from, &to, noreplace, exchange).map_err(e)?;
             v.sync(r, commit.0, commit.1).map(|_| FsVal::Unit).map_err(e)
         }
     }
@@ -719,6 +817,24 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<L
         file = read_program(host, j.agent, j.vol, &path)?;
     }
     let img = elf::parse(&file).map_err(|e| e.errno())?;
+    // A dynamically linked program: its interpreter (the dynamic linker) is
+    // loaded at a base of its own and started first; it finds the program
+    // through the auxiliary vector (AT_PHDR / AT_ENTRY / AT_BASE). The
+    // interpreter is read with the same authority, passes the same W^X
+    // checks, and may not name an interpreter itself.
+    let interp = match &img.interp {
+        None => None,
+        Some(ipath) => {
+            let ifile = read_program(host, j.agent, j.vol, ipath)?;
+            let iimg = elf::parse_at(&ifile, elf::INTERP_BASE).map_err(|e| e.errno())?;
+            if iimg.interp.is_some() {
+                return Err(elf::ElfError::Interpreter.errno());
+            }
+            let idigest = popcorn_crypto::sha2::sha256(&[&ifile]);
+            host.attest(|a| a.measure_program(ipath, &idigest));
+            Some((iimg, ifile))
+        }
+    };
     // Measured boot for Ring 3: every distinct program goes into PCR 9 the
     // first time it is loaded (before any of it runs).
     let digest = popcorn_crypto::sha2::sha256(&[&file]);
@@ -727,6 +843,14 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<L
     let mut mm = Mm::new(space);
     let built = (|| {
         mm.load_image(&img, &file)?;
+        let (base, start) = match &interp {
+            Some((iimg, ifile)) => {
+                // Overlap with the program is refused (EEXIST -> ENOEXEC).
+                mm.load_segments(iimg, ifile).map_err(|_| ENOEXEC)?;
+                (iimg.bias, iimg.entry)
+            }
+            None => (0, img.entry),
+        };
         let mut random = [0u8; 16];
         host.random(&mut random);
         let aux = [
@@ -734,7 +858,7 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<L
             (at::PHENT, 56),
             (at::PHNUM, img.phnum),
             (at::PAGESZ, PAGE),
-            (at::BASE, 0),
+            (at::BASE, base),
             (at::FLAGS, 0),
             (at::ENTRY, img.entry),
             (at::UID, 0),
@@ -749,9 +873,9 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<L
         let e: Vec<&[u8]> = j.envp.iter().map(Vec::as_slice).collect();
         let st = stack::build(STACK_TOP, &a, &e, &aux, random, path.as_bytes())?;
         mm.load_stack(&st.bytes)?;
-        Ok::<u64, Errno>(st.sp)
+        Ok::<(u64, u64), Errno>((st.sp, start))
     })();
-    let sp = match built {
+    let (sp, start) = match built {
         Ok(sp) => sp,
         Err(e) => {
             drop(mm.release());
@@ -763,7 +887,7 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<L
         cmdline.extend_from_slice(a);
         cmdline.push(0);
     }
-    Ok(Loaded { mm, ctx: UserContext::new(img.entry, sp), exe: path, cmdline, digest })
+    Ok(Loaded { mm, ctx: UserContext::new(start, sp), exe: path, cmdline, digest })
 }
 
 // ---- the log ------------------------------------------------------------------
@@ -787,6 +911,7 @@ impl<S: UserSpace> Linux<S> {
                 Out::Gpu(r) => Some(Served::Gpu(r.clone())),
                 Out::Lane(r) => Some(Served::Lane(*r)),
                 Out::Shim(r) => Some(Served::Shim(*r)),
+                Out::Host(r) => Some(Served::Host(r.clone())),
             };
             if let Some(s) = served {
                 log.cursor += 1;
@@ -870,6 +995,14 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
+    /// Power or mesh work for the current caller.
+    pub(crate) fn host_job(&mut self, j: HostJob) -> HostResult<S> {
+        match self.job(Key::Host(j))? {
+            Served::Host(r) => r,
+            _ => Err(EIO),
+        }
+    }
+
     /// A copy of address space `mm` for the current caller.
     pub(crate) fn fork_job(&mut self, mm: u64) -> Result<Mm<S>, Errno> {
         match self.job(Key::Fork(mm))? {
@@ -889,6 +1022,12 @@ impl<S: UserSpace> Linux<S> {
             Out::Gpu(Ok(GpuVal::Client(client))) => self.deferred.close.push(Close::Gpu { client }),
             // A session sealed for a call that did not commit it.
             Out::Attest(Ok(AttestVal::Sealed { session, .. })) => self.deferred.close.push(Close::Unseal { session }),
+            // A stream opened for a call that did not keep it.
+            Out::Host(Ok(HostVal::Lane(l))) => {
+                // The agent is the process's (it is in the key); closing by
+                // the host's stream handle needs no agent lookup.
+                self.deferred.close.push(Close::Net { agent: self.cfg.agent, stream: l.stream });
+            }
             _ => {}
         }
     }
@@ -936,6 +1075,7 @@ impl<S: UserSpace> Linux<S> {
                 Work::Present { core: self.lanes.get(lane).cloned(), fb: *fb, rect: *rect }
             }
             Key::Shim { pid, shim, args } => Work::Shim { pid: *pid, shim: *shim, args: args.clone() },
+            Key::Host(j) => Work::Host(j.clone()),
             Key::Fork(mm) => {
                 let slot = self.mms.get_mut(mm).ok_or(*mm)?;
                 match slot.mm.take() {
@@ -968,6 +1108,7 @@ impl<S: UserSpace> Linux<S> {
             Done::Gpu(r) => Out::Gpu(r),
             Done::Lane(r) => Out::Lane(r),
             Done::Shim(r) => Out::Shim(r),
+            Done::Host(r) => Out::Host(r),
         };
         let key = self.logs.get_mut(&who).and_then(|l| l.running.take());
         match (key, self.logs.get_mut(&who)) {

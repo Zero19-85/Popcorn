@@ -549,25 +549,140 @@ impl<D: BlockDevice> PopcornFs<D> {
             return Err(FsError::NotEmpty);
         }
         self.change(|fs| {
-            let key = Key::new(parent, kind::DIRENT, format::name_hash(name.as_bytes()));
-            let mut list = fs.dirents(fs.fs_root, parent, name)?;
-            list.retain(|x| x.name != name);
-            if list.is_empty() {
-                fs.tree_remove(TreeId::Fs, key)?;
-            } else {
-                fs.tree_insert(TreeId::Fs, key, format::encode_dirents(&list))?;
-            }
-            let keys: Vec<Key> = fs
-                .tree_range(fs.fs_root, Key::new(e.obj, 0, 0), Key::new(e.obj + 1, 0, 0))?
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect();
-            for k in keys {
-                fs.tree_remove(TreeId::Fs, k)?;
-            }
-            fs.stale_digests.remove(&e.obj);
+            fs.remove_dirent(parent, name)?;
+            fs.remove_object(e.obj)?;
             fs.touch(parent)
         })
+    }
+
+    /// Drop the entry `name` of directory `parent` (inside a change).
+    fn remove_dirent(&mut self, parent: u64, name: &str) -> Result<(), FsError> {
+        let key = Key::new(parent, kind::DIRENT, format::name_hash(name.as_bytes()));
+        let mut list = self.dirents(self.fs_root, parent, name)?;
+        list.retain(|x| x.name != name);
+        if list.is_empty() {
+            self.tree_remove(TreeId::Fs, key)?;
+        } else {
+            self.tree_insert(TreeId::Fs, key, format::encode_dirents(&list))?;
+        }
+        Ok(())
+    }
+
+    /// Add (or replace) the entry `name` of directory `parent` (inside a change).
+    fn put_dirent(&mut self, parent: u64, name: &str, obj: u64, kind_: ObjectKind) -> Result<(), FsError> {
+        let mut list = self.dirents(self.fs_root, parent, name)?;
+        list.retain(|x| x.name != name);
+        list.push(DirEntry { name: name.into(), obj, kind: kind_ });
+        self.tree_insert(
+            TreeId::Fs,
+            Key::new(parent, kind::DIRENT, format::name_hash(name.as_bytes())),
+            format::encode_dirents(&list),
+        )
+        .map(|_| ())
+    }
+
+    /// Delete every record of object `obj`: inode, extents, attributes
+    /// (inside a change; its directory entry must be gone already).
+    fn remove_object(&mut self, obj: u64) -> Result<(), FsError> {
+        let keys: Vec<Key> = self
+            .tree_range(self.fs_root, Key::new(obj, 0, 0), Key::new(obj + 1, 0, 0))?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        for k in keys {
+            self.tree_remove(TreeId::Fs, k)?;
+        }
+        self.stale_digests.remove(&obj);
+        Ok(())
+    }
+
+    /// Move `from` to `to` in one transaction (POSIX `rename`): a file or
+    /// directory keeps its object (open handles stay valid). An existing
+    /// `to` is replaced atomically, unless `noreplace` (then `Exists`): a
+    /// file only by a file, a directory only by a directory, and only an
+    /// empty one (`NotEmpty`). With `exchange` both must exist and swap
+    /// places. A directory cannot move below itself (`InvalidMove`).
+    /// Renaming an entry onto itself changes nothing.
+    pub fn rename(&mut self, from: &str, to: &str, noreplace: bool, exchange: bool) -> Result<(), FsError> {
+        if noreplace && exchange {
+            return Err(FsError::InvalidMove);
+        }
+        let (src_dirs, src_name) = split_parent(from)?;
+        let (dst_dirs, dst_name) = split_parent(to)?;
+        let root = self.fs_root;
+        let src_parent = self.walk_dirs(root, &src_dirs)?;
+        let src = self.lookup_in(root, src_parent, src_name)?.ok_or(FsError::NotFound)?;
+        // The destination's parent chain, to refuse moving a directory
+        // below itself.
+        let mut chain = alloc::vec![ROOT_OBJECT];
+        let mut dst_parent = ROOT_OBJECT;
+        for p in &dst_dirs {
+            let e = self.lookup_in(root, dst_parent, p)?.ok_or(FsError::NotFound)?;
+            if e.kind != ObjectKind::Dir {
+                return Err(FsError::NotDir);
+            }
+            dst_parent = e.obj;
+            chain.push(dst_parent);
+        }
+        let dst = self.lookup_in(root, dst_parent, dst_name)?;
+        if dst.as_ref().is_some_and(|d| d.obj == src.obj) {
+            return Ok(());
+        }
+        if src.kind == ObjectKind::Dir && chain.contains(&src.obj) {
+            return Err(FsError::InvalidMove);
+        }
+        if exchange {
+            let d = dst.ok_or(FsError::NotFound)?;
+            if d.kind == ObjectKind::Dir && self.chain_of(&src_dirs)?.contains(&d.obj) {
+                return Err(FsError::InvalidMove);
+            }
+            return self.change(|fs| {
+                fs.put_dirent(src_parent, src_name, d.obj, d.kind)?;
+                fs.put_dirent(dst_parent, dst_name, src.obj, src.kind)?;
+                fs.touch(src_parent)?;
+                if dst_parent != src_parent {
+                    fs.touch(dst_parent)?;
+                }
+                Ok(())
+            });
+        }
+        if let Some(d) = &dst {
+            if noreplace {
+                return Err(FsError::Exists);
+            }
+            match (src.kind, d.kind) {
+                (ObjectKind::Dir, ObjectKind::File) => return Err(FsError::NotDir),
+                (ObjectKind::File, ObjectKind::Dir) => return Err(FsError::IsDir),
+                (ObjectKind::Dir, ObjectKind::Dir) if !self.list_in(root, d.obj)?.is_empty() => {
+                    return Err(FsError::NotEmpty);
+                }
+                _ => {}
+            }
+        }
+        self.change(|fs| {
+            fs.remove_dirent(src_parent, src_name)?;
+            if let Some(d) = &dst {
+                fs.remove_object(d.obj)?;
+            }
+            fs.put_dirent(dst_parent, dst_name, src.obj, src.kind)?;
+            fs.touch(src_parent)?;
+            if dst_parent != src_parent {
+                fs.touch(dst_parent)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Objects of the directories along `dirs` (root first).
+    fn chain_of(&mut self, dirs: &[&str]) -> Result<Vec<u64>, FsError> {
+        let root = self.fs_root;
+        let mut chain = alloc::vec![ROOT_OBJECT];
+        let mut obj = ROOT_OBJECT;
+        for p in dirs {
+            obj = self.lookup_in(root, obj, p)?.ok_or(FsError::NotFound)?.obj;
+            chain.push(obj);
+        }
+        Ok(chain)
     }
 
     // ------------------------------------------------------------------
@@ -1135,7 +1250,6 @@ impl<D: BlockDevice> PopcornFs<D> {
             },
             |_| unreadable += 1,
         )?;
-        let mut dedup = BTreeMap::new();
         for p in nodes.iter().chain(&extents) {
             marks.mark(p.block, p.blocks());
         }
@@ -1144,12 +1258,12 @@ impl<D: BlockDevice> PopcornFs<D> {
             // was in use, so a repair (or a snapshot) can still find it.
             marks.union(&self.alloc);
         }
-        for p in extents {
-            dedup.insert(p.hash, p);
-        }
         let live = marks.used();
         self.alloc.replace(marks);
-        self.dedup = dedup;
+        // Bulk-built from sorted input (`collect`), the index's shape depends
+        // only on its length, not on the digests' order in the tree walk: a
+        // file whose content changes leaves the heap footprint unchanged.
+        self.dedup = extents.into_iter().map(|p| (p.hash, p)).collect();
         self.stats.gc_runs += 1;
         Ok(GcReport { live, freed: before.saturating_sub(live), unreadable })
     }

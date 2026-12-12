@@ -93,6 +93,8 @@ pub enum FsError {
     /// A commit failed part-way; the volume must be remounted (the on-disk
     /// state is still the last commit).
     Poisoned,
+    /// A directory would be moved below itself (`rename`).
+    InvalidMove,
 }
 
 impl FsError {
@@ -119,6 +121,7 @@ impl FsError {
             Self::NameTooLong => -36,
             Self::ValueTooLarge | Self::TooLarge => -27,
             Self::Tampered => -1,
+            Self::InvalidMove => -22,
         }
     }
 }
