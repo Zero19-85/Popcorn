@@ -563,7 +563,11 @@ pub fn init() -> bool {
         })
     })
     .unwrap_or_else(|e| panic!("linux personality agent: {e:?}"));
-    *LINUX.lock() = Some(Linux::new(cfg));
+    let mut linux = Linux::new(cfg);
+    if let Some((rows, cols, xpixel, ypixel)) = crate::console::grid() {
+        linux.set_console_size(rows, cols, xpixel, ypixel);
+    }
+    *LINUX.lock() = Some(linux);
     crate::usb::attach_tty_if_keyboard();
     sched::install_idle_hook();
     kprintln!(

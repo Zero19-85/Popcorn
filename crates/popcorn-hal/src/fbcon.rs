@@ -110,6 +110,11 @@ impl FbConsole {
         1 + at(3200, 1600) + at(6400, 3200)
     }
 
+    /// One cell's width and height in pixels for `fb`.
+    pub fn cell_size(fb: &Framebuffer) -> (usize, usize) {
+        (font::GLYPH_WIDTH * Self::scale(fb), font::GLYPH_HEIGHT * Self::scale(fb))
+    }
+
     /// Grid width in cells for `fb`.
     pub fn cols(fb: &Framebuffer) -> usize {
         (fb.width() / (font::GLYPH_WIDTH * Self::scale(fb))).min(MAX_COLS)

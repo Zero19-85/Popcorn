@@ -572,6 +572,36 @@ fn evdev_nodes_and_the_terminal_carry_keyboard_and_mouse_input() {
 }
 
 #[test]
+fn the_terminal_reports_the_console_grid_as_its_window_size() {
+    const TIOCGWINSZ: u64 = 0x5413;
+    const TIOCSWINSZ: u64 = 0x5414;
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let ws = w.scratch(pid, 4096);
+    let size = |w: &mut World, pid: Id| {
+        assert_eq!(w.call(pid, nr::IOCTL, &[0, TIOCGWINSZ, ws]), 0);
+        let b = w.peek(pid, ws, 8);
+        (g16(&b, 0), g16(&b, 2), g16(&b, 4), g16(&b, 6))
+    };
+    assert_eq!(size(&mut w, pid), (25, 80, 0, 0), "serial-only boot: 80x25");
+    // A 2560x1440 GOP framebuffer with the 8x16 font: 320x90 cells.
+    w.l.set_console_size(90, 320, 2560, 1440);
+    assert_eq!(size(&mut w, pid), (90, 320, 2560, 1440), "the framebuffer console's grid");
+    // A program may set its own size; it is reported back.
+    let mut b = [0u8; 8];
+    b[0..2].copy_from_slice(&40u16.to_le_bytes());
+    b[2..4].copy_from_slice(&132u16.to_le_bytes());
+    w.poke(pid, ws, &b);
+    assert_eq!(w.call(pid, nr::IOCTL, &[0, TIOCSWINSZ, ws]), 0);
+    assert_eq!(size(&mut w, pid), (40, 132, 0, 0));
+    assert_eq!(w.call(pid, nr::IOCTL, &[0, TIOCSWINSZ, 8]), -EFAULT, "unmapped argument");
+    assert_eq!(size(&mut w, pid), (40, 132, 0, 0), "a failed TIOCSWINSZ changes nothing");
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
 fn reboot_needs_the_power_capability_and_the_magic() {
     use crate::power::{MAGIC1, MAGIC2, PowerCmd, cmd};
     let mut w = world();

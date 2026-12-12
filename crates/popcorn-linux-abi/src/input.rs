@@ -20,7 +20,11 @@
 //!   over at once. `^C` (with `ISIG`) ends the foreground process group's
 //!   processes with `SIGINT` (unless they ignore it). `TCGETS` and the
 //!   `TCSETS*` family store and return the termios; `TIOCGPGRP` /
-//!   `TIOCSPGRP` name the foreground group. With no keyboard attached
+//!   `TIOCSPGRP` name the foreground group. `TIOCGWINSZ` reports the
+//!   framebuffer console's grid ([`Linux::set_console_size`]; 80x25 on a
+//!   serial-only boot) and `TIOCSWINSZ` overrides it (no `SIGWINCH`: the
+//!   personality has no signal handlers, and its default is to ignore it).
+//!   With no keyboard attached
 //!   ([`Linux::attach_tty`] never called) stdin reads as end of file, as it
 //!   always did.
 //!
@@ -152,6 +156,39 @@ pub(crate) struct Tty {
     waiters: BTreeSet<Id>,
     /// Foreground process group (0: none set; then `^C` reaches nobody).
     fg: Id,
+    /// `struct winsize`: rows, columns, width and height in pixels.
+    winsize: Winsize,
+}
+
+/// The terminal's `struct winsize`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Winsize {
+    rows: u16,
+    cols: u16,
+    xpixel: u16,
+    ypixel: u16,
+}
+
+impl Default for Winsize {
+    /// 80x25 with no pixel size: a serial-only boot.
+    fn default() -> Self {
+        Self { rows: 25, cols: 80, xpixel: 0, ypixel: 0 }
+    }
+}
+
+impl Winsize {
+    fn encode(self) -> [u8; 8] {
+        let mut w = [0u8; 8];
+        for (i, v) in [self.rows, self.cols, self.xpixel, self.ypixel].into_iter().enumerate() {
+            w[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        w
+    }
+
+    fn decode(b: &[u8; 8]) -> Self {
+        let h = |i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+        Self { rows: h(0), cols: h(1), xpixel: h(2), ypixel: h(3) }
+    }
 }
 
 impl Tty {
@@ -223,6 +260,13 @@ impl<S: UserSpace> Linux<S> {
     /// Whether a keyboard feeds the terminal.
     pub fn tty_attached(&self) -> bool {
         self.input.tty.attached
+    }
+
+    /// The console's grid (the framebuffer console's rows and columns and
+    /// their size in pixels), reported by `TIOCGWINSZ` until a program sets
+    /// another with `TIOCSWINSZ`. Never called on a serial-only boot: 80x25.
+    pub fn set_console_size(&mut self, rows: u16, cols: u16, xpixel: u16, ypixel: u16) {
+        self.input.tty.winsize = Winsize { rows, cols, xpixel, ypixel };
     }
 
     /// One evdev event of device `dev` ([`KEYBOARD`] or [`MOUSE`]),
@@ -577,12 +621,20 @@ impl<S: UserSpace> Linux<S> {
                 }
                 Ok(Ret::Val(0))
             }
-            TCXONC | TIOCSCTTY | TIOCSWINSZ => Ok(Ret::Val(0)),
+            TCXONC | TIOCSCTTY => Ok(Ret::Val(0)),
             TIOCGWINSZ => {
-                let mut w = [0u8; 8];
-                w[0..2].copy_from_slice(&25u16.to_le_bytes());
-                w[2..4].copy_from_slice(&80u16.to_le_bytes());
+                let w = self.input.tty.winsize.encode();
                 self.mm(tid).and_then(|m| m.copy_out(arg, &w)).map(|()| Ret::Val(0))
+            }
+            TIOCSWINSZ => {
+                let mut b = [0u8; 8];
+                match self.mm(tid).and_then(|m| m.copy_in(arg, &mut b)) {
+                    Ok(()) => {
+                        self.input.tty.winsize = Winsize::decode(&b);
+                        Ok(Ret::Val(0))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             TIOCGPGRP => {
                 let fg = if self.input.tty.fg > 0 { self.input.tty.fg } else { pid };

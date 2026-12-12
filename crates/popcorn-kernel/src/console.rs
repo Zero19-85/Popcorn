@@ -63,6 +63,20 @@ pub fn init(fb: Option<Framebuffer>) {
     }
 }
 
+/// The framebuffer console's grid: (rows, columns, width, height in
+/// pixels), or `None` on a serial-only boot. The terminal reports it
+/// through `TIOCGWINSZ`.
+pub fn grid() -> Option<(u16, u16, u16, u16)> {
+    if !FB_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let fb = boot::info()?.framebuffer()?;
+    let (rows, cols) = (FbConsole::rows(&fb), FbConsole::cols(&fb));
+    let (w, h) = FbConsole::cell_size(&fb);
+    let px = |cells: usize, size: usize| u16::try_from(cells * size).unwrap_or(u16::MAX);
+    Some((rows as u16, cols as u16, px(cols, w), px(rows, h)))
+}
+
 /// Switch to crash mode: subsequent writes steal the drain token.
 pub fn enter_panic_mode() {
     PANIC_MODE.store(true, Ordering::Release);

@@ -1079,15 +1079,17 @@ const DESKTOP_EXPECT: &[&str] = &[
     "desktop: rename  ok",
     "desktop: drm     ok   simpledrm ",
     "flip event frame ",
+    "desktop: winsize ok ",
+    "TIOCSWINSZ round-trips",
     "desktop: input   ok ",
     "keys [35, 23, 42, 2, 28], dx 20 dy -10 + click), tty line \"hi!\"",
-    "desktop: run 1: all 5 tests passed",
+    "desktop: run 1: all 6 tests passed",
     "nt-test: shared file: two MAP_SHARED views, read/write coherent, a child's store seen, written back by fsync",
     "nt-test: shared memfd: MAP_SHARED view coherent with read(), shared with a child through its stdin",
     "selftest: desktop run 1: OK",
-    "desktop: run 2: all 5 tests passed",
+    "desktop: run 2: all 6 tests passed",
     "selftest: desktop run 2: OK",
-    "desktop: run 3: all 5 tests passed",
+    "desktop: run 3: all 6 tests passed",
     "selftest: desktop run 3: OK",
     "selftest: desktop third run left every count as the second: zero leaks",
     "selftest: desktop OK",
@@ -2008,6 +2010,11 @@ fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str, la57: bool) -> 
     {
         problems.push(e);
     }
+    if case.feature == "desktop"
+        && let Err(e) = check_winsize(log)
+    {
+        problems.push(e);
+    }
     // #PF must report exactly the address the test touched.
     if let Some(rest) = log.split("selftest: expected fault address ").nth(1) {
         let addr = rest.split_whitespace().next().unwrap_or("");
@@ -2047,6 +2054,27 @@ fn check_rtc_date(log: &str) -> std::result::Result<(), String> {
         Ok(())
     } else {
         Err(format!("RTC line {:?} does not show the host's UTC date {}", line.trim(), ok[0]))
+    }
+}
+
+/// The terminal's `TIOCGWINSZ` (`lxtest desktop`'s `winsize` line) must be
+/// the framebuffer console's grid from the kernel's `framebuffer` boot line
+/// (`console CxR cells`), on every run.
+fn check_winsize(log: &str) -> std::result::Result<(), String> {
+    let grid = log
+        .lines()
+        .filter(|l| l.trim_start().starts_with("framebuffer "))
+        .find_map(|l| l.split(", console ").nth(1)?.trim_end().strip_suffix(" cells"))
+        .and_then(|g| g.trim().split_once('x'))
+        .ok_or("no `console CxR cells` on the framebuffer boot line")?;
+    let want = format!("desktop: winsize ok   {} rows x {} columns", grid.1, grid.0);
+    let runs = log.lines().filter(|l| l.starts_with("desktop: winsize ")).collect::<Vec<_>>();
+    if runs.is_empty() {
+        return Err("no `desktop: winsize` line".into());
+    }
+    match runs.iter().find(|l| !l.starts_with(&want)) {
+        Some(l) => Err(format!("terminal size {l:?} is not the console grid ({want:?})")),
+        None => Ok(()),
     }
 }
 
@@ -2276,5 +2304,22 @@ mod date_tests {
         assert_eq!(utc_date(1_798_761_599), "2026-12-31");
         assert!(check_rtc_date("  rtc         1999-01-01 00:00:00 UTC").is_err());
         assert!(check_rtc_date("no clock").is_err());
+    }
+}
+
+#[cfg(test)]
+mod winsize_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_size_must_match_the_console_grid() {
+        let boot = "  framebuffer 1280x800 32bpp (r8@16 g8@8 b8@0), console 160x50 cells\n";
+        let ok = "desktop: winsize ok   50 rows x 160 columns (1280x800 px), TIOCSWINSZ round-trips\n";
+        assert_eq!(check_winsize(&format!("{boot}{ok}{ok}")), Ok(()));
+        let stale = "desktop: winsize ok   25 rows x 80 columns (0x0 px), TIOCSWINSZ round-trips\n";
+        assert!(check_winsize(&format!("{boot}{ok}{stale}")).is_err(), "every run must match");
+        assert!(check_winsize(&format!("{boot}desktop: winsize FAILED: TIOCGWINSZ: x\n")).is_err());
+        assert!(check_winsize(ok).is_err(), "no framebuffer line");
+        assert!(check_winsize(boot).is_err(), "no winsize line");
     }
 }

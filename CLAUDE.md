@@ -955,7 +955,10 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   (`Linux::attach_tty`) stdin reads EOF; then a line discipline (canonical with ICRNL/ECHO/ERASE/
   KILL/EOF, or raw), non-blocking reads, TCGETS/TCSETS*/TCFLSH/TIOCGWINSZ/TIOCSWINSZ/TIOCGPGRP/
   TIOCSPGRP/FIONREAD; readers wake only on a complete line in canonical mode. ^C (ISIG) ends the
-  foreground process with signal 2 unless it ignores SIGINT (no async handlers).
+  foreground process with signal 2 unless it ignores SIGINT (no async handlers). TIOCGWINSZ reports
+  the framebuffer console's grid (`console::grid()`, handed over by `linux::init` through
+  `Linux::set_console_size`; 80x25 on a serial-only boot) until TIOCSWINSZ sets another (no
+  SIGWINCH); the desktop self-test checks it against the `console CxR cells` boot line.
 - **`/dev/popcorn-net`** (`linux-abi/netdev.rs`, misc 10:242): Ring-3 stream lanes of the mesh for
   a user-space network daemon. The NIC drivers stay in the kernel (`netd`); Ring 3 maps the lane's
   ring (offset 0, rw-), transmit area (1<<32, rw-) and the NIC's receive area (2<<32, **r--**),

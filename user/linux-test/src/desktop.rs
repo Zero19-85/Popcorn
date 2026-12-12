@@ -54,7 +54,7 @@ fn io<T, E: std::fmt::Display>(what: &str, r: Result<T, E>) -> Result<T, String>
 /// `lxtest desktop [RUN]`.
 pub fn run(args: &[String]) -> i32 {
     let run = args.first().map_or("1", String::as_str);
-    let tests: &[Test] = &[("pie", t_pie), ("unix", t_unix), ("rename", t_rename), ("drm", t_drm), ("input", t_input)];
+    let tests: &[Test] = &[("pie", t_pie), ("unix", t_unix), ("rename", t_rename), ("drm", t_drm), ("winsize", t_winsize), ("input", t_input)];
     let mut failed = 0;
     for (name, t) in tests {
         let start = Instant::now();
@@ -382,6 +382,27 @@ fn t_drm() -> Outcome {
     Ok(format!(
         "{name} {w}x{h}@{}: flip event frame {frame} after {flip_ms:.1} ms (busy while pending), vblank {hz:.0} Hz blocking + event",
         mode.vrefresh()
+    ))
+}
+
+// ---- terminal size --------------------------------------------------------------------
+
+/// `TIOCGWINSZ` on stdin: the framebuffer console's grid (the harness checks
+/// it against the kernel's `console CxR cells` boot line), and
+/// `TIOCSWINSZ` round-trips before the size is put back.
+fn t_winsize() -> Outcome {
+    use rustix::termios::{Winsize, tcgetwinsize, tcsetwinsize};
+    let stdin = std::io::stdin();
+    let ws = io("TIOCGWINSZ", tcgetwinsize(stdin.as_fd()))?;
+    check!(ws.ws_row > 0 && ws.ws_col > 0, "empty window size {}x{}", ws.ws_row, ws.ws_col);
+    let set = Winsize { ws_row: 40, ws_col: 132, ws_xpixel: 0, ws_ypixel: 0 };
+    io("TIOCSWINSZ", tcsetwinsize(stdin.as_fd(), set))?;
+    let back = io("TIOCGWINSZ", tcgetwinsize(stdin.as_fd()))?;
+    check!((back.ws_row, back.ws_col) == (40, 132), "TIOCSWINSZ 40x132 read back as {}x{}", back.ws_row, back.ws_col);
+    io("TIOCSWINSZ", tcsetwinsize(stdin.as_fd(), ws))?;
+    Ok(format!(
+        "{} rows x {} columns ({}x{} px), TIOCSWINSZ round-trips",
+        ws.ws_row, ws.ws_col, ws.ws_xpixel, ws.ws_ypixel
     ))
 }
 
