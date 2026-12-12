@@ -1,8 +1,11 @@
-//! Binding to the frame: VirtIO PCI windows through `frame::virtio`, DMA
-//! pages and receive areas through an IOMMU-enforced `DmaSpace`, MSI-X
-//! entries routed by the frame.
+//! Binding to the frame: VirtIO PCI windows through `frame::virtio`, the
+//! RTL8125's register BAR through `pci::map_bar` (an `MmioRegion`, MSI-X
+//! table and PBA left as holes), DMA pages and receive areas through an
+//! IOMMU-enforced `DmaSpace`, MSI-X entries (or a single MSI) routed by the
+//! frame. [`HwNic`] lets one kernel mesh drive both kinds.
 //!
-//! [`attach`] keeps the DMA-firewall order of `popcorn_nvme::hw::attach`:
+//! [`attach`] and [`attach_rtl8125`] keep the DMA-firewall order of
+//! `popcorn_nvme::hw::attach`:
 //! refuse unless an enforcing IOMMU guards the function, attach it to a
 //! fresh (default-deny) domain, *then* turn bus mastering on, *then* let the
 //! device see queue memory (the driver refuses devices without
@@ -16,12 +19,15 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicU64;
 
 use popcorn_frame::irq::{self, IrqHandler};
+use popcorn_frame::mmio::MmioRegion;
 use popcorn_frame::paging::FrameSource;
 use popcorn_frame::pci::{self, PciAddress};
 use popcorn_frame::shm::SharedMemory;
 use popcorn_frame::{iommu, virtio};
 use popcorn_iommu::DmaSpace;
 
+use crate::nic::{DriverStats, Link, NicDriver, RxDone};
+use crate::rtl8125::{self, Rtl8125};
 use crate::virtio_net::{self, Config, VirtioNet};
 use crate::{Area, Dma, InterruptRouter, NetError, Transport, Window};
 
@@ -136,7 +142,9 @@ impl Dma for HwDma {
     }
 }
 
-/// Routes a function's MSI-X entries to one CPU through the frame.
+/// Routes a function's MSI-X entries to one CPU through the frame (entry 0
+/// falls back to the function's single MSI when it has no MSI-X and the
+/// router allows it).
 #[derive(Debug)]
 pub struct MsixRouter {
     addr: PciAddress,
@@ -144,6 +152,8 @@ pub struct MsixRouter {
     cpu: usize,
     handler: IrqHandler,
     routed: Vec<(u16, u8)>,
+    msi_fallback: bool,
+    msi: Option<u8>,
 }
 
 impl MsixRouter {
@@ -153,8 +163,29 @@ impl MsixRouter {
     }
 }
 
+impl MsixRouter {
+    fn new(addr: PciAddress, cpu: usize, handler: IrqHandler, msi_fallback: bool) -> Self {
+        let entries = pci::msix_entries(addr).unwrap_or(0);
+        Self { addr, entries, cpu, handler, routed: Vec::new(), msi_fallback, msi: None }
+    }
+
+    /// The MSI vector, when entry 0 fell back to MSI.
+    pub fn msi(&self) -> Option<u8> {
+        self.msi
+    }
+}
+
 impl InterruptRouter for MsixRouter {
     fn route(&mut self, entry: u16) -> Option<u8> {
+        if self.entries == 0 && entry == 0 && self.msi_fallback && self.msi.is_none() {
+            let v = irq::alloc_vector(self.handler)?;
+            if pci::enable_msi(self.addr, self.cpu, v).is_err() {
+                irq::free_vector(v);
+                return None;
+            }
+            self.msi = Some(v);
+            return Some(v);
+        }
         if entry >= self.entries {
             return None;
         }
@@ -170,6 +201,10 @@ impl InterruptRouter for MsixRouter {
     fn release(&mut self) {
         for (entry, v) in self.routed.drain(..) {
             let _ = pci::mask_msix(self.addr, entry);
+            irq::free_vector(v);
+        }
+        if let Some(v) = self.msi.take() {
+            let _ = pci::disable_msi(self.addr);
             irq::free_vector(v);
         }
     }
@@ -203,14 +238,34 @@ impl Binding {
         self.router.routes()
     }
 
-    /// Finish a detach after the driver reset the device and its receive
-    /// area was unmapped (`Nic::shutdown` / `VirtioNet::shutdown`).
-    pub fn detach(mut self, transport: MmioTransport, dma: HwDma) {
+    /// Detach `nic` (stopped by `Nic::shutdown`, or never given a receive
+    /// area): the driver resets the device and frees its rings, then the
+    /// interrupts are masked and freed, bus mastering goes off, the domain is
+    /// dropped (detach, invalidate, remaining pages freed) and the BARs are
+    /// unmapped last.
+    pub fn detach(mut self, nic: HwNic) {
+        let (bars, dma) = match nic {
+            HwNic::Virtio(n) => {
+                let (t, d) = n.shutdown();
+                (Bars::Virtio(t), d)
+            }
+            HwNic::Rtl8125(n) => {
+                let (r, d) = n.shutdown();
+                (Bars::Rtl8125(r), d)
+            }
+        };
         self.router.release();
         let _ = pci::set_bus_master(self.addr, false);
-        drop(dma); // detach from the domain, invalidate, free the remaining pages
-        drop(transport); // unmap the BARs, release the claims
+        drop(dma);
+        drop(bars);
     }
+}
+
+/// Register windows of a NIC (dropped last: unmaps the BARs).
+#[derive(Debug)]
+enum Bars {
+    Virtio(#[allow(dead_code)] MmioTransport),
+    Rtl8125(#[allow(dead_code)] MmioRegs),
 }
 
 /// Whether `addr` is a modern VirtIO-Net function.
@@ -240,8 +295,7 @@ pub fn attach(
     space.attach(addr).map_err(|_| NetError::NoIommu)?;
     let domain = space.domain().id();
     pci::set_bus_master(addr, true).map_err(|_| NetError::NoIommu)?;
-    let mut router =
-        MsixRouter { addr, entries: pci::msix_entries(addr).unwrap_or(0), cpu, handler, routed: Vec::new() };
+    let mut router = MsixRouter::new(addr, cpu, handler, false);
     match VirtioNet::init(transport, HwDma { space, frames }, &mut router, cfg) {
         Ok(net) => Ok((net, Binding { addr, domain, router })),
         Err((e, transport, dma)) => {
@@ -252,5 +306,160 @@ pub fn attach(
             drop(transport);
             Err(e)
         }
+    }
+}
+
+/// The RTL8125's register BAR.
+#[derive(Debug)]
+pub struct MmioRegs(MmioRegion);
+
+impl rtl8125::Regs for MmioRegs {
+    fn read8(&self, off: u64) -> Option<u8> {
+        self.0.read8(off)
+    }
+    fn read16(&self, off: u64) -> Option<u16> {
+        self.0.read16(off)
+    }
+    fn read32(&self, off: u64) -> Option<u32> {
+        self.0.read32(off)
+    }
+    fn write8(&mut self, off: u64, v: u8) -> bool {
+        self.0.write8(off, v)
+    }
+    fn write16(&mut self, off: u64, v: u16) -> bool {
+        self.0.write16(off, v)
+    }
+    fn write32(&mut self, off: u64, v: u32) -> bool {
+        self.0.write32(off, v)
+    }
+}
+
+/// The RTL8125 driver the kernel runs.
+pub type HwRtl8125 = Rtl8125<MmioRegs, HwDma>;
+
+/// Whether `addr` is a Realtek RTL8125 (10ec:8125 / 10ec:3000).
+pub fn is_rtl8125(addr: PciAddress) -> bool {
+    pci::read32(addr, 0)
+        .is_some_and(|id| id as u16 == rtl8125::VENDOR && rtl8125::DEVICE_IDS.contains(&((id >> 16) as u16)))
+}
+
+/// The first memory BAR (the RTL8125's registers; BAR0 is I/O ports).
+fn register_bar(addr: PciAddress) -> Option<u8> {
+    let mut i = 0;
+    while i < 6 {
+        if let Ok(b) = pci::bar_info(addr, i) {
+            return (b.size >= 0x4000).then_some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Bring up the RTL8125 at `addr` behind its own IOMMU domain, its
+/// interrupt (MSI-X entry 0, else MSI) raising `handler` on `cpu`.
+pub fn attach_rtl8125(
+    addr: PciAddress,
+    frames: &'static dyn FrameSource,
+    handler: IrqHandler,
+    cpu: usize,
+    cfg: rtl8125::Config,
+) -> Result<(HwRtl8125, Binding), NetError> {
+    if !iommu::guards(addr) {
+        return Err(NetError::NoIommu);
+    }
+    if !is_rtl8125(addr) {
+        return Err(NetError::NotSupported);
+    }
+    let bar = register_bar(addr).ok_or(NetError::NotSupported)?;
+    let regs = MmioRegs(pci::map_bar(addr, bar).map_err(|_| NetError::Mmio)?);
+    let mut space = DmaSpace::new(IOVA_BASE, IOVA_LIMIT).map_err(|_| NetError::NoIommu)?;
+    space.attach(addr).map_err(|_| NetError::NoIommu)?;
+    let domain = space.domain().id();
+    pci::set_bus_master(addr, true).map_err(|_| NetError::NoIommu)?;
+    let mut router = MsixRouter::new(addr, cpu, handler, true);
+    match Rtl8125::init(regs, HwDma { space, frames }, &mut router, cfg) {
+        Ok(n) => Ok((n, Binding { addr, domain, router })),
+        Err((e, regs, dma)) => {
+            router.release();
+            let _ = pci::set_bus_master(addr, false);
+            drop(dma);
+            drop(regs);
+            Err(e)
+        }
+    }
+}
+
+/// A NIC of either kind, so one kernel mesh can drive both.
+#[derive(Debug)]
+pub enum HwNic {
+    /// A modern VirtIO-Net function (QEMU).
+    Virtio(HwVirtioNet),
+    /// A Realtek RTL8125 2.5GbE.
+    Rtl8125(HwRtl8125),
+}
+
+macro_rules! each {
+    ($self:expr, $n:ident => $e:expr) => {
+        match $self {
+            HwNic::Virtio($n) => $e,
+            HwNic::Rtl8125($n) => $e,
+        }
+    };
+}
+
+impl HwNic {
+    /// RTL8125: the chip family ("RTL8125B", ...).
+    pub fn chip(&self) -> Option<&'static str> {
+        match self {
+            HwNic::Virtio(_) => None,
+            HwNic::Rtl8125(n) => Some(n.chip()),
+        }
+    }
+}
+
+impl NicDriver for HwNic {
+    type Dma = HwDma;
+
+    fn kind(&self) -> &'static str {
+        each!(self, n => n.kind())
+    }
+    fn mac(&self) -> [u8; 6] {
+        each!(self, n => NicDriver::mac(n))
+    }
+    fn irq_vectors(&self) -> [Option<u8>; 2] {
+        each!(self, n => n.irq_vectors())
+    }
+    fn stats(&self) -> DriverStats {
+        each!(self, n => NicDriver::stats(n))
+    }
+    fn rx_capacity(&self) -> usize {
+        each!(self, n => NicDriver::rx_capacity(n))
+    }
+    fn rx_posted(&self) -> usize {
+        each!(self, n => NicDriver::rx_posted(n))
+    }
+    fn dma(&self) -> &HwDma {
+        each!(self, n => NicDriver::dma(n))
+    }
+    fn dma_mut(&mut self) -> &mut HwDma {
+        each!(self, n => NicDriver::dma_mut(n))
+    }
+    fn post_slot(&mut self, slot_iova: u64, len: u32, token: u64) -> Result<(), NetError> {
+        each!(self, n => n.post_slot(slot_iova, len, token))
+    }
+    fn poll_rx(&mut self) -> Vec<RxDone> {
+        each!(self, n => NicDriver::poll_rx(n))
+    }
+    fn poll_tx(&mut self) -> usize {
+        each!(self, n => NicDriver::poll_tx(n))
+    }
+    fn send(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        each!(self, n => NicDriver::send(n, frame))
+    }
+    fn link(&self) -> Link {
+        each!(self, n => n.link())
+    }
+    fn quiesce(&mut self) {
+        each!(self, n => n.quiesce())
     }
 }

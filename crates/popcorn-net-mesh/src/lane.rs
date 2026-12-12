@@ -12,7 +12,8 @@
 //!   for a device.
 //! * **Receive area** (the NIC's, [`RX_SLOTS`] slots): mapped rw- into the
 //!   NIC's IOMMU domain; the device writes each frame straight into a slot
-//!   (`virtio_net_hdr` first). The kernel verifies it in place (and decrypts
+//!   at [`RX_FRAME`] (16-byte aligned, as Realtek receive buffers must be; a
+//!   VirtIO NIC's 12-byte `virtio_net_hdr` sits just before it). The kernel verifies it in place (and decrypts
 //!   it in place), then completes a [`RECV_TAG`] entry naming the slot: the
 //!   client reads the payload at `slot * SLOT + `[`RX_PAYLOAD`] where the
 //!   device put it (zero-copy) and gives the slot back with [`OP_RECYCLE`].
@@ -47,8 +48,9 @@ pub const RX_PAGES: usize = RX_SLOTS * SLOT / 4096;
 pub const SQ_ENTRIES: u32 = 64;
 /// Completion-queue entries.
 pub const CQ_ENTRIES: u32 = 128;
-/// Offset of the Ethernet frame in a receive slot.
-pub const RX_FRAME: usize = virtio_net::HDR_LEN;
+/// Offset of the Ethernet frame in a receive slot (16-byte aligned; at
+/// least the VirtIO header in front of it).
+pub const RX_FRAME: usize = 16;
 /// Offset of the stream header in a receive slot.
 pub const RX_HEADER: usize = RX_FRAME + proto::HEADERS;
 /// Offset of the payload in a receive slot.
@@ -148,8 +150,10 @@ pub fn parse_recv(c: &Cqe) -> Option<(usize, u8, usize)> {
     ))
 }
 
-// A received frame's largest payload and tag fit in one slot.
+// A received frame's largest payload and tag fit in one slot, and the
+// VirtIO header fits in front of the frame.
 const _: () = assert!(RX_PAYLOAD + stream::MAX_PAYLOAD + stream::TAG <= SLOT);
+const _: () = assert!(RX_FRAME >= virtio_net::HDR_LEN && RX_FRAME.is_multiple_of(16));
 
 #[cfg(test)]
 mod tests {
@@ -158,7 +162,7 @@ mod tests {
     #[test]
     fn layout_and_encoding() {
         assert_eq!((TX_PAGES, RX_PAGES), (16, 32));
-        assert_eq!((RX_FRAME, RX_HEADER, RX_PAYLOAD), (12, 54, 86));
+        assert_eq!((RX_FRAME, RX_HEADER, RX_PAYLOAD), (16, 58, 90));
         assert!(ring_pages() <= 2);
         let send = Sqe { opcode: OP_SEND, flags: 1, len: 100, user_data: 7, addr: 3, arg: 0 };
         assert_eq!(decode(&send), Op::Send { slot: 3, len: 100, kind: 1, user_data: 7 });

@@ -13,7 +13,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-gpu`, `popcorn-fs`,
   `popcorn-linux-abi`, `popcorn-console`, `popcorn-npu`, `popcorn-kv`, `popcorn-crypto`, `popcorn-attest`,
   `popcorn-ext`, `popcorn-snap`, `popcorn-win32-rs`, `popcorn-adapt`, `popcorn-hv`, `popcorn-net-mesh`,
-  `xtask`, and any new crate)
+  `popcorn-usb`, `xtask`, and any new crate)
   MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
@@ -64,7 +64,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   mapped only through `mmio::MmioRegion` (window MMIO area, UC rw- NX), whose `claim`
   refuses RAM-kind memory-map regions, the MSI window `0xFEE00000..0xFEF00000`, addresses
   beyond MAXPHYADDR and overlaps with other claims; accessors are bounds-checked and honour
-  holes. Heap (slot 449) and thread stacks (slot 450) are mapped only by `frame::heap` /
+  holes. The one exception is frame-internal: `MmioRegion::claim_local_apic` (`pub(crate)`,
+  `Owner::LocalApic`) maps the 4 KiB xAPIC page named by `IA32_APIC_BASE` (inside the MSI
+  window) with every other check kept; only `apic.rs` calls it. Heap (slot 449) and thread stacks (slot 450) are mapped only by `frame::heap` /
   `stack::KernelStack`, rw- NX. `shm::SharedMemory` (1..=512 zeroed owned frames, window SHM
   area, rw- NX, exposed only as `&[AtomicU64]`) unmaps with a shootdown *before* releasing its
   frames. User pages go only through `AddressSpace::map_user_frame` (an owned `PhysFrame`) /
@@ -101,7 +103,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   while spinning; never hold one across a context switch or a wait on another CPU.
   Every unmap of a kernel mapping (`Tables::unmap`) shoots down the other online CPUs'
   TLBs *before* the frame or pruned tables are released; keep that order.
-- **Interrupts:** x2APIC only (MSR access), no 8259, every I/O APIC pin masked. Vectors:
+- **Interrupts:** local APIC in x2APIC mode (MSRs) whenever CPUID offers x2APIC; otherwise
+  the **xAPIC MMIO fallback** (`apic::Mode::XApic`): the BSP enables the APIC through
+  `IA32_APIC_BASE` (EXTD left clear) and claims that page UC through `claim_local_apic`; every
+  register access then goes to the shared page (each CPU's APIC answers at the same physical
+  address). Some firmware (AGESA on AM5) clears CPUID's x2APIC bit, so desktops can need it.
+  Rules: the BSP picks the mode once (`apic::mode()`); an AP whose mode or base differs is
+  parked (never half-enabled); an xAPIC ICR send runs with interrupts off (ICR_HIGH dest << 24,
+  then ICR_LOW) between two bounded delivery-status waits, counted in `apic::icr_timeouts()`
+  (must stay 0); x2APIC sends are one WRMSR. INIT/SIPI stay with Limine MP (no real-mode code
+  anywhere): Popcorn only ever sends fixed IPIs. No 8259, every I/O APIC pin masked. Vectors:
   0x30 timer, 0x40..0xEF allocatable via `irq::alloc_vector`, 0xF0 shootdown, 0xF1 wake,
   0xFE APIC error, 0xFF spurious. IPIs, MSI and MSI-X may only target *allocated* vectors
   on online CPUs (a device raising an exception vector would corrupt the trap frame);
@@ -112,7 +123,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   the timer (`Exit::Interrupted`; the IRQ was handled first). It refuses kernel-half RIP/RSP
   and the kernel space, sanitises RFLAGS (only CF/PF/AF/ZF/SF/DF/OF from the context; IF on;
   IOPL/NT/AC/TF/RF never), writes the per-CPU TSS.RSP0 and switches
-  CR3 there and back. SYSCALL MSRs: STAR `(0x10<<48)|(0x08<<32)`, LSTAR `syscall_entry`,
+  CR3 there and back. SYSCALL MSRs: STAR `(0x13<<48)|(0x08<<32)` (RPL 3 in the SYSRET base: AMD loads SS = base + 8
+  without forcing RPL 3, and SS = 0x18 in Ring 3 made the next IRETQ to Ring 3 raise #GP(0x18)), LSTAR `syscall_entry`,
   FMASK TF|IF|DF|IOPL|NT|AC|RF, CSTAR 0; SMEP/SMAP when CPUID has them (`user::init_cpu` on
   every CPU). `run` also loads the context's FS base (MSR) and user GS base (into
   `KERNEL_GS_BASE`, which `swapgs` makes live in Ring 3), refusing kernel-half values, and restores / saves
@@ -242,7 +254,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (`code-model=kernel`, `relocation-model=static`); `xtask` rejects anything else.
 - CPU tables (frame-owned, loaded in `_start` before anything else can fault):
   GDT `null | kcode 0x08 | kdata 0x10 | udata 0x18 | ucode 0x20 | TSS 0x28` (no 32-bit
-  segments; user order fixed for `SYSRET` with STAR base 0x10). IST1 = #DF, IST2 = NMI,
+  segments; user order fixed for `SYSRET` with STAR base 0x13). IST1 = #DF, IST2 = NMI,
   IST3 = #MC. All 256 IDT vectors are present interrupt gates. Legacy 8259 PIC is masked.
 - The kernel runs on the frame's boot stack, not Limine's. Every kernel/IST stack has an
   unmapped guard page beneath it, so overflow becomes #PF → #DF on IST1, never a triple
@@ -260,7 +272,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `FrameAllocator::reconcile()`. Then `platform`: ACPI walk (RSDP -> XSDT, falling back to the
   RSDT; checksums; up to 256 tables, which may span adjacent memory-map regions of one kind;
   copies of MADT/MCFG/DMAR/IVRS/FADT/HPET), IOMMU default deny, PCI (ECAM, bus mastering
-  off), x2APIC + I/O APIC masking + LAPIC timer calibration + 100 Hz tick. Calibration sources,
+  off), local APIC (x2APIC, else xAPIC MMIO) + I/O APIC masking + LAPIC timer calibration +
+  100 Hz tick. Calibration sources,
   in order: CPUID 0x15 crystal (GenuineIntel only; AMD's LAPIC is always measured), the
   hypervisor leaf, the ACPI PM timer, and the HPET when there is no PM timer (HW-reduced ACPI).
   The HPET block is released after use. Then the **wall clock** (`platform::init_rtc`): the CMOS
@@ -273,6 +286,11 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - `kmain` then brings up Ring 3 on every CPU (`platform::init_ring3`) and IPC (`ipc::init`):
   the `RINGS` table and the intent `BUS`, root namespace owned by `init`, top-level namespaces
   `file`, `window`, `agent`, `sys` and the kernel intents `sys.status` and `agent.query`.
+  Then `usb::init`: every xHCI (class 0C:03:30, up to 8, address order) attached behind its own
+  IOMMU domain (`popcorn_usb::hw::attach`: refused without an enforcing IOMMU, fresh domain
+  *before* bus mastering, IOVAs below 4 GiB for controllers without AC64, interrupter 0 on MSI-X
+  entry 0 or MSI on CPU 0), BIOS handoff, reset, root ports enumerated; HID boot keyboards and
+  mice are read by the `usbd` thread. Devices behind hubs are not enumerated (hubs are listed).
   Then `attest::init` (before storage: the volume key derives from the machine key): TPM probe,
   entropy (RDRAND, TSC jitter, TPM `GetRandom`), the **machine key** (TPM NV index
   `attest::NV_MACHINE_SEED`, created once; without persistent NV a per-boot key), the ML-DSA-65
@@ -330,11 +348,13 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `hv` (child of `init`) with a new top-level `hv` namespace serving `hv.create` / `hv.run` /
   `hv.destroy`, thread `hvd`; `init` holds the original `Object::Hypervisor(1)` and one
   `Object::PciDevice(bdf)` per passthrough candidate. Then `net::init`: every modern VirtIO-Net
-  (1AF4:1041, up to 4) attached behind its own IOMMU domain (`popcorn_net_mesh::hw::attach`, same
-  order as the GPU) with address `10.77.0.(i + 1)` and its receive area posted; agent `net` (child
-  of `init`) with a top-level `net` namespace serving `net.status` / `net.policy` / `net.stream`,
-  thread `netd`; `init` holds the originals `Object::Net(1)` and `Object::NetPolicy(1)`. Without a
-  NIC nothing starts (`net         no VirtIO-Net`).
+  (1AF4:1041) and Realtek RTL8125 (10EC:8125 / 10EC:3000), up to 4 together in address order,
+  attached behind its own IOMMU domain (`popcorn_net_mesh::hw::attach` / `attach_rtl8125`, same
+  order as the GPU; the RTL8125 on MSI-X entry 0, else MSI) with address `10.77.0.(i + 1)` and
+  its receive area posted; the boot log shows each RTL8125's chip, MAC and live link. Agent `net`
+  (child of `init`) with a top-level `net` namespace serving `net.status` / `net.policy` /
+  `net.stream`, thread `netd`; `init` holds the originals `Object::Net(1)` and
+  `Object::NetPolicy(1)`. Without a NIC nothing starts (`net         no VirtIO-Net or RTL8125`).
 - Last, after the self-tests or `/sbin/init`, `inventory::print` writes the **hardware inventory**
   to the framebuffer and serial, then `BOOT_COMPLETE`. A real desktop has no serial console,
   so this is the diagnostic screen. It is one screen (sized from the console grid) with these
@@ -344,15 +364,23 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   - Online cores vs. the MADT, packages, SMT, L3 domains with V-Cache, and 4/5-level paging.
   - Usable RAM and the GOP mode, format and stride.
   - IOMMU state, TPM 2.0 status (`attest::tpm_status`), and AMD-V/VT-x with SME/SEV/SEV-SNP.
+  - One `usb` line per attached xHCI (its HID keyboards / mice, a count of other devices) and
+    one `ethernet` line per attached NIC (driver, chip, MAC, live link: up/down + speed).
   - PCIe: GPU, NVMe, USB (0C:03) and network (02:00/02:80) functions highlighted, the rest
     packed, then bridges whose secondary bus is unassigned or outside ECAM.
+
+  In a normal (non-selftest) build with a USB keyboard attached, `BOOT_COMPLETE` is followed by
+  a **live key test** instead of a halt: the BSP stays in the scheduler (`usb::serve_console`,
+  where `usbd` and the controllers' interrupts run) and typed keys are echoed on the console,
+  never while a sealed session has the input focus (`attest::input_sealed`). Otherwise the BSP
+  halts as before.
 
   The IVRS parser handles several IVHDs (types 0x10/0x11/0x40), IVMD regions (0x20-0x22: logged,
   **not applied**; default deny stays), alias/ACPI-HID/unknown entries and unknown or truncated
   blocks, and logs instead of panicking.
 - **Lock order** (kernel; also in `kernel/linux.rs`):
   - Sleeping mutexes (`popcorn_agent::sync::Mutex`: may block, held with interrupts on):
-    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`. Never taken under any spinlock,
+    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`, `USB`. Never taken under any spinlock,
     never from IRQ context, and never held together with `LINUX`. `ATTEST` is never held with any other sleeping
     mutex (the personality reaches it only from jobs and deferred work, `Host::attest`; signing runs
     under it with no spinlock held). `STORAGE` and `GPU` are never nested in each other.
@@ -378,11 +406,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     run the `popcorn-ext` filter hook (`EXT`) on every packet, then settles the round under it.
     The session DRBG is seeded once at init from `attest`, so `ATTEST` is never taken under
     `NET`. Lane setup / teardown takes `RINGS` then the registry, under `NET` or with it dropped.
+    `USB` (the xHCI controllers) is never held with another sleeping mutex: `usbd` services the
+    controllers under it, **drops it**, then queues the stamped input and echoes.
   - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` / `ADAPT` / `HV` / `NET` before the registry, `BUS`, `RINGS` and
     `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
     dropping its mutex, then wakes). `adapt.rs`'s `EVENTS` spinlock is a leaf (`with_linux`
-    hands the personality's soft-start events over after `LINUX` drops).
+    hands the personality's soft-start events over after `LINUX` drops). `usb.rs`'s `HID_QUEUE`
+    and `TAP` spinlocks are leaves (`usbd` pushes with nothing held; `attestd` drains `HID_QUEUE`
+    under `ATTEST`).
   - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
     `STORAGE` before `RINGS` / `BUS` before the registry. `SCHED` is a leaf (the tick and the
     GPU's MSI-X handler take it from IRQ context, via `sched::wake`).
@@ -403,8 +435,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 ## Layout
 ```
 crates/popcorn-frame    unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IST + GS (smp, AP entry,
-                        cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, x2APIC
-                        (timer, IPIs), I/O APIC masking, PM timer, ACPI table walker, MMIO claims,
+                        cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, local APIC
+                        (x2APIC or the xAPIC MMIO fallback: timer, IPIs), I/O APIC masking, PM timer,
+                        ACPI table walker, MMIO claims (+ the frame-internal xAPIC page claim),
                         PCI ECAM + MSI/MSI-X/BAR mapping, IOMMU engine (VT-d, AMD-Vi), guard-paged
                         stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
                         context switch (task), Ring 3 entry/exit + SYSCALL/SYSRET (user), shared
@@ -420,7 +453,8 @@ crates/popcorn-hal      safe device services: framebuffer console + font (intege
                         decode: BCD/binary, 12/24 h, century, DateTime <-> Unix seconds), hpet.rs,
                         inventory.rs (device kinds, vendor names, compact PCI lines, bridge checks),
                         PCI enumeration, hid.rs (HidSource trait, monotonic TSC Stamper (`tick` is the
-                        shared clamp: HID stamps and mesh frame timestamps), SimulatedHid:
+                        shared clamp: HID stamps and mesh frame timestamps), `poll_timed` (sources that
+                        queue input report each event's arrival TSC: USB), SimulatedHid:
                         the deterministic keyboard/mouse/controller player under QEMU) (host-tested)
 crates/popcorn-iommu    safe DMA-firewall policy: firewall state, IOVA allocator, DmaSpace, fault text
 crates/popcorn-mm       safe memory policy: memory-map validation, lock-free bitmap frame allocator
@@ -562,16 +596,37 @@ crates/popcorn-hv       safe Type-1 hypervisor (host-tested): mem.rs = GuestMemo
                         VFIO-style assign/release; hw.rs = SVM backend over frame::svm + IOMMU-confined
                         PCIe function; service.rs = hv.create/hv.run/hv.destroy + the VM Table; guest.rs =
                         tiny guest assembler + sample guests
-crates/popcorn-net-mesh safe streaming mesh (host-tested against sim.rs: a simulated VirtIO-Net + IOMMU model):
+crates/popcorn-net-mesh safe streaming mesh (host-tested against sim.rs: a simulated VirtIO-Net + IOMMU model,
+                        and rtl_tests.rs: a mock RTL8125 register file over the same DMA model):
+                        nic.rs = NicDriver (the mesh is generic over it: MAC, IRQ vectors, post_slot /
+                        poll_rx / poll_tx / send, Link, quiesce) + DriverStats/RxDone/Link;
                         virtio_net.rs = VirtIO-Net 1.x driver (VERSION_1 + ACCESS_PLATFORM required, rxq 0 /
-                        txq 1, one MSI-X entry each, fixed per-head tables); virtqueue.rs; proto.rs = Ethernet/
+                        txq 1, one MSI-X entry each, fixed per-head tables); rtl8125.rs = Realtek RTL8125
+                        2.5GbE driver over `Regs` (chip id from TxConfig, soft reset, MAC from the backup
+                        register / IDR / fallback, 256-entry 64-bit RX/TX descriptor rings with EOR, fixed
+                        per-slot tables, zero-copy RX into receive-area slots, copy-once TX padded to 60
+                        bytes, PHYstatus link 10/100/1000/2500, MSI-X or MSI); virtqueue.rs; proto.rs = Ethernet/
                         IPv4/UDP build + strict parse; policy.rs = telemetry blackhole rule table (first match,
                         5 built-in rules); stream.rs = PCM1 frames (TSC-stamped, sequenced) + Session (ML-KEM-768
                         handshake in-band, optional PSK, keyed-BLAKE3 encrypt-then-MAC, replay/clock/downgrade
                         checks); lane.rs = bypass-lane protocol over popcorn-ring (OP_SEND/OP_RECYCLE, slot
                         layouts); mesh.rs = Mesh (NICs + receive areas, streams + lanes, collect/filter/settle
                         pipeline); service.rs = net.status/net.policy/net.stream + stream Table; hw.rs = frame
-                        binding (virtio windows, IOMMU DmaSpace, MSI-X)
+                        binding (virtio windows, RTL8125 register BAR, IOMMU DmaSpace, MSI-X / MSI
+                        router, HwNic = either driver)
+crates/popcorn-usb      safe USB stack (host-tested against sim.rs: a simulated xHCI with keyboard, mouse, hub,
+                        combo receiver and mass storage behind an IOMMU model): spec.rs = xHCI registers,
+                        TRBs, contexts (32/64-byte), USB descriptors (config walk -> HID boot interfaces, SS
+                        companions); ring.rs = producer rings (Link TRB + toggle cycle) and the event ring
+                        (one-segment ERST, consumer cycle state, ERDP | EHB); xhci.rs = Xhci (USB Legacy
+                        Support handoff + SMIs off, halt/HCRST/CNR, scratchpads, DCBAA, command ring,
+                        interrupter 0, Supported Protocol ports, USB2 port reset / USB3 warm reset, Enable
+                        Slot / Address Device / Evaluate Context / Configure Endpoint, GET_DESCRIPTOR +
+                        strings, SET_CONFIGURATION, SET_PROTOCOL(boot), SET_IDLE, Normal TRBs IOC|ISP, halted
+                        endpoint reset + Set TR Dequeue, hot plug, every wait bounded, a timed-out command
+                        marks the controller broken); hid.rs = boot keyboard diff -> Linux key codes + US
+                        ASCII echo, boot mouse -> buttons / REL_X / REL_Y / wheel; hw.rs = frame binding
+                        (BAR 0, IOMMU DmaSpace below 4 GiB, MSI-X entry 0 or MSI)
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
                         inventory.rs (the boot-time hardware inventory screen), IPC objects (ipc.rs), storage
@@ -596,7 +651,9 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock
                         selftest adapttest.rs), hv.rs (HV sleeping mutex: SVM bring-up, VM table, hv.*
                         intents, hvd thread, passthrough candidates; selftest hvtest.rs), net.rs (NET
                         sleeping mutex: NIC attach, Mesh, net.* intents, netd thread running the data plane
-                        in collect/hook/settle rounds, lane setup; selftest meshtest.rs), linker.ld
+                        in collect/hook/settle rounds, lane setup; selftest meshtest.rs), usb.rs (USB
+                        sleeping mutex: xHCI attach, usbd thread, HID_QUEUE for attest's UsbHid source,
+                        console echo / live key test; selftest usbtest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, suite, drm, game, enclave, intruder,
                         tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
@@ -626,9 +683,10 @@ cargo xtask iso                # target/popcorn/popcorn.iso (UEFI-only, xorriso)
 cargo xtask usb-image [PATH]   # target/popcorn/popcorn-usb.img: raw 64 MiB GPT disk, one FAT32 ESP with
                                # /EFI/BOOT/BOOTX64.EFI (Limine), /boot/limine/limine.conf, /boot/popcorn-kernel;
                                # `dd` it to a stick or Rufus "DD image" mode; boot UEFI, Secure Boot off
-cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--smp 4] [--usb] [-- <qemu args>]
+cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--no-x2apic] [--smp 4] [--usb] [-- <qemu args>]
                                # QEMU q35 + OVMF pflash, serial on stdio (--usb: boot the USB image
-                               # from a usb-storage stick on qemu-xhci instead of the ISO)
+                               # from a usb-storage stick on qemu-xhci instead of the ISO; --no-x2apic:
+                               # -cpu ...,-x2apic, the xAPIC MMIO fallback as on AGESA desktops)
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
 cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland: boots /sbin/init
                                # (namespace 2 = a 16 MiB lane.img served to /dev/nvme-lane, namespace 3 =
@@ -649,10 +707,18 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # WIN32_IMPORT/CALL from Ring 3 + soft-start blocking/containment/Win32
                                # checkpoints, soft-start engine/shims/bundles/PII stripping/adapt.* intents,
                                # SVM/VMX structures, guest memory/x86 interpreter/exit decoding/passthrough/
-                               # hv.* intents, VirtIO-Net driver vs. a simulated device + IOMMU model, UDP
-                               # parsing, blackhole policy, stream sessions/tamper/replay, mesh + net.* intents)
+                               # hv.* intents, VirtIO-Net driver vs. a simulated device + IOMMU model, RTL8125
+                               # driver vs. a mock register file (bring-up, MAC sources, link parsing, ring
+                               # wraps, RX errors/runts/IOMMU faults, copy-once TX, a mesh on an RTL8125), UDP
+                               # parsing, blackhole policy, stream sessions/tamper/replay, mesh + net.* intents,
+                               # xHCI driver vs. a simulated controller + IOMMU model (handoff incl. forced,
+                               # enumeration of keyboard/mouse/hub/combo/storage, EP0 size fix-up, stall
+                               # recovery, ring wraps, hot plug, rogue DMA, wedged controller, shutdown), HID
+                               # boot report decoding, descriptor parsing)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
-                               # smp/smp-4level/smp-topology (-smp 4/8, SMT), iommu (intel-iommu + edu),
+                               # smp/smp-4level/smp-topology (-smp 4/8, SMT), xapic (-smp 4 with
+                               # -cpu ...,-x2apic: xAPIC MMIO page claimed, xAPIC timer on every CPU, IPIs +
+                               # TLB shootdowns 3 runs with zero leaks, no ICR timeouts), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
                                # bus (two scoped agents), user/user-4level (Ring 3 round trips),
                                # nvme/nvme-amd (64 MiB NVMe image under VT-d/AMD-Vi, booted twice:
@@ -698,10 +764,18 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # blackholed before DMA (built-ins, a net.policy rule inbound, a Wasm hook),
                                # NetBlocked audits, mismatched keys refused, refusals; 3 runs with zero frame/
                                # page-table/heap/cap/thread/ring/IOVA/budget leaks),
+                               # xhci/xhci-amd (VT-d/AMD-Vi + qemu-xhci with usb-kbd + usb-mouse: attest's HID
+                               # source is USB, keyboard + mouse enumerated (Configured, endpoints running),
+                               # the domain maps exactly the driver's pages, 300 No Ops wrap both rings,
+                               # xtask injects `hi!` + Enter and mouse motion/click over QMP on each ready line:
+                               # Linux key codes, text, dx/dy, monotonic TSC stamps, the same events from the
+                               # attest source, interrupts taken; rogue GET_DESCRIPTOR DMA to a kernel page and
+                               # an unmapped IOVA blocked + logged; 3 attach/detach runs with zero leaks),
                                # usb (the USB image booted by OVMF from a qemu-xhci usb-storage stick under
                                # AMD-Vi: wall clock from the CMOS RTC, which must show the host's UTC date and
                                # agree with a re-read within 2 s, HPET rate vs. the TSC within 5%, xHCI
-                               # enumerated, hardware inventory lines checked)
+                               # enumerated (the driver lists the stick as mass storage), hardware inventory
+                               # lines checked)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
@@ -740,7 +814,10 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   are logged, never applied, and unknown ACPI/IVRS structures are counted and logged, never a
   panic. Nothing on a non-Popcorn NVMe drive is ever written (see `storage::init`). Without
   serial, the last screen (inventory + `BOOT_COMPLETE`) is the diagnostic, so keep it to one
-  screen.
+  screen. AGESA may hide x2APIC from CPUID: the xAPIC fallback then brings every thread online
+  (`timer xAPIC timer ...`, `smp ... (xAPIC MMIO, one shared UC page)`). Every xHCI is reset and
+  owned by Popcorn after boot (the firmware's USB keyboard support ends at the handoff); a USB
+  keyboard on a root port drives the live key test after `BOOT_COMPLETE`.
 - PopcornFS volume key (xattr MACs) is `storage::volume_key(uuid)` = keyed derivation of
   (`attest::machine_key()`, uuid): sealed in TPM NV when a TPM is present, **per boot** otherwise
   (QEMU has no TPM here: attributes MAC'd in an earlier boot read as `Tampered` and must be
@@ -865,7 +942,9 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   processes). The ML-KEM secret of a quote goes only to a sealed caller. Hardware backing
   (SEV-SNP / TDX) is detected and flagged (`ENCLAVE_HW`), never assumed.
 - **HID provenance:** input is stamped with the TSC by `attestd` as the source delivers it
-  (monotonic `Stamper`) and routed only to the *focused* sealed session (the latest seal); it
+  (monotonic `Stamper`; a queuing source such as USB reports each event's *arrival* TSC through
+  `HidSource::poll_timed`, taken by `usbd` right after it read the event ring) and routed only
+  to the *focused* sealed session (the latest seal); it
   leaves the kernel only in batches signed with that session's key, hash-chained and sequence
   numbered. There is no path to inject input as hardware: `HID_INJECT` (and any forged batch)
   -> `EPERM` / `-EBADMSG`, audited `HidSpoofDenied`. Without a session, input is dropped.
@@ -986,10 +1065,17 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     EXECUTE, `hv.destroy` WRITE. A run is bounded by an exit budget (`-EAGAIN`) and `hvd` blocks
     on every host interrupt and `YIELD` hypercall.
 - **Streaming mesh (`popcorn-net-mesh` + `kernel/net.rs`):**
-  - NICs attach like the GPU: refused without an enforcing IOMMU or `ACCESS_PLATFORM`, fresh
-    default-deny domain *before* bus mastering, MSI-X; shutdown resets the device before its
-    areas are unmapped. The domain only ever holds the virtqueues, the driver's transmit pages and
-    the NIC's receive area.
+  - NICs attach like the GPU: refused without an enforcing IOMMU (VirtIO-Net also without
+    `ACCESS_PLATFORM`), fresh default-deny domain *before* bus mastering, MSI-X (the RTL8125 falls
+    back to MSI); shutdown resets the device before its areas are unmapped. The domain only ever
+    holds the queues / descriptor rings, the driver's transmit pages and the NIC's receive area.
+  - The mesh is generic over `NicDriver` (`Mesh<HwNic>` in the kernel). Receive slots are posted
+    at `lane::RX_FRAME` (16) bytes into the slot: VirtIO-Net writes its 12-byte header just before
+    it, the RTL8125 DMAs the frame there directly (16-byte aligned); keep `RX_FRAME >= HDR_LEN`
+    and a multiple of 16 (const-asserted). The RTL8125 driver keeps fixed per-index tables (never
+    a map: ordering drift showed up as false leaks), validates every RX descriptor (FS|LS, no
+    error, 14..=1514 bytes after the FCS, never longer than the posted buffer) and reads the link
+    from PHYstatus (the boot log and the inventory show it).
   - **Receive is zero-copy:** the device DMAs into the NIC's receive area (64 × 2 KiB slots,
     mapped rw- in its domain) and only the one receiving stream of that NIC gets the slot through
     its lane (one receiver per NIC: a second is `-EBUSY`). A slot is zeroed before every re-post,
@@ -1014,6 +1100,22 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     `Object::Stream` derived from Net (READ status, WRITE close) and its lane's `Object::Ring`
     capability is the stream's child, so revoking Net closes every stream (`netd` sweeps). Lane
     memory is charged to `MemoryBytes`.
+- **USB (`popcorn-usb` + `kernel/usb.rs`):**
+  - Controllers attach like NVMe (IOMMU first, fresh domain, then bus mastering, then rings); the
+    domain holds only the DCBAA, scratchpads, rings, contexts and HID buffers (the self-test checks
+    the count against the driver's). Detach is reverse: halt + HCRST (the controller forgets every
+    pointer), pages freed, interrupts masked + freed, bus mastering off, domain dropped.
+  - Firmware handoff: OS-owned set, up to 1 s for the BIOS to let go, then forced; SMI enables
+    cleared with Linux's mask and pending SMI events acknowledged.
+  - Every wait is bounded by the clock (`usb::clock` falls back to a counter without a calibrated
+    TSC); a command that times out marks the controller *broken* (nothing more is sent). A
+    stalled endpoint is reset and its dequeue pointer moved past the abandoned TRBs. PORTSC writes
+    never set PED (RW1C: it would disable the port) and keep only PP/PIC/wake bits.
+  - Only HID boot interfaces are configured (keyboard: 8-byte reports diffed into Linux key
+    codes, error rollover ignored; mouse: buttons + relative motion + wheel). Other devices and
+    hubs are listed and their slots released. Unplugging releases held keys and buttons first.
+  - Input reaches nothing but `HID_QUEUE` (bounded, oldest dropped; `attestd` drains it only while
+    a sealed session has the focus) and, after boot, the console echo (never while sealed).
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
   own source. (`user/linux-test` is not in the workspace: it uses Smithay's `drm` crate so

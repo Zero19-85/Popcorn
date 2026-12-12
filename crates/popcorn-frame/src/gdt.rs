@@ -251,8 +251,9 @@ mod tests {
         assert_eq!(gdt[usize::from(selector::USER_DATA >> 3)], USER_DATA);
         assert_eq!(gdt[usize::from(selector::USER_CODE >> 3)], USER_CODE64);
         assert_eq!(gdt[usize::from(selector::TSS >> 3)..], tss_descriptor(0x1000, 103));
-        // SYSRET (64-bit): SS = STAR.base + 8, CS = STAR.base + 16, with base 0x10.
-        assert_eq!(selector::USER_DATA & !3, 0x10 + 8);
-        assert_eq!(selector::USER_CODE & !3, 0x10 + 16);
+        // SYSRET (64-bit): SS = STAR.base + 8, CS = STAR.base + 16, with base 0x13
+        // (RPL 3 in the base: AMD does not OR it into SS).
+        assert_eq!(selector::USER_DATA, 0x13 + 8);
+        assert_eq!(selector::USER_CODE, 0x13 + 16);
     }
 }

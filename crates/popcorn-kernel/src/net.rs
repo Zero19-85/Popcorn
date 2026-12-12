@@ -1,10 +1,12 @@
 //! The streaming mesh ([`popcorn_net_mesh`]).
 //!
-//! * Every modern VirtIO-Net function (up to [`MAX_NICS`]) is attached
-//!   behind its own IOMMU domain (refused without an enforcing IOMMU or
-//!   without `VIRTIO_F_ACCESS_PLATFORM`; fresh default-deny domain *before*
-//!   bus mastering; receive and transmit MSI-X entries on CPU 0) and given
-//!   the address `10.77.0.(i + 1)`. Its receive area (64 slots of 2 KiB,
+//! * Every modern VirtIO-Net function and every Realtek RTL8125 (together up
+//!   to [`MAX_NICS`], address order) is attached behind its own IOMMU domain
+//!   (refused without an enforcing IOMMU, and VirtIO-Net without
+//!   `VIRTIO_F_ACCESS_PLATFORM`; fresh default-deny domain *before* bus
+//!   mastering; VirtIO: receive and transmit MSI-X entries, RTL8125: one
+//!   MSI-X entry or MSI, all on CPU 0) and given the address
+//!   `10.77.0.(i + 1)`. Its receive area (64 slots of 2 KiB,
 //!   `SharedMemory`) is mapped rw- into its domain and posted to the device.
 //! * Agent `net` (child of `init`) serves `net.status`, `net.policy` and
 //!   `net.stream` in a new top-level `net` namespace; `init` holds the
@@ -44,12 +46,12 @@ use popcorn_ext::runtime::Verdict;
 use popcorn_frame::cpu;
 use popcorn_frame::pci::PciAddress;
 use popcorn_frame::shm::SharedMemory;
-use popcorn_net_mesh::hw::{self, Binding, HwDma, MmioTransport};
+use popcorn_net_mesh::hw::{self, Binding, HwNic};
 use popcorn_net_mesh::mesh::{Event, Mesh, Nic, NicInfo, StreamInfo};
 use popcorn_net_mesh::policy::{PolicyTable, Rule};
 use popcorn_net_mesh::service::{self, Entry, Grant, Request, Table};
 use popcorn_net_mesh::stream::Auth;
-use popcorn_net_mesh::{lane, virtio_net};
+use popcorn_net_mesh::{Link, NicDriver, lane, rtl8125, virtio_net};
 use popcorn_ring::{Reaper, RingError, Submitter};
 
 use crate::{ext, ipc, kprintln, platform};
@@ -64,7 +66,7 @@ const IDLE_PERIOD_NS: u64 = 50_000_000;
 /// `HELLO` retransmission period.
 const HELLO_PERIOD_NS: u64 = 20_000_000;
 
-type KMesh = Mesh<MmioTransport, HwDma>;
+type KMesh = Mesh<HwNic>;
 
 struct NetBus {
     agent: AgentId,
@@ -99,7 +101,41 @@ fn on_irq(_vector: u8, _cpu: usize) {
 }
 
 fn find() -> Vec<PciAddress> {
-    platform::devices().iter().map(|d| d.addr).filter(|a| hw::is_virtio_net(*a)).take(MAX_NICS).collect()
+    platform::devices()
+        .iter()
+        .map(|d| d.addr)
+        .filter(|a| hw::is_virtio_net(*a) || hw::is_rtl8125(*a))
+        .take(MAX_NICS)
+        .collect()
+}
+
+/// What the boot log and the hardware inventory show of a NIC.
+#[derive(Clone, Copy, Debug)]
+pub struct NicSummary {
+    /// PCI function.
+    pub addr: PciAddress,
+    /// Driver ("virtio-net", "rtl8125").
+    pub kind: &'static str,
+    /// RTL8125 chip family.
+    pub chip: Option<&'static str>,
+    /// MAC address.
+    pub mac: [u8; 6],
+    /// Physical link, read now.
+    pub link: Link,
+}
+
+/// Every attached NIC (link state read from the device now).
+pub fn summaries() -> Vec<NicSummary> {
+    let g = NET.lock();
+    let Some(n) = g.as_ref() else { return Vec::new() };
+    n.bindings
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let nic = n.mesh.nic(i)?.driver();
+            Some(NicSummary { addr: b.addr(), kind: nic.kind(), chip: nic.chip(), mac: nic.mac(), link: nic.link() })
+        })
+        .collect()
 }
 
 fn session_seed() -> [u8; 32] {
@@ -115,15 +151,22 @@ pub fn init() {
     let Some(caps) = ipc::boot_caps() else { return };
     let addrs = find();
     if addrs.is_empty() {
-        kprintln!("  net         no VirtIO-Net");
+        kprintln!("  net         no VirtIO-Net or RTL8125");
         return;
     }
     let Some(frames) = popcorn_mm::frames() else { return };
     let mut nics = Vec::new();
     let mut bindings = Vec::new();
     for (i, addr) in addrs.iter().enumerate() {
-        let cfg = virtio_net::Config { fallback_mac: [0x02, 0x50, 0x43, 0x4e, 0, i as u8 + 1], ..Default::default() };
-        let (driver, binding) = match hw::attach(*addr, frames, on_irq, IRQ_CPU, cfg) {
+        let attached = if hw::is_rtl8125(*addr) {
+            let cfg = rtl8125::Config { fallback_mac: [0x02, 0x50, 0x43, 0x52, 0x54, i as u8 + 1] };
+            hw::attach_rtl8125(*addr, frames, on_irq, IRQ_CPU, cfg).map(|(n, b)| (HwNic::Rtl8125(n), b))
+        } else {
+            let cfg =
+                virtio_net::Config { fallback_mac: [0x02, 0x50, 0x43, 0x4e, 0, i as u8 + 1], ..Default::default() };
+            hw::attach(*addr, frames, on_irq, IRQ_CPU, cfg).map(|(n, b)| (HwNic::Virtio(n), b))
+        };
+        let (driver, binding) = match attached {
             Ok(x) => x,
             Err(e) => {
                 kprintln!("  net         {}: not attached: {}", addr, e);
@@ -139,8 +182,7 @@ pub fn init() {
             Err(failed) => {
                 let (e, driver) = *failed;
                 kprintln!("  net         {}: receive area not set up: {}", addr, e);
-                let (t, d) = driver.shutdown();
-                binding.detach(t, d);
+                binding.detach(driver);
             }
         }
     }
@@ -177,10 +219,13 @@ pub fn init() {
     *INIT_CAPS.lock() = Some((net, pol));
     *SERVICE.lock() = Some((agent, to_agent, intents));
     #[allow(clippy::type_complexity)]
-    let report: Vec<(PciAddress, u16, [Option<u8>; 2], [u8; 6])> = bindings
+    let report: Vec<(PciAddress, u16, [Option<u8>; 2], [u8; 6], &'static str, Option<&'static str>, Link)> = bindings
         .iter()
         .zip(&nics)
-        .map(|(b, n)| (b.addr(), b.domain(), n.driver().msix_vectors(), n.driver().mac()))
+        .map(|(b, n)| {
+            let d = n.driver();
+            (b.addr(), b.domain(), d.irq_vectors(), d.mac(), d.kind(), d.chip(), d.link())
+        })
         .collect();
     let mesh = Mesh::new(nics, PolicyTable::with_defaults());
     let rules = mesh.policy.rules().len();
@@ -192,22 +237,38 @@ pub fn init() {
         Ok(t) => NETD.store(t.0, Ordering::Release),
         Err(e) => kprintln!("  net         \x1b[91mnetd not started: {:?}\x1b[0m", e),
     }
-    for (i, (addr, domain, msix, mac)) in report.iter().enumerate() {
-        kprintln!(
-            "  net         {} virtio-net {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} = 10.77.0.{}: IOMMU domain {}, bus mastering on, MSI-X rx {:?} tx {:?}, {} receive slots posted",
-            addr,
-            mac[0],
-            mac[1],
-            mac[2],
-            mac[3],
-            mac[4],
-            mac[5],
-            i + 1,
-            domain,
-            msix[0],
-            msix[1],
-            lane::RX_SLOTS
-        );
+    for (i, (addr, domain, irq, mac, kind, chip, link)) in report.iter().enumerate() {
+        let mac_text =
+            alloc::format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        match chip {
+            None => kprintln!(
+                "  net         {} {} {} = 10.77.0.{}: IOMMU domain {}, bus mastering on, MSI-X rx {:?} tx {:?}, {} receive slots posted",
+                addr,
+                kind,
+                mac_text,
+                i + 1,
+                domain,
+                irq[0],
+                irq[1],
+                lane::RX_SLOTS
+            ),
+            Some(chip) => kprintln!(
+                "  net         {} {} {} {} = 10.77.0.{}: IOMMU domain {}, bus mastering on, interrupt {:?}, {}, {} receive slots posted",
+                addr,
+                kind,
+                chip,
+                mac_text,
+                i + 1,
+                domain,
+                irq[0],
+                if link.up {
+                    alloc::format!("\x1b[92m{}\x1b[0m", link)
+                } else {
+                    alloc::format!("\x1b[93m{}\x1b[0m", link)
+                },
+                lane::RX_SLOTS
+            ),
+        }
     }
     kprintln!(
         "  net         agent {} serves net.status/net.policy/net.stream: {} NIC(s), {} telemetry blackhole rules",

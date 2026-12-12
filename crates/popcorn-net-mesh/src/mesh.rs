@@ -32,11 +32,14 @@ use popcorn_hal::hid::Stamper;
 use popcorn_ring::{Cqe, Server};
 
 use crate::lane::{self, Op};
+use crate::nic::{DriverStats, Link, NicDriver};
 use crate::policy::{Action, Direction, Packet, PolicyTable, Verdict};
 use crate::proto::{self, Endpoint, Parsed};
 use crate::stream::{self, Auth, Received, Session, StreamError};
-use crate::virtio_net::{self, VirtioNet};
-use crate::{Area, Dma, NetError, Transport, read_area, write_area, zero_area};
+use crate::{Area, Dma, NetError, read_area, write_area, zero_area};
+
+/// The shared-memory type of driver `N`'s DMA space.
+pub type AreaOf<N> = <<N as NicDriver>::Dma as Dma>::Area;
 
 /// `HELLO` retransmissions before a handshake gives up waiting.
 pub const MAX_HELLO: u32 = 64;
@@ -199,31 +202,31 @@ pub struct NicStats {
 }
 
 /// A NIC: driver, address and receive area.
-pub struct Nic<T: Transport, D: Dma> {
-    driver: VirtioNet<T, D>,
+pub struct Nic<N: NicDriver> {
+    driver: N,
     ip: [u8; 4],
-    area: D::Area,
+    area: AreaOf<N>,
     area_iova: u64,
     receiver: Option<u64>,
     held: BTreeSet<usize>,
     stats: NicStats,
 }
 
-impl<T: Transport, D: Dma> core::fmt::Debug for Nic<T, D> {
+impl<N: NicDriver> core::fmt::Debug for Nic<N> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Nic").field("driver", &self.driver).field("ip", &self.ip).finish()
+        f.debug_struct("Nic").field("kind", &self.driver.kind()).field("ip", &self.ip).finish()
     }
 }
 
 /// A NIC that could not be set up: why, and its driver (boxed: it is
 /// large) for the caller to shut down.
-pub type SetupFailed<T, D> = Box<(NetError, VirtioNet<T, D>)>;
+pub type SetupFailed<N> = Box<(NetError, N)>;
 
-impl<T: Transport, D: Dma> Nic<T, D> {
+impl<N: NicDriver> Nic<N> {
     /// Give `driver` address `ip`: allocate its receive area, map it rw-
     /// into the device's domain and post every slot. On failure the driver
     /// comes back (boxed: it is large) for the caller to shut down.
-    pub fn new(mut driver: VirtioNet<T, D>, ip: [u8; 4]) -> Result<Self, SetupFailed<T, D>> {
+    pub fn new(mut driver: N, ip: [u8; 4]) -> Result<Self, SetupFailed<N>> {
         if driver.rx_capacity() < lane::RX_SLOTS {
             return Err(Box::new((NetError::NotSupported, driver)));
         }
@@ -245,7 +248,7 @@ impl<T: Transport, D: Dma> Nic<T, D> {
 
     fn post(&mut self, slot: usize) -> Result<(), NetError> {
         let iova = self.area_iova + (slot * lane::SLOT) as u64;
-        self.driver.post_rx(iova, lane::SLOT as u32, slot as u64)
+        self.driver.post_slot(iova, lane::SLOT as u32, slot as u64)
     }
 
     /// Zero `slot` and post it again (nothing of the old frame survives).
@@ -254,12 +257,16 @@ impl<T: Transport, D: Dma> Nic<T, D> {
         let _ = self.post(slot);
     }
 
-    fn shutdown_inner(self) -> VirtioNet<T, D> {
+    fn shutdown_inner(mut self) -> N {
+        // Posted slots point into the area: stop the device before the
+        // area (and with it the slots) can go away.
+        self.driver.quiesce();
+        let _ = self.driver.dma_mut().unmap_area(self.area_iova, self.area.pages());
         self.driver
     }
 
     /// The driver.
-    pub fn driver(&self) -> &VirtioNet<T, D> {
+    pub fn driver(&self) -> &N {
         &self.driver
     }
 
@@ -269,31 +276,33 @@ impl<T: Transport, D: Dma> Nic<T, D> {
     }
 
     /// The receive area (handed to the receiving stream's client).
-    pub fn area(&self) -> &D::Area {
+    pub fn area(&self) -> &AreaOf<N> {
         &self.area
     }
 
     /// Reset the device, then unmap the receive area: the device can reach
-    /// nothing of it afterwards.
-    pub fn shutdown(self) -> (T, D) {
-        let Self { driver, area, area_iova, .. } = self;
-        let (t, mut dma) = driver.shutdown();
-        let _ = dma.unmap_area(area_iova, area.pages());
-        (t, dma)
+    /// nothing of it afterwards. The (stopped) driver comes back for the
+    /// caller to release.
+    pub fn shutdown(self) -> N {
+        self.shutdown_inner()
     }
 }
 
 /// What the kernel inspects of a NIC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NicInfo {
+    /// Driver ("virtio-net", "rtl8125").
+    pub kind: &'static str,
     /// MAC.
     pub mac: [u8; 6],
     /// IPv4 address.
     pub ip: [u8; 4],
-    /// MSI-X vectors (receive, transmit).
+    /// Interrupt vectors (receive, transmit; a shared vector twice).
     pub msix: [Option<u8>; 2],
+    /// Physical link.
+    pub link: Link,
     /// Driver counters.
-    pub driver: virtio_net::Stats,
+    pub driver: DriverStats,
     /// Mesh counters.
     pub stats: NicStats,
     /// Receive slots posted to the device.
@@ -324,26 +333,26 @@ pub struct StreamInfo {
 }
 
 /// The data plane.
-pub struct Mesh<T: Transport, D: Dma> {
-    nics: Vec<Nic<T, D>>,
+pub struct Mesh<N: NicDriver> {
+    nics: Vec<Nic<N>>,
     /// The blackhole rules.
     pub policy: PolicyTable,
-    streams: BTreeMap<u64, StreamState<D::Area>>,
+    streams: BTreeMap<u64, StreamState<AreaOf<N>>>,
     clock: Stamper,
     ident: u16,
     /// Kernel-generated handshake frames waiting to be judged and sent.
     control: Vec<(u64, Vec<u8>)>,
 }
 
-impl<T: Transport, D: Dma> core::fmt::Debug for Mesh<T, D> {
+impl<N: NicDriver> core::fmt::Debug for Mesh<N> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Mesh").field("nics", &self.nics.len()).field("streams", &self.streams.len()).finish()
     }
 }
 
-impl<T: Transport, D: Dma> Mesh<T, D> {
+impl<N: NicDriver> Mesh<N> {
     /// A mesh over `nics` with `policy`.
-    pub fn new(nics: Vec<Nic<T, D>>, policy: PolicyTable) -> Self {
+    pub fn new(nics: Vec<Nic<N>>, policy: PolicyTable) -> Self {
         Self { nics, policy, streams: BTreeMap::new(), clock: Stamper::default(), ident: 0, control: Vec::new() }
     }
 
@@ -353,7 +362,7 @@ impl<T: Transport, D: Dma> Mesh<T, D> {
     }
 
     /// NIC `i`.
-    pub fn nic(&self, i: usize) -> Option<&Nic<T, D>> {
+    pub fn nic(&self, i: usize) -> Option<&Nic<N>> {
         self.nics.get(i)
     }
 
@@ -361,9 +370,11 @@ impl<T: Transport, D: Dma> Mesh<T, D> {
     pub fn nic_info(&self, i: usize) -> Option<NicInfo> {
         let n = self.nics.get(i)?;
         Some(NicInfo {
+            kind: n.driver.kind(),
             mac: n.driver.mac(),
             ip: n.ip,
-            msix: n.driver.msix_vectors(),
+            msix: n.driver.irq_vectors(),
+            link: n.driver.link(),
             driver: n.driver.stats(),
             stats: n.stats,
             posted: n.driver.rx_posted(),
@@ -393,7 +404,7 @@ impl<T: Transport, D: Dma> Mesh<T, D> {
 
     /// Stream `id`'s transmit area and its NIC's receive area (if it
     /// receives).
-    pub fn areas(&self, id: u64) -> Option<(D::Area, Option<D::Area>)> {
+    pub fn areas(&self, id: u64) -> Option<(AreaOf<N>, Option<AreaOf<N>>)> {
         let s = self.streams.get(&id)?;
         let rx = s.spec.receive.then(|| self.nics[s.spec.nic].area.clone());
         Some((s.tx_area.clone(), rx))
@@ -412,7 +423,7 @@ impl<T: Transport, D: Dma> Mesh<T, D> {
         id: u64,
         owner: AgentId,
         spec: StreamSpec,
-        tx_area: D::Area,
+        tx_area: AreaOf<N>,
         server: Server,
         rng: &mut dyn FnMut(&mut [u8]),
         tsc: u64,
@@ -446,7 +457,7 @@ impl<T: Transport, D: Dma> Mesh<T, D> {
     /// Close stream `id`: its NIC stops delivering to it and every receive
     /// slot its client held is zeroed and posted again. Returns the lane
     /// server (the caller destroys the ring) and the transmit area.
-    pub fn close(&mut self, id: u64) -> Option<(Option<Server>, D::Area, StreamStats)> {
+    pub fn close(&mut self, id: u64) -> Option<(Option<Server>, AreaOf<N>, StreamStats)> {
         let s = self.streams.remove(&id)?;
         self.control.retain(|(sid, _)| *sid != id);
         let nic = &mut self.nics[s.spec.nic];
@@ -777,8 +788,9 @@ impl<T: Transport, D: Dma> Mesh<T, D> {
         event
     }
 
-    /// Shut every NIC down (devices reset, receive areas unmapped).
-    pub fn shutdown(self) -> Vec<(T, D)> {
+    /// Shut every NIC down (devices reset, receive areas unmapped); the
+    /// stopped drivers come back.
+    pub fn shutdown(self) -> Vec<N> {
         self.nics.into_iter().map(Nic::shutdown).collect()
     }
 }

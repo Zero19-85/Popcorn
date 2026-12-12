@@ -1,4 +1,5 @@
-//! Platform self-tests: SMP bring-up, per-CPU tables, x2APIC timer + IPIs,
+//! Platform self-tests: SMP bring-up, per-CPU tables, LAPIC (x2APIC or
+//! xAPIC MMIO) timer + IPIs,
 //! cross-CPU TLB shootdown, IRQ-safe locks, topology, and the IOMMU DMA
 //! firewall (features `selftest-smp` / `selftest-iommu`).
 
@@ -117,31 +118,50 @@ pub fn smp() {
     assert!(distinct(cpus.iter().map(|c| u64::from(c.apic_id))), "selftest: duplicate APIC IDs");
     kprintln!("selftest: {} CPUs online, each with its own GDT, TSS (RSP0 + IST1-3) and GS base", n);
 
-    // x2APIC timer on every CPU.
+    // LAPIC timer on every CPU (x2APIC MSRs or the xAPIC MMIO page).
+    let mode = apic::mode().expect("selftest: APIC mode");
     let before: Vec<u64> = smp::cpus().map(|c| c.ticks).collect();
     let ok = wait_until(2000, || smp::cpus().zip(&before).all(|(c, b)| c.ticks >= b + 20));
     let after: Vec<u64> = smp::cpus().map(|c| c.ticks - before[c.index]).collect();
     assert!(ok, "selftest: timer ticks missing: {after:?}");
-    kprintln!("selftest: x2APIC timer ticking on every CPU ({} Hz, +{:?} ticks)", platform::TICK_HZ, after);
+    kprintln!("selftest: {} timer ticking on every CPU ({} Hz, +{:?} ticks)", mode.name(), platform::TICK_HZ, after);
 
-    // IPIs on an allocated vector, to every CPU including the sender.
-    // One round at a time: a fixed IPI to a vector that is still pending in
-    // the target's IRR merges with it (one IRR bit per vector).
-    let v = irq::alloc_vector(count_ipi).expect("selftest: vector");
-    for round in 1..=10 {
-        for c in 0..n {
-            apic::send_ipi(c, v).expect("selftest: send_ipi");
+    // IPIs and shootdowns three times: the third run must leave every count
+    // as the second did.
+    let mut second = None;
+    for run in 1..=3 {
+        ipis(n);
+        tlb_shootdown(n);
+        let u = usage();
+        match run {
+            2 => second = Some(u),
+            3 => assert_eq!(Some(u), second, "selftest: IPI/shootdown run 3 changed the counts"),
+            _ => {}
         }
-        let ok = wait_until(2000, || (0..n).all(|c| IPI_HITS[c].load(Ordering::Relaxed) == round));
-        let hits: Vec<u64> = (0..n).map(|c| IPI_HITS[c].load(Ordering::Relaxed)).collect();
-        assert!(ok, "selftest: IPIs lost in round {round}: {hits:?}");
     }
-    assert_eq!(apic::send_ipi(1, 14), Err(apic::ApicError::BadVector), "selftest: exception vector accepted");
-    assert_eq!(apic::send_ipi(1, 0xf0), Err(apic::ApicError::BadVector), "selftest: frame vector accepted");
-    assert!(irq::free_vector(v));
-    kprintln!("selftest: IPIs delivered: 10 per CPU on vector {:#x}; exception/frame vectors refused", v);
+    let u = second.expect("run 2");
+    kprintln!(
+        "selftest: {} IPIs + TLB shootdowns: 3 runs, the third left every count as the second ({} owned frames, {} page tables, {} heap blocks): zero leaks",
+        mode.name(),
+        u.0,
+        u.1,
+        u.2
+    );
+    if let apic::Mode::XApic { base } = mode {
+        assert_eq!(apic::icr_timeouts(), 0, "selftest: xAPIC ICR stayed busy");
+        assert!(
+            popcorn_frame::mmio::claims()
+                .iter()
+                .any(|&(s, e, o)| s == base && e == base + 4096 && o == popcorn_frame::mmio::Owner::LocalApic),
+            "selftest: xAPIC page not claimed"
+        );
+        kprintln!(
+            "selftest: xAPIC MMIO page {:#x} claimed by the frame (UC, rw-, NX); every ICR send completed (delivery status clear), {} IPIs sent",
+            base,
+            apic::ipis_sent()
+        );
+    }
 
-    tlb_shootdown(n);
     irq_safe_lock(n);
     bus_master_needs_iommu();
 
@@ -157,6 +177,38 @@ pub fn smp() {
         pairs
     );
     kprintln!("selftest: smp OK");
+}
+
+/// IPIs on an allocated vector, to every CPU including the sender. One
+/// round at a time: a fixed IPI to a vector that is still pending in the
+/// target's IRR merges with it (one IRR bit per vector).
+fn ipis(n: usize) {
+    for hits in IPI_HITS.iter().take(n) {
+        hits.store(0, Ordering::Relaxed);
+    }
+    let v = irq::alloc_vector(count_ipi).expect("selftest: vector");
+    for round in 1..=10 {
+        for c in 0..n {
+            apic::send_ipi(c, v).expect("selftest: send_ipi");
+        }
+        let ok = wait_until(2000, || (0..n).all(|c| IPI_HITS[c].load(Ordering::Relaxed) == round));
+        let hits: Vec<u64> = (0..n).map(|c| IPI_HITS[c].load(Ordering::Relaxed)).collect();
+        assert!(ok, "selftest: IPIs lost in round {round}: {hits:?}");
+    }
+    assert_eq!(apic::send_ipi(1, 14), Err(apic::ApicError::BadVector), "selftest: exception vector accepted");
+    assert_eq!(apic::send_ipi(1, 0xf0), Err(apic::ApicError::BadVector), "selftest: frame vector accepted");
+    assert!(irq::free_vector(v));
+    kprintln!("selftest: IPIs delivered: 10 per CPU on vector {:#x}; exception/frame vectors refused", v);
+}
+
+/// (owned frames, page tables, live heap blocks) after a heap trim.
+fn usage() -> (u64, u64, u64) {
+    if let Some(h) = popcorn_mm::heap() {
+        h.trim(0);
+    }
+    let census = popcorn_frame::mem::census();
+    let h = popcorn_mm::heap().map(|h| h.stats()).unwrap_or_default();
+    (census.owned, census.page_tables, h.allocs - h.frees)
 }
 
 /// A stale-translation check that only passes if `paging::unmap` shoots

@@ -10,7 +10,9 @@
 //!
 //! * Receive queue 0: the caller posts device-writable buffers
 //!   ([`VirtioNet::post_rx`], each tagged with a token) — in the mesh these
-//!   are slots of a NIC's receive area, a shared memory region mapped rw-
+//!   are slots of a NIC's receive area (posted `RX_FRAME - HDR_LEN` bytes in,
+//!   so the header ends and the frame starts at the 16-byte-aligned
+//!   [`lane::RX_FRAME`]), a shared memory region mapped rw-
 //!   into the device's IOMMU domain, so a frame lands where the lane client
 //!   reads it (zero-copy). Completions come back by token
 //!   ([`VirtioNet::poll_rx`]); a completion naming a buffer that is not in
@@ -24,6 +26,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::lane;
+use crate::nic::{Link, NicDriver};
 use crate::virtqueue::{Buffer, MAX_QUEUE_SIZE, SplitQueue};
 use crate::{Dma, InterruptRouter, NetError, PAGE, Transport, Window};
 
@@ -94,31 +98,10 @@ impl Default for Config {
     }
 }
 
-/// Counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stats {
-    /// Frames handed to the device.
-    pub tx_frames: u64,
-    /// Bytes handed to the device.
-    pub tx_bytes: u64,
-    /// Frames received.
-    pub rx_frames: u64,
-    /// Bytes received.
-    pub rx_bytes: u64,
-    /// Bogus or runt completions refused.
-    pub bad: u64,
-    /// Sends refused for lack of a transmit buffer.
-    pub tx_full: u64,
-}
-
+/// Counters (the mesh's common driver counters).
+pub use crate::nic::DriverStats as Stats;
 /// A completed receive buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RxDone {
-    /// The token it was posted with.
-    pub token: u64,
-    /// Frame bytes after the header (0: runt or malformed completion).
-    pub len: usize,
-}
+pub use crate::nic::RxDone;
 
 /// A running VirtIO-Net function.
 pub struct VirtioNet<T: Transport, D: Dma> {
@@ -481,5 +464,56 @@ impl<T: Transport, D: Dma> VirtioNet<T, D> {
     pub fn shutdown(mut self) -> (T, D) {
         let _ = self.reset();
         self.teardown()
+    }
+}
+
+impl<T: Transport, D: Dma> NicDriver for VirtioNet<T, D> {
+    type Dma = D;
+
+    fn kind(&self) -> &'static str {
+        "virtio-net"
+    }
+    fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+    fn irq_vectors(&self) -> [Option<u8>; 2] {
+        self.msix
+    }
+    fn stats(&self) -> Stats {
+        self.stats
+    }
+    fn rx_capacity(&self) -> usize {
+        VirtioNet::rx_capacity(self)
+    }
+    fn rx_posted(&self) -> usize {
+        VirtioNet::rx_posted(self)
+    }
+    fn dma(&self) -> &D {
+        &self.dma
+    }
+    fn dma_mut(&mut self) -> &mut D {
+        &mut self.dma
+    }
+    fn post_slot(&mut self, slot_iova: u64, len: u32, token: u64) -> Result<(), NetError> {
+        const SKIP: u32 = (lane::RX_FRAME - HDR_LEN) as u32;
+        let len = len.checked_sub(SKIP).ok_or(NetError::Invalid)?;
+        self.post_rx(slot_iova + u64::from(SKIP), len, token)
+    }
+    fn poll_rx(&mut self) -> Vec<RxDone> {
+        VirtioNet::poll_rx(self)
+    }
+    fn poll_tx(&mut self) -> usize {
+        VirtioNet::poll_tx(self)
+    }
+    fn send(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        VirtioNet::send(self, frame)
+    }
+    /// Without `VIRTIO_NET_F_STATUS` (not negotiated) the link is always up;
+    /// the device reports no speed.
+    fn link(&self) -> Link {
+        Link { up: true, mbps: 0, full_duplex: true }
+    }
+    fn quiesce(&mut self) {
+        let _ = self.reset();
     }
 }

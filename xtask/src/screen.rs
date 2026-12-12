@@ -1,6 +1,7 @@
-//! Screenshots for the GPU self-tests: a QMP `screendump` of a display
-//! device while the guest holds its picture, and the pixel check of the
-//! resulting PPM against the pattern `lxtest drm` draws.
+//! QMP helpers for the self-tests: a `screendump` of a display device while
+//! the guest holds its picture (GPU self-tests) and the pixel check of the
+//! resulting PPM against the pattern `lxtest drm` draws; keyboard and mouse
+//! input injected when the xHCI self-test is ready for it.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -45,8 +46,11 @@ fn command(stream: &mut UnixStream, reader: &mut impl BufRead, json: &str) -> Re
     }
 }
 
-/// Screendump display device `device` into `out` (PPM) over the QMP socket.
-pub fn screendump(socket: &Path, device: &str, out: &Path) -> Result<(), String> {
+/// What the xHCI self-test prints (then the run number) when it waits
+/// for input.
+pub const HID_READY: &str = "selftest: xhci ready for input, run";
+
+fn connect(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>), String> {
     let mut stream = UnixStream::connect(socket).map_err(|e| format!("qmp connect {}: {e}", socket.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
@@ -56,6 +60,39 @@ pub fn screendump(socket: &Path, device: &str, out: &Path) -> Result<(), String>
         return Err(format!("qmp: unexpected greeting {greeting:?}"));
     }
     command(&mut stream, &mut reader, r#"{"execute":"qmp_capabilities"}"#)?;
+    Ok((stream, reader))
+}
+
+/// Move the guest's USB mouse by (+20, -10) and click it, then type `hi!`
+/// and Enter on its USB keyboard (what `usbtest.rs` waits for).
+pub fn inject_input(socket: &Path) -> Result<(), String> {
+    let (mut stream, mut reader) = connect(socket)?;
+    let pause = || std::thread::sleep(Duration::from_millis(150));
+    let mut send = |events: &str| {
+        command(
+            &mut stream,
+            &mut reader,
+            &format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{events}]}}}}"#),
+        )
+    };
+    send(r#"{"type":"rel","data":{"axis":"x","value":20}},{"type":"rel","data":{"axis":"y","value":-10}}"#)?;
+    pause();
+    send(r#"{"type":"btn","data":{"down":true,"button":"left"}}"#)?;
+    pause();
+    send(r#"{"type":"btn","data":{"down":false,"button":"left"}}"#)?;
+    pause();
+    for keys in [&["h"][..], &["i"], &["shift", "1"], &["ret"]] {
+        let list: Vec<String> = keys.iter().map(|k| format!(r#"{{"type":"qcode","data":"{k}"}}"#)).collect();
+        let req = format!(r#"{{"execute":"send-key","arguments":{{"keys":[{}],"hold-time":60}}}}"#, list.join(","));
+        command(&mut stream, &mut reader, &req)?;
+        pause();
+    }
+    Ok(())
+}
+
+/// Screendump display device `device` into `out` (PPM) over the QMP socket.
+pub fn screendump(socket: &Path, device: &str, out: &Path) -> Result<(), String> {
+    let (mut stream, mut reader) = connect(socket)?;
     let _ = std::fs::remove_file(out);
     let req =
         format!(r#"{{"execute":"screendump","arguments":{{"filename":"{}","device":"{}"}}}}"#, out.display(), device);

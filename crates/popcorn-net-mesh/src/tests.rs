@@ -124,7 +124,7 @@ struct World {
     rings: Rings,
     svc: AgentId,
     client: AgentId,
-    mesh: Mesh<SimNet, SimDma>,
+    mesh: Mesh<Drv>,
     hub: Vec<SimHandle>,
     dmas: Vec<SimDma>,
     tsc: u64,
@@ -505,7 +505,9 @@ mod mesh {
         let dmas = w.dmas.clone();
         let rx_areas: Vec<SimArea> = (0..2).map(|i| w.mesh.nic(i).unwrap().area().clone()).collect();
         drop((a, b));
-        for (_t, _d) in w.mesh.shutdown() {}
+        for d in w.mesh.shutdown() {
+            drop(d.shutdown());
+        }
         for d in &dmas {
             assert_eq!((d.pages(), d.mapped()), (0, 0));
         }

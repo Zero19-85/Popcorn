@@ -401,7 +401,7 @@ pub struct Dmar {
     pub host_address_width: u8,
     /// Platform supports interrupt remapping.
     pub interrupt_remapping: bool,
-    /// Firmware asks the OS not to use x2APIC (ignored: Popcorn is x2APIC-only).
+    /// Firmware asks the OS not to use x2APIC (ignored: Popcorn uses x2APIC whenever CPUID offers it).
     pub x2apic_opt_out: bool,
     /// DMA control opt-in (platform wants DMA protection kept on).
     pub dma_ctrl_opt_in: bool,

@@ -2,11 +2,17 @@
 //!
 //! Popcorn's low-latency streaming mesh, in safe Rust:
 //!
+//! * [`nic`]: the [`NicDriver`] interface the mesh runs on (receive slots
+//!   with the frame at a fixed offset, copy-once transmit, link state).
 //! * [`virtio_net`]: a VirtIO-Net 1.x driver (modern PCI, split virtqueues,
 //!   receive queue 0 / transmit queue 1, one MSI-X entry each) generic over a
 //!   [`Transport`], [`Dma`] memory and an [`InterruptRouter`]. It **requires**
 //!   `VIRTIO_F_VERSION_1` and `VIRTIO_F_ACCESS_PLATFORM` (without the latter
 //!   the device would DMA by physical address, around the IOMMU).
+//! * [`rtl8125`]: a Realtek RTL8125 2.5GbE driver (10ec:8125) generic over
+//!   its [`rtl8125::Regs`] and [`Dma`]: soft reset, MAC from the backup
+//!   registers, 64-bit descriptor rings (fixed per-index tables, wrap at
+//!   `RingEnd`), one MSI-X / MSI vector, PHY link status 10..2500 Mbit/s.
 //! * [`hw`]: the binding to `popcorn-frame`: VirtIO PCI windows, an
 //!   IOMMU-enforced `DmaSpace` (a fresh default-deny domain the function is
 //!   attached to *before* bus mastering is turned on) and MSI-X.
@@ -40,8 +46,12 @@ extern crate alloc;
 pub mod hw;
 pub mod lane;
 pub mod mesh;
+pub mod nic;
 pub mod policy;
 pub mod proto;
+pub mod rtl8125;
+#[cfg(test)]
+mod rtl_tests;
 pub mod service;
 #[cfg(test)]
 mod sim;
@@ -53,6 +63,8 @@ pub mod virtqueue;
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
+
+pub use nic::{DriverStats, Link, NicDriver, RxDone};
 
 /// Bytes per page of DMA memory.
 pub const PAGE: u64 = 4096;

@@ -24,7 +24,7 @@ use popcorn_mm::{Bytes, MemoryStats};
 
 use crate::attest::{self, TpmStatus};
 use crate::platform::{self, WallSource};
-use crate::{hv, kprintln};
+use crate::{hv, kprintln, net, usb};
 
 /// Heading line (`cargo xtask selftest usb` looks for it).
 pub const HEADING: &str = "hardware inventory";
@@ -48,6 +48,7 @@ pub fn print(boot: &BootInfo) {
     cpu_lines();
     memory_line(boot);
     security_lines();
+    device_lines();
     pci_lines(cols);
     kprintln!("\x1b[96m{}\x1b[0m", rule);
 }
@@ -188,6 +189,60 @@ fn security_lines() {
         );
     }
     kprintln!("  virt        {}", virt);
+}
+
+/// Bound drivers: USB input devices, every attached NIC with its MAC and
+/// live link.
+fn device_lines() {
+    for c in usb::summaries() {
+        let hid: Vec<alloc::string::String> = c
+            .devices
+            .iter()
+            .filter(|d| d.keyboards + d.mice > 0)
+            .map(|d| {
+                alloc::format!(
+                    "{} {:04x}:{:04x}{}",
+                    d.kind(),
+                    d.vendor,
+                    d.product,
+                    d.name.as_ref().map_or(alloc::string::String::new(), |n| alloc::format!(" \"{}\"", n))
+                )
+            })
+            .collect();
+        let others = c.devices.len() - hid.len();
+        kprintln!(
+            "  usb         {}: {}{}",
+            c.addr,
+            if hid.is_empty() { alloc::string::String::from("no HID device") } else { hid.join(", ") },
+            if others > 0 { alloc::format!(" (+{} other)", others) } else { alloc::string::String::new() }
+        );
+    }
+    let nics = net::summaries();
+    if nics.is_empty() {
+        kprintln!("  ethernet    no NIC attached");
+    }
+    for n in &nics {
+        let m = n.mac;
+        let link = if n.link.up {
+            alloc::format!("\x1b[92m{}\x1b[0m", n.link)
+        } else {
+            alloc::format!("\x1b[93m{}\x1b[0m", n.link)
+        };
+        kprintln!(
+            "  ethernet    {} {}{}{} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, {}",
+            n.addr,
+            n.kind,
+            if n.chip.is_some() { " " } else { "" },
+            n.chip.unwrap_or(""),
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4],
+            m[5],
+            link
+        );
+    }
 }
 
 fn pci_lines(cols: usize) {

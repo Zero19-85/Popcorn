@@ -58,6 +58,14 @@ pub trait HidSource {
     fn name(&self) -> &'static str;
     /// Reports that arrived since the last poll.
     fn poll(&mut self, out: &mut Vec<RawInput>);
+    /// Reports with the TSC at which each arrived. Sources that queue
+    /// input as the hardware delivers it (USB) override this to report
+    /// arrival times; the default reads [`poll`](Self::poll) at `now`.
+    fn poll_timed(&mut self, now: u64, out: &mut Vec<(RawInput, u64)>) {
+        let mut raw = Vec::new();
+        self.poll(&mut raw);
+        out.extend(raw.into_iter().map(|r| (r, now)));
+    }
 }
 
 /// Stamps raw input with the timestamp counter, monotonically.

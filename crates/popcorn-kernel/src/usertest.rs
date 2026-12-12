@@ -305,7 +305,11 @@ pub fn user() {
         assert!((CODE_VA..CODE_VA + code_len).contains(&ctx.regs.rip), "selftest: preempted outside the program");
         last = ctx.regs.rbx;
     }
-    kprintln!("selftest: Ring 3 spin loop preempted 5x by the x2APIC timer and resumed (counter {})", last);
+    kprintln!(
+        "selftest: Ring 3 spin loop preempted 5x by the {} timer and resumed (counter {})",
+        popcorn_frame::apic::mode().map_or("LAPIC", |m| m.name()),
+        last
+    );
 
     // ---- Refusals ----
     let mut bad = UserContext::new(kernel_va, STACK_TOP);

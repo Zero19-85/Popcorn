@@ -54,6 +54,9 @@ mod storage;
 #[cfg(feature = "selftest-nvme")]
 mod storagetest;
 mod trap;
+mod usb;
+#[cfg(feature = "selftest-xhci")]
+mod usbtest;
 #[cfg(feature = "selftest")]
 mod usertest;
 #[cfg(feature = "selftest-win")]
@@ -119,6 +122,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
     platform::init_smp();
     platform::init_ring3();
     ipc::init();
+    usb::init();
     attest::init();
     storage::init();
     gpu::init();
@@ -140,6 +144,13 @@ fn kmain(boot: &'static BootInfo) -> ! {
     // serial console) this is the diagnostic view.
     inventory::print(boot);
     kprintln!();
+    // With a USB keyboard, a normal boot stays live: the BSP keeps
+    // scheduling (usbd, the controllers' interrupts) and echoes typing.
+    #[cfg(not(feature = "selftest"))]
+    if usb::keyboard_attached() {
+        kprintln!("\x1b[92m{}.\x1b[0m Live key test: type on the USB keyboard.", BOOT_COMPLETE);
+        usb::serve_console();
+    }
     kprintln!("\x1b[92m{}.\x1b[0m Halting BSP.", BOOT_COMPLETE);
     stop(Outcome::Finished)
 }

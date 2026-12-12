@@ -145,6 +145,7 @@ dependencies = [
  "popcorn-nvme",
  "popcorn-ring",
  "popcorn-snap",
+ "popcorn-usb",
  "popcorn-win32-rs",
 ]
 
@@ -230,6 +231,15 @@ dependencies = [
  "popcorn-cap",
  "popcorn-crypto",
  "popcorn-ring",
+]
+
+[[package]]
+name = "popcorn-usb"
+version = "3.0.0"
+dependencies = [
+ "popcorn-frame",
+ "popcorn-hal",
+ "popcorn-iommu",
 ]
 
 [[package]]

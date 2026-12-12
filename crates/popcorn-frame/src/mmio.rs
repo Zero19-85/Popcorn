@@ -6,7 +6,9 @@
 //!   kernel, framebuffer, bad), so a device mapping can never alias memory
 //!   Rust objects live in;
 //! * lies beyond the CPU's physical address width;
-//! * overlaps the MSI doorbell window `0xFEE0_0000..0xFEF0_0000`;
+//! * overlaps the MSI doorbell window `0xFEE0_0000..0xFEF0_0000` (the one
+//!   exception is the frame's own xAPIC register page,
+//!   [`MmioRegion::claim_local_apic`], which lives there);
 //! * overlaps another claim (IOMMU registers, ECAM, I/O APIC, a BAR...).
 //!
 //! The resulting [`MmioRegion`] is uncached, rw-, NX and accessed only with
@@ -40,6 +42,8 @@ pub enum Owner {
     Tpm,
     /// The HPET register block (a calibration reference clock).
     Hpet,
+    /// The local APIC's xAPIC register page (frame-internal, permanent).
+    LocalApic,
 }
 
 /// Why a claim was refused.
@@ -66,14 +70,19 @@ fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
 }
 
 fn check(start: u64, end: u64) -> Result<(), MmioError> {
+    if overlaps((start, end), MSI_WINDOW) {
+        return Err(MmioError::MsiWindow);
+    }
+    check_not_ram(start, end)
+}
+
+/// Every check of [`check`] but the MSI window.
+fn check_not_ram(start: u64, end: u64) -> Result<(), MmioError> {
     if end <= start {
         return Err(MmioError::BadRange);
     }
     if end > 1u64 << crate::cpu::phys_addr_bits() {
         return Err(MmioError::BeyondPhysical);
-    }
-    if overlaps((start, end), MSI_WINDOW) {
-        return Err(MmioError::MsiWindow);
     }
     let info = boot::info().ok_or(MmioError::MapFailed)?;
     let ram = |k: MemoryKind| !matches!(k, MemoryKind::Reserved | MemoryKind::Unknown(_));
@@ -97,6 +106,25 @@ impl MmioRegion {
     pub(crate) fn claim(pa: u64, len: u64, owner: Owner) -> Result<Self, MmioError> {
         let end = pa.checked_add(len).ok_or(MmioError::BadRange)?;
         check(pa, end)?;
+        Self::claim_checked(pa, end, owner)
+    }
+
+    /// Claim the xAPIC register page at `pa` (4 KiB-aligned), for the
+    /// frame's `apic` only. It normally sits at `0xFEE0_0000`, inside the MSI
+    /// window that [`claim`](Self::claim) refuses to everyone else; every
+    /// other check still applies, and the claim (`Owner::LocalApic`) keeps
+    /// any later claim or alias off the page.
+    pub(crate) fn claim_local_apic(pa: u64) -> Result<Self, MmioError> {
+        if !pa.is_multiple_of(4096) {
+            return Err(MmioError::BadRange);
+        }
+        let end = pa.checked_add(4096).ok_or(MmioError::BadRange)?;
+        check_not_ram(pa, end)?;
+        Self::claim_checked(pa, end, Owner::LocalApic)
+    }
+
+    fn claim_checked(pa: u64, end: u64, owner: Owner) -> Result<Self, MmioError> {
+        let len = end - pa;
         {
             let mut claims = CLAIMS.lock();
             if let Some(&(_, _, o)) = claims.iter().find(|&&(s, e, _)| overlaps((s, e), (pa, end))) {
@@ -134,6 +162,11 @@ impl MmioRegion {
             *slot = (off, off.saturating_add(len));
         }
         self
+    }
+
+    /// Virtual address of the mapping (frame-internal).
+    pub(crate) fn va(&self) -> u64 {
+        self.va
     }
 
     /// Physical base.

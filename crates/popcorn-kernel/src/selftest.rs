@@ -146,6 +146,8 @@ pub fn run() {
     crate::meshtest::run();
     #[cfg(feature = "selftest-usb")]
     crate::bringuptest::run();
+    #[cfg(feature = "selftest-xhci")]
+    crate::usbtest::run();
 
     #[cfg(feature = "selftest-thread-stack-overflow")]
     {

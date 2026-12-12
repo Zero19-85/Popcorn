@@ -31,7 +31,7 @@ selftest-vm-unmap-fault = ["selftest"]  # touch a page after unmap -> #PF (not-p
 selftest-heap = ["selftest"]            # Vec/Box/BTreeMap/Arc on the frame-validated heap; trim
 selftest-agents = ["selftest"]          # two agents in two processes: context switch, CR3, caps, budgets
 selftest-thread-stack-overflow = ["selftest"]  # kernel thread recursion -> guard -> #DF on IST1
-selftest-smp = ["selftest"]             # APs online, per-CPU tables, x2APIC ticks, IPIs, TLB shootdown, IRQ-safe locks
+selftest-smp = ["selftest"]             # APs online, per-CPU tables, local APIC ticks, IPIs, TLB shootdown, IRQ-safe locks
 selftest-iommu = ["selftest"]           # IOMMU default deny, domains, read-only IOVAs, detach, MSI/MSI-X routing
 selftest-ring = ["selftest"]            # cross-CPU zero-copy SPSC/MPSC ring throughput, capability-gated endpoints
 selftest-bus = ["selftest"]             # intent dispatch between two capability-scoped agents on two CPUs, audit
@@ -46,6 +46,7 @@ selftest-adapt = ["selftest"]            # Native Win32 fast paths + Borg soft-s
 selftest-hv = ["selftest"]               # Type-1 hypervisor: hv.* intents, the same guest on AMD-V (VMRUN + nested paging) and the emulated vCPU, rogue guests stopped + audited, edu passed through behind its own IOMMU domain (rogue DMA to host RAM blocked), a spinning guest preempted, zero leaks
 selftest-mesh = ["selftest"]             # streaming mesh: two VirtIO-Net NICs behind the IOMMU on a QEMU hub, ML-KEM sessions, zero-copy TSC-stamped frames over ring lanes, telemetry blackholed in Ring 0 (policy + Wasm filter hook) and audited, refusals, zero leaks
 selftest-snap = ["selftest"]             # Live checkpoints: freeze a Ring-3 process, capture registers/pages/fds + a PopcornFS scope, mutate, rewind, fork, BLAKE3 tamper rejection, zero leaks
+selftest-xhci = ["selftest"]             # xHCI + HID under the IOMMU: BIOS handoff, rings (wrap), USB keyboard + mouse enumerated, QMP-injected keys and motion decoded and TSC-stamped, rogue DMA blocked + logged, zero leaks
 selftest-usb = ["selftest"]              # bare-metal bring-up from the raw USB image (xHCI stick): CMOS RTC wall clock, HPET rate vs. TSC, xHCI enumerated, hardware inventory
 selftest-linux = ["selftest"]           # Linux personality: a static musl ELF from PopcornFS (execve, pipes, /proc, mmap, futex, threads), run twice, zero leaks
 
@@ -73,6 +74,7 @@ popcorn-win32-rs.workspace = true
 popcorn-adapt.workspace = true
 popcorn-hv.workspace = true
 popcorn-net-mesh.workspace = true
+popcorn-usb.workspace = true
 
 [lints]
 workspace = true

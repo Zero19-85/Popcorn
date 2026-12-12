@@ -21,6 +21,7 @@ members = [
     "crates/popcorn-adapt",
     "crates/popcorn-hv",
     "crates/popcorn-net-mesh",
+    "crates/popcorn-usb",
     "crates/popcorn-fs",
     "crates/popcorn-linux-abi",
     "crates/popcorn-console",
@@ -50,6 +51,7 @@ default-members = [
     "crates/popcorn-adapt",
     "crates/popcorn-hv",
     "crates/popcorn-net-mesh",
+    "crates/popcorn-usb",
     "crates/popcorn-fs",
     "crates/popcorn-linux-abi",
     "crates/popcorn-console",
@@ -90,6 +92,7 @@ popcorn-win32-rs = { path = "crates/popcorn-win32-rs" }
 popcorn-adapt = { path = "crates/popcorn-adapt" }
 popcorn-hv = { path = "crates/popcorn-hv" }
 popcorn-net-mesh = { path = "crates/popcorn-net-mesh" }
+popcorn-usb = { path = "crates/popcorn-usb" }
 popcorn-linux-abi = { path = "crates/popcorn-linux-abi" }
 popcorn-console = { path = "crates/popcorn-console" }
 

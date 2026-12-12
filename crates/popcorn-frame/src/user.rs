@@ -106,8 +106,15 @@ pub const SYSCALL_FMASK: u64 = flags::TF | flags::IF | flags::DF | flags::IOPL |
 const USER_FLAGS: u64 = flags::CF | flags::PF | flags::AF | flags::ZF | flags::SF | flags::DF | flags::OF;
 
 /// IA32_STAR value: SYSCALL loads CS = 0x08 / SS = 0x10; 64-bit SYSRET loads
-/// CS = 0x10 + 16 = user code, SS = 0x10 + 8 = user data (both RPL 3).
-pub const STAR_VALUE: u64 = ((selector::KERNEL_DATA as u64) << 48) | ((selector::KERNEL_CODE as u64) << 32);
+/// CS = 0x13 + 16 = 0x23 (user code), SS = 0x13 + 8 = 0x1b (user data).
+///
+/// The SYSRET base carries RPL 3 (as Linux's `__USER32_CS` does): Intel ORs 3
+/// into both selectors, but AMD forces it into CS only and loads SS with the
+/// base + 8 as is. With a base of 0x10 Ring 3 ran with SS = 0x18 (RPL 0) on
+/// AMD, and the next IRETQ back to Ring 3 after an interrupt raised
+/// #GP(0x18) (SS.RPL != CS.RPL). TCG follows Intel, so only KVM on AMD (and
+/// real Zen hardware) showed it.
+pub const STAR_VALUE: u64 = ((selector::KERNEL_DATA as u64 | 3) << 48) | ((selector::KERNEL_CODE as u64) << 32);
 
 /// Force a user RFLAGS value into the allowed set (IF on, bit 1 set).
 pub const fn sanitize_rflags(rflags: u64) -> u64 {
@@ -933,8 +940,11 @@ mod tests {
     fn star_matches_gdt_layout() {
         assert_eq!((STAR_VALUE >> 32) & 0xffff, 0x08, "SYSCALL CS");
         let base = (STAR_VALUE >> 48) & 0xffff;
-        assert_eq!(base + 16, u64::from(selector::USER_CODE & !3), "SYSRET CS");
-        assert_eq!(base + 8, u64::from(selector::USER_DATA & !3), "SYSRET SS");
+        // Intel: selector = (base + n) | 3.
+        assert_eq!((base + 16) | 3, u64::from(selector::USER_CODE), "SYSRET CS (Intel)");
+        assert_eq!((base + 8) | 3, u64::from(selector::USER_DATA), "SYSRET SS (Intel)");
+        // AMD: CS = (base + 16) | 3, SS = base + 8 unmodified: RPL 3 must be in the base.
+        assert_eq!(base + 8, u64::from(selector::USER_DATA), "SYSRET SS (AMD)");
     }
 
     #[test]

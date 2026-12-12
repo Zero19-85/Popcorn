@@ -139,7 +139,7 @@ pub struct Attest {
     /// The hardware input source.
     hid: Box<dyn HidSource + Send>,
     stamper: Stamper,
-    raw: Vec<RawInput>,
+    raw: Vec<(RawInput, u64)>,
 }
 
 /// The attestation subsystem (sleeping mutex; see the module docs).
@@ -169,6 +169,10 @@ pub fn tpm_status() -> TpmStatus {
 }
 
 static ATTESTD: AtomicU64 = AtomicU64::new(0);
+/// A sealed session has the input focus (kept by `attestd`).
+static SEALED: AtomicBool = AtomicBool::new(false);
+/// Name of the HID source `attestd` reads.
+static HID_NAME: SpinLock<&'static str> = SpinLock::new("none");
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// `init`'s original `Object::Attest` capability.
 static INIT_CAP: SpinLock<Option<CapId>> = SpinLock::new(None);
@@ -350,8 +354,13 @@ pub fn init() {
     a.set_security(sec);
     let svc = start_service();
     let agent = svc.as_ref().map(|s| s.agent);
-    let hid: Box<dyn HidSource + Send> = Box::new(SimulatedHid::new());
+    // Real keyboards and mice when an xHCI is attached (the USB driver
+    // queues their reports with the TSC of arrival), else the simulated
+    // player.
+    let hid: Box<dyn HidSource + Send> =
+        crate::usb::hid_source().unwrap_or_else(|| Box::new(SimulatedHid::new()) as Box<dyn HidSource + Send>);
     let hid_name = hid.name();
+    *HID_NAME.lock() = hid_name;
     let pcr8 = a.bank().read(PCR_KERNEL);
     let log = a.log().len();
     *ATTEST.lock() = Some(Box::new(Attest {
@@ -474,12 +483,23 @@ impl Attest {
     /// Poll the input source and route what arrived (stamped now).
     fn poll_hid(&mut self) {
         self.raw.clear();
-        self.hid.poll(&mut self.raw);
-        for &r in &self.raw {
-            let e = self.stamper.stamp(r, cpu::rdtsc());
+        self.hid.poll_timed(cpu::rdtsc(), &mut self.raw);
+        for &(r, tsc) in &self.raw {
+            let e = self.stamper.stamp(r, tsc);
             self.attestor.hid_input(e);
         }
     }
+}
+
+/// Whether a sealed session has the input focus: input then goes only to
+/// it, so nothing (the USB console echo included) may show it.
+pub fn input_sealed() -> bool {
+    SEALED.load(Ordering::Acquire)
+}
+
+/// The HID source attestation reads ("usb-hid", "simulated", ...).
+pub fn hid_source_name() -> &'static str {
+    *HID_NAME.lock()
 }
 
 fn attestd() {
@@ -489,6 +509,7 @@ fn attestd() {
             let Some(at) = g.as_mut() else { break };
             at.serve_intents();
             let sealed = at.attestor.focus().is_some();
+            SEALED.store(sealed, Ordering::Release);
             if sealed {
                 at.poll_hid();
             }

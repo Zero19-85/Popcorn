@@ -8,7 +8,8 @@
 //! * APs are woken through Limine's MP protocol: the BSP prepares a
 //!   `PerCpu` with guard-paged stacks, then writes the AP's `goto_address`.
 //!   [`ap_entry`] switches the AP to Popcorn's page tables and stack, loads
-//!   its GDT/TSS, the shared IDT and GS, enables x2APIC and idles in `hlt`.
+//!   its GDT/TSS, the shared IDT and GS, enables its local APIC (in the BSP's
+//!   mode: x2APIC or xAPIC) and idles in `hlt`.
 //! * TLB shootdown: after removing a kernel translation, the frame sends a
 //!   broadcast IPI and waits until every online CPU acknowledged the
 //!   request. Waiters in spin loops service requests too (see
@@ -50,7 +51,7 @@ pub(crate) struct PerCpu {
     index: u32,
     apic_id: AtomicU32,
     online: AtomicBool,
-    x2apic: AtomicBool,
+    lapic: AtomicBool,
     gdt: [AtomicU64; GDT_ENTRIES],
     tss: UnsafeCell<TaskStateSegment>,
     /// Context-switch state of this CPU (see `task`).
@@ -113,7 +114,7 @@ impl PerCpu {
             index,
             apic_id: AtomicU32::new(0),
             online: AtomicBool::new(false),
-            x2apic: AtomicBool::new(false),
+            lapic: AtomicBool::new(false),
             gdt: [const { AtomicU64::new(0) }; GDT_ENTRIES],
             tss: UnsafeCell::new(TaskStateSegment::new()),
             tasks: SpinLock::new(CpuTasks::new()),
@@ -237,16 +238,16 @@ pub(crate) fn go_offline() {
     }
 }
 
-/// Record that x2APIC mode is active on the current CPU.
+/// Record that the local APIC (x2APIC or xAPIC) is enabled on the current CPU.
 pub(crate) fn set_local_apic(apic_id: u32) {
     let c = current();
     c.apic_id.store(apic_id, Ordering::Relaxed);
-    c.x2apic.store(true, Ordering::Release);
+    c.lapic.store(true, Ordering::Release);
 }
 
-/// Whether x2APIC is enabled on the current CPU.
+/// Whether the local APIC is enabled on the current CPU.
 pub(crate) fn local_apic_enabled() -> bool {
-    current().x2apic.load(Ordering::Acquire)
+    current().lapic.load(Ordering::Acquire)
 }
 
 pub(crate) fn count_interrupt() {
@@ -266,7 +267,7 @@ pub(crate) fn count_tick() -> u64 {
 pub struct CpuInfo {
     /// Logical index (0 = BSP).
     pub index: usize,
-    /// x2APIC ID (valid once its APIC is enabled).
+    /// APIC ID (valid once its APIC is enabled).
     pub apic_id: u32,
     /// Running Popcorn code and answering IPIs.
     pub online: bool,
@@ -348,7 +349,7 @@ pub enum SmpError {
     AlreadyStarted,
     /// Must be called on the BSP.
     NotBsp,
-    /// Paging, heap or x2APIC not ready on the BSP.
+    /// Paging, heap or the local APIC not ready on the BSP.
     NotReady,
     /// No such CPU, or it is offline.
     NoSuchCpu,
@@ -374,7 +375,7 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static AP_CR3: AtomicU64 = AtomicU64::new(0);
 
 /// Wake every application processor (BSP only, once; needs paging, the
-/// heap and the BSP's x2APIC). Returns immediately; poll [`online_count`].
+/// heap and the BSP's local APIC). Returns immediately; poll [`online_count`].
 #[cfg(target_os = "none")]
 pub fn start_aps() -> Result<StartReport, SmpError> {
     use alloc::boxed::Box;
@@ -475,7 +476,7 @@ extern "C" fn ap_main(cpu: &'static PerCpu) -> ! {
     cpu.online.store(true, Ordering::SeqCst);
     crate::cpu::flush_tlb_all();
     if crate::apic::init_local().is_err() {
-        crate::serial::write_str("popcorn-frame: AP without x2APIC; parking it\n");
+        crate::serial::write_str("popcorn-frame: AP without a usable local APIC (mode or base differs); parking it\n");
         crate::cpu::halt_forever();
     }
     idle()

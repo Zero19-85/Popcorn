@@ -52,6 +52,8 @@ options:
                  QEMU isa-debug-exit device
   --memory SIZE  (run) guest RAM, e.g. 4G (default 512M)
   --no-la57      (run) hide 5-level paging from the guest CPU (forces 4-level)
+  --no-x2apic    (run) hide x2APIC from the guest CPU (the xAPIC MMIO fallback,
+                 like an AM5 board in AGESA xAPIC mode)
   --smp TOPOLOGY (run) QEMU -smp value, e.g. 8 or 4,cores=2,threads=2 (default 4)
   --linux        (run) attach a fresh Linux userland disk (NVMe behind an Intel
                  IOMMU); the kernel runs /sbin/init from it
@@ -72,6 +74,7 @@ struct Opts {
     selftest: Option<String>,
     memory: Option<String>,
     no_la57: bool,
+    no_x2apic: bool,
     smp: Option<String>,
     list: bool,
     linux: bool,
@@ -93,6 +96,7 @@ fn main() -> ExitCode {
             Some("--headless") => opts.headless = true,
             Some("--no-kvm") => opts.no_kvm = true,
             Some("--no-la57") => opts.no_la57 = true,
+            Some("--no-x2apic") => opts.no_x2apic = true,
             Some("--list") => opts.list = true,
             Some("--linux") => opts.linux = true,
             Some("--usb") => opts.usb = true,
@@ -571,7 +575,13 @@ fn qemu_command(opts: &Opts, media: &Media<'_>) -> Result<Command> {
         }
     }
 
-    let cpu_suffix = if opts.no_la57 { ",la57=off" } else { "" };
+    let cpu_suffix = format!(
+        "{}{}",
+        if opts.no_la57 { ",la57=off" } else { "" },
+        // Hide x2APIC from CPUID (as AGESA's "xAPIC mode" does): the frame
+        // falls back to the xAPIC MMIO page.
+        if opts.no_x2apic { ",-x2apic" } else { "" }
+    );
     if !opts.no_kvm && kvm_usable() {
         cmd.args(["-enable-kvm", "-cpu"]).arg(format!("host{cpu_suffix}"));
     } else {
@@ -684,6 +694,12 @@ struct SelfTest {
     /// xHCI USB stick instead of the ISO; the log's RTC date must be the
     /// host's UTC date.
     usb: bool,
+    /// Hide x2APIC from the guest's CPUID (`-cpu ...,-x2apic`): the xAPIC
+    /// MMIO fallback drives every local APIC.
+    no_x2apic: bool,
+    /// Inject keyboard + mouse input over QMP whenever the guest prints
+    /// [`screen::HID_READY`].
+    hid_input: bool,
 }
 
 const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
@@ -703,6 +719,8 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -733,12 +751,35 @@ const SMP_EXPECT: &[&str] = &[
     "4/4 CPUs online via Limine MP",
     "4 CPUs online, each with its own GDT, TSS (RSP0 + IST1-3) and GS base",
     "x2APIC timer ticking on every CPU",
+    "selftest: x2APIC IPIs + TLB shootdowns: 3 runs, the third left every count as the second",
     "IPIs delivered: 10 per CPU",
     "exception/frame vectors refused",
     "TLB shootdown: 3 AP(s) dropped the stale translation",
     "IRQ-safe spinlock: 4 CPUs",
     "no IOMMU: bus mastering for edu",
     "2 thread(s)/core",
+    "SMT siblings: (0,1) (2,3)",
+    "selftest: smp OK",
+    BOOT_COMPLETE,
+];
+
+/// The SMP self-test with x2APIC hidden from CPUID: every local APIC runs
+/// through the frame's xAPIC MMIO page.
+const XAPIC_EXPECT: &[&str] = &[
+    "xapic       BSP apic id 0",
+    "CPUID has no x2APIC: xAPIC MMIO page 0xfee00000",
+    "timer       xAPIC timer",
+    "via ACPI PM timer",
+    "4/4 CPUs online via Limine MP (xAPIC MMIO, one shared UC page)",
+    "4 CPUs online, each with its own GDT, TSS (RSP0 + IST1-3) and GS base",
+    "xAPIC timer ticking on every CPU",
+    "IPIs delivered: 10 per CPU",
+    "exception/frame vectors refused",
+    "TLB shootdown: 3 AP(s) dropped the stale translation",
+    "selftest: xAPIC IPIs + TLB shootdowns: 3 runs, the third left every count as the second",
+    "zero leaks",
+    "selftest: xAPIC MMIO page 0xfee00000 claimed by the frame (UC, rw-, NX); every ICR send completed",
+    "IRQ-safe spinlock: 4 CPUs",
     "SMT siblings: (0,1) (2,3)",
     "selftest: smp OK",
     BOOT_COMPLETE,
@@ -816,6 +857,8 @@ const fn smp_case(
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -899,6 +942,8 @@ const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: 
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -944,6 +989,8 @@ const fn attest_case(name: &'static str, qemu: &'static [&'static str]) -> SelfT
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -989,6 +1036,39 @@ const HV_EXPECT: &[&str] = &[
     BOOT_COMPLETE,
 ];
 
+/// qemu-xhci with a USB keyboard and mouse (after the IOMMU device).
+const XHCI_DEVICES: [&str; 6] =
+    ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-mouse,bus=xhci.0"];
+
+const XHCI_EXPECT: &[&str] = &[
+    " xHCI ",
+    " 1b36:000d: IOMMU domain ",
+    "selftest: xhci attest HID source: USB HID boot keyboards + mice (xHCI)",
+    "keyboard on port ",
+    "mouse on port ",
+    "Configured, interrupt-IN endpoints running; the domain maps exactly the driver's",
+    "selftest: xhci rings: 300 No Op commands completed; command ring wrapped",
+    "selftest: xhci ready for input, run 1",
+    "selftest: xhci input: typed \"hi!\\n\" = Linux keys [35, 23, 42, 2, 28]",
+    "mouse dx 20 dy -10 + left click",
+    "TSC-stamped on arrival (monotonic, 0 clamped) and handed to the attest HID pipeline",
+    "selftest: xhci DMA firewall: rogue GET_DESCRIPTOR data stages at kernel page",
+    "page unchanged",
+    "selftest: xhci run 1: OK",
+    "selftest: xhci run 2: OK",
+    "selftest: xhci run 3: OK",
+    "selftest: xhci third run left every count as the second: zero leaks",
+    "selftest: xhci OK",
+    "  usb         ",
+    "keyboard 0627:0001",
+    BOOT_COMPLETE,
+];
+
+/// The xHCI + HID self-test under the IOMMU `iommu` names.
+const fn xhci_case(name: &'static str, iommu: &'static [&'static str]) -> SelfTest {
+    SelfTest { qemu: iommu, feature: "xhci", hid_input: true, ..case(name, EXIT_FINISHED, XHCI_EXPECT) }
+}
+
 const MESH_EXPECT: &[&str] = &[
     "virtio-net 52:54:00:4d:00:01 = 10.77.0.1: IOMMU domain",
     "virtio-net 52:54:00:4d:00:02 = 10.77.0.2: IOMMU domain",
@@ -1030,6 +1110,8 @@ const fn mesh_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -1053,6 +1135,8 @@ const fn hv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest 
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -1075,6 +1159,8 @@ const fn ext_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -1112,6 +1198,8 @@ const fn snap_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -1154,6 +1242,8 @@ const fn adapt_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTe
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -1204,6 +1294,8 @@ const fn gpu_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -1254,6 +1346,8 @@ const fn win_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         lane_mib: 16,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -1299,6 +1393,8 @@ const fn kv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest 
         lane_mib: 16,
         kv_mib: 16,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -1320,6 +1416,8 @@ const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     }
 }
 
@@ -1401,6 +1499,8 @@ const SELFTESTS: &[SelfTest] = &[
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     },
     SelfTest {
         name: "paging-4level",
@@ -1418,6 +1518,8 @@ const SELFTESTS: &[SelfTest] = &[
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     },
     case(
         "wx-rodata",
@@ -1463,6 +1565,8 @@ const SELFTESTS: &[SelfTest] = &[
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     },
     case(
         "thread-stack-overflow",
@@ -1485,6 +1589,8 @@ const SELFTESTS: &[SelfTest] = &[
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     },
     SelfTest {
         name: "smp-4level",
@@ -1502,6 +1608,8 @@ const SELFTESTS: &[SelfTest] = &[
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     },
     SelfTest {
         name: "smp-topology",
@@ -1526,6 +1634,27 @@ const SELFTESTS: &[SelfTest] = &[
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
+    },
+    SelfTest {
+        name: "xapic",
+        feature: "smp",
+        memory: "512M",
+        no_la57: false,
+        smp: "4,sockets=1,cores=2,threads=2",
+        qemu: &[],
+        exit: EXIT_FINISHED,
+        expect: XAPIC_EXPECT,
+        disk_mib: 0,
+        linux: false,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 0,
+        kv_mib: 0,
+        usb: false,
+        no_x2apic: true,
+        hid_input: false,
     },
     SelfTest {
         name: "iommu",
@@ -1543,6 +1672,8 @@ const SELFTESTS: &[SelfTest] = &[
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     },
     SelfTest {
         name: "iommu-amd",
@@ -1560,6 +1691,8 @@ const SELFTESTS: &[SelfTest] = &[
         lane_mib: 0,
         kv_mib: 0,
         usb: false,
+        no_x2apic: false,
+        hid_input: false,
     },
     nvme_case("nvme", &["-device", "intel-iommu"]),
     nvme_case("nvme-amd", &["-device", "amd-iommu,dma-remap=on"]),
@@ -1601,6 +1734,8 @@ const SELFTESTS: &[SelfTest] = &[
             "virtio-net-pci,netdev=n1,mac=52:54:00:4d:00:02,iommu_platform=on,disable-legacy=on",
         ],
     ),
+    xhci_case("xhci", &["-device", "intel-iommu"]),
+    xhci_case("xhci-amd", &["-device", "amd-iommu,dma-remap=on"]),
     mesh_case(
         "mesh-amd",
         &[
@@ -1698,7 +1833,7 @@ fn strip_ansi(s: &str) -> String {
 
 /// Run QEMU to completion (or timeout), returning (exit code, serial log).
 fn run_captured(cmd: Command, timeout: Duration) -> Result<(Option<i32>, String)> {
-    run_watched(cmd, timeout, None).map(|(code, log, _)| (code, log))
+    run_watched(cmd, timeout, None, None).map(|(code, log, _)| (code, log))
 }
 
 /// Where to put a screenshot: (QMP socket, PPM file).
@@ -1707,11 +1842,14 @@ type Shot<'a> = (&'a Path, &'a Path);
 type ShotResult = std::result::Result<(), String>;
 
 /// [`run_captured`]; with `shot`, take the screenshot as soon as the guest
-/// prints its ready line (the result: `None` if it never did).
+/// prints its ready line (the result: `None` if it never did); with
+/// `input` (a QMP socket), inject keyboard and mouse input each time the
+/// guest prints [`screen::HID_READY`].
 fn run_watched(
     mut cmd: Command,
     timeout: Duration,
     shot: Option<Shot<'_>>,
+    input: Option<&Path>,
 ) -> Result<(Option<i32>, String, Option<ShotResult>)> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -1721,14 +1859,26 @@ fn run_watched(
         .map_err(|e| format!("failed to spawn QEMU: {e}"))?;
     let mut stdout = child.stdout.take().expect("piped");
     let shot = shot.map(|(s, o)| (s.to_path_buf(), o.to_path_buf()));
+    let input = input.map(Path::to_path_buf);
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut taken = None;
+        let mut injected = 0;
         let mut chunk = [0u8; 4096];
         loop {
             match stdout.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if let Some(sock) = &input {
+                let text = String::from_utf8_lossy(&buf);
+                let ready = text.split(screen::HID_READY).skip(1).filter(|rest| rest.contains('\n')).count();
+                while injected < ready {
+                    injected += 1;
+                    if let Err(e) = screen::inject_input(sock) {
+                        eprintln!("xtask: QMP input injection {injected} failed: {e}");
+                    }
+                }
             }
             if let Some((sock, out)) = &shot
                 && taken.is_none()
@@ -1757,7 +1907,17 @@ fn run_watched(
     Ok((code, String::from_utf8_lossy(&log).into_owned(), taken))
 }
 
-fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str) -> Vec<String> {
+/// Whether the guest CPU model offers LA57: TCG's `max` always does; KVM's
+/// `host` only if the host CPU does (WSL2's does not).
+fn guest_la57(opts: &Opts) -> bool {
+    if opts.no_kvm || !kvm_usable() {
+        return true;
+    }
+    fs::read_to_string("/proc/cpuinfo")
+        .is_ok_and(|c| c.lines().filter(|l| l.starts_with("flags")).any(|l| l.split_whitespace().any(|w| w == "la57")))
+}
+
+fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str, la57: bool) -> Vec<String> {
     let mut problems = Vec::new();
     match code {
         Some(c) if c == case.exit => {}
@@ -1769,7 +1929,7 @@ fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str) -> Vec<String> 
         )),
         None => problems.push("timed out (hang, or QEMU killed)".into()),
     }
-    if let Some(levels) = expected_levels(case, true)
+    if let Some(levels) = expected_levels(case, la57)
         && !log.contains(&format!("paging      {levels}"))
     {
         problems.push(format!("expected {levels} paging"));
@@ -1861,6 +2021,9 @@ fn selftest(opts: &Opts) -> Result {
     let mut failed = Vec::new();
     for case in &cases {
         let mut qemu_extra: Vec<OsString> = case.qemu.iter().map(OsString::from).collect();
+        if case.hid_input {
+            qemu_extra.extend(XHCI_DEVICES.iter().map(OsString::from));
+        }
         if case.disk_mib > 0 {
             // A fresh sparse image every run; the IOMMU device (if any) comes first.
             let img = logs.join(format!("{}.img", case.name));
@@ -1890,7 +2053,7 @@ fn selftest(opts: &Opts) -> Result {
         }
         let qmp = logs.join(format!("{}.qmp", case.name));
         let ppm = logs.join(format!("{}.ppm", case.name));
-        if case.screenshot {
+        if case.screenshot || case.hid_input {
             let _ = fs::remove_file(&qmp);
             qemu_extra.push("-qmp".into());
             qemu_extra.push(format!("unix:{},server=on,wait=off", qmp.display()).into());
@@ -1902,6 +2065,7 @@ fn selftest(opts: &Opts) -> Result {
             selftest: Some(case.feature.to_owned()),
             memory: Some(case.memory.to_owned()),
             no_la57: case.no_la57,
+            no_x2apic: case.no_x2apic,
             smp: Some(case.smp.to_owned()),
             qemu_extra,
             ..Opts::default()
@@ -1917,11 +2081,12 @@ fn selftest(opts: &Opts) -> Result {
         };
         let started = Instant::now();
         let shot = case.screenshot.then_some((qmp.as_path(), ppm.as_path()));
-        let (code, raw, taken) = run_watched(qemu_command(&case_opts, &media)?, SELFTEST_TIMEOUT, shot)?;
+        let input = case.hid_input.then_some(qmp.as_path());
+        let (code, raw, taken) = run_watched(qemu_command(&case_opts, &media)?, SELFTEST_TIMEOUT, shot, input)?;
         let log = strip_ansi(&raw);
         let log_path = logs.join(format!("{}.log", case.name));
         fs::write(&log_path, &log).map_err(|e| e.to_string())?;
-        let mut problems = check_selftest(case, code, &log);
+        let mut problems = check_selftest(case, code, &log, guest_la57(opts));
         let mut notes = Vec::new();
         if case.screenshot {
             match (taken, screen::ready_size(&log)) {
@@ -1945,7 +2110,9 @@ fn selftest(opts: &Opts) -> Result {
             let (code, raw) = run_captured(qemu_command(&case_opts, &media)?, SELFTEST_TIMEOUT)?;
             let log = strip_ansi(&raw);
             fs::write(logs.join(format!("{}-reboot.log", case.name)), &log).map_err(|e| e.to_string())?;
-            problems.extend(check_selftest(&again, code, &log).into_iter().map(|p| format!("second boot: {p}")));
+            problems.extend(
+                check_selftest(&again, code, &log, guest_la57(opts)).into_iter().map(|p| format!("second boot: {p}")),
+            );
         }
         let secs = started.elapsed().as_secs_f32();
         if problems.is_empty() {
@@ -2025,6 +2192,8 @@ fn test() -> Result {
         "popcorn-hv",
         "-p",
         "popcorn-net-mesh",
+        "-p",
+        "popcorn-usb",
         "-p",
         "xtask",
     ]))

@@ -1,4 +1,5 @@
-//! Platform bring-up: ACPI discovery, x2APIC + timer calibration, the CMOS
+//! Platform bring-up: ACPI discovery, local APIC (x2APIC, or the xAPIC MMIO
+//! fallback) + timer calibration, the CMOS
 //! wall clock, SMP and CPU/cache topology. Mechanism lives in popcorn-frame;
 //! this module only decides what to do with it and reports.
 //!
@@ -420,23 +421,33 @@ pub fn init_pci() {
     DEVICES.init(|v| *v = devices);
 }
 
-/// x2APIC on the BSP, I/O APICs masked, timer calibrated, periodic tick
+/// The local APIC on the BSP (x2APIC when CPUID offers it, otherwise the
+/// xAPIC MMIO page), I/O APICs masked, timer calibrated, periodic tick
 /// started, interrupts enabled.
 pub fn init_apic() {
     let info = match apic::enable() {
         Ok(i) => i,
         Err(e) => {
-            kprintln!("  x2apic      \x1b[91munavailable ({:?}); no timers, no SMP\x1b[0m", e);
+            kprintln!("  lapic       \x1b[91munavailable ({:?}); no timers, no SMP\x1b[0m", e);
             return;
         }
     };
-    kprintln!(
-        "  x2apic      BSP apic id {}, version {:#x} ({} LVT entries){}; legacy 8259 masked",
-        info.id,
-        info.version & 0xff,
-        ((info.version >> 16) & 0xff) + 1,
-        if info.was_x2apic { ", already x2APIC (bootloader)" } else { ", switched to x2APIC" }
-    );
+    match info.mode {
+        apic::Mode::X2Apic => kprintln!(
+            "  x2apic      BSP apic id {}, version {:#x} ({} LVT entries){}; legacy 8259 masked",
+            info.id,
+            info.version & 0xff,
+            ((info.version >> 16) & 0xff) + 1,
+            if info.was_x2apic { ", already x2APIC (bootloader)" } else { ", switched to x2APIC" }
+        ),
+        apic::Mode::XApic { base } => kprintln!(
+            "  xapic       BSP apic id {}, version {:#x} ({} LVT entries); CPUID has no x2APIC: xAPIC MMIO page {:#x} (UC, frame-claimed); legacy 8259 masked",
+            info.id,
+            info.version & 0xff,
+            ((info.version >> 16) & 0xff) + 1,
+            base
+        ),
+    }
     if let Some(m) = &firmware().madt {
         for io in &m.ioapics {
             match ioapic::mask_all(u64::from(io.address)) {
@@ -481,7 +492,8 @@ pub fn init_apic() {
     apic::timer_start(count, TICK_DIVIDE, true).expect("BSP timer");
     cpu::enable_interrupts();
     kprintln!(
-        "  timer       x2APIC timer {}.{} MHz, TSC {}.{} MHz via {}{}; {} Hz tick",
+        "  timer       {} timer {}.{} MHz, TSC {}.{} MHz via {}{}; {} Hz tick",
+        info.mode.name(),
         cal.lapic_hz / 1_000_000,
         cal.lapic_hz / 100_000 % 10,
         cal.tsc_hz / 1_000_000,
@@ -580,10 +592,14 @@ pub fn init_smp() {
         let _ = smp::run_on(c, start_tick, 0);
     }
     kprintln!(
-        "  smp         {}/{} CPUs online via Limine MP (x2APIC {}); per-CPU GDT/TSS (IST1-3, RSP0) + GS base",
+        "  smp         {}/{} CPUs online via Limine MP ({}); per-CPU GDT/TSS (IST1-3, RSP0) + GS base",
         online,
         report.reported,
-        if report.bootloader_x2apic { "enabled by bootloader" } else { "enabled per CPU" }
+        match apic::mode() {
+            Some(apic::Mode::XApic { .. }) => "xAPIC MMIO, one shared UC page",
+            _ if report.bootloader_x2apic => "x2APIC enabled by bootloader",
+            _ => "x2APIC enabled per CPU",
+        }
     );
     if online < want {
         kprintln!("              \x1b[91m{} AP(s) did not come online\x1b[0m", want - online);

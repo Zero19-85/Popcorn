@@ -1,0 +1,1068 @@
+//! A simulated xHCI behind an IOMMU model, for host tests.
+//!
+//! Registers, command ring, event ring (with cycle bits and a full check
+//! against ERDP), transfer rings with Link TRBs, device contexts written
+//! back, USB2 port reset / USB3 link training, legacy support handoff,
+//! scratchpads, and devices: boot keyboards and mice (one stalls
+//! SET_IDLE, one needs its EP0 packet size fixed), a hub, a combo receiver
+//! and a mass-storage stick. Every device access to memory goes through
+//! the IOMMU model: an IOVA the driver did not map is a fault, never a
+//! read or write.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::rc::Rc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use crate::spec::{cc, trb, usb};
+use crate::{Dma, InterruptRouter, PAGE, Platform, Regs};
+
+pub const CAPLEN: u64 = 0x40;
+pub const RT: u64 = 0x1000;
+pub const DB: u64 = 0x2000;
+pub const LEGACY: u64 = 0x800;
+pub const PORTS: usize = 8;
+pub const SCRATCHPADS: u32 = 4;
+pub const IOVA0: u64 = 0x1000_0000;
+
+/// What sits on a port.
+#[derive(Clone, Debug)]
+pub struct SimDevice {
+    pub speed: u8,
+    pub max_packet0: u8,
+    pub vendor: u16,
+    pub product: u16,
+    pub class: u8,
+    pub name: &'static str,
+    /// (class, subclass, protocol, endpoint, max packet, interval).
+    pub interfaces: Vec<(u8, u8, u8, u8, u16, u8)>,
+    pub stall_set_idle: bool,
+    pub address: u8,
+    pub configured: u8,
+    pub boot_protocol: Vec<u8>,
+    pub idle_set: Vec<u8>,
+    /// Reports waiting per endpoint address.
+    pub reports: BTreeMap<u8, VecDeque<Vec<u8>>>,
+}
+
+impl SimDevice {
+    pub fn keyboard() -> Self {
+        Self::new(1, 8, 0x0627, 0x0001, 0, "QEMU USB Keyboard", vec![(3, 1, 1, 0x81, 8, 10), (3, 0, 0, 0x82, 8, 10)])
+    }
+    pub fn mouse() -> Self {
+        let mut m = Self::new(1, 64, 0x046d, 0xc077, 0, "USB Optical Mouse", vec![(3, 1, 2, 0x81, 4, 10)]);
+        m.stall_set_idle = true;
+        m
+    }
+    pub fn combo() -> Self {
+        Self::new(1, 8, 0x046d, 0xc52b, 0, "Unifying Receiver", vec![(3, 1, 1, 0x81, 8, 8), (3, 1, 2, 0x82, 8, 2)])
+    }
+    pub fn hub() -> Self {
+        Self::new(3, 64, 0x05e3, 0x0610, 9, "USB2.1 Hub", vec![(9, 0, 0, 0x81, 1, 12)])
+    }
+    pub fn storage() -> Self {
+        Self::new(4, 9, 0x46f4, 0x0001, 0, "QEMU USB HARDDRIVE", vec![(8, 6, 0x50, 0x81, 1024, 0)])
+    }
+    fn new(
+        speed: u8,
+        max_packet0: u8,
+        vendor: u16,
+        product: u16,
+        class: u8,
+        name: &'static str,
+        interfaces: Vec<(u8, u8, u8, u8, u16, u8)>,
+    ) -> Self {
+        Self {
+            speed,
+            max_packet0,
+            vendor,
+            product,
+            class,
+            name,
+            interfaces,
+            stall_set_idle: false,
+            address: 0,
+            configured: 0,
+            boot_protocol: Vec::new(),
+            idle_set: Vec::new(),
+            reports: BTreeMap::new(),
+        }
+    }
+
+    fn device_descriptor(&self) -> Vec<u8> {
+        let usb = if self.speed >= 4 { 0x0300u16 } else { 0x0200 };
+        let mut d = vec![18, usb::DEVICE];
+        d.extend_from_slice(&usb.to_le_bytes());
+        d.extend_from_slice(&[self.class, 0, 0, self.max_packet0]);
+        d.extend_from_slice(&self.vendor.to_le_bytes());
+        d.extend_from_slice(&self.product.to_le_bytes());
+        d.extend_from_slice(&[0x00, 0x01, 1, 2, 0, 1]);
+        d
+    }
+
+    fn config_descriptor(&self) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (i, &(class, sub, proto, ep, mp, interval)) in self.interfaces.iter().enumerate() {
+            body.extend_from_slice(&[9, usb::INTERFACE, i as u8, 0, 1, class, sub, proto, 0]);
+            if class == 3 {
+                body.extend_from_slice(&[9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0]); // HID descriptor
+            }
+            let attr = if class == 8 { 2 } else { 3 };
+            body.extend_from_slice(&[7, usb::ENDPOINT, ep, attr]);
+            body.extend_from_slice(&mp.to_le_bytes());
+            body.push(interval);
+            if self.speed >= 4 {
+                body.extend_from_slice(&[6, usb::SS_COMPANION, 0, 0, 0, 0]);
+            }
+        }
+        let total = (9 + body.len()) as u16;
+        let mut d = vec![9, usb::CONFIGURATION];
+        d.extend_from_slice(&total.to_le_bytes());
+        d.extend_from_slice(&[self.interfaces.len() as u8, 1, 0, 0xa0, 50]);
+        d.extend_from_slice(&body);
+        d
+    }
+
+    fn string(&self, index: u8) -> Option<Vec<u8>> {
+        let text: &str = match index {
+            0 => return Some(vec![4, usb::STRING, 0x09, 0x04]),
+            1 => "QEMU",
+            2 => self.name,
+            _ => return None,
+        };
+        let mut d = vec![(2 + 2 * text.len()) as u8, usb::STRING];
+        for c in text.encode_utf16() {
+            d.extend_from_slice(&c.to_le_bytes());
+        }
+        Some(d)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Port {
+    dev: Option<SimDevice>,
+    usb3: bool,
+    ped: bool,
+    pp: bool,
+    changes: u32,
+    resets: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Ep {
+    deq: u64,
+    cycle: bool,
+    halted: bool,
+    stopped: bool,
+    interrupt_in: bool,
+    max_packet: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Slot {
+    port: u8,
+    output: u64,
+    addressed: bool,
+    eps: [Option<Ep>; 32],
+}
+
+/// Shared simulator state.
+#[derive(Debug, Default)]
+pub struct Hc {
+    pub mem: BTreeMap<u64, Vec<u8>>,
+    free_iovas: Vec<u64>,
+    next_iova: u64,
+    /// Device accesses the IOMMU blocked (IOVA).
+    pub faults: Vec<u64>,
+    pub clock: u64,
+    // registers
+    pub usbcmd: u32,
+    halted: bool,
+    pub hse: bool,
+    eint: bool,
+    pcd: bool,
+    cnr_reads: u32,
+    crcr_lo: u32,
+    cmd_deq: u64,
+    cmd_cycle: bool,
+    dcbaap: u64,
+    dcbaap_lo: u32,
+    pub config: u32,
+    pub legacy: u32,
+    pub legctl: u32,
+    /// Reads of USBLEGSUP before the BIOS lets go (`None`: never).
+    pub bios_release: Option<u32>,
+    pub no_legacy: bool,
+    pub absent: bool,
+    /// Stop answering commands (a wedged controller).
+    pub wedged: bool,
+    ports: Vec<Port>,
+    pub iman: u32,
+    pub imod: u32,
+    erstsz: u32,
+    erstba_lo: u32,
+    erdp_lo: u32,
+    erdp: u64,
+    seg: u64,
+    seg_size: u64,
+    ev_enq: u64,
+    ev_cycle: bool,
+    pub ring_full: u64,
+    pub irqs: u64,
+    pub ped_writes: u64,
+    pub scratch_checked: bool,
+    slots: Vec<Option<Slot>>,
+    pub commands: Vec<u8>,
+    pub requests: Vec<(u8, u8, u16, u16)>,
+}
+
+/// Handle to the simulator.
+#[derive(Clone, Debug)]
+pub struct Sim(pub Rc<RefCell<Hc>>);
+
+impl Sim {
+    /// Controller with keyboard (1), mouse (2), hub (3), combo (4), and
+    /// mass storage (5, USB3); ports 1..=4 USB2, 5..=8 USB3.
+    pub fn new() -> Self {
+        let mut hc =
+            Hc { next_iova: IOVA0, bios_release: Some(3), legacy: 1 | (4 << 8) | (1 << 16), ..Default::default() };
+        hc.legctl = 0xe000_0000 | 0x0001_ffff;
+        hc.ports = (0..PORTS).map(|i| Port { usb3: i >= 4, pp: true, ..Default::default() }).collect();
+        hc.slots = vec![None; 17];
+        hc.halted = true;
+        // Firmware left it running.
+        hc.usbcmd = 1;
+        hc.halted = false;
+        let s = Sim(Rc::new(RefCell::new(hc)));
+        s.plug(1, SimDevice::keyboard());
+        s.plug(2, SimDevice::mouse());
+        s.plug(3, SimDevice::hub());
+        s.plug(4, SimDevice::combo());
+        s.plug(5, SimDevice::storage());
+        s.0.borrow_mut().ports.iter_mut().for_each(|p| p.changes = 0);
+        s
+    }
+
+    pub fn regs(&self) -> SimRegs {
+        SimRegs(self.clone())
+    }
+    pub fn dma(&self) -> SimDma {
+        SimDma(self.clone())
+    }
+    pub fn clock(&self) -> SimClock {
+        SimClock(self.clone())
+    }
+
+    /// Plug `dev` into root port `p` (1-based).
+    pub fn plug(&self, p: usize, dev: SimDevice) {
+        let mut hc = self.0.borrow_mut();
+        let usb3 = hc.ports[p - 1].usb3;
+        let port = &mut hc.ports[p - 1];
+        port.dev = Some(dev);
+        port.ped = usb3;
+        port.changes |= crate::spec::port::CSC;
+        hc.port_event(p as u8);
+    }
+
+    /// Pull whatever is on port `p`.
+    pub fn unplug(&self, p: usize) {
+        let mut hc = self.0.borrow_mut();
+        let port = &mut hc.ports[p - 1];
+        port.dev = None;
+        port.ped = false;
+        port.changes |= crate::spec::port::CSC;
+        hc.port_event(p as u8);
+    }
+
+    /// Queue a report on endpoint `ep` of the device on port `p` and let
+    /// the controller deliver what it can.
+    pub fn report(&self, p: usize, ep: u8, r: &[u8]) {
+        let mut hc = self.0.borrow_mut();
+        if let Some(d) = hc.ports[p - 1].dev.as_mut() {
+            d.reports.entry(ep).or_default().push_back(r.to_vec());
+        }
+        hc.pump();
+    }
+
+    /// Reports not yet taken by the driver on port `p`.
+    pub fn queued(&self, p: usize) -> usize {
+        self.0.borrow().ports[p - 1].dev.as_ref().map_or(0, |d| d.reports.values().map(VecDeque::len).sum())
+    }
+
+    pub fn device(&self, p: usize) -> Option<SimDevice> {
+        self.0.borrow().ports[p - 1].dev.clone()
+    }
+
+    pub fn port_resets(&self, p: usize) -> u32 {
+        self.0.borrow().ports[p - 1].resets
+    }
+
+    pub fn slots_in_use(&self) -> usize {
+        self.0.borrow().slots.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+impl Hc {
+    // ---- IOMMU model: device-side accesses ----
+
+    fn dev_read(&mut self, iova: u64, out: &mut [u8]) -> bool {
+        let page = iova & !(PAGE - 1);
+        let off = (iova - page) as usize;
+        match self.mem.get(&page) {
+            Some(p) if off + out.len() <= PAGE as usize => {
+                out.copy_from_slice(&p[off..off + out.len()]);
+                true
+            }
+            _ => {
+                self.faults.push(iova);
+                out.fill(0);
+                false
+            }
+        }
+    }
+
+    fn dev_write(&mut self, iova: u64, data: &[u8]) -> bool {
+        let page = iova & !(PAGE - 1);
+        let off = (iova - page) as usize;
+        match self.mem.get_mut(&page) {
+            Some(p) if off + data.len() <= PAGE as usize => {
+                p[off..off + data.len()].copy_from_slice(data);
+                true
+            }
+            _ => {
+                self.faults.push(iova);
+                false
+            }
+        }
+    }
+
+    fn rd32(&mut self, iova: u64) -> u32 {
+        let mut b = [0; 4];
+        self.dev_read(iova, &mut b);
+        u32::from_le_bytes(b)
+    }
+
+    fn rd64(&mut self, iova: u64) -> u64 {
+        let mut b = [0; 8];
+        self.dev_read(iova, &mut b);
+        u64::from_le_bytes(b)
+    }
+
+    fn wr32(&mut self, iova: u64, v: u32) {
+        self.dev_write(iova, &v.to_le_bytes());
+    }
+
+    fn read_trb(&mut self, at: u64) -> (u64, u32, u32) {
+        (self.rd64(at), self.rd32(at + 8), self.rd32(at + 12))
+    }
+
+    // ---- events ----
+
+    fn event(&mut self, param: u64, status: u32, control: u32) {
+        if self.seg == 0 || self.usbcmd & 1 == 0 {
+            return;
+        }
+        let deq_index = (self.erdp & !0xf).wrapping_sub(self.seg) / 16;
+        if (self.ev_enq + 1) % self.seg_size == deq_index {
+            self.ring_full += 1;
+            return;
+        }
+        let at = self.seg + 16 * self.ev_enq;
+        let mut t = [0u8; 16];
+        t[..8].copy_from_slice(&param.to_le_bytes());
+        t[8..12].copy_from_slice(&status.to_le_bytes());
+        t[12..].copy_from_slice(&((control & !1) | u32::from(self.ev_cycle)).to_le_bytes());
+        self.dev_write(at, &t);
+        self.ev_enq += 1;
+        if self.ev_enq == self.seg_size {
+            self.ev_enq = 0;
+            self.ev_cycle = !self.ev_cycle;
+        }
+        self.eint = true;
+        if self.iman & 2 != 0 {
+            self.iman |= 1;
+            self.irqs += 1;
+        }
+    }
+
+    fn port_event(&mut self, p: u8) {
+        self.pcd = true;
+        self.event(u64::from(p) << 24, u32::from(cc::SUCCESS) << 24, trb::with_kind(trb::PORT_STATUS_CHANGE));
+    }
+
+    fn completion(&mut self, ptr: u64, code: u8, slot: u8) {
+        self.event(ptr, u32::from(code) << 24, trb::with_kind(trb::COMMAND_COMPLETION) | (u32::from(slot) << 24));
+    }
+
+    fn transfer_event(&mut self, ptr: u64, code: u8, residual: u32, slot: u8, dci: u8) {
+        self.event(
+            ptr,
+            (u32::from(code) << 24) | residual,
+            trb::with_kind(trb::TRANSFER_EVENT) | (u32::from(dci) << 16) | (u32::from(slot) << 24),
+        );
+    }
+
+    // ---- registers ----
+
+    fn portsc(&self, i: usize) -> u32 {
+        let p = &self.ports[i];
+        let ccs = p.dev.is_some();
+        let speed = p.dev.as_ref().map_or(0, |d| u32::from(d.speed));
+        u32::from(ccs) | (u32::from(p.ped) << 1) | (u32::from(p.pp) << 9) | (speed << 10) | p.changes
+    }
+
+    fn reset(&mut self) {
+        let mem = core::mem::take(&mut self.mem);
+        let keep = Hc {
+            mem,
+            free_iovas: core::mem::take(&mut self.free_iovas),
+            next_iova: self.next_iova,
+            faults: core::mem::take(&mut self.faults),
+            clock: self.clock,
+            legacy: self.legacy,
+            legctl: self.legctl,
+            bios_release: self.bios_release,
+            no_legacy: self.no_legacy,
+            absent: self.absent,
+            wedged: self.wedged,
+            ports: core::mem::take(&mut self.ports),
+            ring_full: self.ring_full,
+            irqs: self.irqs,
+            ped_writes: self.ped_writes,
+            commands: core::mem::take(&mut self.commands),
+            requests: core::mem::take(&mut self.requests),
+            slots: vec![None; 17],
+            halted: true,
+            cnr_reads: 2,
+            ..Default::default()
+        };
+        *self = keep;
+        for p in &mut self.ports {
+            p.ped = p.usb3 && p.dev.is_some();
+            p.changes = if p.dev.is_some() { crate::spec::port::CSC } else { 0 };
+            if let Some(d) = p.dev.as_mut() {
+                d.address = 0;
+                d.configured = 0;
+            }
+        }
+    }
+
+    fn start(&mut self) {
+        // Scratchpads: every entry must be a page the controller may use.
+        let array = self.rd64(self.dcbaap);
+        let mut ok = array != 0;
+        for i in 0..u64::from(SCRATCHPADS) {
+            let p = self.rd64(array + 8 * i);
+            let mut b = [0u8; 1];
+            ok &= p != 0 && self.dev_read(p, &mut b);
+        }
+        self.scratch_checked = ok;
+        self.halted = false;
+        for i in 0..PORTS {
+            if self.ports[i].changes != 0 {
+                self.port_event(i as u8 + 1);
+            }
+        }
+    }
+
+    fn read(&mut self, off: u64) -> u32 {
+        if self.absent {
+            return u32::MAX;
+        }
+        let op = |o: u64| CAPLEN + o;
+        match off {
+            0x00 => CAPLEN as u32 | (0x0110 << 16),
+            0x04 => 16 | (8 << 8) | ((PORTS as u32) << 24),
+            0x08 => SCRATCHPADS << 27,
+            0x10 => {
+                let xecp: u32 = if self.no_legacy { 0x810 >> 2 } else { (LEGACY >> 2) as u32 };
+                1 | (1 << 3) | (xecp << 16)
+            }
+            0x14 => DB as u32,
+            0x18 => RT as u32,
+            o if o == op(0x00) => self.usbcmd,
+            o if o == op(0x04) => {
+                let cnr = self.cnr_reads > 0;
+                self.cnr_reads = self.cnr_reads.saturating_sub(1);
+                u32::from(self.halted)
+                    | (u32::from(self.hse) << 2)
+                    | (u32::from(self.eint) << 3)
+                    | (u32::from(self.pcd) << 4)
+                    | (u32::from(cnr) << 11)
+            }
+            o if o == op(0x08) => 1,
+            o if o == op(0x18) => 0, // CRCR reads as 0 except CRR
+            o if o == op(0x38) => self.config,
+            o if o >= op(0x400) && o < op(0x400 + 0x10 * PORTS as u64) => {
+                let rel = o - op(0x400);
+                if rel % 0x10 == 0 { self.portsc((rel / 0x10) as usize) } else { 0 }
+            }
+            LEGACY => {
+                if self.legacy & (1 << 24) != 0
+                    && let Some(n) = self.bios_release.as_mut()
+                {
+                    if *n == 0 {
+                        self.legacy &= !(1 << 16);
+                    } else {
+                        *n -= 1;
+                    }
+                }
+                self.legacy
+            }
+            0x804 => self.legctl,
+            0x810 => 2 | (8 << 8) | (2 << 24),
+            0x814 | 0x834 => u32::from_le_bytes(*b"USB "),
+            0x818 => 1 | (4 << 8),
+            0x830 => 2 | (3 << 24),
+            0x838 => 5 | (4 << 8),
+            0x81c | 0x83c => 0,
+            o if o == RT + 0x20 => self.iman,
+            o if o == RT + 0x24 => self.imod,
+            o if o == RT + 0x28 => self.erstsz,
+            o if o == RT + 0x38 => self.erdp as u32,
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, off: u64, v: u32) {
+        if self.absent {
+            return;
+        }
+        let op = |o: u64| CAPLEN + o;
+        match off {
+            o if o == op(0x00) => {
+                if v & 2 != 0 {
+                    self.reset();
+                    return;
+                }
+                let was = self.usbcmd & 1;
+                self.usbcmd = v;
+                if v & 1 == 0 {
+                    self.halted = true;
+                } else if was == 0 {
+                    self.start();
+                }
+            }
+            o if o == op(0x04) => {
+                if v & (1 << 2) != 0 {
+                    self.hse = false;
+                }
+                if v & (1 << 3) != 0 {
+                    self.eint = false;
+                }
+                if v & (1 << 4) != 0 {
+                    self.pcd = false;
+                }
+            }
+            o if o == op(0x18) => self.crcr_lo = v,
+            o if o == op(0x1c) => {
+                let p = u64::from(self.crcr_lo) | (u64::from(v) << 32);
+                self.cmd_deq = p & !0x3f;
+                self.cmd_cycle = p & 1 != 0;
+            }
+            o if o == op(0x30) => self.dcbaap_lo = v,
+            o if o == op(0x34) => self.dcbaap = u64::from(self.dcbaap_lo) | (u64::from(v) << 32),
+            o if o == op(0x38) => self.config = v,
+            o if o >= op(0x400) && o < op(0x400 + 0x10 * PORTS as u64) => {
+                let rel = o - op(0x400);
+                if rel % 0x10 == 0 {
+                    self.write_port((rel / 0x10) as usize, v);
+                }
+            }
+            LEGACY => self.legacy = (self.legacy & 0xffff) | (v & ((1 << 24) | (1 << 16))),
+            0x804 => self.legctl = (v & !(0x7 << 29)) | (self.legctl & !v & (0x7 << 29)),
+            o if o == RT + 0x20 => {
+                self.iman = (v & 2) | (self.iman & 1 & !(v & 1));
+            }
+            o if o == RT + 0x24 => self.imod = v,
+            o if o == RT + 0x28 => self.erstsz = v,
+            o if o == RT + 0x30 => self.erstba_lo = v,
+            o if o == RT + 0x34 => {
+                let erst = u64::from(self.erstba_lo) | (u64::from(v) << 32);
+                self.seg = self.rd64(erst);
+                self.seg_size = u64::from(self.rd32(erst + 8));
+                self.ev_enq = 0;
+                self.ev_cycle = true;
+            }
+            o if o == RT + 0x38 => self.erdp_lo = v,
+            o if o == RT + 0x3c => self.erdp = u64::from(self.erdp_lo & !0x8) | (u64::from(v) << 32),
+            o if (DB..DB + 4 * 17).contains(&o) => {
+                let slot = ((o - DB) / 4) as u8;
+                if self.usbcmd & 1 == 0 {
+                    return;
+                }
+                if slot == 0 {
+                    self.commands();
+                } else {
+                    self.transfers(slot, v as u8);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write_port(&mut self, i: usize, v: u32) {
+        use crate::spec::port as ps;
+        if v & ps::PED != 0 {
+            self.ped_writes += 1;
+            self.ports[i].ped = false;
+        }
+        self.ports[i].changes &= !(v & ps::CHANGES);
+        self.ports[i].pp = v & ps::PP != 0;
+        if v & (ps::PR | ps::WPR) != 0 && self.ports[i].dev.is_some() {
+            self.ports[i].ped = true;
+            self.ports[i].resets += 1;
+            self.ports[i].changes |= if v & ps::WPR != 0 { ps::WRC | ps::PRC } else { ps::PRC };
+            self.port_event(i as u8 + 1);
+        }
+    }
+
+    // ---- command ring ----
+
+    fn commands(&mut self) {
+        if self.wedged {
+            return;
+        }
+        for _ in 0..1024 {
+            let at = self.cmd_deq;
+            let (param, _status, control) = self.read_trb(at);
+            if (control & 1 != 0) != self.cmd_cycle {
+                return;
+            }
+            let kind = trb::kind(control);
+            if kind == trb::LINK {
+                self.cmd_deq = param & !0xf;
+                if control & trb::TOGGLE != 0 {
+                    self.cmd_cycle = !self.cmd_cycle;
+                }
+                continue;
+            }
+            self.cmd_deq += 16;
+            self.commands.push(kind);
+            let slot = trb::slot(control);
+            let (code, out_slot) = match kind {
+                trb::NOOP_CMD => (cc::SUCCESS, 0),
+                trb::ENABLE_SLOT => {
+                    let max = (self.config & 0xff) as usize;
+                    match (1..=max.min(16)).find(|&s| self.slots[s].is_none()) {
+                        Some(s) => {
+                            self.slots[s] = Some(Slot::default());
+                            (cc::SUCCESS, s as u8)
+                        }
+                        None => (9, 0),
+                    }
+                }
+                trb::DISABLE_SLOT => match self.slots.get_mut(usize::from(slot)) {
+                    Some(s @ Some(_)) => {
+                        *s = None;
+                        (cc::SUCCESS, slot)
+                    }
+                    _ => (11, slot),
+                },
+                trb::ADDRESS_DEVICE => (self.address_device(slot, param), slot),
+                trb::EVALUATE_CONTEXT => (self.evaluate(slot, param), slot),
+                trb::CONFIGURE_ENDPOINT => (self.configure(slot, param), slot),
+                trb::RESET_ENDPOINT => {
+                    let dci = trb::endpoint(control);
+                    match self.ep(slot, dci) {
+                        Some(e) if e.halted => {
+                            e.halted = false;
+                            e.stopped = true;
+                            (cc::SUCCESS, slot)
+                        }
+                        Some(_) => (19, slot),
+                        None => (12, slot),
+                    }
+                }
+                trb::SET_TR_DEQUEUE => {
+                    let dci = trb::endpoint(control);
+                    match self.ep(slot, dci) {
+                        Some(e) if e.stopped && !e.halted => {
+                            e.deq = param & !0xf;
+                            e.cycle = param & 1 != 0;
+                            e.stopped = false;
+                            (cc::SUCCESS, slot)
+                        }
+                        Some(_) => (19, slot),
+                        None => (12, slot),
+                    }
+                }
+                _ => (5, slot),
+            };
+            self.completion(at, code, out_slot);
+        }
+    }
+
+    fn ep(&mut self, slot: u8, dci: u8) -> Option<&mut Ep> {
+        self.slots.get_mut(usize::from(slot))?.as_mut()?.eps.get_mut(usize::from(dci))?.as_mut()
+    }
+
+    fn read_ep_ctx(&mut self, input: u64, dci: u8) -> Ep {
+        let base = input + 32 * (u64::from(dci) + 1);
+        let dw1 = self.rd32(base + 4);
+        let deq = self.rd64(base + 8);
+        Ep {
+            deq: deq & !0xf,
+            cycle: deq & 1 != 0,
+            interrupt_in: (dw1 >> 3) & 7 == 7,
+            max_packet: (dw1 >> 16) as u16,
+            ..Default::default()
+        }
+    }
+
+    fn address_device(&mut self, slot: u8, input: u64) -> u8 {
+        if self.slots.get(usize::from(slot)).is_none_or(Option::is_none) {
+            return 11;
+        }
+        let add = self.rd32(input + 4);
+        if add & 3 != 3 {
+            return 17;
+        }
+        let port = ((self.rd32(input + 32 + 4) >> 16) & 0xff) as u8;
+        if port == 0 || usize::from(port) > PORTS || self.ports[usize::from(port) - 1].dev.is_none() {
+            return 4;
+        }
+        let ep0 = self.read_ep_ctx(input, 1);
+        let output = self.rd64(self.dcbaap + 8 * u64::from(slot));
+        if output == 0 {
+            return 17;
+        }
+        if let Some(d) = self.ports[usize::from(port) - 1].dev.as_mut() {
+            d.address = slot;
+        }
+        // Output context: slot state Addressed (2), address; EP0 running.
+        self.wr32(output + 12, (2 << 27) | u32::from(slot));
+        self.wr32(output + 32, 1);
+        let s = self.slots[usize::from(slot)].as_mut().expect("slot");
+        s.port = port;
+        s.output = output;
+        s.addressed = true;
+        s.eps[1] = Some(ep0);
+        cc::SUCCESS
+    }
+
+    fn evaluate(&mut self, slot: u8, input: u64) -> u8 {
+        let add = self.rd32(input + 4);
+        if add & 2 == 0 {
+            return 17;
+        }
+        let ctx = self.read_ep_ctx(input, 1);
+        match self.ep(slot, 1) {
+            Some(e) => {
+                e.max_packet = ctx.max_packet;
+                cc::SUCCESS
+            }
+            None => 11,
+        }
+    }
+
+    fn configure(&mut self, slot: u8, input: u64) -> u8 {
+        let Some(Some(s)) = self.slots.get(usize::from(slot)) else { return 11 };
+        let output = s.output;
+        let add = self.rd32(input + 4);
+        let mut eps = Vec::new();
+        for dci in 2..32u8 {
+            if add & (1 << dci) != 0 {
+                let e = self.read_ep_ctx(input, dci);
+                if !e.interrupt_in || e.deq == 0 || e.max_packet == 0 {
+                    return 17;
+                }
+                eps.push((dci, e));
+            }
+        }
+        let s = self.slots[usize::from(slot)].as_mut().expect("slot");
+        for (dci, e) in &eps {
+            s.eps[usize::from(*dci)] = Some(*e);
+        }
+        self.wr32(output + 12, (3 << 27) | u32::from(slot));
+        for (dci, _) in eps {
+            self.wr32(output + 32 * u64::from(dci), 1);
+        }
+        cc::SUCCESS
+    }
+
+    // ---- transfers ----
+
+    fn device_of(&mut self, slot: u8) -> Option<&mut SimDevice> {
+        let port = self.slots.get(usize::from(slot))?.as_ref()?.port;
+        self.ports.get_mut(usize::from(port).checked_sub(1)?)?.dev.as_mut()
+    }
+
+    /// Next valid TRB of an endpoint, following Link TRBs.
+    fn next_trb(&mut self, slot: u8, dci: u8) -> Option<(u64, u64, u32, u32)> {
+        for _ in 0..4 {
+            let e = *self.ep(slot, dci)?;
+            if e.halted || e.stopped {
+                return None;
+            }
+            let (param, status, control) = self.read_trb(e.deq);
+            if (control & 1 != 0) != e.cycle {
+                return None;
+            }
+            if trb::kind(control) == trb::LINK {
+                let ep = self.ep(slot, dci)?;
+                ep.deq = param & !0xf;
+                if control & trb::TOGGLE != 0 {
+                    ep.cycle = !ep.cycle;
+                }
+                continue;
+            }
+            return Some((e.deq, param, status, control));
+        }
+        None
+    }
+
+    fn advance(&mut self, slot: u8, dci: u8) {
+        if let Some(e) = self.ep(slot, dci) {
+            e.deq += 16;
+        }
+    }
+
+    fn transfers(&mut self, slot: u8, dci: u8) {
+        if dci == 1 {
+            self.control(slot);
+        } else {
+            self.pump();
+        }
+    }
+
+    /// Run queued control transfers (Setup [Data] Status) on EP0.
+    fn control(&mut self, slot: u8) {
+        loop {
+            let Some((at, setup, _, control)) = self.next_trb(slot, 1) else { return };
+            if trb::kind(control) != trb::SETUP {
+                // Out of sync: TRB error, halt.
+                self.transfer_event(at, 5, 0, slot, 1);
+                if let Some(e) = self.ep(slot, 1) {
+                    e.halted = true;
+                }
+                return;
+            }
+            self.advance(slot, 1);
+            let Some((p2, param, status, c2)) = self.next_trb(slot, 1) else { return };
+            let (data, status_at, status_ctl) = if trb::kind(c2) == trb::DATA {
+                self.advance(slot, 1);
+                let Some((p3, _, _, c3)) = self.next_trb(slot, 1) else { return };
+                (Some((p2, param, status & 0x1ffff, c2)), p3, c3)
+            } else {
+                (None, p2, c2)
+            };
+            self.advance(slot, 1);
+            let rt = setup as u8;
+            let req = (setup >> 8) as u8;
+            let value = (setup >> 16) as u16;
+            let index = (setup >> 32) as u16;
+            let length = (setup >> 48) as u16;
+            self.requests.push((rt, req, value, index));
+            let mp = self.ep(slot, 1).map_or(0, |e| e.max_packet);
+            let Some(dev) = self.device_of(slot) else { return };
+            let real_mp = if dev.speed >= 4 { 512 } else { u16::from(dev.max_packet0) };
+            let answer: Result<Vec<u8>, u8> = match (rt, req) {
+                (0x80, usb::GET_DESCRIPTOR) if mp != real_mp && length > 8 => Err(cc::BABBLE),
+                (0x80, usb::GET_DESCRIPTOR) => match (value >> 8) as u8 {
+                    usb::DEVICE => Ok(dev.device_descriptor()),
+                    usb::CONFIGURATION => Ok(dev.config_descriptor()),
+                    usb::STRING => dev.string(value as u8).ok_or(cc::STALL),
+                    _ => Err(cc::STALL),
+                },
+                (0x00, usb::SET_CONFIGURATION) => {
+                    dev.configured = value as u8;
+                    Ok(Vec::new())
+                }
+                (0x21, usb::SET_PROTOCOL) => {
+                    dev.boot_protocol.push(index as u8);
+                    Ok(Vec::new())
+                }
+                (0x21, usb::SET_IDLE) if dev.stall_set_idle => Err(cc::STALL),
+                (0x21, usb::SET_IDLE) => {
+                    dev.idle_set.push(index as u8);
+                    Ok(Vec::new())
+                }
+                _ => Err(cc::STALL),
+            };
+            match answer {
+                Ok(bytes) => {
+                    if let Some((dat, buf, len, dctl)) = data {
+                        let n = bytes.len().min(len as usize).min(usize::from(length));
+                        if dctl & trb::DIR_IN != 0 {
+                            self.dev_write(buf, &bytes[..n]);
+                        }
+                        if (n as u32) < len && dctl & trb::ISP != 0 {
+                            self.transfer_event(dat, cc::SHORT_PACKET, len - n as u32, slot, 1);
+                        }
+                    }
+                    if status_ctl & trb::IOC != 0 {
+                        self.transfer_event(status_at, cc::SUCCESS, 0, slot, 1);
+                    }
+                }
+                Err(code) => {
+                    self.transfer_event(data.map_or(at, |d| d.0), code, 0, slot, 1);
+                    if let Some(e) = self.ep(slot, 1) {
+                        e.halted = true;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Hand queued reports to queued interrupt-IN TRBs.
+    fn pump(&mut self) {
+        if self.usbcmd & 1 == 0 {
+            return;
+        }
+        for slot in 1..self.slots.len() as u8 {
+            for dci in 2..32u8 {
+                while let Some(e) = self.ep(slot, dci).copied() {
+                    if !e.interrupt_in {
+                        break;
+                    }
+                    let ep_addr = 0x80 | (dci / 2);
+                    let has = self
+                        .device_of(slot)
+                        .is_some_and(|d| d.configured != 0 && d.reports.get(&ep_addr).is_some_and(|q| !q.is_empty()));
+                    if !has {
+                        break;
+                    }
+                    let Some((at, buf, status, control)) = self.next_trb(slot, dci) else { break };
+                    let report =
+                        self.device_of(slot).and_then(|d| d.reports.get_mut(&ep_addr)?.pop_front()).unwrap_or_default();
+                    self.advance(slot, dci);
+                    let len = status & 0x1ffff;
+                    if report.len() as u32 > len || report.len() > usize::from(e.max_packet) {
+                        self.transfer_event(at, cc::BABBLE, 0, slot, dci);
+                        if let Some(e) = self.ep(slot, dci) {
+                            e.halted = true;
+                        }
+                        break;
+                    }
+                    self.dev_write(buf, &report);
+                    let residual = len - report.len() as u32;
+                    let code = if residual > 0 { cc::SHORT_PACKET } else { cc::SUCCESS };
+                    if control & (trb::IOC | trb::ISP) != 0 {
+                        self.transfer_event(at, code, residual, slot, dci);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Register access.
+#[derive(Debug)]
+pub struct SimRegs(Sim);
+
+impl Regs for SimRegs {
+    fn read32(&self, off: u64) -> Option<u32> {
+        (off < 0x4000 && off % 4 == 0).then(|| self.0.0.borrow_mut().read(off))
+    }
+    fn write32(&mut self, off: u64, v: u32) -> bool {
+        if off >= 0x4000 || off % 4 != 0 {
+            return false;
+        }
+        self.0.0.borrow_mut().write(off, v);
+        true
+    }
+}
+
+/// Driver-side DMA memory (the IOMMU domain's pages).
+#[derive(Debug)]
+pub struct SimDma(Sim);
+
+impl SimDma {
+    fn with<T>(&self, iova: u64, off: u64, len: u64, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        if off + len > PAGE {
+            return None;
+        }
+        let hc = self.0.0.borrow();
+        hc.mem.get(&iova).map(|p| f(&p[off as usize..(off + len) as usize]))
+    }
+    fn with_mut(&mut self, iova: u64, off: u64, data: &[u8]) -> bool {
+        if off + data.len() as u64 > PAGE {
+            return false;
+        }
+        let mut hc = self.0.0.borrow_mut();
+        match hc.mem.get_mut(&iova) {
+            Some(p) => {
+                p[off as usize..off as usize + data.len()].copy_from_slice(data);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Dma for SimDma {
+    fn alloc_page(&mut self) -> Option<u64> {
+        let mut hc = self.0.0.borrow_mut();
+        let iova = hc.free_iovas.pop().unwrap_or_else(|| {
+            let i = hc.next_iova;
+            hc.next_iova += PAGE;
+            i
+        });
+        hc.mem.insert(iova, vec![0; PAGE as usize]);
+        Some(iova)
+    }
+    fn free_page(&mut self, iova: u64) {
+        let mut hc = self.0.0.borrow_mut();
+        assert!(hc.mem.remove(&iova).is_some(), "free of an unmapped page {iova:#x}");
+        hc.free_iovas.push(iova);
+    }
+    fn read_u32(&self, iova: u64, off: u64) -> Option<u32> {
+        assert_eq!(off % 4, 0);
+        self.with(iova, off, 4, |b| u32::from_le_bytes(b.try_into().expect("4")))
+    }
+    fn read_u64(&self, iova: u64, off: u64) -> Option<u64> {
+        assert_eq!(off % 8, 0);
+        self.with(iova, off, 8, |b| u64::from_le_bytes(b.try_into().expect("8")))
+    }
+    fn write_u32(&mut self, iova: u64, off: u64, v: u32) -> bool {
+        assert_eq!(off % 4, 0);
+        self.with_mut(iova, off, &v.to_le_bytes())
+    }
+    fn write_u64(&mut self, iova: u64, off: u64, v: u64) -> bool {
+        assert_eq!(off % 8, 0);
+        self.with_mut(iova, off, &v.to_le_bytes())
+    }
+    fn read_bytes(&self, iova: u64, off: u64, out: &mut [u8]) -> bool {
+        self.with(iova, off, out.len() as u64, |b| out.copy_from_slice(b)).is_some()
+    }
+    fn write_bytes(&mut self, iova: u64, off: u64, data: &[u8]) -> bool {
+        self.with_mut(iova, off, data)
+    }
+    fn mapped_pages(&self) -> usize {
+        self.0.0.borrow().mem.len()
+    }
+}
+
+/// A clock that advances 20 us per reading.
+#[derive(Debug)]
+pub struct SimClock(Sim);
+
+impl Platform for SimClock {
+    fn now_ns(&self) -> u64 {
+        let mut hc = self.0.0.borrow_mut();
+        hc.clock += 20_000;
+        hc.clock
+    }
+}
+
+/// An interrupt router that hands out vector 0x40.
+#[derive(Debug, Default)]
+pub struct SimRouter {
+    pub routed: bool,
+    pub released: bool,
+}
+
+impl InterruptRouter for SimRouter {
+    fn route(&mut self, entry: u16) -> Option<u8> {
+        (entry == 0).then(|| {
+            self.routed = true;
+            0x40
+        })
+    }
+    fn release(&mut self) {
+        self.released = true;
+    }
+}

@@ -69,7 +69,7 @@ impl SimDma {
     }
 
     /// Device-side read (translated; `false` = blocked).
-    fn dev_read(&self, iova: u64, out: &mut [u8]) -> bool {
+    pub(crate) fn dev_read(&self, iova: u64, out: &mut [u8]) -> bool {
         let mut m = self.0.borrow_mut();
         for (i, b) in out.iter_mut().enumerate() {
             let a = iova + i as u64;
@@ -89,7 +89,7 @@ impl SimDma {
     }
 
     /// Device-side write.
-    fn dev_write(&self, iova: u64, data: &[u8]) -> bool {
+    pub(crate) fn dev_write(&self, iova: u64, data: &[u8]) -> bool {
         let mut m = self.0.borrow_mut();
         for (i, &v) in data.iter().enumerate() {
             let a = iova + i as u64;
