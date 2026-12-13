@@ -1010,7 +1010,7 @@ const LINUX_EXPECT: &[&str] = &[
     "nt-test: scope caps: child scope READ -> the child cannot write; RESTRICT drops WRITE for good",
     "nt-test: scope bus: sys.status = ",
     "selftest: scope run 3: nt-test scope",
-    "selftest: scope a later run left every count as the one before: zero leaks",
+    "selftest: scope third run left every count as the second: zero leaks",
     "selftest: linux OK",
     BOOT_COMPLETE,
 ];
@@ -1020,7 +1020,7 @@ const LINUX_REBOOT_EXPECT: &[&str] = &[
     "init: run 4 (counter persisted",
     "suite: all 12 tests passed",
     "lxtest-cputime: spun ",
-    "selftest: scope a later run left every count as the one before: zero leaks",
+    "selftest: scope third run left every count as the second: zero leaks",
     "selftest: linux OK",
     BOOT_COMPLETE,
 ];
@@ -1050,7 +1050,7 @@ const RAMROOT_EXPECT: &[&str] = &[
     "nt-test: scope caps: child scope READ -> the child cannot write; RESTRICT drops WRITE for good",
     "nt-test: scope bus: sys.status = ",
     "selftest: scope run 3: nt-test scope",
-    "selftest: scope a later run left every count as the one before: zero leaks",
+    "selftest: scope third run left every count as the second: zero leaks",
     "unchanged after writes and a commit",
     "selftest: ramroot OK",
     "  root        PopcornFS on module ",
@@ -1111,7 +1111,7 @@ const ATTEST_EXPECT: &[&str] = &[
     "selftest: attest run 1: sealed Ring-3 game",
     "selftest: attest run 2: sealed Ring-3 game",
     "selftest: attest run 3: sealed Ring-3 game",
-    "selftest: attest a later run left every count as the one before: zero leaks",
+    "selftest: attest third run left every count as the second: zero leaks",
     "selftest: attest OK",
     BOOT_COMPLETE,
 ];
@@ -1349,7 +1349,7 @@ const NETRAW_EXPECT: &[&str] = &[
     "selftest: netraw run 2: DHCP + ARP + DNS + TCP from Ring 3 on a raw lane",
     "selftest: netraw run 3: DHCP + ARP + DNS + TCP from Ring 3 on a raw lane",
     "selftest: netraw run 4: DHCP + ARP + DNS + TCP from Ring 3 on a raw lane",
-    "selftest: netraw a later run left every count as the one before: zero leaks",
+    "selftest: netraw runs 3 and 4 each left every count as the run before: zero leaks",
     "selftest: netraw OK",
     BOOT_COMPLETE,
 ];

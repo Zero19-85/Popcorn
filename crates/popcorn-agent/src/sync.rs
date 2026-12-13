@@ -17,6 +17,13 @@
 //!
 //! The value moves in and out of its slot on every acquisition, so keep `T`
 //! small (a handful of words: maps, `Arc`s and `Option`s are fine).
+//!
+//! The waiter queue holds heap memory only while someone waits: it is
+//! freed whenever it empties. Its allocation therefore depends on the
+//! lock's state alone, never on whether (or when) the lock was first
+//! contended, so a lock that saw contention once does not keep one more
+//! heap block than an identical one that did not (the self-tests' zero-leak
+//! checks compare heap block counts between runs).
 
 use alloc::collections::VecDeque;
 use core::fmt;
@@ -32,6 +39,15 @@ struct State<T> {
     waiters: VecDeque<(Tid, usize)>,
     acquisitions: u64,
     contended: u64,
+}
+
+impl<T> State<T> {
+    /// Give the queue's memory back once nobody waits (see the module docs).
+    fn trim(&mut self) {
+        if self.waiters.is_empty() && self.waiters.capacity() != 0 {
+            self.waiters = VecDeque::new();
+        }
+    }
 }
 
 /// A sleeping mutual-exclusion lock (see the module docs).
@@ -69,6 +85,7 @@ impl<T> Mutex<T> {
                 let mut s = self.state.lock();
                 if let Some(v) = s.value.take() {
                     s.waiters.retain(|w| *w != me);
+                    s.trim();
                     s.acquisitions += 1;
                     if waited {
                         s.contended += 1;
@@ -110,7 +127,9 @@ impl<T> Mutex<T> {
         let next = {
             let mut s = self.state.lock();
             s.value = Some(value);
-            s.waiters.pop_front()
+            let next = s.waiters.pop_front();
+            s.trim();
+            next
         };
         match next {
             Some((Tid(0), cpu)) => {
@@ -181,5 +200,21 @@ mod tests {
         assert_eq!(*m.try_lock().unwrap(), alloc::vec![1, 2, 3, 4]);
         assert_eq!(m.stats().acquisitions, 2);
         assert_eq!(m.stats().contended, 0);
+    }
+
+    #[test]
+    fn the_waiter_queue_holds_memory_only_while_someone_waits() {
+        let mut s = State { value: Some(()), waiters: VecDeque::new(), acquisitions: 0, contended: 0 };
+        s.trim();
+        assert_eq!(s.waiters.capacity(), 0, "never contended: nothing allocated");
+        s.waiters.push_back((Tid(7), 0));
+        s.waiters.push_back((Tid(8), 1));
+        assert!(s.waiters.capacity() >= 2);
+        s.waiters.pop_front();
+        s.trim();
+        assert!(s.waiters.capacity() >= 1, "still a waiter: kept");
+        s.waiters.pop_front();
+        s.trim();
+        assert_eq!(s.waiters.capacity(), 0, "empty again: freed, as if never contended");
     }
 }

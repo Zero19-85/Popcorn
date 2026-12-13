@@ -524,7 +524,9 @@ crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained aud
                         context switches, Linux fixed-point load averages every 5 s; user.rs: Ring-3 threads (UserHandler personality: syscall/fault/
                         preempted -> Step::{Resume, Block, Wait, Yield, Exit}; a blocked call is
                         dispatched again after the wake-up), preempted by the timer and the wake IPI;
-                        sync.rs: sleeping Mutex (contenders block in the scheduler); objects include
+                        sync.rs: sleeping Mutex (contenders block in the scheduler; the waiter queue
+                        is freed whenever it empties, so a first contention leaves no heap block);
+                        objects include
                         Object::Volume/File/Ring/Namespace/Intent and Object::Gpu (READ open/query,
                         WRITE buffers/framebuffers/mode set/flush lanes, EXECUTE 3D), Object::NtSync,
                         Object::BlockLane, Object::KvPool (READ status/read, WRITE alloc/write/free,
@@ -827,7 +829,7 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # /sbin/init run twice, refusals, zero-leak accounting, `lxtest cputime`:
                                # a 2 s spin's own ticks vs wall clock and CLOCK_PROCESS_CPUTIME_ID,
                                # /proc/stat sums, per-CPU elapsed, idle other CPUs; `nt-test scope` 3 runs
-                               # (4 if run 3 settles a lazily grown structure) with zero leaks, no Ring-3
+                               # with zero leaks, no Ring-3
                                # snapshot or bus state left; reboot persistence),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
@@ -877,8 +879,8 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # echoes and closes a TCP connection, all on a raw lane from Ring 3; a SYN to
                                # :4317 blackholed (-EPERM before DMA), a POLICY_ADD rule blocks DNS and is
                                # removed, built-in rule 1 cannot be; a second raw lane -EBUSY; `nt-test net ro`
-                               # refused with EACCES; 4 runs: NIC back at 10.77.0.1, 5 rules, no lane, and one
-                               # of runs 3/4 leaves every frame/page-table/heap/agent/cap/thread/stream/IOVA
+                               # refused with EACCES; 4 runs: NIC back at 10.77.0.1, 5 rules, no lane, and runs
+                               # 3 and 4 each leave every frame/page-table/heap/agent/cap/thread/stream/IOVA
                                # count as the run before),
                                # xhci/xhci-amd (VT-d/AMD-Vi + qemu-xhci with usb-kbd + usb-mouse: attest's HID
                                # source is USB, keyboard + mouse enumerated (Configured, endpoints running),

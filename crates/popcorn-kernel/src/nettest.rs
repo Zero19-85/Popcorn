@@ -17,11 +17,8 @@
 //! After each run the NIC has its boot address again, no raw lane, the
 //! policy table its five built-in rules. Leaks: every count (frames, page
 //! tables, heap blocks, agents, capabilities, threads, streams, NIC IOVA
-//! pages, Ring-3 mesh lanes) is taken after runs 2, 3 and 4, and one run
-//! (3 or 4) must leave all of them exactly as the run before. A leak in
-//! every run changes both pairs; slirp's timing (a retransmitted segment)
-//! can let one lazily grown kernel structure (a scheduler tree node) settle
-//! one run late, which changes one pair at most.
+//! pages, Ring-3 mesh lanes) is taken after runs 2, 3 and 4, and runs 3 and
+//! 4 must each leave all of them exactly as the run before.
 
 use popcorn_agent::{sched, with_registry};
 use popcorn_cap::Rights;
@@ -138,10 +135,15 @@ pub fn run() {
     let u3 = usage();
     run_once(4);
     let u4 = usage();
-    let (run, first, second) = if u2 == u3 { (3, u2, u3) } else { (4, u3, u4) };
+    let (first, second) = (u3, u4);
     kprintln!(
-        "selftest: netraw teardown (run {}): frames owned {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, personality caps {} -> {}, threads {} -> {}, streams {} -> {}, NIC IOVA pages {} -> {}, rules {} -> {}, Ring-3 mesh lanes {} -> {}",
-        run,
+        "selftest: netraw teardown (runs 2 -> 3 -> 4): heap blocks {} -> {} -> {}",
+        u2.heap_blocks,
+        u3.heap_blocks,
+        u4.heap_blocks
+    );
+    kprintln!(
+        "selftest: netraw teardown (run 4): frames owned {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, personality caps {} -> {}, threads {} -> {}, streams {} -> {}, NIC IOVA pages {} -> {}, rules {} -> {}, Ring-3 mesh lanes {} -> {}",
         first.owned_frames,
         second.owned_frames,
         first.page_tables,
@@ -163,11 +165,9 @@ pub fn run() {
         first.net_lanes,
         second.net_lanes,
     );
-    if u2 != u3 {
-        kprintln!("selftest: netraw run 3 changed a count ({:?} -> {:?}); run 4 decides", u2, u3);
-    }
-    assert_eq!(first, second, "selftest: netraw leaked in runs 3 and 4");
+    assert_eq!(u2, u3, "selftest: netraw run 3 leaked");
+    assert_eq!(first, second, "selftest: netraw run 4 leaked");
     assert_eq!((second.streams, second.net_lanes), (0, 0), "selftest: netraw residue");
-    kprintln!("selftest: netraw a later run left every count as the one before: zero leaks");
+    kprintln!("selftest: netraw runs 3 and 4 each left every count as the run before: zero leaks");
     kprintln!("selftest: netraw OK");
 }

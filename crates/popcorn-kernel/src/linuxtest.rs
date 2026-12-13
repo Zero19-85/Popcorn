@@ -170,18 +170,15 @@ fn cputime() {
 /// forks children under a read-only scope and a self-restriction; calls
 /// kernel intents and serves a PUBLIC `app.*` intent to a child). Every
 /// run must leave no Ring-3 snapshot and no bus state, and run 3 every count
-/// as run 2 did. One lazily grown kernel structure (a B-tree node) can
-/// settle one run late; then a fourth run must leave every count as the
-/// third. A leak in every run changes both pairs.
+/// as run 2 did. (The counts are kept in plain variables: a `Vec` of them
+/// first allocated between two samples was itself the extra heap block.)
 fn scope() {
     let user_snaps = || {
         with_fs(|fs| fs.snapshots().expect("selftest: snapshots").iter().filter(|s| s.name.starts_with("u-")).count())
     };
-    let mut counts = Vec::new();
-    let mut runs = 3u32;
-    let mut run = 0u32;
-    while run < runs {
-        run += 1;
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
         let start = platform::now_ns();
         let pid = linux::spawn("/bin/nt-test", &["nt-test", "scope"], ENV, Rights::READ | Rights::WRITE)
             .expect("selftest: spawn nt-test scope");
@@ -195,21 +192,15 @@ fn scope() {
             run,
             (platform::now_ns() - start) / 1_000_000
         );
-        if run >= 2 {
-            counts.push(usage());
-        }
-        if run == 3 && counts[0] != counts[1] {
-            kprintln!(
-                "selftest: scope run 3 changed a count (heap blocks {} -> {}): one more run",
-                counts[0].heap_blocks,
-                counts[1].heap_blocks
-            );
-            runs = 4;
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
         }
     }
-    let (second, third) = (counts[counts.len() - 2], counts[counts.len() - 1]);
+    let (second, third) = (second.expect("run 2"), third.expect("run 3"));
     kprintln!(
-        "selftest: scope counts (run {runs}): frames {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, caps {} -> {}, threads {} -> {}",
+        "selftest: scope counts: frames {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, caps {} -> {}, threads {} -> {}",
         second.owned_frames,
         third.owned_frames,
         second.page_tables,
@@ -224,7 +215,7 @@ fn scope() {
         third.sched_threads,
     );
     assert_eq!(second, third, "selftest: scope resources leaked between runs");
-    kprintln!("selftest: scope a later run left every count as the one before: zero leaks");
+    kprintln!("selftest: scope third run left every count as the second: zero leaks");
 }
 
 /// Boot-time self-test entry.
