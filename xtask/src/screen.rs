@@ -56,6 +56,11 @@ pub const HID_READY: &str = "ready for input, run";
 /// self-test and `lxtest desktop`). Each line gets one [`inject_ctrl`].
 pub const CTRL_READY: &str = "ready for control keys";
 
+/// What the xHCI self-test prints when it waits for Left Meta + Left Shift +
+/// a function key past F12 (the shape of the "Copilot" key's chord). Each
+/// line gets one [`inject_fkeys`].
+pub const FKEY_READY: &str = "ready for function keys";
+
 fn connect(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>), String> {
     let mut stream = UnixStream::connect(socket).map_err(|e| format!("qmp connect {}: {e}", socket.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
@@ -106,6 +111,22 @@ pub fn inject_ctrl(socket: &Path) -> Result<(), String> {
         command(&mut stream, &mut reader, &req)?;
         std::thread::sleep(Duration::from_millis(150));
     }
+    Ok(())
+}
+
+/// Press Left Meta + Left Shift + qcode `f13` together on the guest's USB
+/// keyboard. QEMU 10.2's usb-kbd cannot send F23 (usage 0x72) at all, and it
+/// sends `f13` as usage 0x6c (F17): the guest accepts any of F13..F24, so
+/// the check holds whether or not QEMU's table is fixed.
+pub fn inject_fkeys(socket: &Path) -> Result<(), String> {
+    let (mut stream, mut reader) = connect(socket)?;
+    let keys = ["meta_l", "shift", "f13"].map(|k| format!(r#"{{"type":"qcode","data":"{k}"}}"#)).join(",");
+    command(
+        &mut stream,
+        &mut reader,
+        &format!(r#"{{"execute":"send-key","arguments":{{"keys":[{keys}],"hold-time":60}}}}"#),
+    )?;
+    std::thread::sleep(Duration::from_millis(150));
     Ok(())
 }
 

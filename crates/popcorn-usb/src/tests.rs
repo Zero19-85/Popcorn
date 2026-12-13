@@ -360,7 +360,25 @@ fn hid_tables() {
     assert_eq!(hid::linux_key(0x65), 127); // Compose
     assert_eq!(hid::linux_key(0xe1), 42); // LShift
     assert_eq!(hid::linux_key(0xe7), 126); // RMeta
-    assert_eq!(hid::linux_key(0x66), 0);
+    // Past the 101-key block, as Linux's hid_keyboard maps it.
+    assert_eq!(hid::linux_key(0x66), 116); // Power
+    assert_eq!(hid::linux_key(0x67), 117); // KP=
+    let f13_f24: Vec<u16> = (0x68..=0x73).map(hid::linux_key).collect();
+    assert_eq!(f13_f24, (183..=194).collect::<Vec<u16>>(), "F13..F24");
+    assert_eq!(hid::linux_key(0x72), 193); // F23 (the Copilot key's usage)
+    assert_eq!(hid::linux_key(0x7f), 113); // Mute
+    assert_eq!(hid::linux_key(0x80), 115); // Volume Up
+    assert_eq!(hid::linux_key(0x81), 114); // Volume Down
+    assert_eq!(hid::linux_key(0x87), 89); // RO
+    assert_eq!(hid::linux_key(0x89), 124); // Yen
+    assert_eq!(hid::linux_key(0x90), 122); // Hangeul
+    assert_eq!(hid::linux_key(0x9c), 111); // Clear -> Delete
+    assert_eq!(hid::linux_key(0xb6), 179); // KP (
+    assert_eq!(hid::linux_key(0xe8), 164); // Play/Pause
+    for unk in [0x00, 0x01, 0x82, 0x84, 0x86, 0x95, 0xa4, 0xa5, 0xdf, 0xfc, 0xff] {
+        assert_eq!(hid::linux_key(unk), 0, "usage {unk:#x} has no Linux key");
+    }
+    assert!((0..=255u8).all(|u| hid::linux_key(u) <= 248), "every code fits EVIOCGBIT's 1..=248");
     assert_eq!(hid::ascii(0x04, true), Some(b'A'));
     assert_eq!(hid::ascii(0x1f, true), Some(b'@'));
     assert_eq!(hid::ascii(0x38, false), Some(b'/'));
@@ -451,4 +469,30 @@ fn encodings() {
 
     assert_eq!(spec::string_ascii(&[8, 3, b'H', 0, b'i', 0, 0x41, 0x26], 10).as_deref(), Some("Hi?"));
     assert_eq!(spec::string_ascii(&[2, 3], 10), None);
+}
+
+/// The "Copilot" / AI key: Left Meta + Left Shift + F23 (usage 0x72).
+#[test]
+fn copilot_key_reports_meta_shift_f23() {
+    use popcorn_hal::hid::Kind;
+    let presses = |out: &[hid::Input]| -> Vec<(u16, i32)> {
+        out.iter().filter(|i| i.raw.kind == Kind::Key).map(|i| (i.raw.code, i.raw.value)).collect()
+    };
+    // One report holding all three (bit order, as Linux's modifier field).
+    let mut k = hid::Keyboard::default();
+    let mut out = Vec::new();
+    k.report(&[0x0a, 0, 0x72, 0, 0, 0, 0, 0], &mut out);
+    assert_eq!(presses(&out), [(42, 1), (125, 1), (193, 1)]);
+    assert!(out.iter().all(|i| i.ascii.is_none()), "F23 types nothing");
+    out.clear();
+    k.report(&[0; 8], &mut out);
+    assert_eq!(presses(&out), [(42, 0), (125, 0), (193, 0)]);
+    // Meta first, then Shift, then F23 in separate reports: 125, 42, 193.
+    let mut k = hid::Keyboard::default();
+    let mut out = Vec::new();
+    k.report(&[0x08, 0, 0, 0, 0, 0, 0, 0], &mut out);
+    k.report(&[0x0a, 0, 0, 0, 0, 0, 0, 0], &mut out);
+    k.report(&[0x0a, 0, 0x72, 0, 0, 0, 0, 0], &mut out);
+    k.release_all(&mut out);
+    assert_eq!(presses(&out), [(125, 1), (42, 1), (193, 1), (42, 0), (125, 0), (193, 0)]);
 }

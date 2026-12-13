@@ -11,6 +11,9 @@
 //!    text and relative motion, TSC-stamped on arrival in order, and the
 //!    attest HID source (which replaced the simulated player) hands them
 //!    out with those stamps.
+//!    Then Ctrl+C / Ctrl+D type control characters, and Left Meta + Left
+//!    Shift + a function key past F12 (a keyboard usage past the 101-key
+//!    block) arrives as Linux keys 125, 42 and one of 183..=194.
 //! 4. Rogue DMA: GET_DESCRIPTOR with its data stage at a kernel page's
 //!    physical address and at an unmapped IOVA: the IOMMU blocks both and
 //!    logs faults from the controller; the page is unchanged.
@@ -36,6 +39,10 @@ use crate::{attest, kprintln, platform, usb};
 const READY: &str = "selftest: xhci ready for input, run";
 /// xtask presses Ctrl+C, then Ctrl+D, when it sees this line.
 const CTRL_READY: &str = "selftest: xhci ready for control keys, run";
+/// xtask presses Left Meta + Left Shift + a key past F12 when it sees this
+/// line (the shape of the "Copilot" chord, LMeta + LShift + F23; QEMU's
+/// usb-kbd cannot send F23 itself: see `xtask::screen::inject_fkeys`).
+const FKEY_READY: &str = "selftest: xhci ready for function keys, run";
 
 fn wait(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = platform::now_ns() + timeout_ms * 1_000_000;
@@ -268,6 +275,42 @@ fn one_run(run: u32) {
     assert_eq!(presses, [29, 46, 29, 32], "selftest: Ctrl key codes");
     if run == 1 {
         kprintln!("selftest: xhci control keys: Ctrl+C -> 0x03, Ctrl+D -> 0x04 (Linux keys {:?})", presses);
+    }
+
+    // 3c. Usages past 0x65: Left Meta + Left Shift + one of F13..F24 (what
+    // QEMU's usb-kbd can send of them; F23 itself is host-tested). QEMU may
+    // merge the key events into one report (modifiers then come in bit
+    // order) or send them one by one; the function key always comes last.
+    let _ = usb::tap(true);
+    kprintln!("{} {}", FKEY_READY, run);
+    let mut got = Vec::new();
+    let fkeys = code::KEY_F13..=code::KEY_F24;
+    let ok = wait(30_000, || {
+        got.extend(usb::tap_take());
+        got.iter().any(|(i, _)| i.raw.kind == Kind::Key && fkeys.contains(&i.raw.code) && i.raw.value == 0)
+    });
+    let _ = usb::tap(false);
+    source.poll_timed(0, &mut drained);
+    assert!(ok, "selftest: F13..F24 not seen in time: {:?}", got.iter().map(|(i, _)| i.raw).collect::<Vec<_>>());
+    let presses: Vec<u16> =
+        got.iter().filter(|(i, _)| i.raw.kind == Kind::Key && i.raw.value == 1).map(|(i, _)| i.raw.code).collect();
+    let mut sorted = presses.clone();
+    sorted.sort_unstable();
+    assert!(
+        sorted.len() == 3 && sorted[..2] == [42, code::KEY_LEFTMETA] && fkeys.contains(&sorted[2]),
+        "selftest: LMeta + LShift + F13..F24 key codes: {presses:?}"
+    );
+    assert!(
+        presses.last().is_some_and(|c| fkeys.contains(c)),
+        "selftest: the function key after its modifiers: {presses:?}"
+    );
+    assert!(got.iter().all(|(i, _)| i.ascii.is_none()), "selftest: the chord typed text");
+    if run == 1 {
+        kprintln!(
+            "selftest: xhci function keys: LMeta + LShift + F{} -> Linux keys {:?} (usage past 0x65)",
+            13 + presses[2] - code::KEY_F13,
+            presses
+        );
     }
 
     // 4. Rogue DMA.

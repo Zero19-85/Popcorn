@@ -1180,6 +1180,9 @@ const XHCI_EXPECT: &[&str] = &[
     "TSC-stamped on arrival (monotonic, 0 clamped) and handed to the attest HID pipeline",
     "selftest: xhci ready for control keys, run 1",
     "selftest: xhci control keys: Ctrl+C -> 0x03, Ctrl+D -> 0x04 (Linux keys [29, 46, 29, 32])",
+    "selftest: xhci ready for function keys, run 1",
+    "selftest: xhci function keys: LMeta + LShift + F",
+    "(usage past 0x65)",
     "selftest: xhci DMA firewall: rogue GET_DESCRIPTOR data stages at kernel page",
     "page unchanged",
     "selftest: xhci run 1: OK",
@@ -2093,7 +2096,8 @@ type ShotResult = std::result::Result<(), String>;
 /// prints its ready line (the result: `None` if it never did); with
 /// `input` (a QMP socket), inject keyboard and mouse input each time the
 /// guest prints [`screen::HID_READY`], and Ctrl+C then Ctrl+D each time it
-/// prints [`screen::CTRL_READY`].
+/// prints [`screen::CTRL_READY`], and Left Meta + Left Shift + a key past
+/// F12 each time it prints [`screen::FKEY_READY`].
 fn run_watched(
     mut cmd: Command,
     timeout: Duration,
@@ -2112,7 +2116,7 @@ fn run_watched(
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut taken = None;
-        let (mut injected, mut ctrl_injected) = (0, 0);
+        let (mut injected, mut ctrl_injected, mut fkeys_injected) = (0, 0, 0);
         let mut chunk = [0u8; 4096];
         loop {
             match stdout.read(&mut chunk) {
@@ -2133,6 +2137,13 @@ fn run_watched(
                     ctrl_injected += 1;
                     if let Err(e) = screen::inject_ctrl(sock) {
                         eprintln!("xtask: QMP Ctrl+C / Ctrl+D injection {ctrl_injected} failed: {e}");
+                    }
+                }
+                let fkeys = text.split(screen::FKEY_READY).skip(1).filter(|rest| rest.contains('\n')).count();
+                while fkeys_injected < fkeys {
+                    fkeys_injected += 1;
+                    if let Err(e) = screen::inject_fkeys(sock) {
+                        eprintln!("xtask: QMP Meta+Shift+F23 injection {fkeys_injected} failed: {e}");
                     }
                 }
             }

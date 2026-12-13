@@ -805,3 +805,36 @@ fn ring3_mesh_lanes_are_mapped_polled_and_closed() {
     }
     w.assert_no_leaks();
 }
+
+/// F13..F24 (and Power, KP=) are keys event0 has: `EVIOCGBIT(EV_KEY)` lists
+/// them and the "Copilot" chord (LMeta + LShift + F23) reads back as is.
+#[test]
+fn evdev_keyboard_has_f13_to_f24() {
+    use crate::input::KEYBOARD;
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let kbd = w.open(pid, "/dev/input/event0", O_NONBLOCK) as u64;
+    let buf = w.scratch(pid, 4096);
+    let ioc = |dir: u64, nr: u64, size: u64| dir << 30 | size << 16 | u64::from(b'E') << 8 | nr;
+    assert_eq!(w.call(pid, nr::IOCTL, &[kbd, ioc(2, 0x21, 96), buf]), 96, "EVIOCGBIT(EV_KEY)");
+    let bits = w.peek(pid, buf, 96);
+    let has = |code: u16| bits[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+    for code in [116, 117, 125, 42].into_iter().chain(183..=194) {
+        assert!(has(code), "event0 lacks key {code}");
+    }
+    for (code, value) in [(125, 1), (42, 1), (193, 1), (193, 0), (42, 0), (125, 0)] {
+        w.l.input_event(&mut w.h, KEYBOARD, 1, code, value);
+        w.pump();
+        w.l.input_event(&mut w.h, KEYBOARD, 0, 0, 0);
+        w.pump();
+    }
+    assert_eq!(w.call(pid, nr::READ, &[kbd, buf, 24 * 12]), 24 * 12);
+    let e = w.peek(pid, buf, 24 * 12);
+    let keys: Vec<(u16, i32)> =
+        e.chunks(24).filter(|c| g16(c, 16) == 1).map(|c| (g16(c, 18), g32(c, 20) as i32)).collect();
+    assert_eq!(keys, [(125, 1), (42, 1), (193, 1), (193, 0), (42, 0), (125, 0)]);
+    assert_eq!(w.call(pid, nr::CLOSE, &[kbd]), 0);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}

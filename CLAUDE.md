@@ -685,8 +685,8 @@ crates/popcorn-usb      safe USB stack (host-tested against sim.rs: a simulated 
                         Slot / Address Device / Evaluate Context / Configure Endpoint, GET_DESCRIPTOR +
                         strings, SET_CONFIGURATION, SET_PROTOCOL(boot), SET_IDLE, Normal TRBs IOC|ISP, halted
                         endpoint reset + Set TR Dequeue, hot plug, every wait bounded, a timed-out command
-                        marks the controller broken); hid.rs = boot keyboard diff -> Linux key codes + US
-                        ASCII echo, boot mouse -> buttons / REL_X / REL_Y / wheel; hw.rs = frame binding
+                        marks the controller broken); hid.rs = boot keyboard diff -> Linux key codes (Linux's
+                        full hid_keyboard table: F13..F24, Menu, keypad extras, LANG keys) + US ASCII echo, boot mouse -> buttons / REL_X / REL_Y / wheel; hw.rs = frame binding
                         (BAR 0, IOMMU DmaSpace below 4 GiB, MSI-X entry 0 or MSI)
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
@@ -853,7 +853,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # xtask injects `hi!` + Enter and mouse motion/click over QMP on each ready line:
                                # Linux key codes, text, dx/dy, monotonic TSC stamps, the same events from the
                                # attest source, interrupts taken; Ctrl+C / Ctrl+D on a second ready line
-                               # type 0x03 / 0x04; rogue GET_DESCRIPTOR DMA to a kernel page and
+                               # type 0x03 / 0x04; Meta + Shift + an F13..F24 key on a third (QEMU's usb-kbd
+                               # cannot send F23: its `f13` arrives as usage 0x6c = F17; the Copilot chord
+                               # Meta + Shift + F23 is host-tested); rogue GET_DESCRIPTOR DMA to a kernel page and
                                # an unmapped IOVA blocked + logged; 3 attach/detach runs with zero leaks),
                                # desktop/desktop-amd (Linux image under VT-d/AMD-Vi, no VirtIO-GPU: /dev/dri/card0
                                # is the GOP simpledrm fallback; qemu-xhci keyboard + mouse fed over QMP:
@@ -1331,7 +1333,9 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     stalled endpoint is reset and its dequeue pointer moved past the abandoned TRBs. PORTSC writes
     never set PED (RW1C: it would disable the port) and keep only PP/PIC/wake bits.
   - Only HID boot interfaces are configured (keyboard: 8-byte reports diffed into Linux key
-    codes, error rollover ignored, typed text from `hid::typed`: US layout, Ctrl+letter as its
+    codes through Linux's `hid_keyboard` table (usages past 0x65 included: F13..F24 = 183..194;
+    a Copilot key is the chord LMeta + LShift + F23; Consumer-page keys such as KEY_ASSISTANT
+    need a report-protocol interface and are not read), error rollover ignored, typed text from `hid::typed`: US layout, Ctrl+letter as its
     control character 0x01..0x1a, Ctrl+`[`/`\`/`]` and Esc as 0x1b/0x1c/0x1d/0x1b; mouse:
     buttons + relative motion + wheel). Other devices and
     hubs are listed and their slots released. Unplugging releases held keys and buttons first.

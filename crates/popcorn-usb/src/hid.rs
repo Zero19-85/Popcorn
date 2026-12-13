@@ -27,36 +27,52 @@ pub mod code {
     pub const KEY_LEFTSHIFT: u16 = 42;
     /// `KEY_RIGHTSHIFT`.
     pub const KEY_RIGHTSHIFT: u16 = 54;
+    /// `KEY_LEFTMETA`.
+    pub const KEY_LEFTMETA: u16 = 125;
+    /// `KEY_F13` (keyboard usage 0x68; F14..F24 follow, up to 194).
+    pub const KEY_F13: u16 = 183;
+    /// `KEY_F23` (usage 0x72: with Left Meta + Left Shift, the "Copilot" key).
+    pub const KEY_F23: u16 = 193;
+    /// `KEY_F24` (usage 0x73).
+    pub const KEY_F24: u16 = 194;
 }
 
 /// Linux key codes of the eight modifier bits (LCtrl, LShift, LAlt, LMeta,
 /// RCtrl, RShift, RAlt, RMeta).
 pub const MODIFIERS: [u16; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
 
+/// Linux's `hid_keyboard` table (`drivers/hid/hid-input.c`): the Linux key
+/// code of every keyboard-page (HID usage page 7) usage, with its
+/// `KEY_UNKNOWN` entries as 0 (not reported). Beyond the 101-key block it
+/// holds Power (0x66 -> 116), KP= (0x67 -> 117), **F13..F24** (0x68..=0x73
+/// -> 183..=194; the "Copilot" key is LMeta + LShift + F23), Open, Help,
+/// Props, Front, Stop, Again, Undo, Cut, Copy, Paste, Find, Mute,
+/// Volume Up/Down, KP-comma, the JIS / Hangul keys, KP ( ), the modifiers
+/// (0xe0..=0xe7) and the legacy media usages 0xe8..=0xfb.
+#[rustfmt::skip]
+const HID_KEYBOARD: [u8; 256] = [
+      0,  0,  0,  0, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38,
+     50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,  2,  3,
+      4,  5,  6,  7,  8,  9, 10, 11, 28,  1, 14, 15, 57, 12, 13, 26,
+     27, 43, 43, 39, 40, 41, 51, 52, 53, 58, 59, 60, 61, 62, 63, 64,
+     65, 66, 67, 68, 87, 88, 99, 70,119,110,102,104,111,107,109,106,
+    105,108,103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71,
+     72, 73, 82, 83, 86,127,116,117,183,184,185,186,187,188,189,190,
+    191,192,193,194,134,138,130,132,128,129,131,137,133,135,136,113,
+    115,114,  0,  0,  0,121,  0, 89, 93,124, 92, 94, 95,  0,  0,  0,
+    122,123, 90, 91, 85,  0,  0,  0,  0,  0,  0,  0,111,  0,  0,  0,
+      0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+      0,  0,  0,  0,  0,  0,179,180,  0,  0,  0,  0,  0,  0,  0,  0,
+      0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+      0,  0,  0,  0,  0,  0,  0,  0,111,  0,  0,  0,  0,  0,  0,  0,
+     29, 42, 56,125, 97, 54,100,126,164,166,165,163,161,115,114,113,
+    150,158,159,128,136,177,178,176,142,152,173,140,  0,  0,  0,  0,
+];
+
 /// Linux key code of keyboard usage `u` (HID usage page 7), as Linux's
-/// `hid_keyboard` table maps it; 0 when unmapped.
+/// `hid_keyboard` table maps it; 0 when Linux has no key for it.
 pub fn linux_key(u: u8) -> u16 {
-    const LETTERS: [u16; 26] =
-        [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44];
-    // 0x1e..=0x38: 1..0, Enter, Esc, Backspace, Tab, Space, - = [ ] \ #(non-US) ; ' ` , . /
-    const ROW: [u16; 27] =
-        [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 28, 1, 14, 15, 57, 12, 13, 26, 27, 43, 43, 39, 40, 41, 51, 52, 53];
-    // 0x39..=0x65.
-    const REST: [u16; 45] = [
-        58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, // CapsLock, F1..F12
-        99, 70, 119, 110, 102, 104, 111, 107, 109, // SysRq ScrollLock Pause Insert Home PgUp Delete End PgDn
-        106, 105, 108, 103, // Right Left Down Up
-        69, 98, 55, 74, 78, 96, // NumLock KP/ KP* KP- KP+ KPEnter
-        79, 80, 81, 75, 76, 77, 71, 72, 73, 82, 83, // KP1..KP9 KP0 KP.
-        86, 127, // 102nd key, Compose
-    ];
-    match u {
-        0x04..=0x1d => LETTERS[usize::from(u - 0x04)],
-        0x1e..=0x38 => ROW[usize::from(u - 0x1e)],
-        0x39..=0x65 => REST[usize::from(u - 0x39)],
-        0xe0..=0xe7 => MODIFIERS[usize::from(u - 0xe0)],
-        _ => 0,
-    }
+    u16::from(HID_KEYBOARD[usize::from(u)])
 }
 
 /// US-layout character of usage `u` (with shift), for the console echo:
