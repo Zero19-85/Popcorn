@@ -41,6 +41,10 @@ struct TestHost {
     net: BTreeMap<u64, AgentId>,
     net_next: u64,
     net_kicks: u64,
+    /// The mesh's blackhole table (rule 1 built in) and NIC 0's address
+    /// and gateway as raw lanes set them.
+    net_rules: Vec<crate::netdev::NetRule>,
+    net_ipv4: ([u8; 4], Option<[u8; 6]>),
     /// CPU time per host thread, per CPU, and the scheduler's load (what
     /// a test sets is what the personality reports).
     thread_time: BTreeMap<u64, crate::CpuTime>,
@@ -184,7 +188,76 @@ impl Host for TestHost {
             config,
             tx: SoftMemory::new(4),
             rx: spec.receive.then(|| SoftMemory::new(4)),
+            raw: spec.raw,
         })
+    }
+    fn net_nic_info(&mut self, agent: AgentId, net: CapId, nic: u32) -> Result<crate::netdev::NicFacts, Errno> {
+        if !matches!(self.reg.lookup(agent, net, Rights::READ), Ok(Object::Net(_))) {
+            return Err(EACCES);
+        }
+        if nic != 0 {
+            return Err(ENODEV);
+        }
+        Ok(crate::netdev::NicFacts {
+            link_up: true,
+            raw: false,
+            receiving: false,
+            mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+            mtu: 1500,
+            speed_mbps: 0,
+            ipv4: self.net_ipv4.0,
+            driver: "virtio-net",
+        })
+    }
+    fn net_policy(
+        &mut self,
+        agent: AgentId,
+        pol: CapId,
+        op: crate::netdev::PolicyOp,
+    ) -> Result<crate::netdev::PolicyOut, Errno> {
+        use crate::netdev::{PolicyOp, PolicyOut, rule_flags};
+        let needed = if op == PolicyOp::List { Rights::READ } else { Rights::WRITE };
+        if !matches!(self.reg.lookup(agent, pol, needed), Ok(Object::NetPolicy(_))) {
+            return Err(EACCES);
+        }
+        match op {
+            PolicyOp::Add(mut r) => {
+                let id = self.net_rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+                let first = r.flags & rule_flags::FIRST != 0;
+                r.id = id;
+                r.flags = rule_flags::USER;
+                if first {
+                    self.net_rules.insert(0, r);
+                } else {
+                    self.net_rules.push(r);
+                }
+                Ok(PolicyOut::Added(id))
+            }
+            PolicyOp::Del(id) => {
+                let i = self.net_rules.iter().position(|r| r.id == id).ok_or(ENOENT)?;
+                if self.net_rules[i].flags & rule_flags::USER == 0 {
+                    return Err(EPERM);
+                }
+                self.net_rules.remove(i);
+                Ok(PolicyOut::Removed)
+            }
+            PolicyOp::List => Ok(PolicyOut::Rules(self.net_rules.clone())),
+        }
+    }
+    fn net_set_ipv4(
+        &mut self,
+        agent: AgentId,
+        net: CapId,
+        stream: u64,
+        ip: [u8; 4],
+        gw: Option<[u8; 6]>,
+    ) -> Result<(), Errno> {
+        let needed = Rights::READ | Rights::WRITE | Rights::EXECUTE;
+        if !matches!(self.reg.lookup(agent, net, needed), Ok(Object::Net(_))) || self.net.get(&stream) != Some(&agent) {
+            return Err(EACCES);
+        }
+        self.net_ipv4 = (ip, gw);
+        Ok(())
     }
     fn net_close(&mut self, _agent: AgentId, stream: u64) {
         assert!(self.net.remove(&stream).is_some(), "stream {stream} closed twice");
@@ -304,6 +377,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
     let input_cap = reg.grant_original(me, Object::Input(1), Rights::READ | Rights::GRANT).unwrap();
     let power_cap = reg.grant_original(me, Object::Power(1), Rights::EXECUTE | Rights::GRANT).unwrap();
     let net_cap = reg.grant_original(me, Object::Net(1), Rights::ALL).unwrap();
+    let pol_cap = reg.grant_original(me, Object::NetPolicy(1), Rights::READ | Rights::WRITE | Rights::GRANT).unwrap();
     let l = Linux::new(Config {
         agent: me,
         auth,
@@ -315,6 +389,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         input: Some(input_cap),
         power: Some(power_cap),
         net: Some(net_cap),
+        netpolicy: Some(pol_cap),
     });
     let agents0 = reg.agents().count();
     let caps0 = reg.caps().len(reg.agent(me).unwrap().caps());
@@ -334,6 +409,19 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         net: BTreeMap::new(),
         net_next: 0,
         net_kicks: 0,
+        net_rules: vec![crate::netdev::NetRule {
+            id: 1,
+            dir: 0,
+            action: 1,
+            proto: 0,
+            prefix: 0,
+            remote: [0; 4],
+            ports: (4317, 4318),
+            flags: crate::netdev::rule_flags::BUILTIN,
+            pattern: Vec::new(),
+            hits: 0,
+        }],
+        net_ipv4: ([10, 77, 0, 1], None),
         thread_time: BTreeMap::new(),
         cpu_times: Vec::new(),
         load: ([0; 3], 0),

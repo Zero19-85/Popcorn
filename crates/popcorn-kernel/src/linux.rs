@@ -263,6 +263,35 @@ impl Host for KernelHost {
         crate::net::kick();
     }
 
+    fn net_nic_info(
+        &mut self,
+        agent: popcorn_agent::AgentId,
+        net: popcorn_cap::CapId,
+        nic: u32,
+    ) -> Result<popcorn_linux_abi::netdev::NicFacts, Errno> {
+        crate::net::nic_facts(agent, net, nic).map_err(|e| Errno::try_from(-e).unwrap_or(errno::EIO))
+    }
+
+    fn net_policy(
+        &mut self,
+        agent: popcorn_agent::AgentId,
+        pol: popcorn_cap::CapId,
+        op: popcorn_linux_abi::netdev::PolicyOp,
+    ) -> Result<popcorn_linux_abi::netdev::PolicyOut, Errno> {
+        crate::net::policy_user(agent, pol, op).map_err(|e| Errno::try_from(-e).unwrap_or(errno::EIO))
+    }
+
+    fn net_set_ipv4(
+        &mut self,
+        agent: popcorn_agent::AgentId,
+        net: popcorn_cap::CapId,
+        stream: u64,
+        ip: [u8; 4],
+        gw: Option<[u8; 6]>,
+    ) -> Result<(), Errno> {
+        crate::net::set_ipv4_user(agent, net, stream, ip, gw).map_err(|e| Errno::try_from(-e).unwrap_or(errno::EIO))
+    }
+
     fn thread_time(&self, host: u64) -> CpuTime {
         sched::thread_times(sched::Tid(host)).map_or_else(CpuTime::default, cpu_time)
     }
@@ -590,6 +619,7 @@ pub fn init() -> bool {
             input,
             power,
             net: None,
+            netpolicy: None,
         })
     })
     .unwrap_or_else(|e| panic!("linux personality agent: {e:?}"));
@@ -611,17 +641,26 @@ pub fn init() -> bool {
 }
 
 /// Give the personality the mesh: a READ | WRITE | EXECUTE | GRANT copy of
-/// `init`'s `Object::Net` capability (`/dev/popcorn-net`), once `net::init`
-/// attached a NIC. Processes spawned from then on get attenuated copies.
+/// `init`'s `Object::Net` capability (`/dev/popcorn-net`) and a READ |
+/// WRITE | GRANT copy of its `Object::NetPolicy` (the policy ioctls: Ring 3
+/// adds block rules only), once `net::init` attached a NIC. Processes
+/// spawned from then on get attenuated copies.
 pub fn attach_net() {
-    let Some((init_net, _)) = crate::net::init_caps() else { return };
+    let Some((init_net, init_pol)) = crate::net::init_caps() else { return };
     let Some(to_linux) = *TO_LINUX.lock() else { return };
     let init = ipc::init_agent();
     let rights = Rights::READ | Rights::WRITE | Rights::EXECUTE | Rights::GRANT;
-    let cap = with_registry(|r| r.delegate(init, init_net, to_linux, rights).ok());
+    let (cap, pol) = with_registry(|r| {
+        let net = r.delegate(init, init_net, to_linux, rights).ok();
+        let pol = r.delegate(init, init_pol, to_linux, Rights::READ | Rights::WRITE | Rights::GRANT).ok();
+        (net, pol)
+    });
     if let Some(cap) = cap {
-        with_linux(|l, _| l.set_net(Some(cap)));
-        kprintln!("  linux       mesh cap -> /dev/popcorn-net (Ring-3 stream lanes)");
+        with_linux(|l, _| l.set_net(Some(cap), pol));
+        kprintln!(
+            "  linux       mesh cap -> /dev/popcorn-net (Ring-3 stream + raw lanes){}",
+            if pol.is_some() { ", policy cap -> blackhole rules (block only)" } else { "" }
+        );
     }
 }
 

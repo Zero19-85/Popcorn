@@ -470,7 +470,7 @@ mod mesh {
             w.open(9, spec(0, 1, Endpoint::new(IP[0], 1), Auth::Initiate(None), false)).err(),
             Some(NetError::Invalid)
         );
-        let (server, tx, stats) = w.mesh.close(2).unwrap();
+        let (server, tx, stats, _) = w.mesh.close(2).unwrap();
         assert!(server.is_some() && stats.received == 5);
         drop((server, tx));
         let n1 = w.mesh.nic_info(1).unwrap();
@@ -512,6 +512,291 @@ mod mesh {
             assert_eq!((d.pages(), d.mapped()), (0, 0));
         }
         assert!(rx_areas.iter().all(|r| r.handles() == 1), "the domain dropped its handles");
+    }
+}
+
+/// Raw lanes: whole Ethernet frames for a user-space TCP/IP stack.
+mod raw {
+    use super::*;
+
+    fn mac(nic: usize) -> [u8; 6] {
+        [2, 0x50, 0x43, 0, 0, nic as u8 + 1]
+    }
+
+    impl World {
+        fn open_raw(&mut self, id: u64, nic: usize) -> Result<Lane, NetError> {
+            let backing: Arc<dyn Backing> = Arc::new(zeroed(lane::ring_config().words()));
+            let (_, cap) = self.rings.create(&mut self.reg, self.svc, lane::ring_config(), backing).unwrap();
+            let server = self.rings.server(&mut self.reg, self.svc, cap).unwrap();
+            let sub = self.rings.submitter(&mut self.reg, self.svc, cap).unwrap();
+            let reap = self.rings.reaper(&mut self.reg, self.svc, cap).unwrap();
+            let tx = SimArea::new(lane::TX_PAGES);
+            self.mesh.open_raw(id, self.client, nic, tx.clone(), SimArea::new(lane::RX_PAGES), server)?;
+            let rx = self.mesh.areas(id).unwrap().1;
+            Ok(Lane { sub, reap, tx, rx })
+        }
+    }
+
+    fn send_raw(l: &mut Lane, slot: u64, frame: &[u8], user_data: u64) {
+        assert!(write_area(l.tx.words(), slot as usize * lane::SLOT, frame));
+        let sqe = Sqe { opcode: OP_SEND, flags: 0, len: frame.len() as u32, user_data, addr: slot, arg: 0 };
+        l.sub.submit(&sqe).unwrap();
+    }
+
+    /// Received frames (copied out of the lane's own area, slots recycled)
+    /// and the other completions.
+    fn take(l: &mut Lane) -> (Vec<Vec<u8>>, Vec<Cqe>) {
+        let (mut frames, mut other) = (Vec::new(), Vec::new());
+        for c in reap_all(l) {
+            match lane::parse_recv(&c) {
+                Some((slot, kind, len)) => {
+                    assert_eq!(kind, 0, "raw completions carry no kind");
+                    let mut f = vec![0u8; len];
+                    assert!(read_area(l.rx.as_ref().unwrap().words(), slot * lane::SLOT + lane::RX_FRAME, &mut f));
+                    frames.push(f);
+                    let rec = Sqe { opcode: OP_RECYCLE, flags: 0, len: 0, user_data: 0, addr: slot as u64, arg: 0 };
+                    l.sub.submit(&rec).unwrap();
+                }
+                None => other.push(c),
+            }
+        }
+        (frames, other)
+    }
+
+    fn arp(
+        op: u16,
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        sender: [u8; 4],
+        target_mac: [u8; 6],
+        target: [u8; 4],
+    ) -> Vec<u8> {
+        let mut f = dst_mac.to_vec();
+        f.extend_from_slice(&src_mac);
+        f.extend_from_slice(&proto::ETHERTYPE_ARP.to_be_bytes());
+        f.extend_from_slice(&[0, 1, 8, 0, 6, 4]);
+        f.extend_from_slice(&op.to_be_bytes());
+        f.extend_from_slice(&src_mac);
+        f.extend_from_slice(&sender);
+        f.extend_from_slice(&target_mac);
+        f.extend_from_slice(&target);
+        f
+    }
+
+    /// A TCP segment (`flags`, `payload`) as a user-space stack builds it.
+    fn tcp(src_mac: [u8; 6], dst_mac: [u8; 6], src: Endpoint, dst: Endpoint, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut f =
+            proto::build_udp(src_mac, dst_mac, src, dst, 9, &[]).unwrap()[..proto::ETH_LEN + proto::IP_LEN].to_vec();
+        let ip_len = (proto::IP_LEN + 20 + payload.len()) as u16;
+        f[proto::ETH_LEN + 2..proto::ETH_LEN + 4].copy_from_slice(&ip_len.to_be_bytes());
+        f[proto::ETH_LEN + 9] = proto::PROTO_TCP;
+        f[proto::ETH_LEN + 10..proto::ETH_LEN + 12].copy_from_slice(&[0, 0]);
+        let c = proto::checksum(0, &f[proto::ETH_LEN..proto::ETH_LEN + proto::IP_LEN]);
+        f[proto::ETH_LEN + 10..proto::ETH_LEN + 12].copy_from_slice(&c.to_be_bytes());
+        let mut seg = [0u8; 20];
+        seg[0..2].copy_from_slice(&src.port.to_be_bytes());
+        seg[2..4].copy_from_slice(&dst.port.to_be_bytes());
+        seg[4..8].copy_from_slice(&1000u32.to_be_bytes());
+        seg[12] = 5 << 4;
+        seg[13] = flags;
+        seg[14..16].copy_from_slice(&8192u16.to_be_bytes());
+        f.extend_from_slice(&seg);
+        f.extend_from_slice(payload);
+        f
+    }
+
+    const A_IP: [u8; 4] = [10, 0, 2, 15];
+    const B_IP: [u8; 4] = [10, 0, 2, 2];
+
+    #[test]
+    fn raw_lanes_carry_arp_udp_and_tcp_between_two_nics() {
+        let mut w = world();
+        let mut a = w.open_raw(1, 0).unwrap();
+        let mut b = w.open_raw(2, 1).unwrap();
+        assert!(w.mesh.stream_info(1).unwrap().raw && w.mesh.nic_info(0).unwrap().raw == Some(1));
+        // ARP: a broadcast request from A, B answers unicast.
+        let who_has = arp(1, mac(0), proto::BROADCAST, A_IP, [0; 6], B_IP);
+        send_raw(&mut a, 0, &who_has, 10);
+        w.rounds(2);
+        let (got, _) = take(&mut b);
+        assert_eq!(got, core::slice::from_ref(&who_has), "the request arrived byte for byte");
+        let is_at = arp(2, mac(1), mac(0), B_IP, mac(0), A_IP);
+        send_raw(&mut b, 0, &is_at, 20);
+        w.rounds(2);
+        let (got, done) = take(&mut a);
+        assert_eq!(got, [is_at]);
+        assert_eq!(done, [Cqe { user_data: 10, result: 0 }], "sequence 0");
+        // UDP and TCP both ways (TCP with a payload).
+        let (ea, eb) = (Endpoint::new(A_IP, 40000), Endpoint::new(B_IP, 53));
+        let udp = proto::build_udp(mac(0), mac(1), ea, eb, 7, b"dns query").unwrap();
+        let syn = tcp(mac(0), mac(1), Endpoint::new(A_IP, 40001), Endpoint::new(B_IP, 7), 0x02, &[]);
+        let data = tcp(mac(0), mac(1), Endpoint::new(A_IP, 40001), Endpoint::new(B_IP, 7), 0x18, b"hello tcp");
+        send_raw(&mut a, 1, &udp, 11);
+        send_raw(&mut a, 2, &syn, 12);
+        send_raw(&mut a, 3, &data, 13);
+        w.rounds(2);
+        let (got, _) = take(&mut b);
+        assert_eq!(got, [udp, syn, data.clone()]);
+        let synack = tcp(mac(1), mac(0), Endpoint::new(B_IP, 7), Endpoint::new(A_IP, 40001), 0x12, &[]);
+        send_raw(&mut b, 1, &synack, 21);
+        w.rounds(2);
+        assert_eq!(take(&mut a).0, [synack]);
+        let (_, done) = take(&mut a);
+        assert!(done.is_empty());
+        let (_, done) = take(&mut b);
+        assert_eq!(
+            done.iter().map(|c| (c.user_data, c.result)).collect::<Vec<_>>(),
+            [(21, 1)],
+            "20 was reaped with the UDP frames"
+        );
+        // A frame for another MAC never reaches B's lane; a multicast does.
+        let elsewhere = proto::build_udp(mac(0), [2, 0, 0, 0, 0, 0x99], ea, eb, 8, b"not for b").unwrap();
+        let mdns =
+            proto::build_udp(mac(0), [1, 0, 0x5e, 0, 0, 0xfb], ea, Endpoint::new([224, 0, 0, 251], 5353), 9, b"m")
+                .unwrap();
+        send_raw(&mut a, 4, &elsewhere, 14);
+        send_raw(&mut a, 5, &mdns, 15);
+        w.rounds(2);
+        assert_eq!(take(&mut b).0, [mdns]);
+        assert_eq!(w.mesh.nic_info(1).unwrap().stats.raw_refused, 1);
+        // Slots recycled: nothing held, the NICs' own slots all posted.
+        w.rounds(1);
+        for (id, nic) in [(1u64, 0usize), (2, 1)] {
+            assert_eq!(w.mesh.stream_info(id).unwrap().raw_held, 0);
+            let n = w.mesh.nic_info(nic).unwrap();
+            assert_eq!((n.posted, n.held), (lane::RX_SLOTS, 0));
+        }
+        // Closing hands back the lane's own receive area; the NIC is free again.
+        let (server, tx, stats, rx) = w.mesh.close(2).unwrap();
+        assert!(server.is_some() && rx.is_some() && stats.received == 5 && stats.sent == 2);
+        drop((server, tx, rx));
+        assert_eq!(w.mesh.nic_info(1).unwrap().raw, None);
+        assert!(w.open_raw(5, 1).is_ok());
+    }
+
+    #[test]
+    fn raw_lane_refusals_blackhole_and_user_rules() {
+        let mut w = world();
+        let mut a = w.open_raw(1, 0).unwrap();
+        let mut b = w.open_raw(2, 1).unwrap();
+        assert_eq!(w.open_raw(3, 0).err(), Some(NetError::Busy), "one raw lane per NIC");
+        let wired = |w: &World| w.mesh.nic_info(0).unwrap().driver.tx_frames;
+        let before = wired(&w);
+        let otlp = tcp(mac(0), mac(1), Endpoint::new(A_IP, 40002), Endpoint::new(B_IP, 4317), 0x02, &[]);
+        let spoofed =
+            proto::build_udp(mac(1), mac(1), Endpoint::new(A_IP, 1), Endpoint::new(B_IP, 2), 1, b"x").unwrap();
+        let mut v6 = proto::build_udp(mac(0), mac(1), Endpoint::new(A_IP, 1), Endpoint::new(B_IP, 2), 1, b"x").unwrap();
+        v6[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        let mut bad = otlp.clone();
+        bad[proto::ETH_LEN + 2..proto::ETH_LEN + 4].copy_from_slice(&1400u16.to_be_bytes());
+        send_raw(&mut a, 0, &otlp, 1);
+        send_raw(&mut a, 1, &spoofed, 2);
+        send_raw(&mut a, 2, &v6, 3);
+        send_raw(&mut a, 3, &bad, 4);
+        w.rounds(2);
+        let (_, done) = take(&mut a);
+        assert_eq!(
+            done.iter().map(|c| (c.user_data, c.result)).collect::<Vec<_>>(),
+            [(2, -lane::EINVAL), (3, -lane::EPERM), (4, -lane::EINVAL), (1, -lane::EPERM)]
+        );
+        assert_eq!(wired(&w), before, "nothing refused was DMA'd");
+        assert!(take(&mut b).0.is_empty());
+        let blocked: Vec<(Option<u32>, Direction)> = w
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Blocked { owner, stream: 1, dir, rule, .. } if owner == Some(w.client) => Some((rule, dir)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocked, [(Some(crate::mesh::RULE_REFUSED), Direction::Out), (Some(1), Direction::Out)]);
+        // A Ring-3 block rule stops the next matching frame; removing it lets it through.
+        let rule = RuleSpec {
+            dir: Direction::Out,
+            remote: B_IP,
+            prefix: 32,
+            ports: (9, 9),
+            proto: proto::PROTO_UDP,
+            pattern: Vec::new(),
+            action: Action::Block,
+        };
+        let id = w.mesh.policy.add_user(rule, true).unwrap();
+        let discard =
+            proto::build_udp(mac(0), mac(1), Endpoint::new(A_IP, 1), Endpoint::new(B_IP, 9), 1, b"y").unwrap();
+        send_raw(&mut a, 4, &discard, 5);
+        w.rounds(2);
+        assert_eq!(take(&mut a).1, [Cqe { user_data: 5, result: -lane::EPERM }]);
+        assert!(take(&mut b).0.is_empty());
+        w.mesh.policy.remove_user(id).unwrap();
+        send_raw(&mut a, 4, &discard, 6);
+        w.rounds(2);
+        let done = take(&mut a).1;
+        assert!(done.len() == 1 && done[0].user_data == 6 && done[0].result >= 0, "{done:?}");
+        assert_eq!(take(&mut b).0, [discard]);
+        // An inbound rule drops frames before the lane sees them.
+        let beacon = RuleSpec {
+            dir: Direction::In,
+            remote: [0; 4],
+            prefix: 0,
+            ports: (0, u16::MAX),
+            proto: 0,
+            pattern: b"beacon".to_vec(),
+            action: Action::Block,
+        };
+        w.mesh.policy.add_user(beacon, false).unwrap();
+        let f =
+            proto::build_udp(mac(0), mac(1), Endpoint::new(A_IP, 1), Endpoint::new(B_IP, 2), 1, b"beacon!").unwrap();
+        send_raw(&mut a, 5, &f, 7);
+        // The filter hook drops what it was told to.
+        let h =
+            proto::build_udp(mac(0), mac(1), Endpoint::new(A_IP, 1), Endpoint::new(B_IP, 2), 1, b"hook-drop").unwrap();
+        send_raw(&mut a, 6, &h, 8);
+        w.rounds(2);
+        let done: Vec<(u64, bool)> = take(&mut a).1.iter().map(|c| (c.user_data, c.result >= 0)).collect();
+        assert_eq!(done, [(7, true), (8, false)], "sent (dropped inbound at B), hook-dropped");
+        assert!(take(&mut b).0.is_empty());
+        assert_eq!(w.mesh.stream_info(2).unwrap().stats.blocked_in, 1);
+    }
+
+    #[test]
+    fn a_pcm1_stream_and_a_raw_lane_share_a_nic() {
+        let mut w = world();
+        let (mut a, mut b) = pair(&mut w);
+        let mut r = w.open_raw(3, 1).unwrap();
+        let mut x = w.open_raw(4, 0).unwrap();
+        // PCM1 frames go to the stream only.
+        for i in 0..4 {
+            send(&mut a, i, stream::KIND_VIDEO, b"pcm1 payload", i);
+        }
+        w.rounds(2);
+        assert_eq!(reap_all(&mut b).iter().filter(|c| lane::parse_recv(c).is_some()).count(), 4);
+        // Raw frames to the NIC, even to B's address and port from another
+        // source, go to the raw lane only.
+        let other =
+            proto::build_udp(mac(0), mac(1), Endpoint::new(IP[0], 1234), Endpoint::new(IP[1], 6001), 3, b"r").unwrap();
+        let elsewhere =
+            proto::build_udp(mac(0), mac(1), Endpoint::new(IP[0], 1), Endpoint::new(IP[1], 9999), 4, b"s").unwrap();
+        send_raw(&mut x, 0, &other, 1);
+        send_raw(&mut x, 1, &elsewhere, 2);
+        w.rounds(2);
+        assert_eq!(take(&mut r).0, [other, elsewhere]);
+        assert!(reap_all(&mut b).is_empty(), "the stream saw none of them");
+        assert_eq!(w.mesh.nic_info(1).unwrap().stats.unclaimed, 0);
+        // The raw lane's area is its own: it never maps the stream's plaintext.
+        let (_, rx_r) = w.mesh.areas(3).unwrap();
+        let (_, rx_b) = w.mesh.areas(2).unwrap();
+        assert!(!core::ptr::eq(rx_r.unwrap().words().as_ptr(), rx_b.unwrap().words().as_ptr()));
+        // SET_IPV4: the raw lane gives its NIC an address and a gateway MAC.
+        assert_eq!(w.mesh.set_ipv4(2, A_IP, None), Err(NetError::Invalid), "a PCM1 stream");
+        assert_eq!(w.mesh.set_ipv4(3, IP[0], None), Err(NetError::Busy), "another NIC's address");
+        assert_eq!(w.mesh.set_ipv4(3, [255; 4], None), Err(NetError::Invalid));
+        assert_eq!(w.mesh.set_ipv4(3, A_IP, Some([1, 0, 0, 0, 0, 1])), Err(NetError::Invalid));
+        w.mesh.set_ipv4(3, A_IP, Some(mac(0))).unwrap();
+        let n = w.mesh.nic_info(1).unwrap();
+        assert_eq!((n.ip, n.gw), (A_IP, Some(mac(0))));
+        assert!(w.mesh.close(3).is_some());
+        let n = w.mesh.nic_info(1).unwrap();
+        assert_eq!((n.ip, n.gw, n.raw), (IP[1], None, None), "the boot address is back");
     }
 }
 
@@ -629,14 +914,17 @@ mod service {
                         Err(_) => service::denied(reg, client, 0, service::ENOENT),
                     },
                     (Request::Open { client, spec, .. }, Grant::Net(parent)) => {
-                        if let Err(e) = service::charge(reg, client, LANE_BYTES) {
+                        if let Err(e) = service::charge(reg, client, client, LANE_BYTES) {
                             return e;
                         }
                         let id = table.next_id();
                         match service::finish_open(reg, client, parent, id, 100 + id, spec.auth != Auth::None) {
                             Ok((cap, lane)) => {
                                 let ring = (100 + id, cap);
-                                table.insert(id, Entry { owner: client, cap, lane, ring, charged: LANE_BYTES });
+                                table.insert(
+                                    id,
+                                    Entry { owner: client, cap, lane, ring, payer: client, charged: LANE_BYTES },
+                                );
                                 cap.handle() as i64
                             }
                             Err(e) => {
@@ -647,7 +935,7 @@ mod service {
                     }
                     (Request::Close { client, .. }, Grant::Stream { id, cap }) => {
                         let Some(e) = table.remove(id) else { return -service::ENOENT };
-                        let _ = reg.refund(e.owner, Resource::MemoryBytes, e.charged);
+                        let _ = reg.refund(e.payer, Resource::MemoryBytes, e.charged);
                         let _ = reg.delete(client, cap);
                         service::audit_close(reg, client, id, 0);
                         0

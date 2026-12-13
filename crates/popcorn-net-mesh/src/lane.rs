@@ -29,6 +29,14 @@
 //! Errors of `OP_SEND`: `-EPERM` blackholed (policy or filter hook; audited
 //! `NetBlocked`), `-EAGAIN` handshake pending or device queue full, `-EINVAL`
 //! bad slot / kind / `user_data` with bit 63 set, `-EMSGSIZE` too large.
+//!
+//! A **raw lane** ([`decode_raw`]) uses the same ring, opcodes and areas,
+//! but an `OP_SEND` carries a whole Ethernet II frame of
+//! [`proto::MIN_FRAME`]`..=`[`MAX_RAW_FRAME`] bytes (`flags` and `arg` 0),
+//! and its receive area is the lane's own: a completion names a slot whose
+//! frame starts at [`RX_FRAME`] (kind 0, `result` = frame bytes). Raw sends
+//! also fail `-EINVAL` for a source MAC that is not the NIC's or a
+//! malformed frame, and `-EPERM` for a kind the mesh does not carry.
 
 use popcorn_ring::{Cqe, RingConfig, Sqe};
 
@@ -55,6 +63,9 @@ pub const RX_FRAME: usize = 16;
 pub const RX_HEADER: usize = RX_FRAME + proto::HEADERS;
 /// Offset of the payload in a receive slot.
 pub const RX_PAYLOAD: usize = RX_HEADER + stream::HEADER;
+
+/// Largest frame a raw lane sends (Ethernet II, no FCS).
+pub const MAX_RAW_FRAME: usize = virtio_net::MAX_FRAME;
 
 /// Send the payload in a transmit slot.
 pub const OP_SEND: u16 = 1;
@@ -135,6 +146,28 @@ pub fn decode(s: &Sqe) -> Op {
     }
 }
 
+/// Decode and validate one submission of a raw lane (a [`Op::Send`] has
+/// kind 0).
+pub fn decode_raw(s: &Sqe) -> Op {
+    let user_data = s.user_data;
+    if user_data & RECV_TAG != 0 || s.arg != 0 {
+        return Op::Bad { user_data, errno: -EINVAL };
+    }
+    match s.opcode {
+        OP_SEND => {
+            if s.addr >= TX_SLOTS as u64 || s.flags != 0 || (s.len as usize) < proto::MIN_FRAME {
+                return Op::Bad { user_data, errno: -EINVAL };
+            }
+            if s.len as usize > MAX_RAW_FRAME {
+                return Op::Bad { user_data, errno: -EMSGSIZE };
+            }
+            Op::Send { slot: s.addr as usize, len: s.len as usize, kind: 0, user_data }
+        }
+        OP_RECYCLE if s.addr < RX_SLOTS as u64 => Op::Recycle { slot: s.addr as usize, user_data },
+        _ => Op::Bad { user_data, errno: -EINVAL },
+    }
+}
+
 /// The completion announcing a received frame of `kind` and `len` payload
 /// bytes in receive slot `slot`.
 pub fn recv_cqe(slot: usize, kind: u8, len: usize) -> Cqe {
@@ -180,6 +213,21 @@ mod tests {
         let rec = Sqe { opcode: OP_RECYCLE, addr: 63, ..send };
         assert_eq!(decode(&rec), Op::Recycle { slot: 63, user_data: 7 });
         assert!(matches!(decode(&Sqe { addr: 64, ..rec }), Op::Bad { .. }));
+        // Raw lanes: whole frames, no kind.
+        let raw = Sqe { flags: 0, len: 60, ..send };
+        assert_eq!(decode_raw(&raw), Op::Send { slot: 3, len: 60, kind: 0, user_data: 7 });
+        for bad in [
+            Sqe { flags: 1, ..raw },
+            Sqe { len: 13, ..raw },
+            Sqe { arg: 1, ..raw },
+            Sqe { addr: TX_SLOTS as u64, ..raw },
+            Sqe { user_data: RECV_TAG, ..raw },
+        ] {
+            assert!(matches!(decode_raw(&bad), Op::Bad { errno: -22, .. }), "{bad:?}");
+        }
+        assert!(matches!(decode_raw(&Sqe { len: 1515, ..raw }), Op::Bad { errno: -90, .. }));
+        assert_eq!(decode_raw(&Sqe { len: 1514, ..raw }), Op::Send { slot: 3, len: 1514, kind: 0, user_data: 7 });
+        assert_eq!(decode_raw(&rec), Op::Recycle { slot: 63, user_data: 7 });
         let c = recv_cqe(17, 2, 300);
         assert_eq!(parse_recv(&c), Some((17, 2, 300)));
         assert_eq!(parse_recv(&Cqe { user_data: 5, result: 0 }), None);

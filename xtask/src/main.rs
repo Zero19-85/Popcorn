@@ -639,7 +639,16 @@ fn qemu_command(opts: &Opts, media: &Media<'_>) -> Result<Command> {
         .arg(format!("if=pflash,format=raw,unit=1,file={}", vars.display()));
     match media {
         Media::Iso(iso) => {
-            cmd.arg("-cdrom").arg(iso);
+            // The CD is boot entry 0: with a NIC attached, OVMF would
+            // otherwise try a PXE boot through its own virtio-net driver
+            // first, and under KVM its DHCP wait runs in real time (the
+            // mesh self-tests timed out before the kernel started).
+            cmd.arg("-drive")
+                .arg(format!(
+                    "file={},if=none,id=boot-cd,media=cdrom,format=raw,readonly=on",
+                    iso.display().to_string().replace(',', ",,")
+                ))
+                .args(["-device", "ide-cd,drive=boot-cd,bootindex=0"]);
         }
         Media::Usb(img) => {
             cmd.arg("-drive").arg(format!("if=none,id=stick,format=raw,file={}", img.display())).args([
@@ -1089,7 +1098,7 @@ const ATTEST_EXPECT: &[&str] = &[
     "selftest: attest run 1: sealed Ring-3 game",
     "selftest: attest run 2: sealed Ring-3 game",
     "selftest: attest run 3: sealed Ring-3 game",
-    "selftest: attest third run left every count as the second: zero leaks",
+    "selftest: attest a later run left every count as the one before: zero leaks",
     "selftest: attest OK",
     BOOT_COMPLETE,
 ];
@@ -1306,6 +1315,42 @@ const fn mesh_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+    }
+}
+
+const NETRAW_EXPECT: &[&str] = &[
+    "virtio-net 52:54:00:12:34:56 = 10.77.0.1: IOMMU domain",
+    "serves net.status/net.policy/net.stream: 1 NIC(s), 5 telemetry blackhole rules",
+    "linux       mesh cap -> /dev/popcorn-net (Ring-3 stream + raw lanes), policy cap -> blackhole rules (block only)",
+    "selftest: netraw NIC 0: virtio-net 52:54:00:12:34:56",
+    "nt-test: net nic 0: virtio-net 52:54:00:12:34:56, link up, mtu 1500",
+    "nt-test: net dhcp: lease 10.0.2.15 router 10.0.2.2 dns 10.0.2.3 from 10.0.2.2",
+    "nt-test: net arp: 10.0.2.2 is at 52:55:0a:00:02:02",
+    "nt-test: net dns: localhost -> 127.0.0.1 via 10.0.2.3",
+    "nt-test: net tcp: 10.0.2.100:7 echoed 38 bytes, closed both ways",
+    "nt-test: net blackhole: SYN to :4317 -> EPERM before DMA; user rule ",
+    " blocked DNS -> EPERM, removed; built-in rule 1 stays (EPERM)",
+    "nt-test: net OK",
+    "nt-test: net ro: NIC_INFO answered; raw lane and POLICY_ADD refused (EACCES)",
+    "selftest: netraw run 1: DHCP + ARP + DNS + TCP from Ring 3 on a raw lane",
+    "selftest: netraw run 2: DHCP + ARP + DNS + TCP from Ring 3 on a raw lane",
+    "selftest: netraw run 3: DHCP + ARP + DNS + TCP from Ring 3 on a raw lane",
+    "selftest: netraw run 4: DHCP + ARP + DNS + TCP from Ring 3 on a raw lane",
+    "selftest: netraw a later run left every count as the one before: zero leaks",
+    "selftest: netraw OK",
+    BOOT_COMPLETE,
+];
+
+/// Raw lanes from Ring 3 under the IOMMU `qemu` adds: the Linux image and one
+/// VirtIO-Net on QEMU's user network (DHCP, DNS, a `guestfwd` TCP echo at
+/// 10.0.2.100:7, a `cat` per connection).
+const fn netraw_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        qemu,
+        feature: "netraw",
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        ..case(name, EXIT_FINISHED, NETRAW_EXPECT)
     }
 }
 
@@ -1958,6 +2003,28 @@ const SELFTESTS: &[SelfTest] = &[
         linux: true,
         ..case("reboot", 0, REBOOT_EXPECT)
     },
+    netraw_case(
+        "netraw",
+        &[
+            "-device",
+            "intel-iommu",
+            "-netdev",
+            "user,id=n0,guestfwd=tcp:10.0.2.100:7-cmd:cat",
+            "-device",
+            "virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56,iommu_platform=on,disable-legacy=on",
+        ],
+    ),
+    netraw_case(
+        "netraw-amd",
+        &[
+            "-device",
+            "amd-iommu,dma-remap=on",
+            "-netdev",
+            "user,id=n0,guestfwd=tcp:10.0.2.100:7-cmd:cat",
+            "-device",
+            "virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56,iommu_platform=on,disable-legacy=on",
+        ],
+    ),
     mesh_case(
         "mesh-amd",
         &[

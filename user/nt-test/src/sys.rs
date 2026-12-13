@@ -94,6 +94,17 @@ const STRUCT_IOCTLS: &[u32] = &[
     ioc(2, b'N', 0x8b, 8),
     ioc(2, b'N', 0x8c, 8),
     ioc(2, b'N', 0x8d, 8),
+    // /dev/popcorn-net: STATUS, OPEN, lane INFO, lane ENTER (no argument),
+    // NIC_INFO, POLICY_ADD, POLICY_DEL, lane SET_IPV4 (POLICY_LIST embeds an
+    // output pointer: not here)
+    ioc(2, b'N', 0x01, 24),
+    ioc(1, b'N', 0x02, 64),
+    ioc(2, b'N', 0x03, 48),
+    ioc(0, b'N', 0x04, 0),
+    ioc(3, b'N', 0x05, 48),
+    ioc(3, b'N', 0x06, 96),
+    ioc(1, b'N', 0x07, 8),
+    ioc(1, b'N', 0x09, 16),
     // lanes
     ioc(3, b'P', 0x01, 56),
     ioc(3, b'd', 0x40, 56),
@@ -207,16 +218,21 @@ unsafe impl Send for Mapping {}
 // SAFETY: as above: every access goes through `AtomicU64`.
 unsafe impl Sync for Mapping {}
 
+const PROT_READ: u64 = 1;
 const PROT_RW: u64 = 3;
 const MAP_SHARED: u64 = 1;
 
 impl Mapping {
     /// `mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, off)`.
     pub fn new(fd: &impl AsRawFd, off: u64, len: usize) -> Result<Self, Errno> {
+        Self::map(fd, off, len, PROT_RW)
+    }
+
+    fn map(fd: &impl AsRawFd, off: u64, len: usize, prot: u64) -> Result<Self, Errno> {
         if len == 0 || len % 4096 != 0 {
             return Err(EINVAL);
         }
-        let va = ret(raw(nr::MMAP, [0, len as u64, PROT_RW, MAP_SHARED, fd.as_raw_fd() as u64, off]))?;
+        let va = ret(raw(nr::MMAP, [0, len as u64, prot, MAP_SHARED, fd.as_raw_fd() as u64, off]))?;
         Ok(Self { ptr: va as *mut AtomicU64, len })
     }
 
@@ -238,6 +254,32 @@ impl Mapping {
         ret(raw(nr::MPROTECT, [self.ptr as u64, self.len as u64, prot, 0, 0, 0]))?;
         let _ = raw(nr::MPROTECT, [self.ptr as u64, self.len as u64, PROT_RW, 0, 0, 0]);
         Ok(())
+    }
+}
+
+/// A read-only shared mapping (`PROT_READ`, e.g. a mesh lane's receive
+/// area): only byte copies out of it, never a store (which would fault).
+pub struct RoMapping(Mapping);
+
+impl RoMapping {
+    /// `mmap(NULL, len, PROT_READ, MAP_SHARED, fd, off)`.
+    pub fn new(fd: &impl AsRawFd, off: u64, len: usize) -> Result<Self, Errno> {
+        Mapping::map(fd, off, len, PROT_READ).map(Self)
+    }
+
+    /// Copy `out.len()` bytes from byte offset `off` (8-byte aligned);
+    /// `false` if the range is not inside the mapping.
+    pub fn read(&self, off: usize, out: &mut [u8]) -> bool {
+        if off % 8 != 0 || off.checked_add(out.len()).is_none_or(|end| end > self.0.len) {
+            return false;
+        }
+        // Atomic loads are plain reads: valid on read-only memory.
+        let words = self.0.words();
+        for (i, chunk) in out.chunks_mut(8).enumerate() {
+            let w = words[off / 8 + i].load(Ordering::Acquire).to_le_bytes();
+            chunk.copy_from_slice(&w[..chunk.len()]);
+        }
+        true
     }
 }
 

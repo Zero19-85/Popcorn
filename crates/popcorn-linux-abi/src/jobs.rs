@@ -137,6 +137,12 @@ pub(crate) enum HostJob {
     NetOpen { agent: AgentId, net: CapId, spec: crate::netdev::NetSpec },
     /// Mesh status through a process's capability.
     NetStatus { agent: AgentId, net: CapId },
+    /// A NIC's facts through a process's mesh capability (READ).
+    NetNicInfo { agent: AgentId, net: CapId, nic: u32 },
+    /// A blackhole-policy request through a process's `Object::NetPolicy`.
+    NetPolicy { agent: AgentId, pol: CapId, op: crate::netdev::PolicyOp },
+    /// A raw lane's NIC address and gateway.
+    NetSetIpv4 { agent: AgentId, net: CapId, stream: u64, ip: [u8; 4], gw: Option<[u8; 6]> },
 }
 
 /// What host work produced (`M`: shared memory).
@@ -145,6 +151,8 @@ pub(crate) enum HostVal<M> {
     Unit,
     Status([u64; 3]),
     Lane(crate::netdev::NetLane<M>),
+    Nic(crate::netdev::NicFacts),
+    Policy(crate::netdev::PolicyOut),
 }
 
 /// Where a write goes.
@@ -636,6 +644,11 @@ fn run_host<H: Host>(host: &mut H, j: HostJob) -> HostResult<H::Space> {
         HostJob::Power(cmd) => host.power(cmd).map(|()| HostVal::Unit),
         HostJob::NetOpen { agent, net, spec } => host.net_open(agent, net, &spec).map(HostVal::Lane),
         HostJob::NetStatus { agent, net } => host.net_status(agent, net).map(HostVal::Status),
+        HostJob::NetNicInfo { agent, net, nic } => host.net_nic_info(agent, net, nic).map(HostVal::Nic),
+        HostJob::NetPolicy { agent, pol, op } => host.net_policy(agent, pol, op).map(HostVal::Policy),
+        HostJob::NetSetIpv4 { agent, net, stream, ip, gw } => {
+            host.net_set_ipv4(agent, net, stream, ip, gw).map(|()| HostVal::Unit)
+        }
     }
 }
 

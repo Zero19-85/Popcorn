@@ -806,6 +806,134 @@ fn ring3_mesh_lanes_are_mapped_polled_and_closed() {
     w.assert_no_leaks();
 }
 
+/// Raw lanes, NIC facts and the blackhole policy from Ring 3: a raw lane
+/// opens only with the raw shape, `SET_IPV4` works on raw lanes only, the
+/// policy ioctls need the process's `Object::NetPolicy` (WRITE to add block
+/// rules and remove its own, READ to list; none at all -> `EACCES`).
+#[test]
+fn ring3_raw_lanes_nic_info_and_policy() {
+    use crate::netdev::{RX_OFFSET, ioc, rule_flags};
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["netd"], rw());
+    let dev = w.open(pid, "/dev/popcorn-net", O_RDWR) as u64;
+    let st = w.scratch(pid, 8192);
+    // NIC_INFO.
+    w.poke(pid, st, &[0u8; 48]);
+    assert_eq!(w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::NIC_INFO), st]), 0);
+    let info = w.peek(pid, st, 48);
+    assert_eq!((g32(&info, 0), g32(&info, 4)), (0, 1), "NIC 0, link up");
+    assert_eq!(&info[8..14], [0x52, 0x54, 0, 0x12, 0x34, 0x56]);
+    assert_eq!(u16::from_le_bytes([info[14], info[15]]), 1500);
+    assert_eq!((&info[20..24], &info[24..35]), (&[10, 77, 0, 1][..], &b"virtio-net\0"[..]));
+    w.poke(pid, st, &7u32.to_le_bytes());
+    assert_eq!(w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::NIC_INFO), st]), -ENODEV);
+    // A raw lane: mode 1, receive 1, nothing else.
+    let mut raw = [0u8; 64];
+    raw[12] = 1;
+    raw[48] = 1;
+    for (off, v) in [(4, 53u8), (8, 10), (13, 1), (48, 2), (60, 1)] {
+        let mut bad = raw;
+        bad[off] = v;
+        w.poke(pid, st, &bad);
+        assert_eq!(w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::OPEN), st]), -EINVAL, "byte {off} = {v}");
+    }
+    let mut no_rx = raw;
+    no_rx[12] = 0;
+    w.poke(pid, st, &no_rx);
+    assert_eq!(w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::OPEN), st]), -EINVAL);
+    w.poke(pid, st, &raw);
+    let lane = w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::OPEN), st]) as u64;
+    assert!(lane as i64 > 0);
+    assert!(w.call(pid, nr::MMAP, &[0, 16384, 1, MAP_SHARED, lane, RX_OFFSET]) > 0, "its receive area, r--");
+    // SET_IPV4 on the raw lane; a stream lane or a reserved byte: EINVAL.
+    let mut v4 = [0u8; 16];
+    v4[..4].copy_from_slice(&[10, 0, 2, 15]);
+    v4[4..10].copy_from_slice(&[0x52, 0x55, 10, 0, 2, 2]);
+    w.poke(pid, st, &v4);
+    assert_eq!(w.call(pid, nr::IOCTL, &[lane, u64::from(ioc::SET_IPV4), st]), 0);
+    assert_eq!(w.h.net_ipv4, ([10, 0, 2, 15], Some([0x52, 0x55, 10, 0, 2, 2])));
+    let mut bad = v4;
+    bad[12] = 1;
+    w.poke(pid, st, &bad);
+    assert_eq!(w.call(pid, nr::IOCTL, &[lane, u64::from(ioc::SET_IPV4), st]), -EINVAL);
+    let mut stream = [0u8; 64];
+    stream[4..6].copy_from_slice(&4000u16.to_le_bytes());
+    stream[6..8].copy_from_slice(&5000u16.to_le_bytes());
+    stream[8..12].copy_from_slice(&[10, 0, 0, 2]);
+    w.poke(pid, st, &stream);
+    let slane = w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::OPEN), st]) as u64;
+    w.poke(pid, st, &v4);
+    assert_eq!(w.call(pid, nr::IOCTL, &[slane, u64::from(ioc::SET_IPV4), st]), -EINVAL);
+    // Policy: list (one built-in rule), add a block rule (id + USER written
+    // back), an allow rule is refused, built-ins stay, own rules go.
+    let list = |w: &mut World, p: Id, fd: u64, s: u64, cap: u32| {
+        let mut q = [0u8; 16];
+        q[..8].copy_from_slice(&(s + 1024).to_le_bytes());
+        q[8..12].copy_from_slice(&cap.to_le_bytes());
+        w.poke(p, s, &q);
+        let r = w.call(p, nr::IOCTL, &[fd, u64::from(ioc::POLICY_LIST), s]);
+        (r, g32(&w.peek(p, s, 16), 12))
+    };
+    assert_eq!(list(&mut w, pid, dev, st, 8), (0, 1));
+    assert_eq!(&w.peek(pid, st + 1024, 16)[..4], 1u32.to_le_bytes());
+    let mut rule = [0u8; 96];
+    rule[4] = 0; // out
+    rule[5] = 1; // block
+    rule[6] = 17;
+    rule[7] = 32;
+    rule[8..12].copy_from_slice(&[10, 0, 2, 2]);
+    rule[12..14].copy_from_slice(&9u16.to_le_bytes());
+    rule[14..16].copy_from_slice(&9u16.to_le_bytes());
+    rule[16..20].copy_from_slice(&rule_flags::FIRST.to_le_bytes());
+    rule[20..24].copy_from_slice(&6u32.to_le_bytes());
+    rule[32..38].copy_from_slice(b"beacon");
+    w.poke(pid, st, &rule);
+    assert_eq!(w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::POLICY_ADD), st]), 0);
+    let added = w.peek(pid, st, 96);
+    let id = g32(&added, 0);
+    assert_eq!((id, g32(&added, 16)), (2, rule_flags::USER));
+    let mut allow = rule;
+    allow[5] = 0;
+    w.poke(pid, st, &allow);
+    assert_eq!(w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::POLICY_ADD), st]), -EPERM, "never an allow rule");
+    let mut long = rule;
+    long[20..24].copy_from_slice(&65u32.to_le_bytes());
+    w.poke(pid, st, &long);
+    assert_eq!(w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::POLICY_ADD), st]), -EINVAL);
+    assert_eq!(list(&mut w, pid, dev, st, 8), (0, 2));
+    let first = w.peek(pid, st + 1024, 96);
+    assert_eq!((g32(&first, 0), &first[32..38]), (id, &b"beacon"[..]), "in front");
+    assert_eq!(list(&mut w, pid, dev, st, 0), (0, 2), "count only");
+    assert_eq!(list(&mut w, pid, dev, st, 65).0, -EINVAL);
+    w.poke(pid, st, &1u64.to_le_bytes());
+    assert_eq!(w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::POLICY_DEL), st]), -EPERM, "built-in");
+    w.poke(pid, st, &u64::from(id).to_le_bytes());
+    assert_eq!(w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::POLICY_DEL), st]), 0);
+    assert_eq!(w.call(pid, nr::IOCTL, &[dev, u64::from(ioc::POLICY_DEL), st]), -ENOENT);
+    // A reader lists but cannot add; a process without the capability gets EACCES.
+    let ro = w.start("/bin/prog", &["ro"], Rights::READ);
+    let rdev = w.open(ro, "/dev/popcorn-net", 0) as u64;
+    let rs = w.scratch(ro, 8192);
+    assert_eq!(list(&mut w, ro, rdev, rs, 8), (0, 1));
+    w.poke(ro, rs, &rule);
+    assert_eq!(w.call(ro, nr::IOCTL, &[rdev, u64::from(ioc::POLICY_ADD), rs]), -EACCES);
+    let cfg = w.l.config();
+    w.l.set_net(cfg.net, None);
+    let none = w.start("/bin/prog", &["none"], rw());
+    let ndev = w.open(none, "/dev/popcorn-net", O_RDWR) as u64;
+    let ns = w.scratch(none, 8192);
+    assert_eq!(list(&mut w, none, ndev, ns, 8).0, -EACCES);
+    w.poke(none, ns, &rule);
+    assert_eq!(w.call(none, nr::IOCTL, &[ndev, u64::from(ioc::POLICY_ADD), ns]), -EACCES);
+    w.l.set_net(cfg.net, cfg.netpolicy);
+    for p in [pid, ro, none] {
+        w.exit(p, 0);
+        w.l.reap(p);
+    }
+    assert!(w.h.net.is_empty());
+    w.assert_no_leaks();
+}
+
 /// F13..F24 (and Power, KP=) are keys event0 has: `EVIOCGBIT(EV_KEY)` lists
 /// them and the "Copilot" chord (LMeta + LShift + F23) reads back as is.
 #[test]

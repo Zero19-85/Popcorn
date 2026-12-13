@@ -115,6 +115,38 @@ pub trait Host {
     /// Wake the mesh's data plane (a Ring-3 lane submitted). Cheap: may be
     /// called with the personality lock held.
     fn net_kick(&mut self) {}
+    /// NIC `nic`'s facts through `agent`'s capability `net` (READ). Only
+    /// from jobs.
+    fn net_nic_info(&mut self, agent: AgentId, net: CapId, nic: u32) -> Result<crate::netdev::NicFacts, Errno> {
+        let _ = (agent, net, nic);
+        Err(ENODEV)
+    }
+    /// A blackhole-policy request through `agent`'s `Object::NetPolicy`
+    /// capability `pol` (WRITE to add / remove, READ to list; audited).
+    /// Only from jobs.
+    fn net_policy(
+        &mut self,
+        agent: AgentId,
+        pol: CapId,
+        op: crate::netdev::PolicyOp,
+    ) -> Result<crate::netdev::PolicyOut, Errno> {
+        let _ = (agent, pol, op);
+        Err(ENODEV)
+    }
+    /// Raw lane `stream` gives its NIC address `ip` and gateway MAC `gw`
+    /// (through `agent`'s mesh capability `net`, READ | WRITE | EXECUTE).
+    /// Only from jobs.
+    fn net_set_ipv4(
+        &mut self,
+        agent: AgentId,
+        net: CapId,
+        stream: u64,
+        ip: [u8; 4],
+        gw: Option<[u8; 6]>,
+    ) -> Result<(), Errno> {
+        let _ = (agent, net, stream, ip, gw);
+        Err(ENODEV)
+    }
     /// CPU time of host thread `host` (the id given to [`Linux::attach`])
     /// so far: user and system. Cheap: called with the personality lock held.
     fn thread_time(&self, host: u64) -> CpuTime {
@@ -198,6 +230,9 @@ pub struct Config {
     /// Mesh capability (`Object::Net`, READ | WRITE | EXECUTE | GRANT)
     /// behind `/dev/popcorn-net`, if a NIC is attached.
     pub net: Option<CapId>,
+    /// Blackhole policy capability (`Object::NetPolicy`, READ | WRITE |
+    /// GRANT) behind `/dev/popcorn-net`'s policy ioctls.
+    pub netpolicy: Option<CapId>,
 }
 
 /// A thread the kernel must start.
@@ -520,6 +555,8 @@ pub(crate) struct Proc {
     pub power: Option<CapId>,
     /// Mesh capability (`/dev/popcorn-net`).
     pub net: Option<CapId>,
+    /// Blackhole policy capability (`/dev/popcorn-net` policy ioctls).
+    pub netpolicy: Option<CapId>,
     /// SHA-256 of the running program (measured at load).
     pub exe_digest: [u8; 32],
     /// The sealed-enclave session this process holds (it sealed itself).
@@ -685,11 +722,12 @@ impl<S: UserSpace> Linux<S> {
         self.cfg
     }
 
-    /// Hand the personality the mesh capability late (the kernel starts the
-    /// mesh after the personality); processes spawned from then on get
-    /// attenuated copies.
-    pub fn set_net(&mut self, net: Option<CapId>) {
+    /// Hand the personality the mesh and blackhole-policy capabilities late
+    /// (the kernel starts the mesh after the personality); processes spawned
+    /// from then on get attenuated copies.
+    pub fn set_net(&mut self, net: Option<CapId>, netpolicy: Option<CapId>) {
         self.cfg.net = net;
+        self.cfg.netpolicy = netpolicy;
     }
 
     /// Effects queued since the last call (threads to wake / start).
@@ -852,7 +890,11 @@ impl<S: UserSpace> Linux<S> {
             let net_rights =
                 if writer { Rights::READ | Rights::WRITE | Rights::EXECUTE } else { rights & Rights::READ };
             let net = give(cfg.net, net_rights).ok().flatten();
-            Ok(NewAgent { agent: a, to, vol, gpu, ntsync, blk, attest, input, power, net })
+            // The blackhole table: writers may add (block-only) rules,
+            // readers list them.
+            let pol_rights = if writer { Rights::READ | Rights::WRITE } else { rights & Rights::READ };
+            let netpolicy = give(cfg.netpolicy, pol_rights).ok().flatten();
+            Ok(NewAgent { agent: a, to, vol, gpu, ntsync, blk, attest, input, power, net, netpolicy })
         })
     }
 
@@ -971,7 +1013,7 @@ impl<S: UserSpace> Linux<S> {
         let loaded = self.load_job(job)?;
         let pid = self.alloc_id();
         let comm = comm_of(path);
-        let NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest, input, power, net } =
+        let NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest, input, power, net, netpolicy } =
             match self.new_agent(host, &comm, rights) {
                 Ok(a) => a,
                 Err(e) => {
@@ -1000,6 +1042,7 @@ impl<S: UserSpace> Linux<S> {
             input,
             power,
             net,
+            netpolicy,
             exe_digest: [0; 32],
             session: None,
             actions: Default::default(),
@@ -1469,6 +1512,7 @@ pub(crate) struct NewAgent {
     pub input: Option<CapId>,
     pub power: Option<CapId>,
     pub net: Option<CapId>,
+    pub netpolicy: Option<CapId>,
 }
 
 /// Queue the close of a volume file capability (committed first if it was

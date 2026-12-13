@@ -297,9 +297,11 @@ pub fn authorize(reg: &mut Registry, req: &Request) -> Result<Grant, i64> {
     g.ok_or_else(|| denied(reg, client, 0, EACCES))
 }
 
-/// Charge `bytes` of lane memory to the sender (`-ENOMEM`, audited).
-pub fn charge(reg: &mut Registry, client: AgentId, bytes: u64) -> Result<(), i64> {
-    reg.charge(client, popcorn_agent::Resource::MemoryBytes, bytes).map_err(|_| denied(reg, client, 0, ENOMEM))
+/// Charge `bytes` of lane memory to `payer` (the sender, or for a Ring-3
+/// lane the personality that spawned it); `-ENOMEM` audited in the
+/// sender's chain.
+pub fn charge(reg: &mut Registry, client: AgentId, payer: AgentId, bytes: u64) -> Result<(), i64> {
+    reg.charge(payer, popcorn_agent::Resource::MemoryBytes, bytes).map_err(|_| denied(reg, client, 0, ENOMEM))
 }
 
 /// Mint the sender's capabilities for new stream `id` (the stream, a child
@@ -366,7 +368,11 @@ pub struct Entry {
     /// The ring (in the kernel's ring table) and the service's original
     /// capability to it.
     pub ring: (u64, CapId),
-    /// Bytes charged to the owner's `MemoryBytes` budget.
+    /// Whose `MemoryBytes` budget pays for the lane: the owner, or for a
+    /// Ring-3 lane the personality's agent (process agents have no memory
+    /// budget of their own).
+    pub payer: AgentId,
+    /// Bytes charged to the payer's `MemoryBytes` budget.
     pub charged: u64,
 }
 

@@ -147,6 +147,8 @@ pub fn run() {
     crate::hvtest::run();
     #[cfg(feature = "selftest-mesh")]
     crate::meshtest::run();
+    #[cfg(feature = "selftest-netraw")]
+    crate::nettest::run();
     #[cfg(feature = "selftest-usb")]
     crate::bringuptest::run();
     #[cfg(feature = "selftest-xhci")]

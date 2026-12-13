@@ -37,10 +37,16 @@
 //!   the terminal has nothing to read (no line, no end of file) and `^C`
 //!   ends no one.
 //!
+//! * `nt-test net [ro]`: a user-space TCP/IP stack on a raw lane of
+//!   `/dev/popcorn-net` (`net.rs`): DHCP, ARP, DNS and TCP against QEMU's
+//!   user-mode network, then the Ring-0 blackhole and the policy ioctls.
+//!   `ro`: a read-only process is refused the lane and policy edits.
+//!
 //! Exit code 0 when every check passed; failures print `nt-test: FAIL ...`.
 
 #![deny(unsafe_code)]
 
+mod net;
 mod sys;
 
 use std::fs::OpenOptions;
@@ -76,8 +82,12 @@ fn main() -> ExitCode {
         Some("shared") => shared(),
         Some("grab") => grab(),
         Some("shared-child") => shared_child(args.get(2).map_or("-", String::as_str)),
+        Some("net") if args.get(2).is_some_and(|a| a == "ro") => net::read_only(),
+        Some("net") => net::run(),
         _ => {
-            println!("usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab");
+            println!(
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro]"
+            );
             Err(())
         }
     };

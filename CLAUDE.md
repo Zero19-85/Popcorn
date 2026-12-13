@@ -364,9 +364,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `Object::Attest` capability (`/dev/popcorn-attest`). It also gets READ|GRANT on `Object::Input(1)`
   (`/dev/input/event*`, minted when an xHCI is up) and EXECUTE|GRANT on `Object::Power(1)`
   (`reboot`); `init` keeps both originals. The mesh starts later, so `linux::attach_net` (right
-  after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` to it
-  (`/dev/popcorn-net`, `Linux::set_net`). Processes get attenuated copies at spawn: Input READ;
-  Power EXECUTE and Net READ|WRITE|EXECUTE only for processes that may write the volume (Net READ
+  after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` and
+  READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/popcorn-net`, `Linux::set_net`).
+  Processes get attenuated copies at spawn: Input READ; Power EXECUTE, Net READ|WRITE|EXECUTE and
+  NetPolicy READ|WRITE only for processes that may write the volume (Net READ and NetPolicy READ
   otherwise). Only the
   volume capability is required: a device capability that `init` has revoked is skipped, not
   fatal. With a USB keyboard attached (normal builds; the `desktop` self-test) the terminal
@@ -586,7 +587,7 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         AdaptEvents, Win32 state in checkpoints), unix.rs (AF_UNIX stream/datagram,
                         SCM_RIGHTS), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
                         + the console terminal), tty.rs (the line discipline, controlling terminals,
-                        setsid/getsid/TIOCSCTTY), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/popcorn-net Ring-3 mesh lanes),
+                        setsid/getsid/TIOCSCTTY), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/popcorn-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
                         power.rs (reboot); Linux<S>::syscall is the dispatcher, Host is the kernel side
 crates/popcorn-npu      safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
                         (kind NPU/GPU/CPU, cost model, engines, start/poll/next_event), Op::{Gemv, Present},
@@ -667,12 +668,15 @@ crates/popcorn-net-mesh safe streaming mesh (host-tested against sim.rs: a simul
                         register / IDR / fallback, 256-entry 64-bit RX/TX descriptor rings with EOR, fixed
                         per-slot tables, zero-copy RX into receive-area slots, copy-once TX padded to 60
                         bytes, PHYstatus link 10/100/1000/2500, MSI-X or MSI); virtqueue.rs; proto.rs = Ethernet/
-                        IPv4/UDP build + strict parse; policy.rs = telemetry blackhole rule table (first match,
-                        5 built-in rules); stream.rs = PCM1 frames (TSC-stamped, sequenced) + Session (ML-KEM-768
+                        IPv4/UDP build + strict parse, `classify` (raw frames: ARP, unfragmented IPv4
+                        TCP/UDP/ICMP; everything else Refused); policy.rs = telemetry blackhole rule table
+                        (first match, 5 built-in rules; `add_user`/`remove_user`: Ring-3 block rules, <= 32);
+                        stream.rs = PCM1 frames (TSC-stamped, sequenced) + Session (ML-KEM-768
                         handshake in-band, optional PSK, keyed-BLAKE3 encrypt-then-MAC, replay/clock/downgrade
                         checks); lane.rs = bypass-lane protocol over popcorn-ring (OP_SEND/OP_RECYCLE, slot
-                        layouts); mesh.rs = Mesh (NICs + receive areas, streams + lanes, collect/filter/settle
-                        pipeline); service.rs = net.status/net.policy/net.stream + stream Table; hw.rs = frame
+                        layouts, `decode_raw`); mesh.rs = Mesh (NICs + receive areas, streams + lanes, raw
+                        lanes (`open_raw`, one per NIC, beside a PCM1 receiver; `set_ipv4`), collect/filter/
+                        settle pipeline); service.rs = net.status/net.policy/net.stream + stream Table; hw.rs = frame
                         binding (virtio windows, RTL8125 register BAR, IOMMU DmaSpace, MSI-X / MSI
                         router, HwNic = either driver)
 crates/popcorn-usb      safe USB stack (host-tested against sim.rs: a simulated xHCI with keyboard, mouse, hub,
@@ -713,7 +717,8 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock
                         selftest adapttest.rs), hv.rs (HV sleeping mutex: SVM bring-up, VM table, hv.*
                         intents, hvd thread, passthrough candidates; selftest hvtest.rs), net.rs (NET
                         sleeping mutex: NIC attach, Mesh, net.* intents, netd thread running the data plane
-                        in collect/hook/settle rounds, lane setup; selftest meshtest.rs), usb.rs (USB
+                        in collect/hook/settle rounds, lane setup, Ring-3 lanes + policy edits; selftests
+                        meshtest.rs, nettest.rs), usb.rs (USB
                         sleeping mutex: xHCI attach, usbd thread, HID_QUEUE for attest's UsbHid source,
                         console echo / live key test; selftest usbtest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, setsid, suite, cputime, drm, game, enclave, intruder,
@@ -733,8 +738,10 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         rt_sigreturn, per-thread GS TEBs, block + GPU lanes, `adapt DIR`: native Win32 fast
                         paths + a game loop calling a missing XInput symbol, `shared`: MAP_SHARED file +
                         memfd coherence across processes and write-back, `grab`: EVIOCGRAB keeps typed
-                        keys, ^C and ^D from the console terminal); the one unsafe user program
-                        (src/sys.rs only, see rule 1); no dependencies
+                        keys, ^C and ^D from the console terminal, `net`: a hand-rolled DHCP/ARP/DNS/TCP
+                        client on a /dev/popcorn-net raw lane (src/net.rs, safe) + the policy ioctls,
+                        `net ro`: the refusals); the one unsafe user program (src/sys.rs only, see
+                        rule 1); no dependencies
 xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test for x86_64-unknown-linux-musl and writes
                         PopcornFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust
@@ -784,7 +791,8 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # hv.* intents, VirtIO-Net driver vs. a simulated device + IOMMU model, RTL8125
                                # driver vs. a mock register file (bring-up, MAC sources, link parsing, ring
                                # wraps, RX errors/runts/IOMMU faults, copy-once TX, a mesh on an RTL8125), UDP
-                               # parsing, blackhole policy, stream sessions/tamper/replay, mesh + net.* intents,
+                               # parsing, blackhole policy + Ring-3 block rules, raw-frame classification + raw lanes (ARP/UDP/TCP
+                               # between two NICs, beside a PCM1 stream), stream sessions/tamper/replay, mesh + net.* intents,
                                # xHCI driver vs. a simulated controller + IOMMU model (handoff incl. forced,
                                # enumeration of keyboard/mouse/hub/combo/storage, EP0 size fix-up, stall
                                # recovery, ring wraps, hot plug, rogue DMA, wedged controller, shutdown), HID
@@ -847,6 +855,16 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # blackholed before DMA (built-ins, a net.policy rule inbound, a Wasm hook),
                                # NetBlocked audits, mismatched keys refused, refusals; 3 runs with zero frame/
                                # page-table/heap/cap/thread/ring/IOVA/budget leaks),
+                               # netraw/netraw-amd (Linux image under VT-d/AMD-Vi + one
+                               # virtio-net-pci,iommu_platform=on,disable-legacy=on on QEMU's user network with a
+                               # guestfwd `cat` echo at 10.0.2.100:7: `nt-test net` leases 10.0.2.15 by DHCP,
+                               # SET_IPV4, ARPs the gateway, resolves `localhost` through slirp's DNS, opens,
+                               # echoes and closes a TCP connection, all on a raw lane from Ring 3; a SYN to
+                               # :4317 blackholed (-EPERM before DMA), a POLICY_ADD rule blocks DNS and is
+                               # removed, built-in rule 1 cannot be; a second raw lane -EBUSY; `nt-test net ro`
+                               # refused with EACCES; 4 runs: NIC back at 10.77.0.1, 5 rules, no lane, and one
+                               # of runs 3/4 leaves every frame/page-table/heap/agent/cap/thread/stream/IOVA
+                               # count as the run before),
                                # xhci/xhci-amd (VT-d/AMD-Vi + qemu-xhci with usb-kbd + usb-mouse: attest's HID
                                # source is USB, keyboard + mouse enumerated (Configured, endpoints running),
                                # the domain maps exactly the driver's pages, 300 No Ops wrap both rings,
@@ -916,6 +934,12 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   64..127 away): attribute AMD faults by source and time, not address. QEMU's virtio-gpu,
   like its NVMe, answers OK when the IOMMU blocked a backing (the failed translation is
   bounce-buffered).
+  With a NIC attached, OVMF tries a PXE boot before the CD unless the CD is boot entry 0 (under KVM
+  its DHCP wait runs in real time): xtask attaches the ISO as `ide-cd,...,bootindex=0`.
+  Under WSL2 KVM, QEMU 10.2 itself can wedge before the kernel starts with the mesh cases' two
+  hub-connected virtio-net NICs (about 1 boot in 3: main thread in `io_uring_enter`, vCPUs parked,
+  SIGTERM ignored; the log ends at `BdsDxe: starting Boot0002` or is empty, the case times out).
+  Nothing of Popcorn has run; verify `mesh mesh-amd` with `--no-kvm` when that happens.
   QEMU's NVMe completes a command *successfully* when the IOMMU dropped its DMA (bounce
   buffer, write-back error ignored): prove confinement by checking memory + the fault log.
   **Nested KVM rewrites `VMCALL`:** when Popcorn runs under KVM (WSL2: Hyper-V -> KVM -> Popcorn),
@@ -1049,16 +1073,28 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   `HUP`, writes `EIO`. A pair is freed when both sides are closed; a session leader's exit
   detaches its session's pty. `Linux::pty_residue()` must be 0 once every process is gone (the
   kernel desktop self-test checks it per run). Not checkpointable (`snap.rs` refuses pty fds).
-- **`/dev/popcorn-net`** (`linux-abi/netdev.rs`, misc 10:242): Ring-3 stream lanes of the mesh for
-  a user-space network daemon. The NIC drivers stay in the kernel (`netd`); Ring 3 maps the lane's
-  ring (offset 0, rw-), transmit area (1<<32, rw-) and the NIC's receive area (2<<32, **r--**),
-  never executable, and drives the ring itself; `ENTER` kicks `netd`, epoll follows the CQ/SQ and
-  `netd` wakes pollers (`linux::net_wake`, `LINUX` taken with `NET` dropped). Opening a stream
-  needs READ|WRITE|EXECUTE on the process's `Object::Net`; the stream is minted in the process's
-  agent (budget charged, audited) by `net::open_user`, which also claims the ring's user roles
-  (`USER_CLAIMS`, a fixed table behind a leaf spinlock); the last close closes the stream.
-  `Linux::net_residue()` must be 0 once every process is gone. Not yet exercised under QEMU
-  (host-tested).
+- **`/dev/popcorn-net`** (`linux-abi/netdev.rs`, misc 10:242; the complete Ring-3 ABI is
+  `docs/abi/popcorn-net.md`, self-contained: keep it in step with every change): Ring-3 lanes of
+  the mesh for a user-space network daemon. The NIC drivers stay in the kernel (`netd`); Ring 3
+  maps the lane's ring (offset 0, rw-), transmit area (1<<32, rw-) and receive area (2<<32,
+  **r--**), never executable, and drives the ring itself; `ENTER` kicks `netd`, epoll follows the
+  CQ/SQ and `netd` wakes pollers (`linux::net_wake`, `LINUX` taken with `NET` dropped). Opening a
+  lane needs READ|WRITE|EXECUTE on the process's `Object::Net`; the stream is minted in the
+  process's agent (audited) by `net::open_user`, which also claims the ring's user roles
+  (`USER_CLAIMS`, a fixed table behind a leaf spinlock); its memory is charged to the
+  **personality's** agent (process agents have a zero budget) and refunded to it; the last close
+  closes the stream. Lanes:
+  - *Stream* (`mode` 0): PCM1 over UDP, receive area = the NIC's (zero-copy).
+  - *Raw* (`mode` 1, one per NIC, beside the NIC's PCM1 receiver): whole Ethernet II frames. Sends
+    need the NIC's source MAC and ARP or unfragmented IPv4 TCP/UDP/ICMP (IPv6, fragments, other
+    EtherTypes and protocols -> `-EPERM`, audited with rule 0) and pass the policy + hook; frames
+    for the NIC (unicast, broadcast, multicast) that no PCM1 stream claims are *copied* into the
+    lane's own receive area (the NIC slot is re-posted at once). `SET_IPV4` (raw only) sets the
+    NIC's mesh address and gateway MAC; the boot address comes back at close.
+  `NIC_INFO` (Net READ) reports MAC, link, speed, MTU, address. `POLICY_ADD`/`POLICY_DEL` need
+  WRITE and `POLICY_LIST` READ on the process's `Object::NetPolicy`: Ring 3 adds **block** rules
+  only (allow -> `EPERM`, <= 32 Ring-3 rules -> `ENOSPC`) and removes only Ring-3 rules (built-in
+  or kernel rules -> `EPERM`). `Linux::net_residue()` must be 0 once every process is gone.
 - **`reboot`** (`linux-abi/power.rs`): magic checked first (`EINVAL`), then EXECUTE on the
   process's `Object::Power` (`EPERM`, logged); RESTART/HALT/POWER_OFF run as a job: the kernel
   commits the volume (a failed commit refuses with `EIO`), then `frame::power` (soft-off with the
@@ -1301,6 +1337,8 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     mapped rw- in its domain) and only the one receiving stream of that NIC gets the slot through
     its lane (one receiver per NIC: a second is `-EBUSY`). A slot is zeroed before every re-post,
     so no stale payload leaks to the next frame. Dropped or refused packets never reach a lane.
+    A raw lane is the exception that copies: its receive area is its own (kernel-written, never in
+    a device domain), so the NIC's slot goes back to the device before the client recycles.
   - **Transmit is copy-once:** a lane `OP_SEND` slot is sealed and copied into the driver's DMA
     page, and the policy judges exactly those bytes, before the descriptor is published (no TOCTOU
     with the client's area). A blocked send completes `-EPERM` and is never DMA'd.
@@ -1317,7 +1355,8 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     MITM is possible): authentication needs the PSK. Replays, clock regressions and downgrades
     (a plaintext frame on a keyed session) are refused, audited `StreamRejected`.
   - Authority: `Object::Net` READ = status, READ|WRITE|EXECUTE = open a stream; policy edits need
-    WRITE on the separate `Object::NetPolicy` (Net rights cannot edit it). A stream is an
+    WRITE on the separate `Object::NetPolicy` (Net rights cannot edit it; through
+    `/dev/popcorn-net` only block rules, see above). A stream is an
     `Object::Stream` derived from Net (READ status, WRITE close) and its lane's `Object::Ring`
     capability is the stream's child, so revoking Net closes every stream (`netd` sweeps). Lane
     memory is charged to `MemoryBytes`.

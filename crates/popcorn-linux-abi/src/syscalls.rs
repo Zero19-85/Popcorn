@@ -1215,7 +1215,7 @@ impl<S: UserSpace> Linux<S> {
         // A new process: shared memory (vfork / CLONE_VM) or a copy (fork).
         let parent = &self.procs[&pid];
         let (comm, rights, parent_mm) = (parent.comm.clone(), parent.rights, parent.mm);
-        let crate::linux::NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest, input, power, net } =
+        let crate::linux::NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest, input, power, net, netpolicy } =
             match self.new_agent(host, &comm, rights) {
                 Ok(a) => a,
                 Err(e) => {
@@ -1269,6 +1269,7 @@ impl<S: UserSpace> Linux<S> {
             input,
             power,
             net,
+            netpolicy,
             exe_digest: parent.exe_digest,
             session: None,
             actions: parent.actions.clone(),

@@ -728,7 +728,7 @@ impl<S: UserSpace> Linux<S> {
                 return Err(e);
             }
         };
-        let NewAgent { agent, to, vol, gpu, ntsync, blk, attest, input, power, net } =
+        let NewAgent { agent, to, vol, gpu, ntsync, blk, attest, input, power, net, netpolicy } =
             match self.new_agent(host, &inst.proc.comm, inst.proc.rights) {
                 Ok(a) => a,
                 Err(e) => {
@@ -760,6 +760,7 @@ impl<S: UserSpace> Linux<S> {
             input,
             power,
             net,
+            netpolicy,
             exe_digest: inst.proc.exe_digest,
             session: None,
             actions: inst.proc.actions.into_iter().collect(),

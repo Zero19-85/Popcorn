@@ -390,19 +390,20 @@ fn finish_close(svc: AgentId, id: u64, e: Entry, sent: u64) {
     let mut rings = ipc::RINGS.lock();
     with_registry(|r| {
         let _ = rings.destroy(r, svc, e.ring.1);
-        let _ = r.refund(e.owner, Resource::MemoryBytes, e.charged);
+        let _ = r.refund(e.payer, Resource::MemoryBytes, e.charged);
         let _ = r.delete(e.owner, e.cap);
         service::audit_close(r, e.owner, id, sent);
     });
 }
 
 /// Bytes of lane memory a stream is charged.
-fn lane_bytes() -> u64 {
-    ((lane::ring_pages() + lane::TX_PAGES) * 4096) as u64
+fn lane_bytes(raw: bool) -> u64 {
+    let rx = if raw { lane::RX_PAGES } else { 0 };
+    ((lane::ring_pages() + lane::TX_PAGES + rx) * 4096) as u64
 }
 
 fn open(client: AgentId, parent: CapId, spec: popcorn_net_mesh::mesh::StreamSpec) -> i64 {
-    match open_stream(client, parent, spec, false) {
+    match open_stream(client, client, parent, spec, false, false) {
         Ok(o) => o.cap.handle() as i64,
         Err(e) => e,
     }
@@ -421,11 +422,16 @@ struct Opened {
 /// Open a stream for `client` through its `Object::Net` capability `parent`.
 /// `user`: the lane is driven from Ring 3, so the ring's submit + reap roles
 /// are claimed here (held in [`USER_CLAIMS`] until the stream closes).
+/// `raw`: a raw lane on `spec.nic` (whole Ethernet frames, its own receive
+/// area); the rest of `spec` is unused. The lane memory is charged to
+/// `payer`'s `MemoryBytes` budget.
 fn open_stream(
     client: AgentId,
+    payer: AgentId,
     parent: CapId,
     spec: popcorn_net_mesh::mesh::StreamSpec,
     user: bool,
+    raw: bool,
 ) -> Result<Opened, i64> {
     let svc = match NET.lock().as_ref() {
         Some(n) => n.agent,
@@ -434,16 +440,24 @@ fn open_stream(
     if user && USER_CLAIMS.lock().iter().all(Option::is_some) {
         return Err(with_registry(|r| service::denied(r, client, 0, service::ENOMEM)));
     }
-    let bytes = lane_bytes();
-    with_registry(|r| service::charge(r, client, bytes))?;
+    let bytes = lane_bytes(raw);
+    with_registry(|r| service::charge(r, client, payer, bytes))?;
     let refund = |errno: i64| {
         with_registry(|r| {
-            let _ = r.refund(client, Resource::MemoryBytes, bytes);
+            let _ = r.refund(payer, Resource::MemoryBytes, bytes);
             service::denied(r, client, 0, errno)
         })
     };
     let (Ok(ring_mem), Ok(tx)) = (SharedMemory::new(lane::ring_pages()), SharedMemory::new(lane::TX_PAGES)) else {
         return Err(refund(service::ENOMEM));
+    };
+    let rx = if raw {
+        match SharedMemory::new(lane::RX_PAGES) {
+            Ok(m) => Some(m),
+            Err(_) => return Err(refund(service::ENOMEM)),
+        }
+    } else {
+        None
     };
     let ring_view = ring_mem.clone();
     let made = {
@@ -475,7 +489,10 @@ fn open_stream(
         let Some(n) = g.as_mut() else { return Err(-38) };
         let id = n.table.next_id();
         let Net { mesh, drbg, .. } = n;
-        mesh.open(id, client, spec, tx, server, &mut |b| drbg.fill(b), cpu::rdtsc()).map(|()| id)
+        match rx {
+            Some(rx) => mesh.open_raw(id, client, spec.nic, tx, rx, server).map(|()| id),
+            None => mesh.open(id, client, spec, tx, server, &mut |b| drbg.fill(b), cpu::rdtsc()).map(|()| id),
+        }
     };
     let id = match opened {
         Ok(id) => id,
@@ -488,7 +505,7 @@ fn open_stream(
     match with_registry(|r| service::finish_open(r, client, parent, id, rid.get(), spec.auth != Auth::None)) {
         Ok((cap, lane)) => {
             if let Some(n) = NET.lock().as_mut() {
-                n.table.insert(id, Entry { owner: client, cap, lane, ring: (rid.get(), rcap), charged: bytes });
+                n.table.insert(id, Entry { owner: client, cap, lane, ring: (rid.get(), rcap), payer, charged: bytes });
             }
             if let Some(c) = claim {
                 let mut claims = USER_CLAIMS.lock();
@@ -505,7 +522,7 @@ fn open_stream(
             drop(closed);
             destroy_ring();
             with_registry(|r| {
-                let _ = r.refund(client, Resource::MemoryBytes, bytes);
+                let _ = r.refund(payer, Resource::MemoryBytes, bytes);
             });
             Err(e)
         }
@@ -537,10 +554,136 @@ pub fn open_user(
         auth,
         receive: spec.receive,
     };
-    let o = open_stream(client, net, ms, true)?;
+    // Process agents have no memory budget: the personality that spawned
+    // the process pays for its lanes (refunded at close).
+    let payer = crate::linux::agent().unwrap_or(client);
+    let o = open_stream(client, payer, net, ms, true, spec.raw)?;
     let (tx, rx) = NET.lock().as_ref().and_then(|n| n.mesh.areas(o.id)).ok_or(-service::ENOENT)?;
     kick();
-    Ok(popcorn_linux_abi::netdev::NetLane { stream: o.id, ring: o.ring, config: lane::ring_config(), tx, rx })
+    Ok(popcorn_linux_abi::netdev::NetLane {
+        stream: o.id,
+        ring: o.ring,
+        config: lane::ring_config(),
+        tx,
+        rx,
+        raw: spec.raw,
+    })
+}
+
+/// `/dev/popcorn-net` `NIC_INFO`: NIC `nic`'s facts through `client`'s
+/// `Object::Net` capability `net` (READ). `-ENODEV` for no such NIC.
+pub fn nic_facts(client: AgentId, net: CapId, nic: u32) -> Result<popcorn_linux_abi::netdev::NicFacts, i64> {
+    match with_registry(|r| r.lookup(client, net, Rights::READ)) {
+        Ok(Object::Net(_)) => {}
+        _ => return Err(with_registry(|r| service::denied(r, client, 0, service::EACCES))),
+    }
+    let i = NET.lock().as_ref().and_then(|n| n.mesh.nic_info(nic as usize)).ok_or(-19)?;
+    Ok(popcorn_linux_abi::netdev::NicFacts {
+        link_up: i.link.up,
+        raw: i.raw.is_some(),
+        receiving: i.receiver.is_some(),
+        mac: i.mac,
+        mtu: 1500,
+        speed_mbps: i.link.mbps,
+        ipv4: i.ip,
+        driver: i.kind,
+    })
+}
+
+/// `/dev/popcorn-net` policy ioctls through `client`'s `Object::NetPolicy`
+/// capability `pol`: WRITE adds Ring-3 block rules / removes them, READ
+/// lists. Changes are audited `NetPolicy`, refusals `NetDenied`.
+pub fn policy_user(
+    client: AgentId,
+    pol: CapId,
+    op: popcorn_linux_abi::netdev::PolicyOp,
+) -> Result<popcorn_linux_abi::netdev::PolicyOut, i64> {
+    use popcorn_linux_abi::netdev::{NetRule, PolicyOp, PolicyOut, rule_flags};
+    use popcorn_net_mesh::policy::{Action, Direction, PolicyError, RuleSpec};
+    let needed = if op == PolicyOp::List { Rights::READ } else { Rights::WRITE };
+    match with_registry(|r| r.lookup(client, pol, needed)) {
+        Ok(Object::NetPolicy(_)) => {}
+        _ => return Err(with_registry(|r| service::denied(r, client, 0, service::EACCES))),
+    }
+    let errno = |e: PolicyError| match e {
+        PolicyError::Full => 28,    // ENOSPC
+        PolicyError::Invalid => 22, // EINVAL
+        PolicyError::NotFound => 2, // ENOENT
+        PolicyError::Denied => 1,   // EPERM
+    };
+    let deny = |e: i64| with_registry(|r| service::denied(r, client, 0, e));
+    match op {
+        PolicyOp::Add(r) => {
+            let spec = RuleSpec {
+                dir: Direction::from_code(u64::from(r.dir)).ok_or(-22)?,
+                remote: r.remote,
+                prefix: r.prefix,
+                ports: r.ports,
+                proto: r.proto,
+                pattern: r.pattern,
+                action: Action::Block,
+            };
+            let first = r.flags & rule_flags::FIRST != 0;
+            match NET.lock().as_mut().map(|n| n.mesh.policy.add_user(spec, first)) {
+                Some(Ok(id)) => {
+                    with_registry(|reg| service::audit_policy(reg, client, id, 0));
+                    Ok(PolicyOut::Added(id))
+                }
+                Some(Err(e)) => Err(deny(errno(e))),
+                None => Err(-19),
+            }
+        }
+        PolicyOp::Del(id) => match NET.lock().as_mut().map(|n| n.mesh.policy.remove_user(id)) {
+            Some(Ok(())) => {
+                with_registry(|reg| service::audit_policy(reg, client, id, 1));
+                Ok(PolicyOut::Removed)
+            }
+            Some(Err(e)) => Err(deny(errno(e))),
+            None => Err(-19),
+        },
+        PolicyOp::List => {
+            let rules = NET.lock().as_ref().map(|n| n.mesh.policy.rules().to_vec()).ok_or(-19)?;
+            Ok(PolicyOut::Rules(
+                rules
+                    .into_iter()
+                    .map(|r| NetRule {
+                        id: r.id,
+                        dir: match r.dir {
+                            Direction::Out => 0,
+                            Direction::In => 1,
+                            Direction::Both => 2,
+                        },
+                        action: u8::from(r.action == Action::Block),
+                        proto: r.proto,
+                        prefix: r.prefix,
+                        remote: r.remote,
+                        ports: r.ports,
+                        flags: if r.builtin { rule_flags::BUILTIN } else { 0 }
+                            | if r.user { rule_flags::USER } else { 0 },
+                        pattern: r.pattern,
+                        hits: r.hits,
+                    })
+                    .collect(),
+            ))
+        }
+    }
+}
+
+/// `SET_IPV4` on raw lane `stream` (owned by `client`, READ | WRITE |
+/// EXECUTE on its `Object::Net` capability `net`): the NIC's IPv4 address
+/// and gateway MAC.
+pub fn set_ipv4_user(client: AgentId, net: CapId, stream: u64, ip: [u8; 4], gw: Option<[u8; 6]>) -> Result<(), i64> {
+    let needed = Rights::READ | Rights::WRITE | Rights::EXECUTE;
+    match with_registry(|r| r.lookup(client, net, needed)) {
+        Ok(Object::Net(_)) => {}
+        _ => return Err(with_registry(|r| service::denied(r, client, stream, service::EACCES))),
+    }
+    let mut g = NET.lock();
+    let n = g.as_mut().ok_or(-19)?;
+    if n.table.get(stream).is_none_or(|e| e.owner != client) {
+        return Err(-service::EACCES);
+    }
+    n.mesh.set_ipv4(stream, ip, gw).map_err(|e| -e.errno())
 }
 
 /// Close a Ring-3 stream lane (its last descriptor went away).

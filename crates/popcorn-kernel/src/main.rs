@@ -45,6 +45,8 @@ mod linuxtest;
 #[cfg(feature = "selftest-mesh")]
 mod meshtest;
 mod net;
+#[cfg(feature = "selftest-netraw")]
+mod nettest;
 mod panic;
 mod platform;
 #[cfg(feature = "selftest")]

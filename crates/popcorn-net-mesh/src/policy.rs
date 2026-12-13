@@ -14,6 +14,11 @@
 //! DogStatsD (8125-8126), Zipkin (9411), and payloads naming `telemetry` or
 //! `analytics/collect`. An *authorized* destination is opened with an
 //! `Allow` rule inserted in front (`net.policy` with `first`).
+//!
+//! Ring 3 (a user-space network daemon through `/dev/popcorn-net`) may only
+//! *tighten* the table: [`PolicyTable::add_user`] takes block rules only, at
+//! most [`MAX_USER_RULES`] of them, and [`PolicyTable::remove_user`] removes
+//! only rules Ring 3 added. Built-in rules are never removable.
 
 use alloc::vec::Vec;
 
@@ -23,6 +28,8 @@ use crate::proto::Endpoint;
 pub const MAX_RULES: usize = 64;
 /// Longest payload pattern.
 pub const MAX_PATTERN: usize = 64;
+/// Rules Ring 3 may hold in a table at once.
+pub const MAX_USER_RULES: usize = 32;
 
 /// Which packets a rule applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +86,9 @@ pub struct Rule {
     pub hits: u64,
     /// Built in (cannot be removed, only overridden).
     pub builtin: bool,
+    /// Added from Ring 3 ([`PolicyTable::add_user`]): a block rule only
+    /// Ring 3 may remove again.
+    pub user: bool,
 }
 
 /// A rule as requested (`net.policy`).
@@ -131,6 +141,9 @@ pub enum PolicyError {
     Invalid,
     /// No such rule, or a built-in one.
     NotFound,
+    /// Not Ring 3's to make or remove: an allow rule, or a rule Ring 3 did
+    /// not add.
+    Denied,
 }
 
 fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
@@ -224,6 +237,7 @@ impl PolicyTable {
             action: spec.action,
             hits: 0,
             builtin: false,
+            user: false,
         };
         if first {
             self.rules.insert(0, r);
@@ -236,6 +250,33 @@ impl PolicyTable {
     /// Remove rule `id` (built-in rules stay).
     pub fn remove(&mut self, id: u32) -> Result<(), PolicyError> {
         let i = self.rules.iter().position(|r| r.id == id && !r.builtin).ok_or(PolicyError::NotFound)?;
+        self.rules.remove(i);
+        Ok(())
+    }
+
+    /// Add a Ring-3 rule (block only, at most [`MAX_USER_RULES`]); returns
+    /// its id.
+    pub fn add_user(&mut self, spec: RuleSpec, first: bool) -> Result<u32, PolicyError> {
+        if spec.action != Action::Block {
+            return Err(PolicyError::Denied);
+        }
+        if self.rules.iter().filter(|r| r.user).count() >= MAX_USER_RULES {
+            return Err(PolicyError::Full);
+        }
+        let id = self.add(spec, first)?;
+        if let Some(r) = self.rules.iter_mut().find(|r| r.id == id) {
+            r.user = true;
+        }
+        Ok(id)
+    }
+
+    /// Remove Ring-3 rule `id`: `NotFound` if there is no such rule,
+    /// `Denied` for a built-in or kernel rule.
+    pub fn remove_user(&mut self, id: u32) -> Result<(), PolicyError> {
+        let i = self.rules.iter().position(|r| r.id == id).ok_or(PolicyError::NotFound)?;
+        if !self.rules[i].user {
+            return Err(PolicyError::Denied);
+        }
         self.rules.remove(i);
         Ok(())
     }
@@ -333,6 +374,27 @@ mod tests {
             t.add(t_spec(), false).unwrap();
         }
         assert_eq!(t.add(t_spec(), false), Err(PolicyError::Full));
+    }
+
+    #[test]
+    fn ring3_rules_only_tighten() {
+        let mut t = PolicyTable::with_defaults();
+        let allow = RuleSpec { action: Action::Allow, ..t_spec() };
+        assert_eq!(t.add_user(allow, true), Err(PolicyError::Denied), "Ring 3 never opens a hole");
+        let id = t.add_user(RuleSpec { ports: (9, 9), ..t_spec() }, true).unwrap();
+        assert!(t.rules()[0].user && t.rules()[0].id == id, "in front");
+        assert_eq!(t.evaluate(&out([10, 0, 2, 100], 9, b"")).rule, Some(id));
+        assert_eq!(t.remove_user(1), Err(PolicyError::Denied), "built-in");
+        let kernel = t.add(t_spec(), false).unwrap();
+        assert_eq!(t.remove_user(kernel), Err(PolicyError::Denied), "a kernel rule");
+        assert_eq!(t.remove_user(999), Err(PolicyError::NotFound));
+        t.remove_user(id).unwrap();
+        assert_eq!(t.remove_user(id), Err(PolicyError::NotFound));
+        for _ in 0..MAX_USER_RULES {
+            t.add_user(t_spec(), false).unwrap();
+        }
+        assert_eq!(t.add_user(t_spec(), false), Err(PolicyError::Full));
+        assert_eq!(t.rules().iter().filter(|r| r.user).count(), MAX_USER_RULES);
     }
 
     fn t_spec() -> RuleSpec {
