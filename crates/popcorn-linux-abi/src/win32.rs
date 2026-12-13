@@ -278,7 +278,7 @@ impl<S: UserSpace, H: Host<Space = S>> Env for LxEnv<'_, S, H> {
             flags |= o::TRUNC;
         }
         let FsVal::Opened { cap, stat, dir, changed } =
-            self.lx.fs(FsJob::Open { agent, vol, path: abs.clone(), flags }).map_err(st)?
+            self.lx.fs(FsJob::Open { agent, vol, path: abs.clone(), flags, mode: None }).map_err(st)?
         else {
             return Err(Fail::Status(status::UNSUCCESSFUL));
         };

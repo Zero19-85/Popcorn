@@ -138,6 +138,17 @@ pub mod nr {
     pub const GETRANDOM: u64 = 318;
     pub const CLONE3: u64 = 435;
     pub const FACCESSAT2: u64 = 439;
+    pub const SENDFILE: u64 = 40;
+    pub const CHMOD: u64 = 90;
+    pub const FCHMOD: u64 = 91;
+    pub const CHOWN: u64 = 92;
+    pub const FCHOWN: u64 = 93;
+    pub const LCHOWN: u64 = 94;
+    pub const FCHOWNAT: u64 = 260;
+    pub const FCHMODAT: u64 = 268;
+    pub const COPY_FILE_RANGE: u64 = 326;
+    pub const STATX: u64 = 332;
+    pub const FCHMODAT2: u64 = 452;
     pub const SOCKET: u64 = 41;
     pub const CONNECT: u64 = 42;
     pub const ACCEPT: u64 = 43;
@@ -345,13 +356,13 @@ impl<S: UserSpace> Linux<S> {
                 }
             }
             nr::OPEN | nr::OPENAT | nr::CREAT => {
-                let (dirfd, path, flags) = match n {
-                    nr::OPEN => (AT_FDCWD, a[0], a[1] as u32),
-                    nr::CREAT => (AT_FDCWD, a[0], o::CREAT | o::WRONLY | o::TRUNC),
-                    _ => (a[0] as i32, a[1], a[2] as u32),
+                let (dirfd, path, flags, mode) = match n {
+                    nr::OPEN => (AT_FDCWD, a[0], a[1] as u32, a[2] as u32),
+                    nr::CREAT => (AT_FDCWD, a[0], o::CREAT | o::WRONLY | o::TRUNC, a[1] as u32),
+                    _ => (a[0] as i32, a[1], a[2] as u32, a[3] as u32),
                 };
                 let path = self.user_str(tid, path)?;
-                v(i64::from(self.open_path(host, pid, dirfd, &path, flags)?))
+                v(i64::from(self.open_path(host, pid, dirfd, &path, flags, mode)?))
             }
             nr::CLOSE => self.close_fd(host, pid, fd0).map(|()| Ret::Val(0)),
             nr::STAT | nr::LSTAT | nr::NEWFSTATAT => {
@@ -435,9 +446,66 @@ impl<S: UserSpace> Linux<S> {
                     nr::UNLINKAT if a[2] & 0x200 != 0 => DirOp::Rmdir,
                     _ => DirOp::Unlink,
                 };
-                self.dir_op(host, pid, &path, op)?;
+                let mode = match n {
+                    nr::MKDIR => a[1] as u32,
+                    nr::MKDIRAT => a[2] as u32,
+                    _ => 0,
+                };
+                self.dir_op(host, pid, &path, op, mode)?;
                 v(0)
             }
+            // Modes are stored per PopcornFS inode (`chmod`), ownership is
+            // single-user (uid/gid 0): see `crate::files::Linux::chmod_path`.
+            nr::FCHMOD => {
+                self.chmod_fd(host, pid, fd0, a[1] as u32)?;
+                v(0)
+            }
+            nr::CHMOD | nr::FCHMODAT | nr::FCHMODAT2 => {
+                let (dirfd, p, mode, flags) = match n {
+                    nr::CHMOD => (AT_FDCWD, a[0], a[1] as u32, 0),
+                    nr::FCHMODAT => (a[0] as i32, a[1], a[2] as u32, 0),
+                    _ => (a[0] as i32, a[1], a[2] as u32, a[3]),
+                };
+                // AT_SYMLINK_NOFOLLOW (nothing on the volume is a link) and
+                // AT_EMPTY_PATH.
+                if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                    return Err(EINVAL);
+                }
+                let path = self.user_str(tid, p)?;
+                if path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
+                    self.chmod_fd(host, pid, dirfd, mode)?;
+                } else {
+                    let abs = self.empty_or_abs(pid, dirfd, &path, flags)?;
+                    self.chmod_path(host, pid, &abs, mode)?;
+                }
+                v(0)
+            }
+            nr::FCHOWN => {
+                self.file(pid, fd0)?;
+                chown_ids(a[1], a[2])?;
+                v(0)
+            }
+            nr::CHOWN | nr::LCHOWN | nr::FCHOWNAT => {
+                let (dirfd, p, uid, gid, flags) = match n {
+                    nr::FCHOWNAT => (a[0] as i32, a[1], a[2], a[3], a[4]),
+                    _ => (AT_FDCWD, a[0], a[1], a[2], 0),
+                };
+                if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                    return Err(EINVAL);
+                }
+                let path = self.user_str(tid, p)?;
+                if path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
+                    self.file(pid, dirfd)?;
+                } else {
+                    let abs = self.empty_or_abs(pid, dirfd, &path, flags)?;
+                    self.stat_path(host, pid, &abs)?;
+                }
+                chown_ids(uid, gid)?;
+                v(0)
+            }
+            // Not provided; callers (Rust's std among them) fall back to
+            // `stat` and `read`/`write`. Refused quietly: no log line.
+            nr::STATX | nr::SENDFILE | nr::COPY_FILE_RANGE => Err(ENOSYS),
             nr::ACCESS | nr::FACCESSAT | nr::FACCESSAT2 => {
                 let (dirfd, p) = if n == nr::ACCESS { (AT_FDCWD, a[0]) } else { (a[0] as i32, a[1]) };
                 let path = self.user_str(tid, p)?;
@@ -1651,5 +1719,33 @@ impl<S: UserSpace> Linux<S> {
         }
         self.wait_on(tid, &files);
         Ok(Ret::Block(Pending { nr: n, deadline: self.wake_at(deadline, &files), wait: Wait::Other }))
+    }
+}
+
+/// `AT_SYMLINK_NOFOLLOW`.
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+/// `AT_EMPTY_PATH`.
+const AT_EMPTY_PATH: u64 = 0x1000;
+
+/// `chown` family: ownership is single-user. Changing the owner or group to
+/// 0 (root) or leaving it (-1) succeeds and changes nothing; any other id is
+/// `EPERM` (there is no one else to give a file to).
+fn chown_ids(uid: u64, gid: u64) -> Result<(), Errno> {
+    let ok = |id: u64| id as u32 == 0 || id as u32 == u32::MAX;
+    if ok(uid) && ok(gid) { Ok(()) } else { Err(EPERM) }
+}
+
+impl<S: crate::mm::UserSpace> Linux<S> {
+    /// The absolute path a `*at` call names: an empty `path` is `ENOENT`
+    /// unless `AT_EMPTY_PATH` is set, when it names `dirfd` itself (here the
+    /// working directory: the caller handles real descriptors).
+    fn empty_or_abs(&self, pid: Id, dirfd: i32, path: &str, flags: u64) -> Result<String, Errno> {
+        if path.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(ENOENT);
+            }
+            return self.base_dir(pid, dirfd);
+        }
+        self.abs_path(pid, dirfd, path)
     }
 }

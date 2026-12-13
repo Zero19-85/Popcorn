@@ -133,6 +133,8 @@ pub mod op {
     pub const SYNC: u64 = 7;
     /// Object moved (`rename`).
     pub const RENAME: u64 = 8;
+    /// Permission bits set (`chmod`).
+    pub const CHMOD: u64 = 9;
 }
 
 /// A mounted volume served under capabilities.
@@ -322,6 +324,41 @@ impl<D: BlockDevice> Volume<D> {
         let n = self.fs.mkdir(path)?;
         self.modified(reg, agent, op::MKDIR);
         Ok(n)
+    }
+
+    /// Set the permission bits of `path` (WRITE on the volume).
+    pub fn chmod(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        path: &str,
+        mode: u32,
+    ) -> Result<(), ServiceError> {
+        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        let obj = self.fs.lookup(path)?;
+        self.fs.set_mode(obj, mode)?;
+        self.modified(reg, agent, op::CHMOD);
+        Ok(())
+    }
+
+    /// Set the permission bits of the object an open file capability names:
+    /// READ on the file (it names the object) and WRITE on the volume (it
+    /// changes metadata), so a read-only descriptor can still be `fchmod`ed
+    /// by a holder of a writable volume capability, as on Linux.
+    pub fn chmod_file(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        file: CapId,
+        mode: u32,
+    ) -> Result<(), ServiceError> {
+        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        let node = self.file(reg, agent, file, Rights::READ)?;
+        self.fs.set_mode(node, mode)?;
+        self.modified(reg, agent, op::CHMOD);
+        Ok(())
     }
 
     /// Remove `path` (WRITE).

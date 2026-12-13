@@ -564,7 +564,9 @@ crates/popcorn-fs       safe PopcornFS: pure-Rust BLAKE3 (hash/keyed/derive_key)
                         A/B superblocks, O(1) snapshots + rollback, mark-and-sweep GC, content-bound MAC'd
                         xattrs; rename (noreplace / exchange, no directory into itself); restore_subtree
                         (rewind one directory from a snapshot) + tree_digest
-                        (content digest of a directory, depth <= MAX_TREE_DEPTH); service.rs =
+                        (content digest of a directory, depth <= MAX_TREE_DEPTH); per-inode permission
+                        bits (`set_mode`; `u16` with `MODE_SET` in what were the inode's zero padding
+                        bytes, so old images read "unset"; not in the content digests); service.rs =
                         Object::Volume/Object::File capabilities + file.* intents; MemDisk with write cache +
                         power-loss model (host-tested)
 crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 loader (static, static-pie, PIE +
@@ -766,7 +768,7 @@ cargo xtask disk [PATH]        # build user/linux-test + user/nt-test, write tar
                                # /etc/motd, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
-                               # PopcornFS incl. rename, Linux ABI incl. DRM ioctls + page flip/vblank, dynamic
+                               # PopcornFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
                                # PIE + interpreter, AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
                                # tty, /dev/popcorn-net lanes, reboot, ntsync, signals/SUD, lanes, gaming
                                # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF,
@@ -976,6 +978,16 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   writes into a loaded image. The image ships `/bin/pie` + `/lib/ld-popcorn-x86_64.so.1`
   (hand-assembled in `xtask/src/dynelf.rs`; the same pair runs on a host Linux kernel); real
   ld-musl is not tested yet.
+- **File modes and ownership** (`files.rs` `chmod_path` / `chmod_fd`, PopcornFS `set_mode`): permission
+  bits (`0o7777`) are stored per inode; a file `open(O_CREAT)` creates and a directory `mkdir` creates
+  get `mode & ~umask`; never-set inodes report the defaults (files and directories `0o755`).
+  `chmod`/`fchmod`/`fchmodat`/`fchmodat2` need WRITE on the process's volume capability (`fchmod`
+  also through a read-only descriptor) and commit at once; `/proc` and `/sys` -> `EPERM`; device
+  nodes, socket names, pipes, sockets, ptys and memfds accept without effect. Modes are **reported,
+  never enforced**: Popcorn is single-user (uid/gid 0) and capabilities decide access. The `chown`
+  family succeeds only for owner/group 0 or -1 (no change), otherwise `EPERM`. `statx`,
+  `sendfile` and `copy_file_range` are quiet `ENOSYS` (std falls back to `stat` and read/write),
+  so `std::fs::copy` works (the suite's `file-modes` test, on NVMe and the RAM root).
 - **AF_UNIX** (`linux-abi/unix.rs`): `SOCK_STREAM` and `SOCK_DGRAM`; socket/socketpair/bind/
   listen/accept4/connect/send*/recv*/shutdown/get+setsockopt, epoll readiness. Bookkeeping only:
   messages are byte vectors under `LINUX`, never shared memory. Limits: 256 KiB per stream

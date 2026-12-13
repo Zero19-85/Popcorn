@@ -810,3 +810,34 @@ fn not_formatted_and_too_small() {
     let mut tiny = MemDisk::new(8);
     assert_eq!(PopcornFs::format(&mut tiny, [0; 16]).err(), Some(FsError::TooSmall));
 }
+
+#[test]
+fn modes_persist_survive_snapshots_and_leave_digests_alone() {
+    let mut fs = fresh(512);
+    fs.mkdir("/scope").unwrap();
+    let f = fs.write_file("/scope/a", b"hello").unwrap();
+    let d = fs.lookup("/scope").unwrap();
+    // Never set: `None` (the personality then reports its defaults).
+    assert_eq!(fs.stat("/scope/a").unwrap().mode, None);
+    assert_eq!(fs.stat("/").unwrap().mode, None);
+    let before = fs.tree_digest(None, "/scope").unwrap();
+    fs.snapshot("before").unwrap();
+    // Only the permission bits are kept (chmod(2) ignores the rest).
+    fs.set_mode(f, 0o170_640).unwrap();
+    fs.set_mode(d, 0o1777).unwrap();
+    assert_eq!(fs.stat("/scope/a").unwrap().mode, Some(0o640));
+    assert_eq!(fs.stat("/scope").unwrap().mode, Some(0o1777));
+    // Metadata, not content: the tree digest does not move.
+    assert_eq!(fs.tree_digest(None, "/scope").unwrap(), before);
+    // Durable across a commit and a remount.
+    fs.commit().unwrap();
+    let mut fs = remount(fs);
+    assert_eq!(fs.stat("/scope/a").unwrap().mode, Some(0o640));
+    assert_eq!(fs.stat("/scope").unwrap().mode, Some(0o1777));
+    // A subtree restore brings the snapshot's (unset) modes back.
+    fs.restore_subtree("before", "/scope").unwrap();
+    assert_eq!(fs.stat("/scope/a").unwrap().mode, None);
+    assert_eq!(fs.stat("/scope").unwrap().mode, None);
+    assert_eq!(fs.set_mode(9999, 0o600), Err(FsError::NotFound));
+    fs.scrub().unwrap();
+}

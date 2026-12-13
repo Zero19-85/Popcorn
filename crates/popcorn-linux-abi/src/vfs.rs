@@ -264,6 +264,16 @@ impl StatBuf {
         Self { dev, ino, mode: kind.mode(), rdev: 0, size, mtime: 0 }
     }
 
+    /// The same with stored permission bits `perm` (PopcornFS keeps them per
+    /// inode once `chmod` or a create set them); `None` keeps the kind's
+    /// default (files and directories `0o755`).
+    pub fn with_perm(mut self, perm: Option<u16>) -> Self {
+        if let Some(p) = perm {
+            self.mode = (self.mode & 0o170_000) | u32::from(p & 0o7777);
+        }
+        self
+    }
+
     /// The x86-64 `struct stat` (144 bytes).
     pub fn encode(&self) -> [u8; 144] {
         let mut b = [0u8; 144];

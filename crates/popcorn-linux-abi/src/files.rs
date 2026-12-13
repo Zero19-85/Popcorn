@@ -200,7 +200,7 @@ impl<S: UserSpace> Linux<S> {
                 let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
                 let FsVal::Stat(st) = self.fs(FsJob::Stat { agent, vol, path: path.into() })? else { return Err(EIO) };
                 let size = self.file_cache(st.obj).map_or(st.size, |c| self.shm_size(c));
-                Ok(StatBuf::new(DEV_VOLUME, st.obj, kind_of(st.kind), size))
+                Ok(StatBuf::new(DEV_VOLUME, st.obj, kind_of(st.kind), size).with_perm(st.mode))
             }
             Route::Proc(rest) => {
                 let node = procfs::lookup(self, host, pid, &rest)?;
@@ -237,6 +237,7 @@ impl<S: UserSpace> Linux<S> {
         dirfd: i32,
         path: &str,
         flags: u32,
+        mode: u32,
     ) -> Result<i32, Errno> {
         if flags & o::TMPFILE == o::TMPFILE {
             return Err(EOPNOTSUPP);
@@ -248,7 +249,7 @@ impl<S: UserSpace> Linux<S> {
         let cloexec = flags & o::CLOEXEC != 0;
         let obj = match vfs::route(&path)? {
             Route::Volume if self.unix.names.contains_key(path.as_bytes()) => return Err(ENXIO),
-            Route::Volume => return self.open_volume(host, pid, path, flags),
+            Route::Volume => return self.open_volume(host, pid, path, flags, mode),
             Route::Proc(rest) => {
                 // A sealed enclave's memory, layout and environment are not
                 // for other processes to see (or to write: `/proc/<pid>/mem`
@@ -269,7 +270,7 @@ impl<S: UserSpace> Linux<S> {
                     procfs::Opened::File(data) => Obj::Synth { data, path },
                     procfs::Opened::Dir(entries) => Obj::SynthDir { path, entries },
                     // `/proc/<pid>/exe`: open the executable itself.
-                    procfs::Opened::Follow(target) => return self.open_volume(host, pid, target, flags),
+                    procfs::Opened::Follow(target) => return self.open_volume(host, pid, target, flags, 0),
                 }
             }
             Route::Sys(rest) => {
@@ -388,6 +389,7 @@ impl<S: UserSpace> Linux<S> {
         pid: Id,
         path: String,
         flags: u32,
+        mode: u32,
     ) -> Result<i32, Errno> {
         let acc = flags & o::ACCMODE;
         let mut needed = Rights::READ;
@@ -398,9 +400,12 @@ impl<S: UserSpace> Linux<S> {
             needed = Rights::WRITE;
         }
         self.authorize(host, pid, needed)?;
+        // O_CREAT: the new file's mode is `mode & ~umask`.
+        let umask = self.procs.get(&pid).ok_or(ESRCH)?.umask;
+        let mode = (flags & o::CREAT != 0).then_some(mode & !umask & 0o7777);
         let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
         let FsVal::Opened { cap, stat, dir, changed } =
-            self.fs(FsJob::Open { agent, vol, path: path.clone(), flags })?
+            self.fs(FsJob::Open { agent, vol, path: path.clone(), flags, mode })?
         else {
             return Err(EIO);
         };
@@ -701,11 +706,10 @@ impl<S: UserSpace> Linux<S> {
         Ok(match &f.obj {
             Obj::Vol { cap, dir, obj, .. } => {
                 let (agent, cap, dir, obj) = (self.cfg.agent, *cap, *dir, *obj);
-                if let Some(c) = self.file_cache(obj) {
-                    return Ok(StatBuf::new(DEV_VOLUME, obj, Kind::File, self.shm_size(c)));
-                }
                 let FsVal::Stat(st) = self.fs(FsJob::Fstat { agent, cap })? else { return Err(EIO) };
-                StatBuf::new(DEV_VOLUME, st.obj, if dir { Kind::Dir } else { Kind::File }, st.size)
+                // A shared cache is the file: its size wins.
+                let size = self.file_cache(obj).map_or(st.size, |c| self.shm_size(c));
+                StatBuf::new(DEV_VOLUME, st.obj, if dir { Kind::Dir } else { Kind::File }, size).with_perm(st.mode)
             }
             Obj::Unix(s) => StatBuf::new(DEV_PROC + 7, *s, Kind::Sock, 0),
             Obj::Memfd(m) => StatBuf::new(DEV_PROC + 8, *m, Kind::File, self.shm_size(*m)),
@@ -1016,6 +1020,7 @@ impl<S: UserSpace> Linux<S> {
         pid: Id,
         path: &str,
         op: DirOp,
+        mode: u32,
     ) -> Result<(), Errno> {
         if vfs::route(path)? != Route::Volume {
             return Err(if op == DirOp::Mkdir { EEXIST } else { EACCES });
@@ -1035,7 +1040,63 @@ impl<S: UserSpace> Linux<S> {
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
         let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
         let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
-        self.fs(FsJob::Dir { agent, vol, path: path.into(), op, commit }).map(|_| ())
+        let mode = (op == DirOp::Mkdir).then_some(mode & !p.umask & 0o7777);
+        self.fs(FsJob::Dir { agent, vol, path: path.into(), op, mode, commit }).map(|_| ())
+    }
+
+    /// `chmod` / `fchmodat` of a normalised path. Volume files and
+    /// directories keep their permission bits in PopcornFS (WRITE on the
+    /// process's volume capability; committed at once). The bits are
+    /// reported by `stat` but not enforced: Popcorn is single-user (uid 0),
+    /// and capabilities, not modes, decide who may read or write. `/proc`
+    /// and `/sys` refuse (`EPERM`); device nodes and bound socket names
+    /// have fixed modes, and changing them succeeds without effect.
+    pub(crate) fn chmod_path<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        path: &str,
+        mode: u32,
+    ) -> Result<(), Errno> {
+        match vfs::route(path)? {
+            Route::Volume if self.unix.names.contains_key(path.as_bytes()) => self.authorize(host, pid, Rights::WRITE),
+            Route::Volume => {
+                let p = self.procs.get(&pid).ok_or(ESRCH)?;
+                let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+                let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+                let target = crate::jobs::ChmodTarget::Path(path.into());
+                self.fs(FsJob::Chmod { agent, vol, target, mode, commit }).map(|_| ())
+            }
+            Route::Proc(_) | Route::Sys(_) => {
+                self.stat_path(host, pid, path)?;
+                Err(EPERM)
+            }
+            _ => self.stat_path(host, pid, path).map(|_| ()),
+        }
+    }
+
+    /// `fchmod`: a volume file or directory as [`chmod_path`](Self::chmod_path)
+    /// (WRITE on the process's volume capability, even through a read-only
+    /// descriptor, as on Linux); `/proc` and `/sys` descriptors `EPERM`;
+    /// pipes, sockets, terminals, memfds and devices succeed without effect.
+    pub(crate) fn chmod_fd<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        fd: i32,
+        mode: u32,
+    ) -> Result<(), Errno> {
+        match &self.file(pid, fd)?.obj {
+            Obj::Vol { cap, .. } => {
+                let cap = *cap;
+                self.authorize(host, pid, Rights::WRITE)?;
+                let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+                let target = crate::jobs::ChmodTarget::File(cap);
+                self.fs(FsJob::Chmod { agent, vol, target, mode, commit: (agent, vol) }).map(|_| ())
+            }
+            Obj::Synth { .. } | Obj::SynthDir { .. } => Err(EPERM),
+            _ => Ok(()),
+        }
     }
 
     /// `ftruncate`.

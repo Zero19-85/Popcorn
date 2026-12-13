@@ -3383,3 +3383,6 @@ fn cpu_time_reaches_getrusage_times_clocks_and_procfs() {
 
 #[path = "tests_pty.rs"]
 mod pty;
+
+#[path = "tests_modes.rs"]
+mod modes;

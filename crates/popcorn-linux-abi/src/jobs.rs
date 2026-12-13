@@ -88,7 +88,9 @@ pub(crate) enum FsJob {
     /// Write `data`.
     Write { agent: AgentId, cap: CapId, at: WriteAt, data: Vec<u8> },
     /// Open (creating / truncating per Linux `flags`): stat, checks, open, fstat.
-    Open { agent: AgentId, vol: CapId, path: String, flags: u32 },
+    /// A file it creates gets permission bits `mode` (already masked by the
+    /// umask; `None`: left unset).
+    Open { agent: AgentId, vol: CapId, path: String, flags: u32, mode: Option<u32> },
     /// List a directory.
     Readdir { agent: AgentId, vol: CapId, path: String },
     /// Commit the volume.
@@ -99,7 +101,11 @@ pub(crate) enum FsJob {
     TruncatePath { agent: AgentId, vol: CapId, path: String, size: u64 },
     /// `mkdir` / `unlink` / `rmdir` with the process's authority, then a
     /// commit with the personality's.
-    Dir { agent: AgentId, vol: CapId, path: String, op: DirOp, commit: (AgentId, CapId) },
+    /// `mode`: permission bits of a directory `mkdir` creates.
+    Dir { agent: AgentId, vol: CapId, path: String, op: DirOp, mode: Option<u32>, commit: (AgentId, CapId) },
+    /// `chmod` family: set permission bits (WRITE on `vol`), then a commit
+    /// with the personality's authority.
+    Chmod { agent: AgentId, vol: CapId, target: ChmodTarget, mode: u32, commit: (AgentId, CapId) },
     /// `rename` / `renameat2` with the process's authority, then a commit
     /// with the personality's.
     Rename {
@@ -111,6 +117,15 @@ pub(crate) enum FsJob {
         exchange: bool,
         commit: (AgentId, CapId),
     },
+}
+
+/// What a [`FsJob::Chmod`] changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChmodTarget {
+    /// A path, with the process's own authority.
+    Path(String),
+    /// An open description's file capability (the personality's).
+    File(CapId),
 }
 
 /// Work on kernel services other than the volume and the GPU.
@@ -627,7 +642,7 @@ fn run_host<H: Host>(host: &mut H, j: HostJob) -> HostResult<H::Space> {
 fn run_fs<H: Host>(host: &mut H, j: FsJob) -> Result<FsVal, Errno> {
     let missing = match &j {
         FsJob::Stat { .. } | FsJob::Open { .. } => ENOENT,
-        FsJob::Dir { .. } | FsJob::Rename { .. } => EROFS,
+        FsJob::Dir { .. } | FsJob::Rename { .. } | FsJob::Chmod { .. } => EROFS,
         FsJob::Sync { .. } => return host.fs(|v, r| sync(v, r, &j)).unwrap_or(Ok(FsVal::Unit)),
         _ => EIO,
     };
@@ -666,7 +681,7 @@ fn fs_op<D: popcorn_fs::BlockDevice>(
             let n = v.write(r, agent, cap, off, &data).map_err(e)?;
             Ok(FsVal::Wrote { n, at: off })
         }
-        FsJob::Open { agent, vol, path, flags } => open_file(v, r, agent, vol, &path, flags),
+        FsJob::Open { agent, vol, path, flags, mode } => open_file(v, r, agent, vol, &path, flags, mode),
         FsJob::Readdir { agent, vol, path } => v.readdir(r, agent, vol, &path).map(FsVal::Entries).map_err(e),
         FsJob::Sync { agent, vol } => v.sync(r, agent, vol).map(|_| FsVal::Unit).map_err(e),
         FsJob::Truncate { agent, cap, size } => v.truncate(r, agent, cap, size).map(|()| FsVal::Unit).map_err(e),
@@ -681,7 +696,15 @@ fn fs_op<D: popcorn_fs::BlockDevice>(
             res?;
             v.sync(r, agent, vol).map(|_| FsVal::Unit).map_err(e)
         }
-        FsJob::Dir { agent, vol, path, op, commit } => {
+        FsJob::Chmod { agent, vol, target, mode, commit } => {
+            match target {
+                ChmodTarget::Path(path) => v.chmod(r, agent, vol, &path, mode),
+                ChmodTarget::File(cap) => v.chmod_file(r, agent, vol, cap, mode),
+            }
+            .map_err(e)?;
+            v.sync(r, commit.0, commit.1).map(|_| FsVal::Unit).map_err(e)
+        }
+        FsJob::Dir { agent, vol, path, op, mode, commit } => {
             if op != DirOp::Mkdir {
                 let st = v.stat(r, agent, vol, &path).map_err(e)?;
                 match (op, st.kind == ObjectKind::Dir) {
@@ -691,7 +714,10 @@ fn fs_op<D: popcorn_fs::BlockDevice>(
                 }
             }
             match op {
-                DirOp::Mkdir => v.mkdir(r, agent, vol, &path).map(|_| ()),
+                DirOp::Mkdir => v.mkdir(r, agent, vol, &path).and_then(|_| match mode {
+                    Some(m) => v.chmod(r, agent, vol, &path, m),
+                    None => Ok(()),
+                }),
                 DirOp::Unlink | DirOp::Rmdir => v.unlink(r, agent, vol, &path),
             }
             .map_err(e)?;
@@ -713,6 +739,7 @@ fn open_file<D: popcorn_fs::BlockDevice>(
     vol: CapId,
     path: &str,
     flags: u32,
+    mode: Option<u32>,
 ) -> Result<FsVal, Errno> {
     let acc = flags & o::ACCMODE;
     let (exists, is_dir) = match v.stat(r, agent, vol, path) {
@@ -746,6 +773,14 @@ fn open_file<D: popcorn_fs::BlockDevice>(
     }
     let changed = !exists || f & open::TRUNCATE != 0;
     let cap = v.open(r, agent, vol, path, f).map_err(from_service)?;
+    // A file this open created gets its mode (O_CREAT's `mode & ~umask`).
+    if !exists
+        && let Some(m) = mode
+        && let Err(e) = v.chmod_file(r, agent, vol, cap, m)
+    {
+        let _ = r.delete(agent, cap);
+        return Err(from_service(e));
+    }
     match v.fstat(r, agent, cap) {
         Ok(stat) => Ok(FsVal::Opened { cap, stat, dir: is_dir, changed }),
         Err(e) => {

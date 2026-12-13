@@ -370,11 +370,26 @@ pub enum ObjectKind {
     Dir,
 }
 
+/// Bit of [`Inode::mode`] marking the permission bits as set (an inode
+/// written before modes existed has 0 there: "unset").
+pub const MODE_SET: u16 = 0x8000;
+/// Permission bits a mode can hold (`0o7777`: rwx for user, group, other,
+/// plus setuid, setgid and sticky).
+pub const MODE_BITS: u16 = 0o7777;
+
 /// Inode record.
+///
+/// Encoding (little-endian): `u8 kind` (1 file, 2 dir), `u16 mode`
+/// ([`MODE_SET`] | permission bits, or 0 when unset), `u8 0`, `u64 size`,
+/// `u64 created`, `u64 modified`, `[u8; 32] digest`. The mode sits in what
+/// were zero padding bytes before v3.2.0, so older images read as "unset"
+/// and older readers skip it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inode {
     /// Type.
     pub kind: ObjectKind,
+    /// Permission bits with [`MODE_SET`], or 0 when never set.
+    pub mode: u16,
     /// Size in bytes (files).
     pub size: u64,
     /// Generation that created it.
@@ -393,7 +408,8 @@ impl Inode {
             ObjectKind::File => 1,
             ObjectKind::Dir => 2,
         });
-        out.extend_from_slice(&[0; 3]);
+        out.extend_from_slice(&self.mode.to_le_bytes());
+        out.push(0);
         out.extend_from_slice(&self.size.to_le_bytes());
         out.extend_from_slice(&self.created.to_le_bytes());
         out.extend_from_slice(&self.modified.to_le_bytes());
@@ -409,8 +425,13 @@ impl Inode {
             2 => ObjectKind::Dir,
             _ => return Err(r.corrupt()),
         };
-        r.skip(3)?;
-        let inode = Self { kind, size: r.u64()?, created: r.u64()?, modified: r.u64()?, digest: Digest(r.array()?) };
+        let mode = r.u16()?;
+        if mode != 0 && (mode & MODE_SET == 0 || mode & !(MODE_SET | MODE_BITS) != 0) {
+            return Err(r.corrupt());
+        }
+        r.skip(1)?;
+        let inode =
+            Self { kind, mode, size: r.u64()?, created: r.u64()?, modified: r.u64()?, digest: Digest(r.array()?) };
         if !r.done() {
             return Err(r.corrupt());
         }
@@ -582,8 +603,21 @@ mod tests {
 
     #[test]
     fn records_round_trip() {
-        let i = Inode { kind: ObjectKind::File, size: 5, created: 1, modified: 2, digest: blake3::hash(b"x") };
+        let i = Inode { kind: ObjectKind::File, mode: 0, size: 5, created: 1, modified: 2, digest: blake3::hash(b"x") };
         assert_eq!(Inode::decode(&i.encode()), Ok(i));
+        // Pre-v3.2.0 encoding: three zero padding bytes after the kind.
+        let old = i.encode();
+        assert_eq!(&old[1..4], &[0, 0, 0]);
+        let set = Inode { mode: MODE_SET | 0o640, ..i };
+        let b = set.encode();
+        assert_eq!(&b[1..4], &[0xa0, 0x81, 0]);
+        assert_eq!(Inode::decode(&b), Ok(set));
+        let mut bad = b.clone();
+        bad[2] = 0x01; // permission bits without MODE_SET
+        assert!(Inode::decode(&bad).is_err());
+        let mut bad = b;
+        bad[2] |= 0x70; // bits above 0o7777
+        assert!(Inode::decode(&bad).is_err());
         let d = alloc::vec![
             DirEntry { name: "a".into(), obj: 4, kind: ObjectKind::Dir },
             DirEntry { name: "é".into(), obj: 5, kind: ObjectKind::File }

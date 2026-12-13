@@ -383,6 +383,7 @@ fn suite() -> i32 {
         ("proc", t_proc),
         ("sys-dev", t_sys_dev),
         ("files", t_files),
+        ("file-modes", t_modes),
         ("memory", t_memory),
         ("futex-threads", t_threads),
         ("preemption", t_preemption),
@@ -618,6 +619,43 @@ fn t_files() -> Outcome {
     io("rmdir", fs::remove_dir(&dir))?;
     check!(!Path::new(&dir).exists(), "{dir} still exists");
     Ok(format!("100000-byte file round trip, append, readdir, unlink, rmdir in {dir}"))
+}
+
+/// Permission bits on PopcornFS (stored per inode, reported by `stat`) and
+/// what depends on them: `std::fs::copy` (it `fchmod`s the copy),
+/// `set_permissions`, `DirBuilder::mode` / `OpenOptions::mode` under the
+/// umask, and single-user `chown`.
+fn t_modes() -> Outcome {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, chown};
+    let mode = |p: &str| -> Result<u32, String> { Ok(io(p, fs::metadata(p))?.permissions().mode() & 0o7777) };
+    let dir = format!("/tmp/modes-{}", process::id());
+    io("mkdir", fs::DirBuilder::new().mode(0o750).create(&dir))?;
+    check!(mode(&dir)? == 0o750, "dir mode {:o}", mode(&dir)?);
+    let src = format!("{dir}/src");
+    let data: Vec<u8> = (0..20_000u32).map(|i| (i % 253) as u8).collect();
+    {
+        let mut f = io("create src", fs::OpenOptions::new().write(true).create_new(true).mode(0o666).open(&src))?;
+        io("write src", f.write_all(&data))?;
+    }
+    check!(mode(&src)? == 0o644, "0o666 under umask 022 gave {:o}", mode(&src)?);
+    io("set_permissions", fs::set_permissions(&src, fs::Permissions::from_mode(0o640)))?;
+    check!(mode(&src)? == 0o640, "set_permissions gave {:o}", mode(&src)?);
+    let dst = format!("{dir}/dst");
+    let n = io("fs::copy", fs::copy(&src, &dst))?;
+    check!(n == data.len() as u64, "fs::copy copied {n} bytes");
+    check!(io("read dst", fs::read(&dst))? == data, "copy differs");
+    check!(mode(&dst)? == 0o640, "copy has mode {:o}", mode(&dst)?);
+    io("chown root", chown(&dst, Some(0), Some(0)))?;
+    let other = chown(&dst, Some(1000), None);
+    check!(other.as_ref().is_err_and(|e| e.raw_os_error() == Some(1)), "chown 1000: {other:?}");
+    let proc = fs::set_permissions("/proc/self/status", fs::Permissions::from_mode(0o600));
+    check!(proc.as_ref().is_err_and(|e| e.raw_os_error() == Some(1)), "chmod /proc: {proc:?}");
+    let missing = fs::set_permissions(format!("{dir}/none"), fs::Permissions::from_mode(0o600));
+    check!(missing.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound), "chmod of a missing file");
+    io("unlink src", fs::remove_file(&src))?;
+    io("unlink dst", fs::remove_file(&dst))?;
+    io("rmdir", fs::remove_dir(&dir))?;
+    Ok(format!("std::fs::copy of {} bytes kept mode 0640; umask, set_permissions, chown checked", data.len()))
 }
 
 fn t_memory() -> Outcome {

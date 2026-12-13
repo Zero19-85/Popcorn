@@ -75,6 +75,8 @@ pub struct Stat {
     pub modified: u64,
     /// Content digest (as of the last commit or digest refresh).
     pub digest: Digest,
+    /// Permission bits (`0o7777` at most), `None` if never set.
+    pub mode: Option<u16>,
 }
 
 /// A verified extended attribute.
@@ -218,7 +220,7 @@ impl<D: BlockDevice> PopcornFs<D> {
             return Err(FsError::TooSmall);
         }
         let empty_dir = Hasher::new_derive_key(DIR_DIGEST).finalize();
-        let root = Inode { kind: ObjectKind::Dir, size: 0, created: 1, modified: 1, digest: empty_dir };
+        let root = Inode { kind: ObjectKind::Dir, mode: 0, size: 0, created: 1, modified: 1, digest: empty_dir };
         let leaf: Node<Ptr> = Node::Leaf(alloc::vec![(inode_key(ROOT_OBJECT), root.encode())]);
         let bytes = format::encode_node(&leaf);
         let block = format::RESERVED_BLOCKS;
@@ -454,7 +456,8 @@ impl<D: BlockDevice> PopcornFs<D> {
     }
 
     fn stat_of(obj: u64, i: &Inode) -> Stat {
-        Stat { obj, kind: i.kind, size: i.size, created: i.created, modified: i.modified, digest: i.digest }
+        let mode = (i.mode & format::MODE_SET != 0).then_some(i.mode & format::MODE_BITS);
+        Stat { obj, kind: i.kind, size: i.size, created: i.created, modified: i.modified, digest: i.digest, mode }
     }
 
     /// Metadata of `path`.
@@ -507,7 +510,7 @@ impl<D: BlockDevice> PopcornFs<D> {
                 ObjectKind::Dir => Hasher::new_derive_key(DIR_DIGEST).finalize(),
                 ObjectKind::File => Hasher::new_derive_key(FILE_DIGEST).update(&0u64.to_le_bytes()).finalize(),
             };
-            fs.put_inode(obj, &Inode { kind, size: 0, created: g, modified: g, digest })?;
+            fs.put_inode(obj, &Inode { kind, mode: 0, size: 0, created: g, modified: g, digest })?;
             let mut list = fs.dirents(fs.fs_root, parent, name)?;
             list.push(DirEntry { name: name.into(), obj, kind });
             fs.tree_insert(
@@ -528,6 +531,17 @@ impl<D: BlockDevice> PopcornFs<D> {
     /// Create an empty file at `path`.
     pub fn create(&mut self, path: &str) -> Result<u64, FsError> {
         self.create_object(path, ObjectKind::File)
+    }
+
+    /// Set the permission bits of object `obj` (`mode & 0o7777`; higher
+    /// bits are ignored, as `chmod(2)` does). The mode is metadata: it is in
+    /// the inode (and so in the Merkle tree and in snapshots) but not in the
+    /// content digests, so `tree_digest` does not change.
+    pub fn set_mode(&mut self, obj: u64, mode: u32) -> Result<(), FsError> {
+        let mut i = self.inode_in(self.fs_root, obj)?;
+        i.mode = format::MODE_SET | (mode as u16 & format::MODE_BITS);
+        i.modified = self.generation();
+        self.change(|fs| fs.put_inode(obj, &i))
     }
 
     /// Mark `obj` changed in this generation; its digest is recomputed lazily.
