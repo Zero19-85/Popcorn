@@ -1210,6 +1210,10 @@ const DESKTOP_EXPECT: &[&str] = &[
     "^C",
     "desktop: ctrl    ok   Ctrl+C ended the foreground child with SIGINT; Ctrl+D on an empty line: end of file",
     "desktop: run 1: all 7 tests passed",
+    // A client's scanout held while two CPUs keep the console draining.
+    "selftest: desktop screen: ",
+    "scanout untouched, pixel for pixel, while 2 CPUs drained",
+    "backlog lines; console repainted on release",
     "nt-test: shared file: two MAP_SHARED views, read/write coherent, a child's store seen, written back by fsync",
     "nt-test: shared memfd: MAP_SHARED view coherent with read(), shared with a child through its stdin",
     "selftest: desktop run 1: OK",

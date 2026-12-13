@@ -123,6 +123,10 @@ pub trait Sink {
     fn dropped(&mut self, count: u64) {
         let _ = count;
     }
+    /// Called with the drain token held, before every drain (even one that
+    /// finds nothing to drain): a sink can redraw what it shows here
+    /// without racing another drainer.
+    fn refresh(&mut self) {}
 }
 
 /// A [`CrashRing`] with a non-blocking drain token.
@@ -163,6 +167,7 @@ impl<const N: usize> LogPipe<N> {
             if self.draining.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
                 return;
             }
+            sink.refresh();
             let progressed = self.drain_once(sink);
             self.draining.store(false, Ordering::Release);
             // Re-check after releasing: a writer that failed to get the token
@@ -179,6 +184,7 @@ impl<const N: usize> LogPipe<N> {
     /// CPU that died holding the token must not silence the console.
     pub fn force_pump(&self, sink: &mut impl Sink) {
         self.draining.swap(true, Ordering::AcqRel);
+        sink.refresh();
         self.drain_once(sink);
         self.draining.store(false, Ordering::Release);
     }
@@ -212,6 +218,37 @@ mod tests {
         fn dropped(&mut self, n: u64) {
             self.dropped += n;
         }
+    }
+
+    #[test]
+    fn refresh_runs_under_the_token_even_with_nothing_to_drain() {
+        struct Probe<'a> {
+            pipe: &'a LogPipe<64>,
+            refreshes: u32,
+            out: Vec<u8>,
+        }
+        impl Sink for Probe<'_> {
+            fn put(&mut self, b: u8) {
+                self.out.push(b);
+            }
+            fn refresh(&mut self) {
+                assert!(self.pipe.draining.load(Ordering::Relaxed), "refresh without the token");
+                assert!(self.out.is_empty() || self.refreshes > 0);
+                self.refreshes += 1;
+            }
+        }
+        let pipe = LogPipe::<64>::new();
+        let mut probe = Probe { pipe: &pipe, refreshes: 0, out: Vec::new() };
+        pipe.pump(&mut probe);
+        assert_eq!(probe.refreshes, 1, "an empty pump still refreshes");
+        pipe.write(b"abc", &mut probe);
+        assert_eq!((probe.refreshes, probe.out.as_slice()), (2, &b"abc"[..]), "refresh comes before the drain");
+        // Token held elsewhere: no refresh, no drain (the holder does both).
+        pipe.draining.store(true, Ordering::Relaxed);
+        pipe.write(b"d", &mut probe);
+        assert_eq!(probe.refreshes, 2);
+        pipe.force_pump(&mut probe);
+        assert_eq!((probe.refreshes, probe.out.as_slice()), (3, &b"abcd"[..]));
     }
 
     #[test]

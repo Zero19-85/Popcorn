@@ -17,7 +17,8 @@
 //! grid is capped at [`MAX_COLS`] x [`MAX_ROWS`]; anything beyond is left
 //! as background.
 
-use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, fence};
 
 use popcorn_frame::framebuffer::{Framebuffer, Rgb};
 
@@ -158,47 +159,47 @@ impl FbConsole {
         }
     }
 
-    fn set_cell(&self, fb: &Framebuffer, col: usize, row: usize, cell: u16) {
+    fn set_cell(&self, fb: &Framebuffer, col: usize, row: usize, cell: u16, draw: bool) {
         let old = self.cells[row * MAX_COLS + col].swap(cell, Relaxed);
-        if visual(old) != visual(cell) {
+        if draw && visual(old) != visual(cell) {
             Self::draw_cell(fb, col, row, cell);
         }
     }
 
     /// Scroll up one line, redrawing only cells whose appearance changes.
-    fn scroll(&self, fb: &Framebuffer) {
+    fn scroll(&self, fb: &Framebuffer, draw: bool) {
         let (cols, rows) = (Self::cols(fb), Self::rows(fb));
         for r in 0..rows.saturating_sub(1) {
             for c in 0..cols {
                 let below = self.cells[(r + 1) * MAX_COLS + c].load(Relaxed);
-                self.set_cell(fb, c, r, below);
+                self.set_cell(fb, c, r, below, draw);
             }
         }
         for c in 0..cols {
-            self.set_cell(fb, c, rows - 1, BLANK);
+            self.set_cell(fb, c, rows - 1, BLANK, draw);
         }
     }
 
-    fn newline(&self, fb: &Framebuffer) {
+    fn newline(&self, fb: &Framebuffer, draw: bool) {
         self.col.store(0, Relaxed);
         let rows = Self::rows(fb);
         let row = self.row.load(Relaxed) + 1;
         if row >= rows {
-            self.scroll(fb);
+            self.scroll(fb, draw);
             self.row.store(rows - 1, Relaxed);
         } else {
             self.row.store(row, Relaxed);
         }
     }
 
-    fn put_glyph(&self, fb: &Framebuffer, ch: u8) {
+    fn put_glyph(&self, fb: &Framebuffer, ch: u8, draw: bool) {
         let cols = Self::cols(fb);
         if self.col.load(Relaxed) >= cols {
-            self.newline(fb);
+            self.newline(fb, draw);
         }
         let (col, row) = (self.col.load(Relaxed), self.row.load(Relaxed));
         let cell = (u16::from(self.fg()) << 8) | u16::from(ch);
-        self.set_cell(fb, col, row, cell);
+        self.set_cell(fb, col, row, cell, draw);
         self.col.store(col + 1, Relaxed);
     }
 
@@ -224,6 +225,32 @@ impl FbConsole {
 
     /// Render one byte of output.
     pub fn put_byte(&self, fb: &Framebuffer, b: u8) {
+        self.put(fb, b, true);
+    }
+
+    /// Take one byte of output into the grid without drawing anything: the
+    /// screen belongs to someone else for now ([`Screen`]). A later
+    /// [`FbConsole::repaint`] shows it.
+    pub fn put_byte_hidden(&self, fb: &Framebuffer, b: u8) {
+        self.put(fb, b, false);
+    }
+
+    /// Draw the whole grid again over whatever is on the screen (a client
+    /// that owned it scribbled there): background everywhere, then every
+    /// cell that is not empty.
+    pub fn repaint(&self, fb: &Framebuffer) {
+        fb.clear(BACKGROUND);
+        for row in 0..Self::rows(fb) {
+            for col in 0..Self::cols(fb) {
+                let cell = self.cells[row * MAX_COLS + col].load(Relaxed);
+                if visual(cell) != BLANK {
+                    Self::draw_cell(fb, col, row, cell);
+                }
+            }
+        }
+    }
+
+    fn put(&self, fb: &Framebuffer, b: u8, draw: bool) {
         if Self::cols(fb) == 0 || Self::rows(fb) == 0 {
             return;
         }
@@ -254,23 +281,110 @@ impl FbConsole {
         }
         match b {
             0x1b => self.esc.store(ESC_SEEN, Relaxed),
-            b'\n' => self.newline(fb),
+            b'\n' => self.newline(fb, draw),
             b'\r' => self.col.store(0, Relaxed),
             b'\t' => {
                 let next = (self.col.load(Relaxed) / TAB + 1) * TAB;
                 while self.col.load(Relaxed) < next.min(Self::cols(fb)) {
-                    self.put_glyph(fb, b' ');
+                    self.put_glyph(fb, b' ', draw);
                 }
             }
             0x08 => {
                 let col = self.col.load(Relaxed);
                 self.col.store(col.saturating_sub(1), Relaxed);
             }
-            0x20..=0x7e => self.put_glyph(fb, b),
+            0x20..=0x7e => self.put_glyph(fb, b, draw),
             // UTF-8: draw one replacement glyph per character, skip continuation bytes.
             0x80..=0xbf => {}
-            0xc0..=0xff => self.put_glyph(fb, b'?'),
+            0xc0..=0xff => self.put_glyph(fb, b'?', draw),
             _ => {}
+        }
+    }
+}
+
+/// Who draws on the framebuffer: the console, or a client that took the
+/// screen (a scanout on the GOP fallback), decided **per byte**.
+///
+/// * While `taken` is set (and no panic [`Screen::force`]d the screen back)
+///   output only updates the console's grid; nothing is drawn.
+/// * Whoever sets `taken` calls [`Screen::taken`] next: it waits for a draw
+///   that began before the flag (at most one byte: a glyph or a scroll), so
+///   once it returns no console pixel lands on the client's picture.
+/// * When the screen comes back ([`Screen::released`]) the grid is stale:
+///   the next byte, or [`Screen::refresh`], repaints all of it first.
+///
+/// Lock-free (atomics only), so a `static Screen` needs no `unsafe`.
+#[derive(Debug)]
+pub struct Screen {
+    taken: &'static AtomicBool,
+    forced: AtomicBool,
+    drawing: AtomicU32,
+    stale: AtomicBool,
+}
+
+impl Screen {
+    /// A gate over `taken`, the flag the display driver sets while a client
+    /// scans out.
+    pub const fn new(taken: &'static AtomicBool) -> Self {
+        Self { taken, forced: AtomicBool::new(false), drawing: AtomicU32::new(0), stale: AtomicBool::new(false) }
+    }
+
+    /// Whether the console may draw now.
+    pub fn shown(&self) -> bool {
+        !self.taken.load(SeqCst) || self.forced.load(SeqCst)
+    }
+
+    /// One byte of output: drawn (after a pending repaint) while the screen
+    /// is the console's, only kept in the grid otherwise.
+    pub fn put(&self, con: &FbConsole, fb: &Framebuffer, b: u8) {
+        self.drawing.fetch_add(1, SeqCst);
+        fence(SeqCst);
+        if self.shown() {
+            if self.stale.swap(false, SeqCst) {
+                con.repaint(fb);
+            }
+            con.put_byte(fb, b);
+        } else {
+            con.put_byte_hidden(fb, b);
+        }
+        self.drawing.fetch_sub(1, SeqCst);
+    }
+
+    /// Repaint now if the grid is stale and the screen is the console's.
+    pub fn refresh(&self, con: &FbConsole, fb: &Framebuffer) {
+        self.drawing.fetch_add(1, SeqCst);
+        fence(SeqCst);
+        if self.shown() && self.stale.swap(false, SeqCst) {
+            con.repaint(fb);
+        }
+        self.drawing.fetch_sub(1, SeqCst);
+    }
+
+    /// A client has just set `taken`: wait until no console draw that may
+    /// have missed the flag is still in progress.
+    pub fn taken(&self) {
+        fence(SeqCst);
+        while self.drawing.load(SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// The client gave the screen back (`taken` cleared): the next draw
+    /// repaints the grid over its leftovers.
+    pub fn released(&self) {
+        self.stale.store(true, SeqCst);
+    }
+
+    /// Whether a repaint is still pending.
+    pub fn stale(&self) -> bool {
+        self.stale.load(SeqCst)
+    }
+
+    /// A panic takes the screen back from any client, repainting the grid
+    /// first (so the log leading up to it is on screen too).
+    pub fn force(&self) {
+        if !self.forced.swap(true, SeqCst) && self.taken.load(SeqCst) {
+            self.stale.store(true, SeqCst);
         }
     }
 }
@@ -402,5 +516,141 @@ mod tests {
         let c = console();
         print(c, &fb, "hello\n\x1b[31mworld\t\x08");
         assert_eq!(pixel(&fb, 0, 0), SENTINEL, "no cell fits: nothing drawn, nothing panics");
+    }
+
+    fn snapshot(fb: &Framebuffer) -> Vec<u32> {
+        (0..fb.height()).flat_map(|y| (0..fb.width()).map(move |x| (x, y))).map(|(x, y)| pixel(fb, x, y)).collect()
+    }
+
+    fn gate() -> (&'static AtomicBool, &'static Screen) {
+        let taken: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        (taken, Box::leak(Box::new(Screen::new(taken))))
+    }
+
+    /// Text of `n` numbered lines (enough of them scroll the grid).
+    fn lines(from: usize, n: usize) -> Vec<u8> {
+        (from..from + n)
+            .flat_map(|i| alloc::format!("\x1b[3{}mline {i} of the boot log\x1b[0m\n", i % 8).into_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn a_client_taking_the_screen_mid_drain_gets_no_console_pixels() {
+        let (fb, _) = surface(320, 200, 320, PixelFormat::BGRX);
+        let (taken, screen) = gate();
+        let c = console();
+        c.clear(&fb);
+        let text = lines(0, 60);
+        let flip = text.len() / 3;
+        let mut serial = Vec::new();
+        let mut owned = None;
+        // One drain: the sink decides for every byte, so the flag set part
+        // of the way through counts from the next byte on.
+        for (i, &b) in text.iter().enumerate() {
+            if i == flip {
+                taken.store(true, Ordering::SeqCst);
+                screen.taken();
+                for y in 0..fb.height() {
+                    for p in fb.row(y).unwrap() {
+                        p.store(0x0012_3456, Ordering::Relaxed); // the client's picture
+                    }
+                }
+                owned = Some(snapshot(&fb));
+            }
+            serial.push(b);
+            screen.put(c, &fb, b);
+        }
+        assert_eq!(serial, text, "serial gets every byte");
+        assert_eq!(Some(snapshot(&fb)), owned, "nothing drawn over the client after the flag");
+
+        // Given back: one repaint shows everything, as if it had been drawn.
+        taken.store(false, Ordering::SeqCst);
+        screen.released();
+        assert!(screen.stale());
+        screen.refresh(c, &fb);
+        assert!(!screen.stale());
+        let (reference, _) = surface(320, 200, 320, PixelFormat::BGRX);
+        let r = console();
+        r.clear(&reference);
+        for &b in &text {
+            r.put_byte(&reference, b);
+        }
+        assert_eq!(snapshot(&fb), snapshot(&reference), "the repaint matches a console that drew all along");
+
+        // Later bytes draw again, incrementally.
+        for b in lines(60, 3) {
+            screen.put(c, &fb, b);
+            r.put_byte(&reference, b);
+        }
+        assert_eq!(snapshot(&fb), snapshot(&reference));
+    }
+
+    #[test]
+    fn taking_the_screen_waits_for_a_draw_in_progress() {
+        extern crate std;
+        use alloc::sync::Arc;
+        let (fb, _) = surface(640, 400, 640, PixelFormat::BGRX);
+        let (taken, screen) = gate();
+        let c = console();
+        c.clear(&fb);
+        let stop = Arc::new(AtomicBool::new(false));
+        let drainer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut i = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    for b in lines(i, 1) {
+                        screen.put(c, &fb, b);
+                    }
+                    i += 1;
+                }
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        taken.store(true, Ordering::SeqCst);
+        screen.taken();
+        let owned = snapshot(&fb);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(snapshot(&fb), owned, "a scroll that began before the flag finished before taken() returned");
+        stop.store(true, Ordering::Relaxed);
+        drainer.join().unwrap();
+        assert_eq!(snapshot(&fb), owned);
+    }
+
+    #[test]
+    fn taken_blocks_until_the_draw_in_progress_ends() {
+        extern crate std;
+        let (taken, screen) = gate();
+        // A draw that read the flag before it was set and is still running.
+        screen.drawing.fetch_add(1, Ordering::SeqCst);
+        taken.store(true, Ordering::SeqCst);
+        let done: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let waiter = std::thread::spawn(move || {
+            screen.taken();
+            done.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!done.load(Ordering::SeqCst), "taken() returned while a draw was in progress");
+        screen.drawing.fetch_sub(1, Ordering::SeqCst);
+        waiter.join().unwrap();
+        assert!(done.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_panic_takes_the_screen_back_and_repaints() {
+        let (fb, _) = surface(320, 200, 320, PixelFormat::BGRX);
+        let (taken, screen) = gate();
+        let c = console();
+        c.clear(&fb);
+        taken.store(true, Ordering::SeqCst);
+        for b in lines(0, 5) {
+            screen.put(c, &fb, b);
+        }
+        let blank = snapshot(&fb);
+        screen.force();
+        assert!(screen.shown() && screen.stale());
+        screen.put(c, &fb, b'!');
+        assert!(!screen.stale());
+        assert_ne!(snapshot(&fb), blank, "the hidden lines and the panic text are on screen");
     }
 }

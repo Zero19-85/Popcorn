@@ -4,6 +4,13 @@
 //! [`LogPipe`] ring with a single reservation, then flushed by whichever CPU
 //! currently holds the drain token. Nobody waits on anybody, and the newest
 //! 16 KiB of output always survives in the ring for crash dumps.
+//!
+//! The framebuffer is shared with GOP scanout clients through [`Screen`],
+//! which decides for every byte: while a client owns the screen
+//! (`gpu::GOP_ACTIVE`) output reaches serial and the console's grid but
+//! draws nothing, even in a drain that began before the client took it;
+//! taking the screen waits out a draw already in progress; giving it back
+//! repaints the grid ([`screen_released`]); a panic takes it back.
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -11,12 +18,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use popcorn_console::{LogPipe, Sink};
 use popcorn_frame::framebuffer::Framebuffer;
 use popcorn_frame::{boot, serial};
-use popcorn_hal::fbcon::FbConsole;
+use popcorn_hal::fbcon::{FbConsole, Screen};
 
 const RING_BYTES: usize = 16 * 1024;
 
 static PIPE: LogPipe<RING_BYTES> = LogPipe::new();
 static FBCON: FbConsole = FbConsole::new();
+static SCREEN: Screen = Screen::new(&crate::gpu::GOP_ACTIVE);
 static FB_READY: AtomicBool = AtomicBool::new(false);
 static PANIC_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -26,11 +34,8 @@ struct Outputs {
 
 impl Outputs {
     fn current() -> Self {
-        // A client scanning out on the GOP fallback owns the screen; a panic
-        // takes it back.
-        let shown = !crate::gpu::GOP_ACTIVE.load(Ordering::Acquire) || PANIC_MODE.load(Ordering::Acquire);
-        let fb =
-            if FB_READY.load(Ordering::Acquire) && shown { boot::info().and_then(|b| b.framebuffer()) } else { None };
+        // Whether the screen is the console's is decided per byte (SCREEN).
+        let fb = if FB_READY.load(Ordering::Acquire) { boot::info().and_then(|b| b.framebuffer()) } else { None };
         Self { fb }
     }
 }
@@ -42,7 +47,13 @@ impl Sink for Outputs {
         }
         serial::write_byte(byte);
         if let Some(fb) = &self.fb {
-            FBCON.put_byte(fb, byte);
+            SCREEN.put(&FBCON, fb, byte);
+        }
+    }
+
+    fn refresh(&mut self) {
+        if let Some(fb) = &self.fb {
+            SCREEN.refresh(&FBCON, fb);
         }
     }
 
@@ -80,6 +91,27 @@ pub fn grid() -> Option<(u16, u16, u16, u16)> {
 /// Switch to crash mode: subsequent writes steal the drain token.
 pub fn enter_panic_mode() {
     PANIC_MODE.store(true, Ordering::Release);
+    SCREEN.force();
+}
+
+/// A GOP client has just taken the screen (`GOP_ACTIVE` set): return once
+/// no console draw that may have missed the flag is still running, so the
+/// client's first frame is never painted over.
+pub fn screen_taken() {
+    SCREEN.taken();
+}
+
+/// The last GOP client gave the screen back (`GOP_ACTIVE` cleared): repaint
+/// the console's grid, including what was logged meanwhile, over the
+/// client's leftovers. Done by whoever holds the drain token; if another
+/// CPU holds it, its next byte repaints, so wait until one of us did.
+pub fn screen_released() {
+    SCREEN.released();
+    let mut out = Outputs::current();
+    while out.fb.is_some() && SCREEN.stale() && SCREEN.shown() {
+        PIPE.pump(&mut out);
+        core::hint::spin_loop();
+    }
 }
 
 /// Write raw bytes to the console.

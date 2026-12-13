@@ -11,7 +11,9 @@
 //!   are not on screen flush nothing.
 //! * While a scanout is on, `active` is set: the kernel console stops
 //!   drawing on the framebuffer (it would scribble over the compositor),
-//!   and draws again once the last client turned the scanout off.
+//!   and draws again once the last client turned the scanout off. The
+//!   kernel's GPU wrapper does the handoff around [`GopGpu::scanout`]
+//!   (waits for a console draw in progress; repaints the console after).
 //!
 //! The framebuffer is the frame's safe [`Framebuffer`] (atomic pixels);
 //! nothing here needs `unsafe`. Host-tested over a framebuffer in memory.

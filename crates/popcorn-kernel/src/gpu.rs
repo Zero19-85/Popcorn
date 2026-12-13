@@ -14,7 +14,10 @@
 //! `simpledrm`-style fallback with one fixed mode (the GOP resolution) whose
 //! flushes blit the scanned-out dumb buffer onto the framebuffer. While a
 //! client scans out, [`GOP_ACTIVE`] is set and the kernel console stops
-//! drawing (serial keeps everything). Self-test builds use the fallback only
+//! drawing, byte by byte (serial and the console's grid keep everything):
+//! turning a scanout on waits for a console draw in progress
+//! ([`console::screen_taken`](crate::console::screen_taken)), turning the
+//! last one off repaints the console. Self-test builds use the fallback only
 //! in the `desktop` case, so the other cases keep their device set.
 //!
 //! `GPU` is a *sleeping* mutex: its holder waits for device completions with
@@ -103,7 +106,11 @@ impl KGpu {
     pub fn detach(self) {
         match self {
             Self::Virtio(g) => g.detach(),
-            Self::Gop(_) => GOP_ACTIVE.store(false, Ordering::Release),
+            Self::Gop(_) => {
+                if GOP_ACTIVE.swap(false, Ordering::SeqCst) {
+                    crate::console::screen_released();
+                }
+            }
         }
     }
 }
@@ -136,7 +143,16 @@ impl GpuDevice for KGpu {
         each!(self, g => GpuDevice::destroy(g, resource))
     }
     fn scanout(&mut self, scanout: u32, target: Option<(u32, Rect)>) -> Result<(), GpuError> {
-        each!(self, g => GpuDevice::scanout(g, scanout, target))
+        let was = GOP_ACTIVE.load(Ordering::SeqCst);
+        let r = each!(self, g => GpuDevice::scanout(g, scanout, target));
+        if matches!(self, KGpu::Gop(_)) {
+            match (was, GOP_ACTIVE.load(Ordering::SeqCst)) {
+                (_, true) => crate::console::screen_taken(),
+                (true, false) => crate::console::screen_released(),
+                (false, false) => {}
+            }
+        }
+        r
     }
     fn flush(&mut self, resource: u32, rect: Rect, pitch: u32) -> Result<(), GpuError> {
         each!(self, g => GpuDevice::flush(g, resource, rect, pitch))

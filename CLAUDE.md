@@ -342,8 +342,13 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `kernel::gpu::KGpu` is `Virtio(PciGpu)` or `Gop(GopGpu)` (`popcorn_gpu::gop`, simpledrm-style:
   one fixed mode = the framebuffer's resolution, dumb buffers in `SharedMemory`, flushes blit the
   scanned-out buffer with format/stride conversion, no DMA and no IOMMU domain). While a client
-  scans out, `gpu::GOP_ACTIVE` is set and the console stops drawing on the framebuffer (serial
-  keeps everything; a panic takes the screen back). Self-test builds use the fallback only in the
+  scans out, `gpu::GOP_ACTIVE` is set and the console stops drawing on the framebuffer, decided
+  **per byte** by `popcorn_hal::fbcon::Screen` (a drain that began before the client took the
+  screen draws nothing more; serial and the console's cell grid keep everything). Turning a
+  scanout on waits for a console draw already in progress (`console::screen_taken`, so an
+  in-flight scroll never lands on the client's first frame); turning the last one off repaints
+  the whole grid (`console::screen_released`, under the drain token via `Sink::refresh`); a
+  panic takes the screen back and repaints. Self-test builds use the fallback only in the
   `desktop` case (`GOP_FALLBACK`), so the other cases keep their device set. `kv::init` needs a
   VirtIO-GPU (the GOP has no device window).
 - `kv::init` then `accel::init` (after the GPU, only if both the GPU and NVMe namespace 3 are
@@ -844,7 +849,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # datagram sockets, rename/renameat2, GOP page flip + vblank events read via
                                # epoll, evdev keys/motion + the same keys as a tty line, TIOCGWINSZ = the console
                                # grid, Ctrl+C ends a foreground child with SIGINT (^C echoed) and Ctrl+D gives
-                               # EOF; `nt-test shared` =
+                               # EOF; a GOP scanout held 300 ms while kernel writers on 2 other CPUs keep the
+                               # console draining a backlog: the framebuffer stays the client's picture pixel
+                               # for pixel, and turning the scanout off repaints the console; `nt-test shared` =
                                # MAP_SHARED file + memfd coherence and write-back; 3 runs, zero leaks),
                                # reboot (lxtest reboot: EPERM without the power capability, then a real
                                # restart: volume committed, reset register; QEMU -no-reboot exits 0),
