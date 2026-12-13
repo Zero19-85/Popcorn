@@ -152,6 +152,18 @@ fn run_init(run: u32) {
     }
 }
 
+/// CPU-time accounting seen from Ring 3: `lxtest cputime` spins on an
+/// otherwise quiet machine and checks its own times and `/proc/stat`.
+#[cfg_attr(not(feature = "selftest-linux"), allow(dead_code))]
+fn cputime() {
+    let pid =
+        linux::spawn("/bin/lxtest", &["lxtest", "cputime"], ENV, Rights::READ).expect("selftest: spawn lxtest cputime");
+    assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: lxtest cputime failed");
+    crate::selftest::wait_threads_gone();
+    let snap = linux::snapshot().expect("personality");
+    assert_eq!((snap.processes, snap.threads), (0, 0), "selftest: lxtest cputime left processes behind");
+}
+
 /// Boot-time self-test entry.
 #[cfg_attr(not(feature = "selftest-linux"), allow(dead_code))]
 pub fn run() {
@@ -180,6 +192,7 @@ pub fn run() {
     );
     assert_eq!(first, second, "selftest: resources leaked between runs");
     kprintln!("selftest: linux second run left every count unchanged: zero leaks");
+    cputime();
     kprintln!("selftest: linux OK");
 }
 

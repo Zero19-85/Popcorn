@@ -767,6 +767,8 @@ impl<S: UserSpace> Linux<S> {
             vfork_parent: None,
             autoreap: true,
             start_ns: host.now_ns(),
+            cpu_exited: crate::linux::CpuTime::default(),
+            cpu_children: crate::linux::CpuTime::default(),
             umask: inst.proc.umask,
             frozen: false,
             win32: None,

@@ -225,7 +225,29 @@ fn ts_bytes(ns: u64) -> [u8; 16] {
     b
 }
 
+/// Nanoseconds per clock tick (`USER_HZ` = 100: `times`, `/proc`).
+pub(crate) const TICK_NS: u64 = 10_000_000;
+
+/// `struct rusage` (144 bytes) with `ru_utime` / `ru_stime` from `t`.
+fn rusage_bytes(t: crate::linux::CpuTime) -> [u8; 144] {
+    let tv = |ns: u64| {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&(ns / NS).to_le_bytes());
+        b[8..].copy_from_slice(&(ns % NS / 1000).to_le_bytes());
+        b
+    };
+    let mut r = [0u8; 144];
+    r[..16].copy_from_slice(&tv(t.user_ns));
+    r[16..32].copy_from_slice(&tv(t.system_ns));
+    r
+}
+
 impl<S: UserSpace> Linux<S> {
+    /// CPU time of thread `tid` so far.
+    fn thread_cpu<H: Host<Space = S>>(&self, host: &H, tid: Id) -> crate::linux::CpuTime {
+        self.threads.get(&tid).and_then(|t| t.host).map_or_else(Default::default, |h| host.thread_time(h))
+    }
+
     fn user_str(&mut self, tid: Id, addr: u64) -> Result<String, Errno> {
         let b = self.mm(tid)?.read_cstr(addr, vfs::PATH_MAX)?;
         String::from_utf8(b).map_err(|_| EINVAL)
@@ -683,20 +705,37 @@ impl<S: UserSpace> Linux<S> {
                 v(0)
             }
             nr::GETRUSAGE => {
-                self.put(tid, a[1], &[0u8; 144])?;
+                const SELF: i32 = 0;
+                const CHILDREN: i32 = -1;
+                const THREAD: i32 = 1;
+                let t = match a[0] as i32 {
+                    SELF => self.proc_cpu(host, pid).0,
+                    CHILDREN => self.proc_cpu(host, pid).1,
+                    THREAD => self.thread_cpu(host, tid),
+                    _ => return Err(EINVAL),
+                };
+                self.put(tid, a[1], &rusage_bytes(t))?;
                 v(0)
             }
             nr::TIMES => {
                 if a[0] != 0 {
-                    self.put(tid, a[0], &[0u8; 32])?;
+                    let (own, kids) = self.proc_cpu(host, pid);
+                    let mut b = [0u8; 32];
+                    for (i, ns) in [own.user_ns, own.system_ns, kids.user_ns, kids.system_ns].into_iter().enumerate() {
+                        b[8 * i..8 * i + 8].copy_from_slice(&(ns / TICK_NS).to_le_bytes());
+                    }
+                    self.put(tid, a[0], &b)?;
                 }
-                v((host.now_ns().saturating_sub(self.boot_ns) / 10_000_000) as i64)
+                v((host.now_ns().saturating_sub(self.boot_ns) / TICK_NS) as i64)
             }
             // ---- time --------------------------------------------------
             nr::CLOCK_GETTIME | nr::CLOCK_GETRES => {
+                let cpu = |t: crate::linux::CpuTime| t.user_ns + t.system_ns;
                 let now = match a[0] {
                     0 | 5 => host.realtime_ns(),
-                    1..=4 | 6 | 7 => host.now_ns(),
+                    2 => cpu(self.proc_cpu(host, pid).0), // CLOCK_PROCESS_CPUTIME_ID
+                    3 => cpu(self.thread_cpu(host, tid)), // CLOCK_THREAD_CPUTIME_ID
+                    1 | 4 | 6 | 7 => host.now_ns(),
                     _ => return Err(EINVAL),
                 };
                 if a[1] != 0 {
@@ -1153,6 +1192,8 @@ impl<S: UserSpace> Linux<S> {
             vfork_parent: (flags & cf::VFORK != 0).then_some(tid),
             autoreap: ppid == 0,
             start_ns: host.now_ns(),
+            cpu_exited: crate::linux::CpuTime::default(),
+            cpu_children: crate::linux::CpuTime::default(),
             umask: parent.umask,
             // Windows has no fork: handles and imports are not inherited.
             win32: None,
@@ -1241,15 +1282,18 @@ impl<S: UserSpace> Linux<S> {
         }
         if let Some(&c) = matching.iter().find(|c| self.procs.get(c).is_some_and(|p| p.zombie.is_some())) {
             let st = self.procs[&c].zombie.expect("zombie");
+            // A zombie's threads have all exited: its CPU time is final.
+            let time = self.procs[&c].cpu_exited.plus(self.procs[&c].cpu_children);
             if status != 0 {
                 self.put(tid, status, &st.wstatus().to_le_bytes())?;
             }
             if rusage != 0 {
-                self.put(tid, rusage, &[0u8; 144])?;
+                self.put(tid, rusage, &rusage_bytes(time))?;
             }
             self.procs.remove(&c);
             if let Some(me) = self.procs.get_mut(&pid) {
                 me.children.remove(&c);
+                me.cpu_children = me.cpu_children.plus(time);
             }
             return Ok(Ret::Val(i64::from(c)));
         }

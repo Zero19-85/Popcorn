@@ -56,7 +56,9 @@ use popcorn_frame::{cpu, smp};
 use popcorn_fs::blake3;
 use popcorn_fs::service::Volume;
 use popcorn_linux_abi::errno::{self, Errno};
-use popcorn_linux_abi::{Config, Deferred, Dispatch, ExitStatus, Host, Linux, Progress, Prot, SystemInfo, UserSpace};
+use popcorn_linux_abi::{
+    Config, CpuTime, Deferred, Dispatch, ExitStatus, Host, Linux, Progress, Prot, SystemInfo, UserSpace,
+};
 
 use crate::gpu::{GPU, KGpu};
 use crate::storage::{NvmeLanes, RootDisk, STORAGE};
@@ -260,6 +262,22 @@ impl Host for KernelHost {
     fn net_kick(&mut self) {
         crate::net::kick();
     }
+
+    fn thread_time(&self, host: u64) -> CpuTime {
+        sched::thread_times(sched::Tid(host)).map_or_else(CpuTime::default, cpu_time)
+    }
+
+    fn cpu_times(&self) -> alloc::vec::Vec<CpuTime> {
+        sched::cpu_times().into_iter().map(cpu_time).collect()
+    }
+
+    fn load(&self) -> ([u32; 3], u64) {
+        sched::load()
+    }
+}
+
+fn cpu_time(t: popcorn_agent::acct::Times) -> CpuTime {
+    CpuTime { user_ns: t.user, system_ns: t.system, idle_ns: t.idle }
 }
 
 /// `reboot(2)` the personality authorised (a job: no lock held). The volume

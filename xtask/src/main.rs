@@ -993,6 +993,8 @@ const LINUX_EXPECT: &[&str] = &[
     "init: run 2 (counter persisted",
     "selftest: linux run 2: /sbin/init exit code 0",
     "zero leaks",
+    "lxtest-cputime: spun ",
+    "cpu line = sum of the cpuN lines, each CPU's ticks = elapsed, CPUs' user time = this process's, others ",
     "selftest: linux OK",
     BOOT_COMPLETE,
 ];
@@ -1001,6 +1003,7 @@ const LINUX_REBOOT_EXPECT: &[&str] = &[
     "init: run 3 (counter persisted",
     "init: run 4 (counter persisted",
     "suite: all 11 tests passed",
+    "lxtest-cputime: spun ",
     "selftest: linux OK",
     BOOT_COMPLETE,
 ];

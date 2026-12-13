@@ -29,6 +29,11 @@
 //! * `ramroot RUN`: on a RAM root (a boot module): writes
 //!   `/tmp/ramroot-marker` and reads it back; run 1 must find it absent
 //!   (nothing survives a boot), later runs of the same boot find it.
+//! * `cputime`: spins about 2 s, then checks CPU-time accounting: its own
+//!   ticks in `/proc/self/stat` against the wall clock and
+//!   `CLOCK_PROCESS_CPUTIME_ID`, and `/proc/stat` (the `cpu` line is the sum
+//!   of the `cpuN` lines, every CPU's ticks add up to the elapsed time, the
+//!   CPUs' user time is this process's, the other CPUs were idle).
 //! * tools: `echo`, `cat`, `wc`, `upper`, `ls`, `ps`, `sleep`, `exit`,
 //!   `true`, `false`.
 
@@ -87,6 +92,7 @@ fn main() -> ExitCode {
         "unix-client" => desktop::client(rest),
         "reboot" => desktop::reboot(rest),
         "ramroot" => ramroot(rest),
+        "cputime" => report("cputime", cputime()),
         other => {
             eprintln!("lxtest: unknown command '{other}'");
             127
@@ -346,6 +352,129 @@ fn suite() -> i32 {
         println!("suite: {failed} of {} tests FAILED", tests.len());
         1
     }
+}
+
+/// Print one subcommand's outcome as `lxtest-NAME: ...`; 0 on success.
+fn report(name: &str, r: Outcome) -> i32 {
+    match r {
+        Ok(detail) => {
+            println!("lxtest-{name}: {detail}");
+            0
+        }
+        Err(e) => {
+            println!("lxtest-{name}: FAILED: {e}");
+            1
+        }
+    }
+}
+
+/// `/proc/stat`: the `cpuN` lines as [user, system, idle] ticks (checked
+/// to add up to the `cpu` line) and the context-switch count.
+struct ProcStat {
+    cpus: Vec<[u64; 3]>,
+    ctxt: u64,
+}
+
+fn proc_stat() -> Result<ProcStat, String> {
+    let s = io("/proc/stat", fs::read_to_string("/proc/stat"))?;
+    let mut all = None;
+    let mut cpus = Vec::new();
+    let mut ctxt = None;
+    for line in s.lines() {
+        let mut f = line.split_whitespace();
+        let name = f.next().unwrap_or("");
+        let nums: Vec<u64> = f.map(|x| x.parse().unwrap_or(u64::MAX)).collect();
+        if name.starts_with("cpu") {
+            check!(nums.len() == 10 && !nums.contains(&u64::MAX), "bad line {line:?}");
+            check!(nums[1] == 0 && nums[4..].iter().all(|&n| n == 0), "nice, iowait, irq.. not 0: {line:?}");
+            let t = [nums[0], nums[2], nums[3]];
+            if name == "cpu" { all = Some(t) } else { cpus.push(t) }
+        } else if name == "ctxt" {
+            ctxt = nums.first().copied();
+        }
+    }
+    let all = all.ok_or("no cpu line")?;
+    check!(!cpus.is_empty(), "no cpuN lines");
+    let sum = cpus.iter().fold([0; 3], |a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2]]);
+    check!(all == sum, "cpu line {all:?} is not the sum {sum:?} of the cpuN lines");
+    Ok(ProcStat { cpus, ctxt: ctxt.ok_or("no ctxt line")? })
+}
+
+/// utime and stime of this process, in ticks (`/proc/self/stat` 14, 15).
+fn own_ticks() -> Result<(u64, u64), String> {
+    let s = io("/proc/self/stat", fs::read_to_string("/proc/self/stat"))?;
+    let f: Vec<u64> =
+        s.rsplit_once(") ").ok_or("no comm")?.1.split(' ').skip(11).take(2).filter_map(|x| x.parse().ok()).collect();
+    check!(f.len() == 2, "bad /proc/self/stat {s:?}");
+    Ok((f[0], f[1]))
+}
+
+fn cputime() -> Outcome {
+    use rustix::time::{ClockId, clock_gettime};
+    const SPIN_MS: u128 = 2000;
+    let ns = |t: rustix::time::Timespec| t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
+    let outer = Instant::now();
+    let ProcStat { cpus: before, ctxt: ctxt0 } = proc_stat()?;
+    let (u0, s0) = own_ticks()?;
+    let inner = Instant::now();
+    let mut spins = 0u64;
+    while inner.elapsed().as_millis() < SPIN_MS {
+        // Few clock reads: each one is a system call (no vDSO).
+        for _ in 0..2_000_000 {
+            spins = std::hint::black_box(spins + 1);
+        }
+    }
+    let wall_in = inner.elapsed();
+    let (u1, s1) = own_ticks()?;
+    // The only thread, read first: it cannot be ahead of the process.
+    let thread_ns = ns(clock_gettime(ClockId::ThreadCPUTime));
+    let cpu_ns = ns(clock_gettime(ClockId::ProcessCPUTime));
+    let ProcStat { cpus: after, ctxt: ctxt1 } = proc_stat()?;
+    let wall_out = outer.elapsed();
+    let (wall, user, system) = ((wall_in.as_millis() / 10) as u64, u1 - u0, s1 - s0);
+    // The spin is all this process did: its CPU time is the wall time, and
+    // nearly all of it user time.
+    check!(
+        user + system >= wall * 9 / 10 && user + system <= wall + 5,
+        "spun {wall} ticks but charged {user} user + {system} system"
+    );
+    check!(user >= (user + system) * 9 / 10, "{user} user of {} ticks", user + system);
+    let own_ns = (u1 + s1) * 10_000_000;
+    check!(
+        cpu_ns >= own_ns && cpu_ns < own_ns + 50_000_000,
+        "CLOCK_PROCESS_CPUTIME_ID {cpu_ns} ns vs {} ticks",
+        u1 + s1
+    );
+    check!(
+        thread_ns <= cpu_ns && thread_ns + 50_000_000 >= cpu_ns,
+        "CLOCK_THREAD_CPUTIME_ID {thread_ns} vs process {cpu_ns}"
+    );
+    // Every CPU's ticks add up to the time that passed; together the CPUs'
+    // user time is this spin; the rest was idle.
+    check!(after.len() == before.len(), "{} CPUs, then {}", before.len(), after.len());
+    let n = after.len() as u64;
+    let d: Vec<[u64; 3]> = after.iter().zip(&before).map(|(a, b)| [a[0] - b[0], a[1] - b[1], a[2] - b[2]]).collect();
+    let (lo, hi) = (wall, (wall_out.as_millis() / 10) as u64 + 3);
+    for (i, c) in d.iter().enumerate() {
+        let total = c.iter().sum::<u64>();
+        check!(total + 3 >= lo && total <= hi, "cpu{i}: {c:?} = {total} ticks in {lo}..={hi}");
+    }
+    let cpus_user: u64 = d.iter().map(|c| c[0]).sum();
+    check!(
+        cpus_user + 5 >= user && cpus_user <= user + 5 + n,
+        "the CPUs ran {cpus_user} user ticks, this process {user}"
+    );
+    let idle: u64 = d.iter().map(|c| c[2]).sum();
+    let others = (n - 1) * wall;
+    check!(idle >= others * 8 / 10, "only {idle} idle ticks of {others} on the other CPUs");
+    check!(ctxt1 > ctxt0, "ctxt {ctxt0} -> {ctxt1}");
+    Ok(format!(
+        "spun {} ms: {user} user + {system} system ticks (CLOCK_PROCESS_CPUTIME_ID {} ms); {n} CPUs: cpu line = sum of the cpuN lines, each CPU's ticks = elapsed, CPUs' user time = this process's, others {}% idle; {} context switches",
+        wall_in.as_millis(),
+        cpu_ns / 1_000_000,
+        idle * 100 / others.max(1),
+        ctxt1 - ctxt0,
+    ))
 }
 
 fn t_args_env() -> Outcome {

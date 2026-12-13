@@ -486,6 +486,7 @@ pub fn init_apic() {
         return;
     };
     CLOCK.init(|c| *c = Some(cal));
+    popcorn_agent::sched::start_accounting(cal.tsc_hz);
     let count = time::periodic_count(cal.lapic_hz, TICK_DIVIDE.value(), TICK_HZ).expect("tick count");
     TICK_COUNT.init(|c| *c = count);
     install_tick_handler();

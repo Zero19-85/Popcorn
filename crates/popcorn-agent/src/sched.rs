@@ -41,6 +41,12 @@
 //!   preemption path all enforce [`cores::admits`]; foreground threads are
 //!   pulled onto the reserved CPUs. Home contexts are exempt.
 //!
+//! * **CPU time** ([`crate::acct`]): every switch charges the CPU's previous
+//!   occupant with its slice (TSC ticks), Ring-3 runs add user time
+//!   ([`account_user`]) and halts add idle time, per CPU and per thread;
+//!   [`cpu_times`], [`thread_times`] and [`load`] report them in nanoseconds
+//!   at the TSC rate the kernel gave [`start_accounting`].
+//!
 //! One lock (`SCHED`, IRQ-safe) guards all queues and the thread table; it
 //! is never held across a context switch. The tick handler takes it from
 //! interrupt context, which is safe because holding it disables interrupts:
@@ -57,6 +63,9 @@ use popcorn_frame::stack::KernelStack;
 use popcorn_frame::sync::SpinLock;
 use popcorn_frame::task::{self, Task};
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::acct::{CpuClock, LoadAvg, ThreadTime, Times};
 use crate::agent::AgentId;
 use crate::cores::{self, CoreInfo, CpuSet, MAX_CPUS};
 
@@ -121,6 +130,8 @@ pub struct ThreadInfo {
     pub cpus_seen: u64,
     /// Absolute deadline of the deadline work it is doing ([`set_urgency`]).
     pub urgency: Option<u64>,
+    /// CPU time of its finished slices (TSC ticks).
+    time: ThreadTime,
     wake_pending: bool,
     deadline: Option<u64>,
     /// Forget the record as soon as the thread exits.
@@ -136,6 +147,10 @@ struct CpuRq {
     idle: bool,
     /// Has entered the scheduler at least once (APs: idle hook installed).
     active: bool,
+    /// The context this CPU runs now (0: its home context) and since when
+    /// (TSC), for CPU-time accounting.
+    running: u64,
+    since: u64,
 }
 
 /// Ready-queue slots reserved per CPU up front: queuing a thread then does
@@ -145,7 +160,14 @@ const READY_RESERVE: usize = 16;
 
 impl Default for CpuRq {
     fn default() -> Self {
-        Self { ready: VecDeque::with_capacity(READY_RESERVE), home: None, idle: false, active: false }
+        Self {
+            ready: VecDeque::with_capacity(READY_RESERVE),
+            home: None,
+            idle: false,
+            active: false,
+            running: 0,
+            since: 0,
+        }
     }
 }
 
@@ -192,6 +214,22 @@ struct Sched {
     gstats: GamingStats,
     /// CPUs to kick once the lock is dropped (bit per CPU).
     kicks: u64,
+    /// Context switches (a CPU changed what it runs).
+    switches: u64,
+    /// The load average and when its next 5-second sample is due ([`tick`]'s
+    /// clock).
+    load: LoadAvg,
+    next_load: u64,
+}
+
+/// Per-CPU time counters (lock-free; see [`crate::acct`]).
+static CLOCKS: [CpuClock; MAX_CPUS] = [const { CpuClock::new() }; MAX_CPUS];
+/// The TSC rate, and the TSC when accounting started ([`start_accounting`]).
+static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+static ACCT_START: AtomicU64 = AtomicU64::new(0);
+
+fn tsc() -> u64 {
+    popcorn_frame::cpu::rdtsc()
 }
 
 static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
@@ -215,6 +253,9 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
         urgent_picks: 0,
     },
     kicks: 0,
+    switches: 0,
+    load: LoadAvg::new(),
+    next_load: 0,
 });
 
 impl Sched {
@@ -226,6 +267,9 @@ impl Sched {
     }
 
     fn mark(&mut self, tid: Tid, state: ThreadState, cpu: usize) {
+        if state == ThreadState::Running {
+            self.switch_in(tid, cpu);
+        }
         if state == ThreadState::Running
             && tid.0 != 0
             && let Some(g) = &self.gaming
@@ -247,6 +291,25 @@ impl Sched {
                 }
             }
             t.state = state;
+        }
+    }
+
+    /// `cpu` switches to `tid`: charge the context it ran so far with its
+    /// slice (on-CPU time, and the Ring-3 part of it).
+    fn switch_in(&mut self, tid: Tid, cpu: usize) {
+        let now = tsc();
+        let rq = self.rq(cpu);
+        let (prev, since) = (rq.running, rq.since);
+        rq.running = tid.0;
+        rq.since = now;
+        let user = CLOCKS.get(cpu).map_or(0, CpuClock::take_slice_user);
+        if prev != tid.0 {
+            self.switches += 1;
+        }
+        if prev != 0
+            && let Some(t) = self.threads.get_mut(&Tid(prev))
+        {
+            t.time.charge(now.saturating_sub(since), user);
         }
     }
 
@@ -557,6 +620,7 @@ pub(crate) fn spawn_thread(
         preemptions: 0,
         cpus_seen: 0,
         urgency: None,
+        time: ThreadTime::default(),
         wake_pending: false,
         deadline: None,
         autoreap: false,
@@ -691,6 +755,12 @@ pub fn tick(now: u64) {
     let mut kicks = [usize::MAX; 4];
     {
         let mut s = SCHED.lock();
+        if now >= s.next_load {
+            s.next_load = now + LOAD_PERIOD_NS;
+            let active =
+                s.threads.values().filter(|t| matches!(t.state, ThreadState::Running | ThreadState::Ready)).count();
+            s.load.sample(active);
+        }
         while let Some(&(d, tid)) = s.sleepers.first() {
             if d > now {
                 break;
@@ -742,7 +812,10 @@ fn wait_for_work() {
     let me = smp::cpu_index();
     let empty = SCHED.lock().cpus.get(me).is_none_or(|r| r.ready.is_empty());
     if empty {
+        let clock = CLOCKS.get(me);
+        clock.inspect(|c| c.idle_from(tsc()));
         popcorn_frame::cpu::wait_for_interrupt();
+        clock.inspect(|c| c.idle_until(tsc()));
     } else {
         popcorn_frame::cpu::enable_interrupts();
     }
@@ -753,9 +826,16 @@ pub fn install_idle_hook() {
     smp::set_idle_hook(idle_hook);
 }
 
-/// Called by an idle AP with interrupts disabled.
+/// Called by an idle AP with interrupts disabled. The frame halts when it
+/// returns `false`: idle time runs from then until the next call.
 fn idle_hook() -> bool {
-    run_pending()
+    let clock = CLOCKS.get(smp::cpu_index());
+    clock.inspect(|c| c.idle_until(tsc()));
+    let ran = run_pending();
+    if !ran {
+        clock.inspect(|c| c.idle_from(tsc()));
+    }
+    ran
 }
 
 /// Home context: run threads until `done()` holds, halting when idle.
@@ -867,6 +947,63 @@ pub fn reap_thread(tid: Tid) -> Option<ThreadInfo> {
         return None;
     }
     s.threads.remove(&tid)
+}
+
+/// Load-average sampling period ([`tick`]'s clock, nanoseconds).
+const LOAD_PERIOD_NS: u64 = 5_000_000_000;
+
+/// Start CPU-time accounting with the calibrated TSC rate (`hz`): times
+/// are reported from now on (earlier ones count from here).
+pub fn start_accounting(hz: u64) {
+    ACCT_START.store(tsc(), Ordering::Release);
+    TSC_HZ.store(hz, Ordering::Release);
+}
+
+/// The current thread's Ring-3 code ran for `ticks` (TSC) on this CPU.
+pub fn account_user(ticks: u64) {
+    if let Some(c) = CLOCKS.get(smp::cpu_index()) {
+        c.add_user(ticks);
+    }
+}
+
+/// User, system and idle nanoseconds of every CPU that runs the scheduler,
+/// since [`start_accounting`] (all zero before it).
+pub fn cpu_times() -> Vec<Times> {
+    let hz = TSC_HZ.load(Ordering::Acquire);
+    if hz == 0 {
+        return Vec::new();
+    }
+    let (start, now) = (ACCT_START.load(Ordering::Acquire), tsc());
+    let s = SCHED.lock();
+    s.cpus
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.active)
+        .map(|(c, _)| CLOCKS.get(c).map_or_else(Times::default, |k| k.times(start, now)).to_ns(hz))
+        .collect()
+}
+
+/// User and system nanoseconds of thread `tid` (a slice in progress
+/// included), while its record exists.
+pub fn thread_times(tid: Tid) -> Option<Times> {
+    let hz = TSC_HZ.load(Ordering::Acquire);
+    let now = tsc();
+    let s = SCHED.lock();
+    let t = s.threads.get(&tid)?;
+    let (running, user) = s
+        .cpus
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.running == tid.0)
+        .map_or((0, 0), |(c, r)| (now.saturating_sub(r.since), CLOCKS.get(c).map_or(0, CpuClock::slice_user)));
+    Some(if hz == 0 { Times::default() } else { t.time.times(running, user).to_ns(hz) })
+}
+
+/// Scheduler load: the load average (1, 5, 15 minutes, in hundredths) and
+/// the context switches since boot.
+pub fn load() -> ([u32; 3], u64) {
+    let s = SCHED.lock();
+    (s.load.hundredths(), s.switches)
 }
 
 /// Scheduler counters.

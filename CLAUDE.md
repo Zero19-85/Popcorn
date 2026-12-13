@@ -511,7 +511,10 @@ crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained aud
                         (capability-mediated); scheduler (sched.rs): one IRQ-safe lock, per-CPU run
                         queues + a never-queued home context per CPU, pinned or floating threads (idle
                         CPUs steal floating ones), block/wake with no lost wake-ups, deadlines woken by
-                        the tick; user.rs: Ring-3 threads (UserHandler personality: syscall/fault/
+                        the tick; CPU-time accounting (acct.rs): TSC nanoseconds charged at every
+                        switch-in (thread on-CPU time, Ring-3 time measured around user::run, per-CPU
+                        idle from the hlt in wait_for_work / the AP idle hook, system = the rest),
+                        context switches, Linux fixed-point load averages every 5 s; user.rs: Ring-3 threads (UserHandler personality: syscall/fault/
                         preempted -> Step::{Resume, Block, Wait, Yield, Exit}; a blocked call is
                         dispatched again after the wake-up), preempted by the timer and the wake IPI;
                         sync.rs: sleeping Mutex (contenders block in the scheduler); objects include
@@ -569,6 +572,10 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         (demand paging, brk/mmap/munmap/mprotect/mremap, PROT_NONE parking, fork copy, exact
                         page accounting), processes = agents holding an attenuated volume cap, threads,
                         fds/pipes/epoll/poll, futexes, clone/fork/vfork/execve/wait4, /proc /sys /dev,
+                        CPU time from Host::{thread_time, cpu_times, load} (getrusage self/children/
+                        thread, times, CLOCK_{PROCESS,THREAD}_CPUTIME_ID, /proc/stat cpu = sum of cpuN
+                        with irq/softirq/steal 0, /proc/<pid>/stat 14-17, /proc/loadavg; a reaped
+                        child's time moves to the parent's children total at wait4),
                         ~130 syscalls; signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
                         prctl), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
                         popcorn-ring), snap.rs (freeze/park threads, capture, restore, fork from a
@@ -706,7 +713,7 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock
                         in collect/hook/settle rounds, lane setup; selftest meshtest.rs), usb.rs (USB
                         sleeping mutex: xHCI attach, usbd thread, HID_QUEUE for attest's UsbHid source,
                         console echo / live key test; selftest usbtest.rs), linker.ld
-user/linux-test         static musl multi-call test program (init, sh, suite, drm, game, enclave, intruder,
+user/linux-test         static musl multi-call test program (init, sh, suite, cputime, drm, game, enclave, intruder,
                         tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
@@ -793,7 +800,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # AMD-Vi: MSI-X controlq, rogue DMA blocked + logged, `lxtest drm` from Ring 3
                                # 3x with zero leaks, QMP screendump of gpu0 checked pixel for pixel),
                                # linux/linux-amd/linux-4level (Linux userland image under VT-d/AMD-Vi:
-                               # /sbin/init run twice, refusals, zero-leak accounting, reboot persistence),
+                               # /sbin/init run twice, refusals, zero-leak accounting, `lxtest cputime`:
+                               # a 2 s spin's own ticks vs wall clock and CLOCK_PROCESS_CPUTIME_ID,
+                               # /proc/stat sums, per-CPU elapsed, idle other CPUs; reboot persistence),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero

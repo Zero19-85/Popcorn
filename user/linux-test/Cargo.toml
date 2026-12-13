@@ -25,9 +25,9 @@ popcorn-attest = { path = "../../crates/popcorn-attest", default-features = fals
 popcorn-crypto = { path = "../../crates/popcorn-crypto" }
 # Safe wrappers for the desktop test's AF_UNIX ancillary data (SCM_RIGHTS),
 # memfd seals, renameat2, epoll, termios, the terminal's foreground process
-# group (`process`: Pid, getpid) and reboot (already a dependency of `drm`;
-# no new crate).
-rustix = { version = "1", default-features = false, features = ["std", "net", "fs", "event", "pipe", "termios", "process", "system"] }
+# group (`process`: Pid, getpid), reboot and the CPU-time clocks (`time`)
+# (already a dependency of `drm`; no new crate).
+rustix = { version = "1", default-features = false, features = ["std", "net", "fs", "event", "pipe", "termios", "process", "system", "time"] }
 
 [lints.rust]
 unsafe_code = "forbid"

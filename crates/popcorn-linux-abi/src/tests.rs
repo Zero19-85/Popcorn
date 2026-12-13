@@ -41,6 +41,11 @@ struct TestHost {
     net: BTreeMap<u64, AgentId>,
     net_next: u64,
     net_kicks: u64,
+    /// CPU time per host thread, per CPU, and the scheduler's load (what
+    /// a test sets is what the personality reports).
+    thread_time: BTreeMap<u64, crate::CpuTime>,
+    cpu_times: Vec<crate::CpuTime>,
+    load: ([u32; 3], u64),
 }
 
 /// A memory-only block-lane device: "DMA" is a copy between its disk and
@@ -193,6 +198,15 @@ impl Host for TestHost {
     fn net_kick(&mut self) {
         self.net_kicks += 1;
     }
+    fn thread_time(&self, host: u64) -> crate::CpuTime {
+        self.thread_time.get(&host).copied().unwrap_or_default()
+    }
+    fn cpu_times(&self) -> Vec<crate::CpuTime> {
+        self.cpu_times.clone()
+    }
+    fn load(&self) -> ([u32; 3], u64) {
+        self.load
+    }
 }
 
 // ---- programs -------------------------------------------------------------
@@ -320,6 +334,9 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         net: BTreeMap::new(),
         net_next: 0,
         net_kicks: 0,
+        thread_time: BTreeMap::new(),
+        cpu_times: Vec::new(),
+        load: ([0; 3], 0),
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }
@@ -3290,3 +3307,75 @@ mod win32 {
 
 #[path = "tests_desktop.rs"]
 mod desktop;
+
+#[test]
+fn cpu_time_reaches_getrusage_times_clocks_and_procfs() {
+    use crate::CpuTime;
+    const MS: u64 = 1_000_000;
+    let t = |user_ms: u64, system_ms: u64| CpuTime { user_ns: user_ms * MS, system_ns: system_ms * MS, idle_ns: 0 };
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let child = w.call(pid, nr::FORK, &[]) as Id;
+    // Host ids are the Linux tids in the test host.
+    w.h.thread_time.insert(pid as u64, t(1230, 450));
+    w.h.thread_time.insert(child as u64, t(700, 300));
+    let ru = w.scratch(pid, 4096);
+    let tv = |w: &mut World, at: u64| (w.u64_at(pid, at), w.u64_at(pid, at + 8));
+    // RUSAGE_SELF and RUSAGE_THREAD: the one thread's time, as timevals.
+    assert_eq!(w.call(pid, nr::GETRUSAGE, &[0, ru]), 0);
+    assert_eq!((tv(&mut w, ru), tv(&mut w, ru + 16)), ((1, 230_000), (0, 450_000)));
+    assert_eq!(w.call(pid, nr::GETRUSAGE, &[1, ru]), 0);
+    assert_eq!(tv(&mut w, ru), (1, 230_000));
+    assert_eq!(w.call(pid, nr::GETRUSAGE, &[(-1i64) as u64, ru]), 0);
+    assert_eq!((tv(&mut w, ru), tv(&mut w, ru + 16)), ((0, 0), (0, 0)), "no child collected yet");
+    assert_eq!(w.call(pid, nr::GETRUSAGE, &[7, ru]), -EINVAL);
+    // CPU clocks: user + system.
+    assert_eq!(w.call(pid, nr::CLOCK_GETTIME, &[2, ru]), 0);
+    assert_eq!(tv(&mut w, ru), (1, 680_000_000), "CLOCK_PROCESS_CPUTIME_ID");
+    assert_eq!(w.call(pid, nr::CLOCK_GETTIME, &[3, ru]), 0);
+    assert_eq!(tv(&mut w, ru), (1, 680_000_000), "CLOCK_THREAD_CPUTIME_ID");
+    // The child exits; its time stays with it until the parent collects it.
+    assert_eq!(w.sys(child, nr::EXIT_GROUP, &[0]), Out::Exit);
+    w.h.thread_time.remove(&(child as u64));
+    let ticks = |w: &mut World, p: Id| -> Vec<u64> {
+        let s = String::from_utf8(w.slurp(p, &format!("/proc/{child}/stat"))).unwrap();
+        let after = s.rsplit_once(") ").unwrap().1;
+        after.split(' ').skip(11).take(4).map(|f| f.parse().unwrap()).collect()
+    };
+    assert_eq!(ticks(&mut w, pid), [70, 30, 0, 0], "a zombie keeps its time in fields 14-17");
+    // wait4 hands over the child's rusage and adds it to the parent's
+    // children total.
+    let st = w.scratch(pid, 4096);
+    assert_eq!(w.call(pid, nr::WAIT4, &[child as u64, st, 0, ru]), i64::from(child));
+    assert_eq!((tv(&mut w, ru), tv(&mut w, ru + 16)), ((0, 700_000), (0, 300_000)));
+    assert_eq!(w.call(pid, nr::GETRUSAGE, &[(-1i64) as u64, ru]), 0);
+    assert_eq!((tv(&mut w, ru), tv(&mut w, ru + 16)), ((0, 700_000), (0, 300_000)));
+    let s = String::from_utf8(w.slurp(pid, "/proc/self/stat")).unwrap();
+    let f: Vec<&str> = s.rsplit_once(") ").unwrap().1.split(' ').skip(11).take(4).collect();
+    assert_eq!(f, ["123", "45", "70", "30"], "utime stime cutime cstime: {s}");
+    // times(2): the same four, in ticks; the result is ticks since boot.
+    w.h.now += 2_500 * MS;
+    assert_eq!(w.call(pid, nr::TIMES, &[ru]), (w.h.now / (10 * MS)) as i64);
+    assert_eq!((0..4).map(|i| w.u64_at(pid, ru + 8 * i)).collect::<Vec<_>>(), [123, 45, 70, 30]);
+    // /proc/stat: the cpu line is the sum of the cpuN lines.
+    w.h.cpu_times = vec![
+        CpuTime { user_ns: 100 * MS, system_ns: 20 * MS, idle_ns: 880 * MS },
+        CpuTime { user_ns: 0, system_ns: 10 * MS, idle_ns: 990 * MS },
+    ];
+    w.h.load = ([12, 205, 1000], 4321);
+    let s = String::from_utf8(w.slurp(pid, "/proc/stat")).unwrap();
+    let mut lines = s.lines();
+    assert_eq!(lines.next(), Some("cpu  10 0 3 187 0 0 0 0 0 0"), "{s}");
+    assert_eq!(lines.next(), Some("cpu0 10 0 2 88 0 0 0 0 0 0"));
+    assert_eq!(lines.next(), Some("cpu1 0 0 1 99 0 0 0 0 0 0"));
+    assert!(s.contains("\nctxt 4321\n") && s.contains("\nbtime "), "{s}");
+    assert!(String::from_utf8(w.slurp(pid, "/proc/loadavg")).unwrap().starts_with("0.12 2.05 10.00 "));
+    // With no accounting the host reports nothing: one zero line per CPU.
+    w.h.cpu_times.clear();
+    let s = String::from_utf8(w.slurp(pid, "/proc/stat")).unwrap();
+    assert_eq!(s.lines().filter(|l| l.starts_with("cpu")).count(), 5, "{s}");
+    assert!(s.starts_with("cpu  0 0 0 0 0 0 0 0 0 0\n"), "{s}");
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}

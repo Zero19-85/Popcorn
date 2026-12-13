@@ -23,6 +23,7 @@
 
 extern crate alloc;
 
+pub mod acct;
 pub mod agent;
 pub mod audit;
 pub mod budget;

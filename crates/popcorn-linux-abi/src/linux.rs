@@ -115,6 +115,45 @@ pub trait Host {
     /// Wake the mesh's data plane (a Ring-3 lane submitted). Cheap: may be
     /// called with the personality lock held.
     fn net_kick(&mut self) {}
+    /// CPU time of host thread `host` (the id given to [`Linux::attach`])
+    /// so far: user and system. Cheap: called with the personality lock held.
+    fn thread_time(&self, host: u64) -> CpuTime {
+        let _ = host;
+        CpuTime::default()
+    }
+    /// User, system and idle time of every online CPU since boot
+    /// (`/proc/stat`; empty: not measured).
+    fn cpu_times(&self) -> Vec<CpuTime> {
+        Vec::new()
+    }
+    /// The load average (1, 5, 15 minutes, in hundredths) and the context
+    /// switches since boot.
+    fn load(&self) -> ([u32; 3], u64) {
+        ([0; 3], 0)
+    }
+}
+
+/// CPU time, in nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuTime {
+    /// Ring-3 code.
+    pub user_ns: u64,
+    /// The kernel (system calls, faults, jobs; for a CPU, everything else
+    /// that was not idle).
+    pub system_ns: u64,
+    /// Halted with nothing to run (CPUs only).
+    pub idle_ns: u64,
+}
+
+impl CpuTime {
+    /// Field by field sum.
+    pub fn plus(self, o: Self) -> Self {
+        Self {
+            user_ns: self.user_ns + o.user_ns,
+            system_ns: self.system_ns + o.system_ns,
+            idle_ns: self.idle_ns + o.idle_ns,
+        }
+    }
 }
 
 /// Machine facts.
@@ -480,6 +519,10 @@ pub(crate) struct Proc {
     /// Remove as soon as it is a zombie (nobody will wait for it).
     pub autoreap: bool,
     pub start_ns: u64,
+    /// CPU time of its threads that exited.
+    pub cpu_exited: CpuTime,
+    /// CPU time of its reaped children (theirs and their own children's).
+    pub cpu_children: CpuTime,
     pub umask: u32,
     /// Frozen for a checkpoint: its threads park ([`crate::snap`]).
     pub frozen: bool,
@@ -682,6 +725,18 @@ impl<S: UserSpace> Linux<S> {
     /// Exit status of process `pid`, once it ended.
     pub fn exit_status(&self, pid: Id) -> Option<ExitStatus> {
         self.procs.get(&pid).and_then(|p| p.zombie)
+    }
+
+    /// CPU time of process `pid` (its live threads so far and those that
+    /// exited) and of its reaped children.
+    pub(crate) fn proc_cpu<H: Host<Space = S>>(&self, host: &H, pid: Id) -> (CpuTime, CpuTime) {
+        let Some(p) = self.procs.get(&pid) else { return Default::default() };
+        let live = p
+            .threads
+            .iter()
+            .filter_map(|t| self.threads.get(t).and_then(|t| t.host))
+            .fold(CpuTime::default(), |a, h| a.plus(host.thread_time(h)));
+        (p.cpu_exited.plus(live), p.cpu_children)
     }
 
     /// Forget a zombie started by the kernel (its status was collected).
@@ -932,6 +987,8 @@ impl<S: UserSpace> Linux<S> {
             vfork_parent: None,
             autoreap: false,
             start_ns: host.now_ns(),
+            cpu_exited: CpuTime::default(),
+            cpu_children: CpuTime::default(),
             umask: 0o022,
             frozen: false,
             win32: None,
@@ -1035,6 +1092,11 @@ impl<S: UserSpace> Linux<S> {
     /// last thread finishes the process.
     pub(crate) fn exit_thread<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id) {
         let Some(t) = self.threads.remove(&tid) else { return };
+        // Its CPU time stays with the process.
+        let time = t.host.map_or_else(CpuTime::default, |h| host.thread_time(h));
+        if let Some(p) = self.procs.get_mut(&t.pid) {
+            p.cpu_exited = p.cpu_exited.plus(time);
+        }
         self.finish_jobs(tid);
         match t.pending {
             Some(Pending { wait: Wait::Futex { key }, .. }) => {

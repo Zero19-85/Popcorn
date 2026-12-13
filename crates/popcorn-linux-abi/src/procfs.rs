@@ -102,15 +102,44 @@ pub(crate) fn open<S: UserSpace, H: Host<Space = S>>(
         "version" => format!("Linux version {RELEASE} (popcorn@popcorn) {VERSION}\n"),
         "mounts" => "popcornfs / popcornfs rw 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n".into(),
         "filesystems" => "\tpopcornfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\n".into(),
-        "loadavg" => format!("0.00 0.00 0.00 {}/{} {}\n", l.threads.len(), l.threads.len(), l.next_id - 1),
-        "stat" => format!(
-            "cpu  0 0 0 0 0 0 0 0 0 0\nbtime 0\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
-            l.stats.processes,
-            l.threads.len()
-        ),
+        "loadavg" => {
+            let ([a, b, c], _) = host.load();
+            let f = |x: u32| format!("{}.{:02}", x / 100, x % 100);
+            format!("{} {} {} {}/{} {}\n", f(a), f(b), f(c), l.threads.len(), l.threads.len(), l.next_id - 1)
+        }
+        "stat" => stat(l, host, &sys),
         _ => return Err(ENOENT),
     };
     Ok(Opened::File(text.into_bytes()))
+}
+
+/// `/proc/stat`: the `cpu` line is the sum of the `cpuN` lines (each in
+/// clock ticks, user / nice / system / idle / iowait / irq / softirq /
+/// steal / guest / guest_nice; only user, system and idle are measured).
+fn stat<S: UserSpace, H: Host<Space = S>>(l: &Linux<S>, host: &H, sys: &crate::linux::SystemInfo) -> String {
+    let mut cpus: Vec<[u64; 3]> = host
+        .cpu_times()
+        .iter()
+        .map(|t| [t.user_ns, t.system_ns, t.idle_ns].map(|ns| ns / crate::syscalls::TICK_NS))
+        .collect();
+    if cpus.is_empty() {
+        cpus = alloc::vec![[0; 3]; sys.cpus.max(1)];
+    }
+    let line = |name: &str, [u, sy, i]: [u64; 3]| format!("{name} {u} 0 {sy} {i} 0 0 0 0 0 0\n");
+    let sum = cpus.iter().fold([0u64; 3], |a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2]]);
+    let mut s = line("cpu ", sum);
+    for (i, c) in cpus.iter().enumerate() {
+        s.push_str(&line(&format!("cpu{i}"), *c));
+    }
+    let (_, ctxt) = host.load();
+    let btime = host.realtime_ns().saturating_sub(sys.uptime_ns) / 1_000_000_000;
+    let _ = write!(
+        s,
+        "intr 0\nctxt {ctxt}\nbtime {btime}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
+        l.stats.processes,
+        l.threads.len()
+    );
+    s
 }
 
 fn open_pid<S: UserSpace, H: Host<Space = S>>(
@@ -134,12 +163,18 @@ fn open_pid<S: UserSpace, H: Host<Space = S>>(
         "maps" => mm.map(|m| m.maps(&p.exe)).unwrap_or_default(),
         "stat" => {
             let state = if p.zombie.is_some() { 'Z' } else { 'R' };
-            let start = p.start_ns.saturating_sub(l.boot_ns) / 10_000_000;
+            let start = p.start_ns.saturating_sub(l.boot_ns) / crate::syscalls::TICK_NS;
+            let (own, kids) = l.proc_cpu(host, pid);
+            let t = |ns: u64| ns / crate::syscalls::TICK_NS;
             format!(
-                "{pid} ({}) {state} {} {pid} {pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {} 0 {start} {vsize} {rss} \
+                "{pid} ({}) {state} {} {pid} {pid} 0 -1 4194304 0 0 0 0 {} {} {} {} 20 0 {} 0 {start} {vsize} {rss} \
                  18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
                 p.comm,
                 p.ppid,
+                t(own.user_ns),
+                t(own.system_ns),
+                t(kids.user_ns),
+                t(kids.system_ns),
                 p.threads.len().max(1),
             )
         }

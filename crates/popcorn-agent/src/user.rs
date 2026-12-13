@@ -135,7 +135,12 @@ pub fn run_thread(mut ctx: UserContext, mut handler: Box<dyn UserHandler>) -> Us
             Step::Resume => {}
         }
         let Some(space) = handler.space() else { break };
-        step = match user::run(&mut ctx, &space) {
+        let t0 = popcorn_frame::cpu::rdtsc();
+        let exit = user::run(&mut ctx, &space);
+        // Ring 3 is preempted at every tick, so a run never spans a switch:
+        // all of it was this thread's, on this CPU.
+        sched::account_user(popcorn_frame::cpu::rdtsc().saturating_sub(t0));
+        step = match exit {
             Exit::Syscall => {
                 drop(space);
                 st.syscalls += 1;
