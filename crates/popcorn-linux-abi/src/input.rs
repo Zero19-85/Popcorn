@@ -79,6 +79,7 @@ pub mod code {
     pub const BTN_LEFT: u16 = 0x110;
     pub const BTN_RIGHT: u16 = 0x111;
     pub const BTN_MIDDLE: u16 = 0x112;
+    pub const KEY_ASSISTANT: u16 = 0x247;
     pub const KEY_MAX: u16 = 0x2ff;
 }
 
@@ -123,7 +124,9 @@ fn capabilities(dev: u8, ty: u16) -> Vec<u8> {
     match (dev, ty) {
         (KEYBOARD, 0) => set_bits(&mut b, [EV_SYN, EV_KEY, EV_MSC, EV_LED, EV_REP]),
         (MOUSE, 0) => set_bits(&mut b, [EV_SYN, EV_KEY, EV_REL]),
-        (KEYBOARD, EV_KEY) => set_bits(&mut b, 1..=248),
+        // Linux's keyboard range plus KEY_ASSISTANT (0x247), which a USB
+        // keyboard's Consumer-page report interface sends.
+        (KEYBOARD, EV_KEY) => set_bits(&mut b, (1..=248).chain([KEY_ASSISTANT])),
         (MOUSE, EV_KEY) => set_bits(&mut b, [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]),
         (MOUSE, EV_REL) => set_bits(&mut b, [REL_X, REL_Y, REL_WHEEL]),
         (KEYBOARD, EV_MSC) => set_bits(&mut b, [4]), // MSC_SCAN

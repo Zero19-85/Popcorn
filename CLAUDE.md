@@ -304,7 +304,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   IOMMU domain (`popcorn_usb::hw::attach`: refused without an enforcing IOMMU, fresh domain
   *before* bus mastering, IOVAs below 4 GiB for controllers without AC64, interrupter 0 on MSI-X
   entry 0 or MSI on CPU 0), BIOS handoff, reset, root ports enumerated; HID boot keyboards and
-  mice are read by the `usbd` thread. Devices behind hubs are not enumerated (hubs are listed).
+  mice (and Consumer-page media / assistant keys) are read by the `usbd` thread. Devices behind hubs are not enumerated (hubs are listed).
   Then `attest::init` (before storage: the volume key derives from the machine key): TPM probe,
   entropy (RDRAND, TSC jitter, TPM `GetRandom`), the **machine key** (TPM NV index
   `attest::NV_MACHINE_SEED`, created once; without persistent NV a per-boot key), the ML-DSA-65
@@ -694,8 +694,10 @@ crates/popcorn-net-mesh safe streaming mesh (host-tested against sim.rs: a simul
                         router, HwNic = either driver)
 crates/popcorn-usb      safe USB stack (host-tested against sim.rs: a simulated xHCI with keyboard, mouse, hub,
                         combo receiver and mass storage behind an IOMMU model): spec.rs = xHCI registers,
-                        TRBs, contexts (32/64-byte), USB descriptors (config walk -> HID boot interfaces, SS
-                        companions); ring.rs = producer rings (Link TRB + toggle cycle) and the event ring
+                        TRBs, contexts (32/64-byte), USB descriptors (config walk -> HID boot interfaces +
+                        HID report interfaces with their report descriptor length, SS companions);
+                        report.rs = bounded HID report-descriptor parser (short items, report IDs, array
+                        and variable fields; only the Consumer keys below are kept); ring.rs = producer rings (Link TRB + toggle cycle) and the event ring
                         (one-segment ERST, consumer cycle state, ERDP | EHB); xhci.rs = Xhci (USB Legacy
                         Support handoff + SMIs off, halt/HCRST/CNR, scratchpads, DCBAA, command ring,
                         interrupter 0, Supported Protocol ports, USB2 port reset / USB3 warm reset, Enable
@@ -703,7 +705,9 @@ crates/popcorn-usb      safe USB stack (host-tested against sim.rs: a simulated 
                         strings, SET_CONFIGURATION, SET_PROTOCOL(boot), SET_IDLE, Normal TRBs IOC|ISP, halted
                         endpoint reset + Set TR Dequeue, hot plug, every wait bounded, a timed-out command
                         marks the controller broken); hid.rs = boot keyboard diff -> Linux key codes (Linux's
-                        full hid_keyboard table: F13..F24, Menu, keypad extras, LANG keys) + US ASCII echo, boot mouse -> buttons / REL_X / REL_Y / wheel; hw.rs = frame binding
+                        full hid_keyboard table: F13..F24, Menu, keypad extras, LANG keys) + US ASCII echo,
+                        Consumer reports -> the six media keys + KEY_ASSISTANT, boot mouse -> buttons /
+                        REL_X / REL_Y / wheel; hw.rs = frame binding
                         (BAR 0, IOMMU DmaSpace below 4 GiB, MSI-X entry 0 or MSI)
 crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
@@ -812,7 +816,8 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # xHCI driver vs. a simulated controller + IOMMU model (handoff incl. forced,
                                # enumeration of keyboard/mouse/hub/combo/storage, EP0 size fix-up, stall
                                # recovery, ring wraps, hot plug, rogue DMA, wedged controller, shutdown), HID
-                               # boot report decoding, descriptor parsing, GOP simpledrm blits, FADT reset /
+                               # boot report decoding, descriptor parsing, HID report descriptors + Consumer
+                               # keys (fixtures written from the HID spec's layouts) + fuzzing, GOP simpledrm blits, FADT reset /
                                # PM1 blocks + DSDT `\_S5_`, the hand-assembled dynamic pair)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), xapic (-smp 4 with
@@ -1059,7 +1064,8 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   `Linux::shm_residue()` must be `(0, 0)` once every process is gone.
 - **Input** (`linux-abi/input.rs`): `/dev/input/event0` (keyboard) and `event1` (mouse), char
   13:64/65, gated by `Object::Input` READ at open: 24-byte `input_event` reads (per-description
-  queues of 1024), epoll, `EVIOCGVERSION/ID/NAME/PHYS/UNIQ/PROP/BIT/KEY/LED/GRAB/SCLOCKID`. While a
+  queues of 1024), epoll, `EVIOCGVERSION/ID/NAME/PHYS/UNIQ/PROP/BIT/KEY/LED/GRAB/SCLOCKID` (event0's keys: 1..=248 and
+  KEY_ASSISTANT 583). While a
   description grabs the keyboard (`EVIOCGRAB` on event0; `Linux::keyboard_grabbed`) typed text never
   reaches the terminal (no line, no echo, no ^C/^D) and the kernel's after-init key echo is off; the
   grab starts by discarding a half-typed line and ends on `EVIOCGRAB 0` or when its description
@@ -1428,13 +1434,19 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     TSC); a command that times out marks the controller *broken* (nothing more is sent). A
     stalled endpoint is reset and its dequeue pointer moved past the abandoned TRBs. PORTSC writes
     never set PED (RW1C: it would disable the port) and keep only PP/PIC/wake bits.
-  - Only HID boot interfaces are configured (keyboard: 8-byte reports diffed into Linux key
-    codes through Linux's `hid_keyboard` table (usages past 0x65 included: F13..F24 = 183..194;
-    a Copilot key is the chord LMeta + LShift + F23; Consumer-page keys such as KEY_ASSISTANT
-    need a report-protocol interface and are not read), error rollover ignored, typed text from `hid::typed`: US layout, Ctrl+letter as its
-    control character 0x01..0x1a, Ctrl+`[`/`\`/`]` and Esc as 0x1b/0x1c/0x1d/0x1b; mouse:
-    buttons + relative motion + wheel). Other devices and
-    hubs are listed and their slots released. Unplugging releases held keys and buttons first.
+  - Only HID interfaces are configured. Boot interfaces: keyboard 8-byte reports diffed into
+    Linux key codes through Linux's `hid_keyboard` table (usages past 0x65 included: F13..F24 =
+    183..194; a Copilot key is the chord LMeta + LShift + F23), error rollover ignored, typed text
+    from `hid::typed`: US layout, Ctrl+letter as its control character 0x01..0x1a,
+    Ctrl+`[`/`\`/`]` and Esc as 0x1b/0x1c/0x1d/0x1b; mouse: buttons + relative motion + wheel.
+    Report-protocol interfaces (after SET_CONFIGURATION: GET_DESCRIPTOR(Report), at most
+    `MAX_REPORT_INTERFACES` per device, a second Configure Endpoint) are kept only when
+    `report::parse_consumer` finds Consumer-page (0x0C) keys, and only seven are read: Mute,
+    Volume Down/Up, Next/Previous Track, Play/Pause and AL Context-aware Desktop Assistant
+    (0x1CB -> KEY_ASSISTANT 583, the Copilot key's report-protocol form); they arrive as keyboard
+    keys on event0. A malformed, oversized or key-less report descriptor releases that interface
+    only. Other devices and hubs are listed and their slots released. Unplugging releases held
+    keys and buttons first.
   - Input reaches `HID_QUEUE` (bounded, oldest dropped; `attestd` drains it only while a sealed
     session has the focus), the Linux personality (`usb::to_linux`: evdev events on
     `/dev/input/event0` keyboard / `event1` mouse, each device's run closed by `SYN_REPORT`, and

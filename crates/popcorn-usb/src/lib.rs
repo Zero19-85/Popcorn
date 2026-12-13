@@ -10,6 +10,9 @@
 //!   into Linux key codes + an ASCII echo) and mice (buttons, relative
 //!   motion, wheel), read from interrupt-IN endpoints. The kernel stamps
 //!   each event with the TSC on arrival and feeds it to the attestor.
+//! * [`report`]: a bounded HID report-descriptor parser that finds the
+//!   Consumer page keys of report-protocol interfaces (the assistant key and
+//!   media keys), which [`hid::Consumer`] decodes.
 //! * [`ring`]: producer rings (command + transfer, Link TRB with toggle
 //!   cycle) and the event ring (ERST, consumer cycle state, ERDP + EHB).
 //! * [`spec`]: register offsets, TRB / context / descriptor encodings.
@@ -30,6 +33,7 @@ extern crate alloc;
 
 pub mod hid;
 pub mod hw;
+pub mod report;
 pub mod ring;
 #[cfg(test)]
 mod sim;

@@ -94,7 +94,12 @@ fn enumerates_root_ports() {
     // Boot protocol and idle on every boot interface (the mouse stalls
     // SET_IDLE: endpoint reset, enumeration continues).
     assert_eq!(sim.device(4).expect("combo").boot_protocol, vec![0, 1]);
-    assert_eq!(sim.device(1).expect("kbd").boot_protocol, vec![0], "non-boot HID interface skipped");
+    assert_eq!(
+        sim.device(1).expect("kbd").boot_protocol,
+        vec![0],
+        "the report-protocol interface (its report descriptor stalls) is released"
+    );
+    assert_eq!(kbd.consumer, 0);
     assert!(sim.device(2).expect("mouse").idle_set.is_empty());
     let s = x.stats();
     assert!(s.endpoint_resets >= 1, "SET_IDLE stall recovered");
@@ -495,4 +500,247 @@ fn copilot_key_reports_meta_shift_f23() {
     k.report(&[0x0a, 0, 0x72, 0, 0, 0, 0, 0], &mut out);
     k.release_all(&mut out);
     assert_eq!(presses(&out), [(125, 1), (42, 1), (193, 1), (42, 0), (125, 0), (193, 0)]);
+}
+
+// ---- Consumer page keys (report-protocol interfaces) ----
+//
+// The report descriptors below are written by hand from the layouts the HID
+// specification and HID Usage Tables give for consumer controls (not dumped
+// from a device): a standalone consumer control reporting one 16-bit usage
+// as an array, and a combo receiver whose keyboard, consumer and system
+// control collections share one interface behind report IDs, its consumer
+// keys as one-bit variables.
+
+/// Consumer Control (Application): one 16-bit array slot, usages 0..=0x3FF.
+const CONSUMER_ARRAY: &[u8] = &[
+    0x05, 0x0c, // Usage Page (Consumer)
+    0x09, 0x01, // Usage (Consumer Control)
+    0xa1, 0x01, // Collection (Application)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x26, 0xff, 0x03, //   Logical Maximum (1023)
+    0x19, 0x00, //   Usage Minimum (0)
+    0x2a, 0xff, 0x03, //   Usage Maximum (1023)
+    0x75, 0x10, //   Report Size (16)
+    0x95, 0x01, //   Report Count (1)
+    0x81, 0x00, //   Input (Data, Array, Absolute)
+    0xc0, // End Collection
+];
+
+/// A combo receiver: keyboard (ID 1), consumer keys as eight one-bit
+/// variables (ID 2: Play/Pause, Next, Previous, Mute, Volume Up, Volume
+/// Down, the assistant key, Stop), system control (ID 3).
+const COMBO_WITH_IDS: &[u8] = &[
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01, // Generic Desktop, Keyboard, Application, ID 1
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, // modifiers
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01, // reserved byte
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, // keys
+    0xc0, //
+    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02, // Consumer, Consumer Control, Application, ID 2
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, // 8 x 1 bit, 0..1
+    0x09, 0xcd, 0x09, 0xb5, 0x09, 0xb6, 0x09, 0xe2, 0x09, 0xe9, 0x09, 0xea, // Play/Pause .. Volume Down
+    0x0a, 0xcb, 0x01, // Usage (AL Context-aware Desktop Assistant)
+    0x09, 0xb7, // Usage (Stop): not mapped
+    0x81, 0x02, // Input (Data, Variable, Absolute)
+    0xc0, //
+    0x05, 0x01, 0x09, 0x80, 0xa1, 0x01, 0x85, 0x03, // Generic Desktop, System Control, Application, ID 3
+    0x19, 0x81, 0x29, 0x83, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x95, 0x05, 0x81, 0x01, //
+    0xc0,
+];
+
+#[test]
+fn a_standalone_consumer_control_reports_the_assistant_key() {
+    use crate::report::{Usages, parse_consumer};
+    let map = parse_consumer(CONSUMER_ARRAY).expect("parsed");
+    assert!(!map.ids);
+    assert_eq!(map.fields.len(), 1);
+    let f = &map.fields[0];
+    assert_eq!((f.offset, f.size, f.count, f.variable), (0, 16, 1, false));
+    assert_eq!((f.logical_min, f.logical_max, &f.usages), (0, 1023, &Usages::Range(0, 0x3ff)));
+    let mut c = hid::Consumer::new(map);
+    let mut out = Vec::new();
+    c.report(&[0xcb, 0x01], &mut out);
+    c.report(&[0xcb, 0x01], &mut out); // repeated: no new event
+    c.report(&[0xe9, 0x00], &mut out); // the assistant key up, Volume Up down
+    c.report(&[0x00, 0x00], &mut out);
+    c.report(&[0xb7, 0x00], &mut out); // Stop: not mapped
+    assert_eq!(keys(&out), vec![(583, 1), (583, 0), (115, 1), (115, 0)]);
+    assert!(out.iter().all(|i| i.ascii.is_none() && i.raw.device == Device::Keyboard), "keys only, no text");
+}
+
+#[test]
+fn a_combo_receiver_with_report_ids_keeps_only_its_consumer_collection() {
+    use crate::report::{Usages, parse_consumer};
+    let map = parse_consumer(COMBO_WITH_IDS).expect("parsed");
+    assert!(map.ids);
+    assert_eq!(map.fields.len(), 1, "keyboard and system control fields are not kept");
+    let f = &map.fields[0];
+    assert_eq!((f.report_id, f.offset, f.size, f.count, f.variable), (2, 0, 1, 8, true));
+    assert_eq!(f.usages, Usages::List(vec![0xcd, 0xb5, 0xb6, 0xe2, 0xe9, 0xea, 0x1cb, 0xb7]));
+    let mut c = hid::Consumer::new(map);
+    let mut out = Vec::new();
+    c.report(&[2, 0b0100_0000], &mut out); // the assistant key
+    c.report(&[1, 0x02, 0, 0x04, 0, 0, 0, 0, 0], &mut out); // the keyboard collection: ignored
+    c.report(&[3, 0x01], &mut out); // system control: ignored
+    c.report(&[2, 0b0101_0001], &mut out); // + Play/Pause, Volume Up
+    c.report(&[2, 0b1000_0000], &mut out); // all up; Stop is not mapped
+    c.report(&[2, 0b0000_1110], &mut out); // Next, Previous, Mute
+    c.report(&[0, 0xff], &mut out); // report ID 0: refused
+    assert_eq!(c.refused, 1);
+    assert_eq!(
+        keys(&out),
+        vec![(583, 1), (164, 1), (115, 1), (583, 0), (164, 0), (115, 0), (163, 1), (165, 1), (113, 1)]
+    );
+    out.clear();
+    c.release_all(&mut out);
+    assert_eq!(keys(&out), vec![(163, 0), (165, 0), (113, 0)], "held keys released");
+    for (u, k) in hid::CONSUMER_KEYS {
+        assert_eq!(hid::consumer_key(u), k);
+    }
+    assert_eq!(hid::consumer_key(0xb7), 0);
+}
+
+#[test]
+fn hostile_report_descriptors_are_refused_without_panicking() {
+    use crate::report::{MAX_REPORT_DESC, ReportError as E, parse_consumer};
+    let body = |items: &[u8]| -> Vec<u8> { [&[0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01][..], items, &[0xc0]].concat() };
+    let input = [0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x09, 0xcd, 0x81, 0x02];
+    assert!(parse_consumer(&body(&input)).is_ok(), "the well-formed base case");
+    let cases: Vec<(Vec<u8>, E)> = vec![
+        (CONSUMER_ARRAY[..CONSUMER_ARRAY.len() - 4].to_vec(), E::Truncated),
+        (vec![0x05, 0x0c, 0x26, 0xff], E::Truncated),
+        (body(&[0xfe, 0x02, 0x00, 0x00, 0x00]), E::Unsupported),
+        (body(&[0xa4]), E::Unsupported), // Push
+        (vec![0xc0], E::Unbalanced),
+        (CONSUMER_ARRAY[..CONSUMER_ARRAY.len() - 1].to_vec(), E::Unbalanced),
+        ([[0xa1u8, 0x00]; 9].concat(), E::TooDeep),
+        (body(&[0x85, 0x00]), E::BadValue), // report ID 0
+        (body(&[0x75, 0x00, 0x95, 0x01, 0x09, 0xcd, 0x81, 0x02]), E::BadValue),
+        (body(&[0x75, 0x21, 0x95, 0x01, 0x09, 0xcd, 0x81, 0x02]), E::BadValue),
+        (body(&[0x75, 0x20, 0x96, 0xff, 0xff, 0x09, 0xcd, 0x81, 0x02]), E::TooBig),
+        (body(&[0x75, 0x08, 0x95, 0x41, 0x09, 0xcd, 0x81, 0x02]), E::TooBig), // 65 bytes
+        (body(&[0x75, 0x01, 0x95, 0x01, 0x09, 0xcd, 0x81, 0x02, 0x85, 0x02, 0x81, 0x02]), E::BadValue),
+        (vec![0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xc0], E::NoConsumerKeys),
+        (body(&[0x75, 0x01, 0x95, 0x01, 0x09, 0xcd, 0x81, 0x03]), E::NoConsumerKeys), // constant
+        (vec![0x00; MAX_REPORT_DESC + 1], E::TooLong),
+    ];
+    for (i, (desc, want)) in cases.iter().enumerate() {
+        assert_eq!(parse_consumer(desc), Err(*want), "case {i}: {desc:02x?}");
+    }
+    // Arbitrary bytes, and arbitrary reports through whatever parses:
+    // never a panic.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut parsed = 0;
+    for round in 0..20_000 {
+        let len = (next() % 64) as usize;
+        let mut d: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        if round % 2 == 0 {
+            d.splice(0..0, COMBO_WITH_IDS[..(next() as usize % COMBO_WITH_IDS.len())].iter().copied());
+        }
+        if let Ok(map) = parse_consumer(&d) {
+            parsed += 1;
+            let mut c = hid::Consumer::new(map);
+            let mut out = Vec::new();
+            for _ in 0..8 {
+                let r: Vec<u8> = (0..(next() % 70) as usize).map(|_| next() as u8).collect();
+                c.report(&r, &mut out);
+            }
+            c.release_all(&mut out);
+            assert!(out.iter().all(|i| i.raw.code != 0));
+        }
+    }
+    assert!(parsed > 0, "some random descriptors parse");
+}
+
+#[test]
+fn a_keyboard_with_a_consumer_interface_reports_key_assistant() {
+    let sim = Sim::new();
+    sim.unplug(1);
+    sim.plug(1, SimDevice::assistant_keyboard(CONSUMER_ARRAY, 2));
+    let (mut x, _) = bring_up(&sim);
+    assert_eq!(x.enumerate(), 5);
+    let kbd = x.devices().find(|d| d.port == 1).cloned().expect("keyboard");
+    assert_eq!((kbd.keyboards, kbd.mice, kbd.consumer), (1, 0, 1));
+    assert_eq!(kbd.kind(), "keyboard");
+    let dev = sim.device(1).expect("dev");
+    assert_eq!(dev.boot_protocol, vec![0], "SET_PROTOCOL only on the boot interface");
+    assert_eq!(dev.idle_set, vec![0, 1], "SET_IDLE on both");
+    let report_req = (0x81, spec::usb::GET_DESCRIPTOR, 0x2200, 1);
+    assert!(sim.0.borrow().requests.contains(&report_req), "report descriptor read from interface 1");
+    let d = x.find(true).expect("keyboard");
+    assert_eq!(x.endpoint_state(d, 1), Some(1), "the consumer endpoint runs");
+    assert_eq!(x.pages(), x.dma().mapped_pages());
+    let mut out = Vec::new();
+    x.service(&mut out);
+    out.clear();
+    // The assistant key, then a letter on the boot interface, then up.
+    sim.report(1, 0x82, &[0xcb, 0x01]);
+    x.service(&mut out);
+    sim.report(1, 0x81, &[0, 0, 0x04, 0, 0, 0, 0, 0]);
+    x.service(&mut out);
+    sim.report(1, 0x82, &[0x00, 0x00]);
+    x.service(&mut out);
+    assert_eq!(keys(&out), vec![(583, 1), (30, 1), (583, 0)]);
+    assert_eq!(text(&out), b"a", "the assistant key types nothing");
+    // Unplugged with the assistant key held: released.
+    sim.report(1, 0x82, &[0xcb, 0x01]);
+    x.service(&mut out);
+    out.clear();
+    let before = x.dma().mapped_pages();
+    sim.unplug(1);
+    x.service(&mut out);
+    assert_eq!(keys(&out), vec![(30, 0), (583, 0)]);
+    // input + output + data, EP0 ring, two HID rings + buffers.
+    assert_eq!(x.dma().mapped_pages(), before - 8);
+    assert_eq!(x.pages(), x.dma().mapped_pages());
+    let hc = sim.0.borrow();
+    assert!(hc.faults.is_empty(), "IOMMU faults: {:x?}", hc.faults);
+}
+
+#[test]
+fn a_malformed_consumer_interface_is_released_and_the_keyboard_works() {
+    let sim = Sim::new();
+    sim.unplug(1);
+    sim.plug(1, SimDevice::assistant_keyboard(&CONSUMER_ARRAY[..CONSUMER_ARRAY.len() - 1], 2));
+    let (mut x, _) = bring_up(&sim);
+    x.enumerate();
+    let kbd = x.devices().find(|d| d.port == 1).cloned().expect("keyboard");
+    assert_eq!((kbd.keyboards, kbd.consumer), (1, 0));
+    assert_eq!(x.pages(), x.dma().mapped_pages(), "nothing of the refused interface is held");
+    let mut out = Vec::new();
+    x.service(&mut out);
+    out.clear();
+    sim.report(1, 0x81, &[0, 0, 0x05, 0, 0, 0, 0, 0]);
+    x.service(&mut out);
+    assert_eq!(text(&out), b"b");
+    assert!(sim.0.borrow().faults.is_empty());
+}
+
+#[test]
+fn a_consumer_only_device_is_read_too() {
+    let sim = Sim::new();
+    sim.unplug(1);
+    let mut remote = SimDevice::assistant_keyboard(COMBO_WITH_IDS, 8);
+    remote.interfaces.remove(0);
+    remote.report_descs = [(0u8, COMBO_WITH_IDS.to_vec())].into_iter().collect();
+    sim.plug(1, remote);
+    let (mut x, _) = bring_up(&sim);
+    x.enumerate();
+    let dev = x.devices().find(|d| d.port == 1).cloned().expect("device");
+    assert_eq!((dev.keyboards, dev.mice, dev.consumer), (0, 0, 1));
+    assert_eq!(dev.kind(), "consumer keys");
+    let mut out = Vec::new();
+    x.service(&mut out);
+    out.clear();
+    sim.report(1, 0x82, &[2, 0b0100_0000]);
+    x.service(&mut out);
+    sim.report(1, 0x82, &[2, 0]);
+    x.service(&mut out);
+    assert_eq!(keys(&out), vec![(583, 1), (583, 0)]);
+    assert_eq!(x.pages(), x.dma().mapped_pages());
 }

@@ -425,6 +425,10 @@ pub mod usb {
     pub const ENDPOINT: u8 = 5;
     /// SuperSpeed endpoint companion descriptor type.
     pub const SS_COMPANION: u8 = 48;
+    /// HID class descriptor type (inside the configuration).
+    pub const HID: u8 = 0x21;
+    /// HID report descriptor type (`GET_DESCRIPTOR` to the interface).
+    pub const REPORT: u8 = 0x22;
 
     /// Hub class.
     pub const CLASS_HUB: u8 = 9;
@@ -511,15 +515,19 @@ impl DeviceDescriptor {
     }
 }
 
-/// An interrupt-IN endpoint of a HID boot interface.
+/// An interrupt-IN endpoint of a HID interface: a boot keyboard or mouse,
+/// or a report-protocol interface (`protocol` 0; read through its report
+/// descriptor).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BootInterface {
     /// Interface number.
     pub interface: u8,
     /// Alternate setting.
     pub alternate: u8,
-    /// Boot protocol: 1 keyboard, 2 mouse.
+    /// Boot protocol: 1 keyboard, 2 mouse; 0 a report-protocol interface.
     pub protocol: u8,
+    /// Report descriptor length from the HID class descriptor (0: none).
+    pub report_len: u16,
     /// Endpoint address (0x8N).
     pub endpoint: u8,
     /// wMaxPacketSize (bits 10:0).
@@ -538,6 +546,10 @@ pub struct Configuration {
     /// HID boot keyboards and mice (alternate setting 0, an interrupt-IN
     /// endpoint each), at most [`MAX_BOOT_INTERFACES`].
     pub boot: alloc::vec::Vec<BootInterface>,
+    /// Other HID interfaces (report protocol: subclass 0, or a boot
+    /// subclass that is neither keyboard nor mouse) with an interrupt-IN
+    /// endpoint and a report descriptor, at most [`MAX_REPORT_INTERFACES`].
+    pub report: alloc::vec::Vec<BootInterface>,
     /// Class of the first interface (for the log).
     pub first_class: u8,
     /// Interfaces described.
@@ -546,6 +558,8 @@ pub struct Configuration {
 
 /// Boot interfaces used per device (combo receivers have two or three).
 pub const MAX_BOOT_INTERFACES: usize = 4;
+/// Report-protocol interfaces read per device (consumer keys).
+pub const MAX_REPORT_INTERFACES: usize = 2;
 
 impl Configuration {
     /// Walk a full configuration descriptor. Malformed lengths end the
@@ -560,6 +574,8 @@ impl Configuration {
         // The current interface: (number, alternate, class, subclass, protocol).
         let mut iface: Option<(u8, u8, u8, u8, u8)> = None;
         let mut taken_for_iface = false;
+        // Its HID class descriptor's report descriptor length.
+        let mut report_len = 0u16;
         while at + 2 <= total {
             let len = usize::from(b[at]);
             if len < 2 || at + len > total {
@@ -576,37 +592,56 @@ impl Configuration {
                     }
                     iface = Some((d[2], d[3], d[5], d[6], d[7]));
                     taken_for_iface = false;
+                    report_len = 0;
+                }
+                usb::HID if len >= 6 => {
+                    // bNumDescriptors entries of (type, length) from byte 6.
+                    let entries = usize::from(d[5]);
+                    for e in d[6..].as_chunks::<3>().0.iter().take(entries) {
+                        if e[0] == usb::REPORT && report_len == 0 {
+                            report_len = u16::from_le_bytes([e[1], e[2]]);
+                        }
+                    }
                 }
                 usb::ENDPOINT if len >= 7 => {
                     if let Some((num, alt, class, sub, proto)) = iface
                         && class == usb::CLASS_HID
-                        && sub == 1
-                        && (proto == 1 || proto == 2)
                         && alt == 0
                         && !taken_for_iface
                         && d[2] & 0x80 != 0
                         && d[3] & 3 == 3
-                        && c.boot.len() < MAX_BOOT_INTERFACES
                     {
+                        let boot = sub == 1 && (proto == 1 || proto == 2);
                         let max_packet = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
-                        if max_packet > 0 {
-                            c.boot.push(BootInterface {
-                                interface: num,
-                                alternate: alt,
-                                protocol: proto,
-                                endpoint: d[2],
-                                max_packet,
-                                interval: d[6],
-                                burst: 0,
-                            });
+                        let ep = BootInterface {
+                            interface: num,
+                            alternate: alt,
+                            protocol: if boot { proto } else { 0 },
+                            report_len,
+                            endpoint: d[2],
+                            max_packet,
+                            interval: d[6],
+                            burst: 0,
+                        };
+                        if max_packet == 0 {
+                        } else if boot && c.boot.len() < MAX_BOOT_INTERFACES {
+                            c.boot.push(ep);
+                            taken_for_iface = true;
+                        } else if !boot && report_len > 0 && c.report.len() < MAX_REPORT_INTERFACES {
+                            c.report.push(ep);
                             taken_for_iface = true;
                         }
                     }
                 }
                 usb::SS_COMPANION if len >= 6 => {
-                    if let Some(last) = c.boot.last_mut()
+                    let current = iface.map(|i| i.0);
+                    let last = match (c.boot.last(), c.report.last()) {
+                        (_, Some(r)) if Some(r.interface) == current => c.report.last_mut(),
+                        (Some(b), _) if Some(b.interface) == current => c.boot.last_mut(),
+                        _ => None,
+                    };
+                    if let Some(last) = last
                         && taken_for_iface
-                        && iface.is_some_and(|i| i.0 == last.interface)
                     {
                         last.burst = d[2].min(15);
                     }

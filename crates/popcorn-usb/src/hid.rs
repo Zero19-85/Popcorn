@@ -3,7 +3,10 @@
 //! mouse reports into buttons and relative motion, and the US-layout
 //! text typed (for the terminal and the kernel console's echo): printable
 //! ASCII, Enter, Backspace, Tab, Esc, and control characters for
-//! Ctrl+letter (`^C`, `^D`, `^U`, ...).
+//! Ctrl+letter (`^C`, `^D`, `^U`, ...). Also the Consumer page keys of a
+//! report-protocol interface ([`Consumer`], laid out by
+//! [`crate::report`]): the assistant key and six media keys, as keyboard
+//! key events with no text.
 
 use alloc::vec::Vec;
 
@@ -35,6 +38,39 @@ pub mod code {
     pub const KEY_F23: u16 = 193;
     /// `KEY_F24` (usage 0x73).
     pub const KEY_F24: u16 = 194;
+    /// `KEY_MUTE`.
+    pub const KEY_MUTE: u16 = 113;
+    /// `KEY_VOLUMEDOWN`.
+    pub const KEY_VOLUMEDOWN: u16 = 114;
+    /// `KEY_VOLUMEUP`.
+    pub const KEY_VOLUMEUP: u16 = 115;
+    /// `KEY_NEXTSONG`.
+    pub const KEY_NEXTSONG: u16 = 163;
+    /// `KEY_PLAYPAUSE`.
+    pub const KEY_PLAYPAUSE: u16 = 164;
+    /// `KEY_PREVIOUSSONG`.
+    pub const KEY_PREVIOUSSONG: u16 = 165;
+    /// `KEY_ASSISTANT` (Consumer usage 0x1CB, AL Context-aware Desktop
+    /// Assistant).
+    pub const KEY_ASSISTANT: u16 = 583;
+}
+
+/// The Consumer page usages read, with their Linux key codes (as
+/// `hid-input.c` maps them).
+pub const CONSUMER_KEYS: [(u16, u16); 7] = [
+    (0x0b5, code::KEY_NEXTSONG),
+    (0x0b6, code::KEY_PREVIOUSSONG),
+    (0x0cd, code::KEY_PLAYPAUSE),
+    (0x0e2, code::KEY_MUTE),
+    (0x0e9, code::KEY_VOLUMEUP),
+    (0x0ea, code::KEY_VOLUMEDOWN),
+    (0x1cb, code::KEY_ASSISTANT),
+];
+
+/// Linux key code of Consumer page usage `u`; 0 for every usage not in
+/// [`CONSUMER_KEYS`] (not reported).
+pub fn consumer_key(u: u16) -> u16 {
+    CONSUMER_KEYS.iter().find(|&&(usage, _)| usage == u).map_or(0, |&(_, k)| k)
 }
 
 /// Linux key codes of the eight modifier bits (LCtrl, LShift, LAlt, LMeta,
@@ -237,5 +273,88 @@ impl Mouse {
     /// Release held buttons (the device went away).
     pub fn release_all(&mut self, out: &mut Vec<Input>) {
         self.report(&[0, 0, 0], out);
+    }
+}
+
+/// Consumer keys held at once per interface (more are ignored until some
+/// are released).
+pub const MAX_CONSUMER_HELD: usize = 16;
+
+/// Consumer page keys of a report-protocol interface between reports.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Consumer {
+    map: crate::report::ConsumerMap,
+    /// (report ID, Linux key code) held.
+    held: Vec<(u8, u16)>,
+    /// Reports refused (a report ID of 0 where IDs are used, empty).
+    pub refused: u64,
+}
+
+impl Consumer {
+    /// A decoder for the fields `map` describes.
+    pub fn new(map: crate::report::ConsumerMap) -> Self {
+        Self { map, held: Vec::new(), refused: 0 }
+    }
+
+    /// Decode one input report: the keys of its report ID whose state
+    /// changed, releases first, then presses (no text). Reports of other
+    /// IDs (a combo's keyboard or mouse collection) change nothing.
+    pub fn report(&mut self, r: &[u8], out: &mut Vec<Input>) {
+        let (id, data) = if self.map.ids {
+            match r.split_first() {
+                Some((&id, rest)) if id != 0 => (id, rest),
+                _ => {
+                    self.refused += 1;
+                    return;
+                }
+            }
+        } else {
+            (0, r)
+        };
+        if !self.map.fields.iter().any(|f| f.report_id == id) {
+            return;
+        }
+        let mut usages = Vec::new();
+        for f in self.map.fields.iter().filter(|f| f.report_id == id) {
+            f.held(data, &mut usages);
+        }
+        let mut now: Vec<u16> = Vec::new();
+        for k in usages.into_iter().map(consumer_key) {
+            if k != 0 && !now.contains(&k) {
+                now.push(k);
+            }
+        }
+        self.apply(id, &now, out);
+    }
+
+    fn apply(&mut self, id: u8, now: &[u16], out: &mut Vec<Input>) {
+        let key = |code: u16, value: i32| Input {
+            raw: RawInput { device: Device::Keyboard, kind: Kind::Key, code, value },
+            ascii: None,
+        };
+        let mut i = 0;
+        while i < self.held.len() {
+            let (rid, k) = self.held[i];
+            if rid == id && !now.contains(&k) {
+                out.push(key(k, 0));
+                self.held.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        for &k in now {
+            if !self.held.contains(&(id, k)) && self.held.len() < MAX_CONSUMER_HELD {
+                out.push(key(k, 1));
+                self.held.push((id, k));
+            }
+        }
+    }
+
+    /// Release everything held (the device went away).
+    pub fn release_all(&mut self, out: &mut Vec<Input>) {
+        let ids: Vec<u8> = self.held.iter().map(|h| h.0).collect();
+        for id in ids {
+            self.apply(id, &[], out);
+        }
     }
 }

@@ -938,6 +938,50 @@ fn ring3_raw_lanes_nic_info_and_policy() {
     w.assert_no_leaks();
 }
 
+/// The Consumer-page keys a USB keyboard's report interface sends (the six
+/// media keys and KEY_ASSISTANT = 583, past the 1..=248 keyboard range) are
+/// keys event0 has: `EVIOCGBIT(EV_KEY)` lists them, they read back as typed
+/// and `EVIOCGKEY` shows KEY_ASSISTANT while it is held.
+#[test]
+fn evdev_keyboard_has_consumer_keys() {
+    use crate::input::KEYBOARD;
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let kbd = w.open(pid, "/dev/input/event0", O_NONBLOCK) as u64;
+    let buf = w.scratch(pid, 4096);
+    let ioc = |dir: u64, nr: u64, size: u64| dir << 30 | size << 16 | u64::from(b'E') << 8 | nr;
+    assert_eq!(w.call(pid, nr::IOCTL, &[kbd, ioc(2, 0x21, 96), buf]), 96, "EVIOCGBIT(EV_KEY)");
+    let bits = w.peek(pid, buf, 96);
+    let has = |code: u16| bits[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+    for code in [113, 114, 115, 163, 164, 165, 583] {
+        assert!(has(code), "event0 lacks key {code}");
+    }
+    assert!(!has(582) && !has(584), "only KEY_ASSISTANT past 248");
+    w.l.input_event(&mut w.h, KEYBOARD, 1, 583, 1);
+    w.l.input_event(&mut w.h, KEYBOARD, 0, 0, 0);
+    w.pump();
+    assert_eq!(w.call(pid, nr::IOCTL, &[kbd, ioc(2, 0x18, 96), buf]), 96, "EVIOCGKEY");
+    let held = w.peek(pid, buf, 96);
+    assert_eq!(held[72], 1 << 7, "KEY_ASSISTANT held");
+    let typed = [(583, 0), (115, 1), (115, 0), (164, 1), (164, 0)];
+    for (code, value) in typed {
+        w.l.input_event(&mut w.h, KEYBOARD, 1, code, value);
+        w.l.input_event(&mut w.h, KEYBOARD, 0, 0, 0);
+        w.pump();
+    }
+    assert_eq!(w.call(pid, nr::READ, &[kbd, buf, 24 * 12]), 24 * 12);
+    let e = w.peek(pid, buf, 24 * 12);
+    let keys: Vec<(u16, i32)> =
+        e.chunks(24).filter(|c| g16(c, 16) == 1).map(|c| (g16(c, 18), g32(c, 20) as i32)).collect();
+    assert_eq!(keys, [(583, 1), (583, 0), (115, 1), (115, 0), (164, 1), (164, 0)]);
+    assert_eq!(w.call(pid, nr::IOCTL, &[kbd, ioc(2, 0x18, 96), buf]), 96, "EVIOCGKEY");
+    assert!(w.peek(pid, buf, 96).iter().all(|&b| b == 0), "nothing held");
+    assert_eq!(w.call(pid, nr::CLOSE, &[kbd]), 0);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
 /// F13..F24 (and Power, KP=) are keys event0 has: `EVIOCGBIT(EV_KEY)` lists
 /// them and the "Copilot" chord (LMeta + LShift + F23) reads back as is.
 #[test]

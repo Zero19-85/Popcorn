@@ -4,8 +4,9 @@
 //! against ERDP), transfer rings with Link TRBs, device contexts written
 //! back, USB2 port reset / USB3 link training, legacy support handoff,
 //! scratchpads, and devices: boot keyboards and mice (one stalls
-//! SET_IDLE, one needs its EP0 packet size fixed), a hub, a combo receiver
-//! and a mass-storage stick. Every device access to memory goes through
+//! SET_IDLE, one needs its EP0 packet size fixed), a keyboard with a
+//! consumer-control interface (report descriptor answered per interface),
+//! a hub, a combo receiver and a mass-storage stick. Every device access to memory goes through
 //! the IOMMU model: an IOVA the driver did not map is a fault, never a
 //! read or write.
 
@@ -44,6 +45,8 @@ pub struct SimDevice {
     pub idle_set: Vec<u8>,
     /// Reports waiting per endpoint address.
     pub reports: BTreeMap<u8, VecDeque<Vec<u8>>>,
+    /// HID report descriptors per interface number (others stall).
+    pub report_descs: BTreeMap<u8, Vec<u8>>,
 }
 
 impl SimDevice {
@@ -54,6 +57,21 @@ impl SimDevice {
         let mut m = Self::new(1, 64, 0x046d, 0xc077, 0, "USB Optical Mouse", vec![(3, 1, 2, 0x81, 4, 10)]);
         m.stall_set_idle = true;
         m
+    }
+    /// A boot keyboard whose second interface is a consumer control
+    /// (report protocol) described by `desc`.
+    pub fn assistant_keyboard(desc: &[u8], max_packet: u16) -> Self {
+        let mut k = Self::new(
+            1,
+            8,
+            0x1234,
+            0x5678,
+            0,
+            "AI Keyboard",
+            vec![(3, 1, 1, 0x81, 8, 10), (3, 0, 0, 0x82, max_packet, 10)],
+        );
+        k.report_descs.insert(1, desc.to_vec());
+        k
     }
     pub fn combo() -> Self {
         Self::new(1, 8, 0x046d, 0xc52b, 0, "Unifying Receiver", vec![(3, 1, 1, 0x81, 8, 8), (3, 1, 2, 0x82, 8, 2)])
@@ -87,6 +105,7 @@ impl SimDevice {
             boot_protocol: Vec::new(),
             idle_set: Vec::new(),
             reports: BTreeMap::new(),
+            report_descs: BTreeMap::new(),
         }
     }
 
@@ -106,7 +125,8 @@ impl SimDevice {
         for (i, &(class, sub, proto, ep, mp, interval)) in self.interfaces.iter().enumerate() {
             body.extend_from_slice(&[9, usb::INTERFACE, i as u8, 0, 1, class, sub, proto, 0]);
             if class == 3 {
-                body.extend_from_slice(&[9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0]); // HID descriptor
+                let len = self.report_descs.get(&(i as u8)).map_or(63, |d| d.len() as u16).to_le_bytes();
+                body.extend_from_slice(&[9, 0x21, 0x11, 0x01, 0, 1, 0x22, len[0], len[1]]); // HID descriptor
             }
             let attr = if class == 8 { 2 } else { 3 };
             body.extend_from_slice(&[7, usb::ENDPOINT, ep, attr]);
@@ -866,6 +886,9 @@ impl Hc {
                     usb::STRING => dev.string(value as u8).ok_or(cc::STALL),
                     _ => Err(cc::STALL),
                 },
+                (0x81, usb::GET_DESCRIPTOR) if (value >> 8) as u8 == usb::REPORT && dev.configured != 0 => {
+                    dev.report_descs.get(&(index as u8)).cloned().ok_or(cc::STALL)
+                }
                 (0x00, usb::SET_CONFIGURATION) => {
                     dev.configured = value as u8;
                     Ok(Vec::new())

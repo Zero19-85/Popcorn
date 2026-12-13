@@ -17,8 +17,14 @@
 //! size, reads its device, string and configuration descriptors, and
 //! configures the HID boot keyboards and mice it finds: Configure Endpoint
 //! (interrupt IN), SET_CONFIGURATION, SET_PROTOCOL(boot), SET_IDLE(0) and
-//! [`Config::transfers`] Normal TRBs (IOC | ISP) queued per endpoint. Other
-//! devices (hubs included) are listed and their slots released.
+//! [`Config::transfers`] Normal TRBs (IOC | ISP) queued per endpoint. A
+//! report-protocol HID interface (the extra interface of a keyboard with
+//! media or assistant keys) is read once the device is configured: its
+//! report descriptor is fetched and parsed ([`crate::report`]); only one
+//! with Consumer page keys gets a second Configure Endpoint, SET_IDLE(0) and
+//! transfers, anything else is released (the boot interfaces keep
+//! working). Other devices (hubs included) are listed and their slots
+//! released.
 //!
 //! [`Xhci::service`] consumes the event ring: HID reports become
 //! [`Input`]s (and the TRB is re-queued); port status changes attach or
@@ -32,7 +38,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::hid::{Input, Keyboard, Mouse};
+use crate::hid::{Consumer, Input, Keyboard, Mouse};
 use crate::ring::{EventRing, Producer};
 use crate::spec::{
     BootInterface, Configuration, DeviceDescriptor, Trb, cap, cc, ctx, ep_type, ext, op, port, rt, speed, string_ascii,
@@ -183,6 +189,8 @@ pub struct DeviceInfo {
     pub keyboards: u8,
     /// HID boot mice configured.
     pub mice: u8,
+    /// Report-protocol interfaces read for Consumer page keys.
+    pub consumer: u8,
     /// A hub (devices behind it are not enumerated).
     pub hub: bool,
     /// Why enumeration stopped, if it did.
@@ -197,6 +205,7 @@ impl DeviceInfo {
             (true, false) => "keyboard",
             (false, true) => "mouse",
             _ if self.hub => "hub (not supported)",
+            _ if self.consumer > 0 => "consumer keys",
             _ => usb::class_name(self.class),
         }
     }
@@ -245,6 +254,7 @@ struct HidEp {
     inflight: VecDeque<(u64, u64, u32)>,
     kbd: Keyboard,
     mouse: Mouse,
+    consumer: Consumer,
     errors: u32,
     dead: bool,
 }
@@ -985,50 +995,59 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         if self.devices[d].info.class == 0 {
             self.devices[d].info.class = config.first_class;
         }
-        if self.devices[d].info.hub || config.boot.is_empty() {
+        if self.devices[d].info.hub || (config.boot.is_empty() && config.report.is_empty()) {
             return Ok(());
         }
         self.configure_hid(d, &config)
     }
 
-    /// A string descriptor in the device's first language.
-    fn string(&mut self, d: usize, index: u8) -> Option<String> {
-        let langs = self.get_descriptor(d, usb::STRING, 0, 0, 4).ok()?;
-        let lang = if langs.len() >= 4 { u16::from_le_bytes([langs[2], langs[3]]) } else { 0x0409 };
-        let s = self.get_descriptor(d, usb::STRING, index, lang, 255).ok()?;
-        string_ascii(&s, 40)
+    /// GET_DESCRIPTOR(Report) of interface `iface` (at most
+    /// [`crate::report::MAX_REPORT_DESC`] bytes).
+    fn report_descriptor(&mut self, d: usize, iface: u8, len: u16) -> Result<Vec<u8>, UsbError> {
+        let len = len.min(crate::report::MAX_REPORT_DESC as u16);
+        let page = self.devices[d].data;
+        let setup = usb::setup(0x81, usb::GET_DESCRIPTOR, u16::from(usb::REPORT) << 8, u16::from(iface), len);
+        let n = self.control(d, setup, Some((page, len, true)))?.min(usize::from(len));
+        let mut out = alloc::vec![0u8; n];
+        if !self.dma.read_bytes(page, 0, &mut out) {
+            return Err(UsbError::Dma);
+        }
+        Ok(out)
     }
 
-    /// Configure Endpoint for the boot interfaces, SET_CONFIGURATION,
-    /// boot protocol, idle 0, transfers queued.
-    fn configure_hid(&mut self, d: usize, config: &Configuration) -> Result<(), UsbError> {
+    /// A transfer ring and report buffers for interface `b`.
+    fn new_hid_ep(&mut self, b: BootInterface, consumer: Consumer) -> Result<HidEp, UsbError> {
+        let ring = Producer::new(&mut self.dma)?;
+        let Some(buf) = self.dma.alloc_page() else {
+            ring.free(&mut self.dma);
+            return Err(UsbError::Dma);
+        };
+        let stride = u64::from(b.max_packet).next_power_of_two().clamp(8, 1024);
+        Ok(HidEp {
+            iface: b,
+            dci: ctx::dci(b.endpoint),
+            ring,
+            buf,
+            stride,
+            buffers: PAGE / stride,
+            next_buf: 0,
+            inflight: VecDeque::new(),
+            kbd: Keyboard::default(),
+            mouse: Mouse::default(),
+            consumer,
+            errors: 0,
+            dead: false,
+        })
+    }
+
+    /// Configure Endpoint adding device `d`'s HID endpoints from index
+    /// `from` on (the slot context names every one it has).
+    fn add_endpoints(&mut self, d: usize, from: usize) -> Result<(), UsbError> {
         let (slot, p, spd, input) =
             (self.devices[d].info.slot, self.devices[d].info.port, self.devices[d].info.speed, self.devices[d].input);
-        for b in &config.boot {
-            let ring = Producer::new(&mut self.dma)?;
-            let Some(buf) = self.dma.alloc_page() else {
-                ring.free(&mut self.dma);
-                return Err(UsbError::Dma);
-            };
-            let stride = u64::from(b.max_packet).next_power_of_two().clamp(8, 1024);
-            self.devices[d].hid.push(HidEp {
-                iface: *b,
-                dci: ctx::dci(b.endpoint),
-                ring,
-                buf,
-                stride,
-                buffers: PAGE / stride,
-                next_buf: 0,
-                inflight: VecDeque::new(),
-                kbd: Keyboard::default(),
-                mouse: Mouse::default(),
-                errors: 0,
-                dead: false,
-            });
-        }
+        let max_dci = self.devices[d].hid.iter().map(|h| h.dci).max().unwrap_or(1);
         let eps: Vec<(u8, BootInterface, u64)> =
-            self.devices[d].hid.iter().map(|h| (h.dci, h.iface, h.ring.base())).collect();
-        let max_dci = eps.iter().map(|e| e.0).max().unwrap_or(1);
+            self.devices[d].hid[from..].iter().map(|h| (h.dci, h.iface, h.ring.base())).collect();
         let add = eps.iter().fold(1u32, |a, e| a | (1 << e.0));
         self.zero_page(input)?;
         self.write_ctx(input, 0, &[0, add])?;
@@ -1042,7 +1061,30 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         self.command(
             Trb { param: input, status: 0, control: trb::with_kind(trb::CONFIGURE_ENDPOINT) | (u32::from(slot) << 24) },
             "configure endpoint",
-        )?;
+        )
+        .map(|_| ())
+    }
+
+    /// A string descriptor in the device's first language.
+    fn string(&mut self, d: usize, index: u8) -> Option<String> {
+        let langs = self.get_descriptor(d, usb::STRING, 0, 0, 4).ok()?;
+        let lang = if langs.len() >= 4 { u16::from_le_bytes([langs[2], langs[3]]) } else { 0x0409 };
+        let s = self.get_descriptor(d, usb::STRING, index, lang, 255).ok()?;
+        string_ascii(&s, 40)
+    }
+
+    /// Configure Endpoint for the boot interfaces, SET_CONFIGURATION,
+    /// boot protocol, idle 0; then the report-protocol interfaces whose
+    /// report descriptor has Consumer page keys (a second Configure
+    /// Endpoint, idle 0); transfers queued on all of them.
+    fn configure_hid(&mut self, d: usize, config: &Configuration) -> Result<(), UsbError> {
+        for b in &config.boot {
+            let ep = self.new_hid_ep(*b, Consumer::default())?;
+            self.devices[d].hid.push(ep);
+        }
+        if !config.boot.is_empty() {
+            self.add_endpoints(d, 0)?;
+        }
         self.control(d, usb::setup(0x00, usb::SET_CONFIGURATION, u16::from(config.value), 0, 0), None)?;
         for b in &config.boot {
             let iface = u16::from(b.interface);
@@ -1051,13 +1093,43 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             let _ = self.control(d, usb::setup(0x21, usb::SET_PROTOCOL, 0, iface, 0), None);
             let _ = self.control(d, usb::setup(0x21, usb::SET_IDLE, 0, iface, 0), None);
         }
+        // Report-protocol interfaces: only ones whose report descriptor
+        // reads and parses with Consumer keys; a stall, a malformed or an
+        // unsupported descriptor releases that interface alone.
+        let first_report = self.devices[d].hid.len();
+        for r in &config.report {
+            let desc = match self.report_descriptor(d, r.interface, r.report_len) {
+                Ok(desc) => desc,
+                Err(e) if self.broken => return Err(e),
+                Err(_) => continue,
+            };
+            let Ok(map) = crate::report::parse_consumer(&desc) else { continue };
+            let ep = self.new_hid_ep(*r, Consumer::new(map))?;
+            self.devices[d].hid.push(ep);
+        }
+        if self.devices[d].hid.len() > first_report {
+            match self.add_endpoints(d, first_report) {
+                Ok(()) => {}
+                Err(e) if self.broken => return Err(e),
+                Err(_) => {
+                    let refused: Vec<HidEp> = self.devices[d].hid.drain(first_report..).collect();
+                    for h in refused {
+                        h.ring.free(&mut self.dma);
+                        self.dma.free_page(h.buf);
+                    }
+                }
+            }
+        }
+        for r in self.devices[d].hid[first_report..].iter().map(|h| h.iface.interface).collect::<Vec<u8>>() {
+            let _ = self.control(d, usb::setup(0x21, usb::SET_IDLE, 0, u16::from(r), 0), None);
+        }
         for h in 0..self.devices[d].hid.len() {
             let proto = self.devices[d].hid[h].iface.protocol;
             let info = &mut self.devices[d].info;
-            if proto == 1 {
-                info.keyboards += 1;
-            } else {
-                info.mice += 1;
+            match proto {
+                1 => info.keyboards += 1,
+                2 => info.mice += 1,
+                _ => info.consumer += 1,
             }
             self.fill_transfers(d, h)?;
         }
@@ -1136,10 +1208,10 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
     /// released into `out`.
     fn detach(&mut self, d: usize, out: &mut Vec<Input>) {
         for h in &mut self.devices[d].hid {
-            if h.iface.protocol == 1 {
-                h.kbd.release_all(out);
-            } else {
-                h.mouse.release_all(out);
+            match h.iface.protocol {
+                1 => h.kbd.release_all(out),
+                2 => h.mouse.release_all(out),
+                _ => h.consumer.release_all(out),
             }
         }
         self.release_slot(d);
@@ -1214,13 +1286,13 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         if code == cc::SUCCESS || code == cc::SHORT_PACKET {
             ep.errors = 0;
             let n = len.saturating_sub(e.status & 0xff_ffff) as usize;
-            let mut report = [0u8; 64];
+            let mut report = [0u8; 1 + crate::report::MAX_REPORT_BYTES];
             let n = n.min(report.len());
             if self.dma.read_bytes(ep.buf, off, &mut report[..n]) {
-                if ep.iface.protocol == 1 {
-                    ep.kbd.report(&report[..n], out);
-                } else {
-                    ep.mouse.report(&report[..n], out);
+                match ep.iface.protocol {
+                    1 => ep.kbd.report(&report[..n], out),
+                    2 => ep.mouse.report(&report[..n], out),
+                    _ => ep.consumer.report(&report[..n], out),
                 }
                 self.stats.reports += 1;
             }
