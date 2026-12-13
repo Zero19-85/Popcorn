@@ -46,6 +46,9 @@
 extern crate alloc;
 
 pub mod attest;
+pub mod bus;
+pub mod caps;
+pub mod dirsnap;
 pub mod drm;
 pub mod elf;
 pub mod errno;
@@ -75,7 +78,9 @@ mod tests;
 
 pub use jobs::{Deferred, Dispatch, Job, JobOut};
 pub use lanes::{BlockGeometry, BlockLanes, BlockOp, BlockOpKind};
-pub use linux::{Config, CpuTime, Effects, ExitStatus, Host, Linux, NewThread, ProcInfo, Progress, Stats, SystemInfo};
+pub use linux::{
+    Config, CpuTime, Effects, ExitStatus, Host, KINTENTS, Linux, NewThread, ProcInfo, Progress, Stats, SystemInfo,
+};
 pub use mm::{Prot, UserSpace};
 pub use snap::{Captured, build_mm};
 pub use win32::{AdaptEvent, VALUES_ONLY, WIN32_CALL, WIN32_IMPORT};

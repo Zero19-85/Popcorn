@@ -175,6 +175,10 @@ impl Host for KernelHost {
         platform::now_ns()
     }
 
+    fn bus(&mut self, job: popcorn_linux_abi::bus::BusJob) -> Result<popcorn_linux_abi::bus::BusVal, Errno> {
+        popcorn_linux_abi::bus::run(&mut ipc::KernelBus, job)
+    }
+
     fn realtime_ns(&self) -> u64 {
         // The CMOS RTC read at boot (UTC), or 2026-01-01 without one.
         platform::realtime_ns()
@@ -530,6 +534,8 @@ pub struct Snapshot {
     pub net_lanes: usize,
     /// Pseudo-terminal pairs.
     pub ptys: usize,
+    /// `/dev/popcorn-bus` (descriptors, served intents, calls).
+    pub bus: (usize, usize, usize),
 }
 
 /// Current counters (`None`: no personality).
@@ -549,6 +555,7 @@ pub fn snapshot() -> Option<Snapshot> {
         shm: l.shm_residue(),
         net_lanes: l.net_residue(),
         ptys: l.pty_residue(),
+        bus: l.bus_residue(),
     })
 }
 
@@ -572,7 +579,9 @@ pub fn init() -> bool {
         let half = u64::MAX / 2;
         let budget = Budget::new(half, half, half, half);
         let (agent, to_linux) = r.spawn(init, auth, "linux", budget, Rights::SPAWN | Rights::BUDGET | Rights::READ)?;
-        let vol = r.delegate(init, init_vol, to_linux, Rights::READ | Rights::WRITE | Rights::GRANT)?;
+        // EXECUTE: processes that may write snapshot their directories.
+        let vol_rights = Rights::READ | Rights::WRITE | Rights::EXECUTE | Rights::GRANT;
+        let vol = r.delegate(init, init_vol, to_linux, vol_rights)?;
         let gpu = match init_gpu {
             Some(c) => {
                 Some(r.delegate(init, c, to_linux, Rights::READ | Rights::WRITE | Rights::EXECUTE | Rights::GRANT)?)
@@ -606,6 +615,16 @@ pub fn init() -> bool {
         };
         let init_power = r.grant_original(init, Object::Power(1), Rights::ALL)?;
         let power = Some(r.delegate(init, init_power, to_linux, Rights::EXECUTE | Rights::GRANT)?);
+        // The bus (`/dev/popcorn-bus`): WRITE on `app` (writers register
+        // `app.*` intents) and EXECUTE on the kernel's own intents.
+        let mut app = None;
+        let mut kintents = [None; popcorn_linux_abi::KINTENTS];
+        if let Some(b) = ipc::boot_caps() {
+            app = Some(r.delegate(init, b.namespaces[ipc::APP], to_linux, Rights::WRITE | Rights::GRANT)?);
+            let xg = Rights::EXECUTE | Rights::GRANT;
+            kintents[0] = Some(r.delegate(init, b.sys_status.1, to_linux, xg)?);
+            kintents[1] = Some(r.delegate(init, b.agent_query.1, to_linux, xg)?);
+        }
         *TO_LINUX.lock() = Some(to_linux);
         let auth = r.agent(agent).expect("just spawned").self_cap();
         Ok::<_, popcorn_agent::AgentError>(Config {
@@ -620,6 +639,8 @@ pub fn init() -> bool {
             power,
             net: None,
             netpolicy: None,
+            app,
+            kintents,
         })
     })
     .unwrap_or_else(|e| panic!("linux personality agent: {e:?}"));
@@ -631,11 +652,12 @@ pub fn init() -> bool {
     crate::usb::attach_tty_if_keyboard();
     sched::install_idle_hook();
     kprintln!(
-        "  linux       personality agent {} (volume cap READ|WRITE|GRANT{}, NT-sync cap -> /dev/ntsync{}{}); x86-64 syscall ABI, static ELF64 + static-pie",
+        "  linux       personality agent {} (volume cap READ|WRITE|EXECUTE|GRANT{}, NT-sync cap -> /dev/ntsync{}{}{}); x86-64 syscall ABI, static ELF64 + static-pie",
         cfg.agent,
         if cfg.gpu.is_some() { ", GPU cap -> /dev/dri" } else { "" },
         if cfg.blk.is_some() { ", block-lane cap -> /dev/nvme-lane" } else { "" },
         if cfg.attest.is_some() { ", attest cap -> /dev/popcorn-attest" } else { "" },
+        if cfg.app.is_some() { ", app namespace + kernel intents -> /dev/popcorn-bus" } else { "" },
     );
     true
 }

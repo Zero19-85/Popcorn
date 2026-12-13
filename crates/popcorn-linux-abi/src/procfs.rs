@@ -282,6 +282,7 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
                 Some(Obj::Memfd(id)) => l.memfd_link(*id),
                 Some(Obj::Input(r)) => format!("/dev/input/event{}", r.dev),
                 Some(Obj::NetDev) => "/dev/popcorn-net".into(),
+                Some(Obj::BusDev(_)) => "/dev/popcorn-bus".into(),
                 Some(Obj::NetLane(_)) => "anon_inode:popcorn-net-lane".into(),
                 Some(Obj::Ptm(_)) => "/dev/ptmx".into(),
                 Some(Obj::Pts(n)) => format!("/dev/pts/{n}"),

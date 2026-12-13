@@ -130,6 +130,7 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
         | Obj::Input(_)
         | Obj::NetDev
         | Obj::NetLane(_)
+        | Obj::BusDev(_)
         | Obj::Ptm(_)
         | Obj::Pts(_) => return None,
     })
@@ -444,6 +445,11 @@ impl<S: UserSpace> Linux<S> {
         if slot.users != 1 || p.vfork_parent.is_some() {
             return Err(EOPNOTSUPP);
         }
+        // A restore would hand back the default capabilities: a narrowed
+        // process, or one holding intents beyond the kernel's, is refused.
+        if p.narrowed || p.intents.len() > self.cfg.kintents.iter().flatten().count() {
+            return Err(EOPNOTSUPP);
+        }
         if slot.mm.is_none() {
             return Err(EBUSY);
         }
@@ -728,14 +734,28 @@ impl<S: UserSpace> Linux<S> {
                 return Err(e);
             }
         };
-        let NewAgent { agent, to, vol, gpu, ntsync, blk, attest, input, power, net, netpolicy } =
-            match self.new_agent(host, &inst.proc.comm, inst.proc.rights) {
-                Ok(a) => a,
-                Err(e) => {
-                    self.deferred.release.push(mm);
-                    return Err(e);
-                }
-            };
+        let NewAgent {
+            agent,
+            to,
+            vol,
+            gpu,
+            ntsync,
+            blk,
+            attest,
+            input,
+            power,
+            net,
+            netpolicy,
+            app,
+            intents,
+            rights: _,
+        } = match self.new_agent(host, &inst.proc.comm, inst.proc.rights, &crate::caps::Scope::default()) {
+            Ok(a) => a,
+            Err(e) => {
+                self.deferred.release.push(mm);
+                return Err(e);
+            }
+        };
         let pid = self.alloc_id();
         self.install_files(&inst.fds, &inst.offsets);
         let mm = self.install_mm(mm);
@@ -761,6 +781,10 @@ impl<S: UserSpace> Linux<S> {
             power,
             net,
             netpolicy,
+            app,
+            intents,
+            scope: crate::caps::Scope::default(),
+            narrowed: false,
             exe_digest: inst.proc.exe_digest,
             session: None,
             actions: inst.proc.actions.into_iter().collect(),

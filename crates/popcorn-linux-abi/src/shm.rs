@@ -376,6 +376,12 @@ impl<S: UserSpace> Linux<S> {
         self.shm.by_file.get(&obj).copied()
     }
 
+    /// Shared file caches alive (a directory rollback refuses while any is:
+    /// it would keep serving the old bytes).
+    pub(crate) fn shm_file_caches(&self) -> usize {
+        self.shm.by_file.len()
+    }
+
     /// The cache of the file behind volume description `file`, made if
     /// needed (jobs: open the personality's handle, read the file).
     pub(crate) fn cache_for<H: Host<Space = S>>(&mut self, host: &mut H, file: u64) -> Result<u64, Errno> {

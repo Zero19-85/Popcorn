@@ -164,6 +164,69 @@ fn cputime() {
     assert_eq!((snap.processes, snap.threads), (0, 0), "selftest: lxtest cputime left processes behind");
 }
 
+/// Ring-3 snapshots, capability scopes and the bus: `nt-test scope` three
+/// times (it snapshots `/tmp/scope`, changes and deletes files inside and
+/// outside it, rolls back and checks the scope's digest and the outside;
+/// forks children under a read-only scope and a self-restriction; calls
+/// kernel intents and serves a PUBLIC `app.*` intent to a child). Every
+/// run must leave no Ring-3 snapshot and no bus state, and run 3 every count
+/// as run 2 did. One lazily grown kernel structure (a B-tree node) can
+/// settle one run late; then a fourth run must leave every count as the
+/// third. A leak in every run changes both pairs.
+fn scope() {
+    let user_snaps = || {
+        with_fs(|fs| fs.snapshots().expect("selftest: snapshots").iter().filter(|s| s.name.starts_with("u-")).count())
+    };
+    let mut counts = Vec::new();
+    let mut runs = 3u32;
+    let mut run = 0u32;
+    while run < runs {
+        run += 1;
+        let start = platform::now_ns();
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "scope"], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn nt-test scope");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test scope run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.residue, snap.bus), (0, (0, 0, 0), (0, 0, 0)), "selftest: scope residue");
+        assert_eq!(user_snaps(), 0, "selftest: a Ring-3 snapshot was left on the volume");
+        kprintln!(
+            "selftest: scope run {}: nt-test scope (directory snapshot + rollback, capability scopes, bus) exit 0 in {} ms; no snapshot, bus descriptor, served intent or call left",
+            run,
+            (platform::now_ns() - start) / 1_000_000
+        );
+        if run >= 2 {
+            counts.push(usage());
+        }
+        if run == 3 && counts[0] != counts[1] {
+            kprintln!(
+                "selftest: scope run 3 changed a count (heap blocks {} -> {}): one more run",
+                counts[0].heap_blocks,
+                counts[1].heap_blocks
+            );
+            runs = 4;
+        }
+    }
+    let (second, third) = (counts[counts.len() - 2], counts[counts.len() - 1]);
+    kprintln!(
+        "selftest: scope counts (run {runs}): frames {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, caps {} -> {}, threads {} -> {}",
+        second.owned_frames,
+        third.owned_frames,
+        second.page_tables,
+        third.page_tables,
+        second.heap_blocks,
+        third.heap_blocks,
+        second.agents,
+        third.agents,
+        second.personality_caps,
+        third.personality_caps,
+        second.sched_threads,
+        third.sched_threads,
+    );
+    assert_eq!(second, third, "selftest: scope resources leaked between runs");
+    kprintln!("selftest: scope a later run left every count as the one before: zero leaks");
+}
+
 /// Boot-time self-test entry.
 #[cfg_attr(not(feature = "selftest-linux"), allow(dead_code))]
 pub fn run() {
@@ -193,6 +256,7 @@ pub fn run() {
     assert_eq!(first, second, "selftest: resources leaked between runs");
     kprintln!("selftest: linux second run left every count unchanged: zero leaks");
     cputime();
+    scope();
     kprintln!("selftest: linux OK");
 }
 
@@ -264,6 +328,7 @@ pub fn ramroot() {
     );
     assert_eq!(second, third, "selftest: ramroot resources leaked between runs");
     kprintln!("selftest: ramroot third run left every count as the second: zero leaks");
+    scope();
     // What reboot / poweroff do first: commit. It must reach only the copy.
     with_fs(|fs| fs.commit().expect("selftest: commit"));
     let after = module_digest(&module);

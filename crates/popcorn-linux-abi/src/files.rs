@@ -137,6 +137,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Ptm(n) => self.pty_closed(n, true),
             Obj::Pts(n) => self.pty_closed(n, false),
             Obj::NetLane(lane) => self.close_netlane(lane),
+            Obj::BusDev(desc) => self.close_busdev(desc),
             Obj::Drm { client, .. } => self.deferred.close.push(crate::jobs::Close::Gpu { client }),
             Obj::NtObject { obj, .. } => {
                 self.ntsync.put(obj);
@@ -360,6 +361,8 @@ impl<S: UserSpace> Linux<S> {
                     self.open_attest(host, pid)?
                 } else if d == Dev::Net {
                     self.open_netdev(host, pid)?
+                } else if d == Dev::Bus {
+                    self.open_busdev()?
                 } else if let Dev::Input(dev) = d {
                     self.open_input(host, pid, dev)?
                 } else if d == Dev::Ptmx {
@@ -475,7 +478,8 @@ impl<S: UserSpace> Linux<S> {
             Obj::Pts(n) => {
                 return if at.is_some() { Err(ESPIPE) } else { self.pty_read(tid, (*n, false), iov, nonblock) };
             }
-            Obj::NetDev | Obj::NetLane(_) | Obj::Dev(Dev::Net | Dev::Input(_), _) => return Err(EINVAL),
+            Obj::NetDev | Obj::NetLane(_) | Obj::Dev(Dev::Net | Dev::Bus | Dev::Input(_), _) => return Err(EINVAL),
+            Obj::BusDev(_) => return if at.is_some() { Err(ESPIPE) } else { self.busdev_read(tid, id, iov) },
             Obj::Memfd(_) => return Err(EBADF),
             Obj::NtSyncDev { .. } | Obj::NtObject { .. } | Obj::Dev(Dev::NtSync, _) => return Err(EINVAL),
             Obj::BlkLanes | Obj::Lane { .. } | Obj::Dev(Dev::NvmeLane, _) => return Err(EINVAL),
@@ -661,6 +665,16 @@ impl<S: UserSpace> Linux<S> {
             }
             return self.attest_command(host, pid, id, &data).map(Some);
         }
+        if let Obj::BusDev(desc) = f.obj {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            // One record per write: a partial record is refused whole.
+            if len < data.len() || iov.iter().fold(0usize, |a, v| a.saturating_add(v.1)) != data.len() {
+                return Err(EINVAL);
+            }
+            return self.busdev_write(host, pid, desc, &data).map(Some);
+        }
         let append = f.flags & o::APPEND != 0;
         let n = match &f.obj {
             Obj::Vol { dir: true, .. } => return Err(EISDIR),
@@ -717,6 +731,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Ptm(_) => chardev(vfs::makedev(5, 2)),
             Obj::Pts(n) => chardev(vfs::makedev(136, *n)),
             Obj::NetDev => chardev(vfs::makedev(10, 242)),
+            Obj::BusDev(_) => chardev(vfs::makedev(10, 243)),
             Obj::NetLane(l) => StatBuf::new(DEV_PROC + 9, *l, Kind::File, 0),
             Obj::Synth { data, path } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::File, data.len() as u64),
             Obj::SynthDir { path, .. } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::Dir, 0),
@@ -940,6 +955,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Unix(s) => self.sock_readiness(*s),
             Obj::Input(_) => self.input_readiness(file),
             Obj::NetLane(l) => self.netlane_readiness(*l),
+            Obj::BusDev(d) => self.busdev_readiness(*d),
             Obj::Drm { events, .. } => {
                 if events.ready(self.now) {
                     ev::IN
@@ -975,6 +991,10 @@ impl<S: UserSpace> Linux<S> {
                 Some(Obj::Pts(n)) => {
                     let n = *n;
                     self.pty_wait(tid, (n, false));
+                }
+                Some(Obj::BusDev(d)) => {
+                    let d = *d;
+                    self.busdev_wait(tid, d);
                 }
                 Some(Obj::NetLane(l)) => {
                     let l = *l;

@@ -147,6 +147,12 @@ pub trait Host {
         let _ = (agent, net, stream, ip, gw);
         Err(ENODEV)
     }
+    /// Intent-bus work for `/dev/popcorn-bus` ([`crate::bus::run`] over the
+    /// kernel's bus and registry). Only from jobs and deferred work.
+    fn bus(&mut self, job: crate::bus::BusJob) -> Result<crate::bus::BusVal, Errno> {
+        let _ = job;
+        Err(ENODEV)
+    }
     /// CPU time of host thread `host` (the id given to [`Linux::attach`])
     /// so far: user and system. Cheap: called with the personality lock held.
     fn thread_time(&self, host: u64) -> CpuTime {
@@ -233,7 +239,17 @@ pub struct Config {
     /// Blackhole policy capability (`Object::NetPolicy`, READ | WRITE |
     /// GRANT) behind `/dev/popcorn-net`'s policy ioctls.
     pub netpolicy: Option<CapId>,
+    /// The `app` intent namespace (`Object::Namespace`, WRITE | GRANT)
+    /// behind `/dev/popcorn-bus`: writers register `app.*` intents.
+    pub app: Option<CapId>,
+    /// Kernel intents (`Object::Intent`, EXECUTE | GRANT) every process may
+    /// call through `/dev/popcorn-bus` (`sys.status`, `agent.query`,
+    /// `net.status`).
+    pub kintents: [Option<CapId>; KINTENTS],
 }
+
+/// Kernel intents the personality can hand out.
+pub const KINTENTS: usize = 4;
 
 /// A thread the kernel must start.
 #[derive(Clone, Debug)]
@@ -435,6 +451,8 @@ pub(crate) enum Obj {
     Ptm(u32),
     /// The slave of pseudo-terminal pair `n` (`/dev/pts/N`).
     Pts(u32),
+    /// An open `/dev/popcorn-bus` ([`crate::bus`]).
+    BusDev(u64),
 }
 
 impl Obj {
@@ -557,6 +575,16 @@ pub(crate) struct Proc {
     pub net: Option<CapId>,
     /// Blackhole policy capability (`/dev/popcorn-net` policy ioctls).
     pub netpolicy: Option<CapId>,
+    /// The `app` intent namespace (WRITE: register intents).
+    pub app: Option<CapId>,
+    /// Intents it may call (EXECUTE): the kernel's, granted and public ones.
+    pub intents: Vec<CapId>,
+    /// Masks for the capabilities of the processes it forks
+    /// (`PR_POPCORN_CAPS`).
+    pub scope: crate::caps::Scope,
+    /// It holds fewer capabilities than a default process of its rights
+    /// (restricted, or forked under a scope): not checkpointable.
+    pub narrowed: bool,
     /// SHA-256 of the running program (measured at load).
     pub exe_digest: [u8; 32],
     /// The sealed-enclave session this process holds (it sealed itself).
@@ -660,6 +688,8 @@ pub struct Linux<S: UserSpace> {
     pub(crate) ptys: crate::pty::Ptys,
     /// Ring-3 mesh lanes.
     pub(crate) net: crate::netdev::NetLanes<S::Shared>,
+    /// `/dev/popcorn-bus` descriptors, served intents and calls.
+    pub(crate) ibus: crate::bus::BusState,
     /// A handler that returned "would block" asks to be woken by then
     /// (timed events: DRM reads).
     pub(crate) block_until: Option<u64>,
@@ -713,6 +743,7 @@ impl<S: UserSpace> Linux<S> {
             input: Default::default(),
             ptys: Default::default(),
             net: Default::default(),
+            ibus: Default::default(),
             block_until: None,
         }
     }
@@ -728,6 +759,19 @@ impl<S: UserSpace> Linux<S> {
     pub fn set_net(&mut self, net: Option<CapId>, netpolicy: Option<CapId>) {
         self.cfg.net = net;
         self.cfg.netpolicy = netpolicy;
+    }
+
+    /// Hand the personality a kernel intent late (EXECUTE | GRANT; `net.status`
+    /// once the mesh is up): processes spawned from then on may call it.
+    /// `false`: no slot left.
+    pub fn add_intent(&mut self, cap: CapId) -> bool {
+        match self.cfg.kintents.iter_mut().find(|c| c.is_none()) {
+            Some(slot) => {
+                *slot = Some(cap);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Effects queued since the last call (threads to wake / start).
@@ -849,18 +893,27 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// Create the agent for a new process: a child of the personality's
-    /// agent holding a volume capability with `rights`.
+    /// agent holding a volume capability with `rights` (writers also get
+    /// EXECUTE: directory snapshots). Every capability is derived from the
+    /// personality's and masked by `limits` (a forking parent's own rights
+    /// and child scope; [`Scope::default`](crate::caps::Scope) for a
+    /// process the kernel starts).
     pub(crate) fn new_agent<H: Host<Space = S>>(
         &self,
         host: &mut H,
         name: &str,
         rights: Rights,
+        limits: &crate::caps::Scope,
     ) -> Result<NewAgent, Errno> {
+        use crate::caps::kind;
         let cfg = self.cfg;
+        let rights = rights & limits.get(kind::VOLUME) & (Rights::READ | Rights::WRITE);
         host.registry(|r| {
             let (a, to) = r.spawn(cfg.agent, cfg.auth, name, Budget::ZERO, Rights::READ).map_err(|_| EAGAIN)?;
-            let mut give = |cap: Option<CapId>, rights: Rights| match cap {
-                Some(c) if rights != Rights::NONE => r.delegate(cfg.agent, c, to, rights).map(Some).map_err(|_| ()),
+            let mut give = |cap: Option<CapId>, k: u32, rights: Rights| match cap {
+                Some(c) if rights & limits.get(k) != Rights::NONE => {
+                    r.delegate(cfg.agent, c, to, rights & limits.get(k)).map(Some).map_err(|_| ())
+                }
                 _ => Ok(None),
             };
             // The GPU, NT-sync and block-lane capabilities carry the same READ /
@@ -869,32 +922,60 @@ impl<S: UserSpace> Linux<S> {
             // capability the personality no longer holds (revoked) just
             // leaves the process without that device.
             let rw = rights & (Rights::READ | Rights::WRITE);
-            let Ok(vol) = give(cfg.vol, rights) else {
+            let writer = rights.contains(Rights::READ | Rights::WRITE);
+            let vol_rights = if writer { rights | Rights::EXECUTE } else { rights };
+            let Ok(vol) = give(cfg.vol, kind::VOLUME, vol_rights) else {
                 let _ = r.exit(a);
                 let _ = r.delete(cfg.agent, to);
                 r.forget(a);
                 return Err(EACCES);
             };
-            let mut device = |cap| give(cap, rw).ok().flatten();
-            let (gpu, ntsync, blk) = (device(cfg.gpu), device(cfg.ntsync), device(cfg.blk));
+            let mut device = |cap, k| give(cap, k, rw).ok().flatten();
+            let (gpu, ntsync, blk) =
+                (device(cfg.gpu, kind::GPU), device(cfg.ntsync, kind::NTSYNC), device(cfg.blk, kind::BLOCK_LANE));
             // Attestation: READ (quotes, input) and EXECUTE (seal oneself)
             // for every process that may read at all.
             let att = if rights.contains(Rights::READ) { Rights::READ | Rights::EXECUTE } else { Rights::NONE };
-            let attest = give(cfg.attest, att).ok().flatten();
+            let attest = give(cfg.attest, kind::ATTEST, att).ok().flatten();
             // Input devices: READ for readers. Power (reboot) and the mesh's
             // stream lanes only for processes that may also write; mesh
             // status (READ) for every reader.
-            let input = give(cfg.input, rights & Rights::READ).ok().flatten();
-            let writer = rights.contains(Rights::READ | Rights::WRITE);
-            let power = give(cfg.power, if writer { Rights::EXECUTE } else { Rights::NONE }).ok().flatten();
+            let input = give(cfg.input, kind::INPUT, rights & Rights::READ).ok().flatten();
+            let power =
+                give(cfg.power, kind::POWER, if writer { Rights::EXECUTE } else { Rights::NONE }).ok().flatten();
             let net_rights =
                 if writer { Rights::READ | Rights::WRITE | Rights::EXECUTE } else { rights & Rights::READ };
-            let net = give(cfg.net, net_rights).ok().flatten();
+            let net = give(cfg.net, kind::NET, net_rights).ok().flatten();
             // The blackhole table: writers may add (block-only) rules,
             // readers list them.
             let pol_rights = if writer { Rights::READ | Rights::WRITE } else { rights & Rights::READ };
-            let netpolicy = give(cfg.netpolicy, pol_rights).ok().flatten();
-            Ok(NewAgent { agent: a, to, vol, gpu, ntsync, blk, attest, input, power, net, netpolicy })
+            let netpolicy = give(cfg.netpolicy, kind::NET_POLICY, pol_rights).ok().flatten();
+            // The bus: writers register `app.*` intents; every process may
+            // call the kernel's intents.
+            let app =
+                give(cfg.app, kind::APP_NAMESPACE, if writer { Rights::WRITE } else { Rights::NONE }).ok().flatten();
+            let mut intents = Vec::new();
+            for c in cfg.kintents.iter().copied() {
+                if let Ok(Some(c)) = give(c, kind::INTENT, Rights::EXECUTE) {
+                    intents.push(c);
+                }
+            }
+            Ok(NewAgent {
+                agent: a,
+                to,
+                rights,
+                vol,
+                gpu,
+                ntsync,
+                blk,
+                attest,
+                input,
+                power,
+                net,
+                netpolicy,
+                app,
+                intents,
+            })
         })
     }
 
@@ -1013,14 +1094,28 @@ impl<S: UserSpace> Linux<S> {
         let loaded = self.load_job(job)?;
         let pid = self.alloc_id();
         let comm = comm_of(path);
-        let NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest, input, power, net, netpolicy } =
-            match self.new_agent(host, &comm, rights) {
-                Ok(a) => a,
-                Err(e) => {
-                    self.deferred.release.push(loaded.mm);
-                    return Err(e);
-                }
-            };
+        let NewAgent {
+            agent,
+            to: to_agent,
+            vol,
+            gpu,
+            ntsync,
+            blk,
+            attest,
+            input,
+            power,
+            net,
+            netpolicy,
+            app,
+            intents,
+            rights,
+        } = match self.new_agent(host, &comm, rights, &crate::caps::Scope::default()) {
+            Ok(a) => a,
+            Err(e) => {
+                self.deferred.release.push(loaded.mm);
+                return Err(e);
+            }
+        };
         let mut proc = Proc {
             ppid: 0,
             mm: 0,
@@ -1043,6 +1138,10 @@ impl<S: UserSpace> Linux<S> {
             power,
             net,
             netpolicy,
+            app,
+            intents,
+            scope: crate::caps::Scope::default(),
+            narrowed: false,
             exe_digest: [0; 32],
             session: None,
             actions: Default::default(),
@@ -1513,6 +1612,10 @@ pub(crate) struct NewAgent {
     pub power: Option<CapId>,
     pub net: Option<CapId>,
     pub netpolicy: Option<CapId>,
+    pub app: Option<CapId>,
+    pub intents: Vec<CapId>,
+    /// The process's rights (READ / WRITE) after the limits.
+    pub rights: Rights,
 }
 
 /// Queue the close of a volume file capability (committed first if it was

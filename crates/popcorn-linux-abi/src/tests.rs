@@ -50,6 +50,25 @@ struct TestHost {
     thread_time: BTreeMap<u64, crate::CpuTime>,
     cpu_times: Vec<crate::CpuTime>,
     load: ([u32; 3], u64),
+    /// The intent bus (`/dev/popcorn-bus`): root, `app` and `sys`
+    /// namespaces owned by the personality; `sys.status` answered by the
+    /// host with [`SYS_STATUS`].
+    bus: popcorn_bus::Bus,
+}
+
+/// What the test host's `sys.status` answers.
+const SYS_STATUS: i64 = 4242;
+
+impl crate::bus::BusHost for TestHost {
+    fn with_bus(&mut self, f: &mut dyn FnMut(&mut popcorn_bus::Bus, &mut Registry)) {
+        f(&mut self.bus, &mut self.reg)
+    }
+    fn with_registry(&mut self, f: &mut dyn FnMut(&mut Registry)) {
+        f(&mut self.reg)
+    }
+    fn answer(&mut self, name: &str, _caller: AgentId, _msg: &popcorn_bus::MessageView<'_>) -> Option<i64> {
+        (name == "sys.status").then_some(SYS_STATUS)
+    }
 }
 
 /// A memory-only block-lane device: "DMA" is a copy between its disk and
@@ -136,6 +155,9 @@ impl Host for TestHost {
     fn fs<R>(&mut self, f: impl FnOnce(&mut Volume<MemDisk>, &mut Registry) -> R) -> Option<R> {
         let v = self.vol.as_mut()?;
         Some(f(v, &mut self.reg))
+    }
+    fn bus(&mut self, job: crate::bus::BusJob) -> Result<crate::bus::BusVal, Errno> {
+        crate::bus::run(self, job)
     }
     fn registry<R>(&mut self, f: impl FnOnce(&mut Registry) -> R) -> R {
         f(&mut self.reg)
@@ -378,6 +400,15 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
     let power_cap = reg.grant_original(me, Object::Power(1), Rights::EXECUTE | Rights::GRANT).unwrap();
     let net_cap = reg.grant_original(me, Object::Net(1), Rights::ALL).unwrap();
     let pol_cap = reg.grant_original(me, Object::NetPolicy(1), Rights::READ | Rights::WRITE | Rights::GRANT).unwrap();
+    // The bus: the kernel's namespaces are init's there; here the
+    // personality owns them (it only needs the delegated copies).
+    let mut bus = popcorn_bus::Bus::new();
+    let bus_root = bus.create_root(&mut reg, me).unwrap();
+    let app_ns = bus.create_namespace(&mut reg, me, bus_root, "app").unwrap();
+    let sys_ns = bus.create_namespace(&mut reg, me, bus_root, "sys").unwrap();
+    let status =
+        popcorn_bus::Schema::new("sys.status", 1, &[("verbose", popcorn_bus::FieldType::Bool, false)]).unwrap();
+    let (_, status_cap) = bus.register(&mut reg, me, sys_ns, status).unwrap();
     let l = Linux::new(Config {
         agent: me,
         auth,
@@ -390,6 +421,8 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         power: Some(power_cap),
         net: Some(net_cap),
         netpolicy: Some(pol_cap),
+        app: Some(app_ns),
+        kintents: [Some(status_cap), None, None, None],
     });
     let agents0 = reg.agents().count();
     let caps0 = reg.caps().len(reg.agent(me).unwrap().caps());
@@ -425,6 +458,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         thread_time: BTreeMap::new(),
         cpu_times: Vec::new(),
         load: ([0; 3], 0),
+        bus,
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }
@@ -598,6 +632,8 @@ impl World {
         assert_eq!(self.l.shm_residue(), (0, 0), "shared objects, pages");
         assert_eq!(self.l.net_residue(), 0, "Ring-3 mesh lanes");
         assert_eq!(self.l.pty_residue(), 0, "pseudo-terminal pairs");
+        assert_eq!(self.l.bus_residue(), (0, 0, 0), "bus descriptors, served intents, calls");
+        assert_eq!(self.h.bus.schema_count(), 1, "only the kernel's sys.status is registered");
         assert!(self.h.net.is_empty(), "mesh streams left open");
         assert_eq!(self.h.blk.as_ref().map_or(0, |b| b.attached.len()), 0, "lane memory still device-visible");
         assert_eq!(self.l.thread_count(), 0);
@@ -3474,3 +3510,6 @@ mod pty;
 
 #[path = "tests_modes.rs"]
 mod modes;
+
+#[path = "tests_scope.rs"]
+mod scope;

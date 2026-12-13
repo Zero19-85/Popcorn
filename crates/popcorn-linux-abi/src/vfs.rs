@@ -83,6 +83,8 @@ pub enum Dev {
     Attest,
     /// `/dev/popcorn-net` (Ring-3 mesh stream lanes; opened as its own object).
     Net,
+    /// `/dev/popcorn-bus` (intents from Ring 3; opened as its own object).
+    Bus,
     /// `/dev/input/eventN` (evdev; opened as its own object).
     Input(u8),
 }
@@ -101,6 +103,7 @@ pub const DEVICES: &[(&str, Dev, u32, u32)] = &[
     ("nvme-lane", Dev::NvmeLane, 10, 240),
     ("popcorn-attest", Dev::Attest, 10, 241),
     ("popcorn-net", Dev::Net, 10, 242),
+    ("popcorn-bus", Dev::Bus, 10, 243),
 ];
 
 /// evdev nodes under `/dev/input`: (name, device, major, minor).

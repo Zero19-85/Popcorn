@@ -41,12 +41,17 @@
 //!   `/dev/popcorn-net` (`net.rs`): DHCP, ARP, DNS and TCP against QEMU's
 //!   user-mode network, then the Ring-0 blackhole and the policy ioctls.
 //!   `ro`: a read-only process is refused the lane and policy edits.
+//! * `nt-test scope`: directory snapshots (`/tmp/scope` rolled back, the
+//!   outside untouched), `PR_POPCORN_CAPS` child scopes and restriction,
+//!   and `/dev/popcorn-bus` (kernel intents, a PUBLIC intent served to a
+//!   child) (`scope.rs`, safe).
 //!
 //! Exit code 0 when every check passed; failures print `nt-test: FAIL ...`.
 
 #![deny(unsafe_code)]
 
 mod net;
+mod scope;
 mod sys;
 
 use std::fs::OpenOptions;
@@ -84,9 +89,11 @@ fn main() -> ExitCode {
         Some("shared-child") => shared_child(args.get(2).map_or("-", String::as_str)),
         Some("net") if args.get(2).is_some_and(|a| a == "ro") => net::read_only(),
         Some("net") => net::run(),
+        Some("scope") => scope::run(),
+        Some("scope-child") => scope::child_main(args.get(2).map_or("-", String::as_str)),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro]"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | scope"
             );
             Err(())
         }

@@ -105,6 +105,11 @@ const STRUCT_IOCTLS: &[u32] = &[
     ioc(3, b'N', 0x06, 96),
     ioc(1, b'N', 0x07, 8),
     ioc(1, b'N', 0x09, 16),
+    // directory snapshots: CREATE, ROLLBACK, DROP (LIST embeds an output
+    // pointer: `snap_list`)
+    ioc(2, b'P', 0x10, 40),
+    ioc(1, b'P', 0x11, 8),
+    ioc(1, b'P', 0x13, 8),
     // lanes
     ioc(3, b'P', 0x01, 56),
     ioc(3, b'd', 0x40, 56),
@@ -713,4 +718,34 @@ pub fn nt_write_file(h: u64, data: &[u8]) -> Result<(u32, u64), Errno> {
 /// `NtReadFile(h, buf)` at the file pointer.
 pub fn nt_read_file(h: u64, buf: &mut [u8]) -> Result<(u32, u64), Errno> {
     file_io("NtReadFile", h, buf.as_mut_ptr() as u64, buf.len())
+}
+
+/// `SNAP_LIST` (`_IOWR('P', 0x12, 16)`) on a directory descriptor: up to
+/// `out.len() / 48` entries (`u64 id; u64 generation; u8 digest[32]`);
+/// returns how many snapshots the directory has.
+pub fn snap_list(fd: &impl AsRawFd, out: &mut [u8]) -> Result<usize, Errno> {
+    let mut arg = [0u8; 16];
+    arg[..8].copy_from_slice(&(out.as_mut_ptr() as u64).to_le_bytes());
+    arg[8..12].copy_from_slice(&((out.len() / 48).min(64) as u32).to_le_bytes());
+    let req = ioc(3, b'P', 0x12, 16);
+    // The kernel writes at most `capacity * 48 <= out.len()` bytes at `buf`.
+    ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, u64::from(req), arg.as_mut_ptr() as u64, 0, 0, 0]))?;
+    Ok(u32::from_le_bytes(arg[12..16].try_into().expect("4 bytes")) as usize)
+}
+
+/// `prctl(PR_POPCORN_CAPS, LIST, out, capacity)`: entries of 16 bytes
+/// (`u32 kind; u32 rights; u64 handle`); returns how many the process holds.
+pub fn caps_list(out: &mut [u8]) -> Result<usize, Errno> {
+    let cap = (out.len() / 16) as u64;
+    // The kernel writes at most `capacity * 16 <= out.len()` bytes.
+    ret(raw(nr::PRCTL, [0x5043_0001, 1, out.as_mut_ptr() as u64, cap, 0, 0])).map(|n| n as usize)
+}
+
+/// `prctl(PR_POPCORN_CAPS, op, a, b)` for the operations without a buffer
+/// (RESTRICT 2, SET_CHILD_SCOPE 3, GET_CHILD_SCOPE 4).
+pub fn caps_op(op: u64, a: u64, b: u64) -> Result<u64, Errno> {
+    if !(2..=4).contains(&op) {
+        return Err(EINVAL);
+    }
+    ret(raw(nr::PRCTL, [0x5043_0001, op, a, b, 0, 0]))
 }

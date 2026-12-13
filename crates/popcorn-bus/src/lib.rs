@@ -407,6 +407,66 @@ impl Bus {
         Ok(checked.hash)
     }
 
+    /// Admit a message that a broker carries itself instead of a connection
+    /// (the Linux personality's `/dev/popcorn-bus`: Ring-3 messages are
+    /// copies the kernel holds, never shared arenas). The same checks and
+    /// audit as [`invoke`](Self::invoke): EXECUTE on `intent` (refusals
+    /// audited `IntentDenied`), the message validated against the schema
+    /// (`IntentRejected`), then `IntentSent` in `agent`'s chain. Returns the
+    /// schema and the message hash.
+    pub fn admit(
+        &self,
+        reg: &mut Registry,
+        agent: AgentId,
+        intent: CapId,
+        msg: &[AtomicU64],
+    ) -> Result<(Arc<SchemaEntry>, u64), BusError> {
+        let entry = self.intent(reg, agent, intent, Rights::EXECUTE)?;
+        let checked = validate(&entry.schema, msg).map_err(|e| {
+            let _ = reg.record(agent, AuditKind::IntentRejected, entry.id.0, BusError::Message(e).code());
+            BusError::Message(e)
+        })?;
+        let _ = reg.record(agent, AuditKind::IntentSent, entry.id.0, checked.hash);
+        Ok((entry, checked.hash))
+    }
+
+    /// Record that `handler` handled message `hash` of schema `id` (a broker
+    /// delivered it and the handler answered): `IntentHandled` in the
+    /// handler's chain, as [`Inbound::serve`]'s handlers are.
+    pub fn handled(&self, reg: &mut Registry, handler: AgentId, id: SchemaId, hash: u64) {
+        let _ = reg.record(handler, AuditKind::IntentHandled, id.0, hash);
+    }
+
+    /// The handler withdraws its intent: needs WRITE on `intent`, which must
+    /// be the handler's own capability. Every copy of it is revoked (callers
+    /// lose EXECUTE at once), the original is deleted and the name is free
+    /// again. Connections not yet accepted are dropped with the schema.
+    pub fn retire(&mut self, reg: &mut Registry, agent: AgentId, intent: CapId) -> Result<(), BusError> {
+        let entry = self.intent(reg, agent, intent, Rights::WRITE)?;
+        if entry.handler != agent {
+            return Err(Self::denied(reg, agent, entry.id.0, BusError::WrongIntent));
+        }
+        reg.revoke(agent, intent).map_err(BusError::Denied)?;
+        reg.delete(agent, intent).map_err(BusError::Denied)?;
+        self.schemas.remove(&entry.id.0);
+        self.by_name.remove(entry.schema.name());
+        Ok(())
+    }
+
+    /// Drop schema `id` if its handler no longer exists (its capability
+    /// table, and with it every capability to the intent, is gone; the
+    /// broker that registered it is tidying up). Returns whether it did.
+    pub fn retire_orphan(&mut self, reg: &Registry, id: u64) -> bool {
+        let Some(entry) = self.schemas.get(&id) else { return false };
+        if reg.agent(entry.handler).is_some() {
+            return false;
+        }
+        let name = String::from(entry.schema.name());
+        self.schemas.remove(&id);
+        self.by_name.remove(&name);
+        true
+    }
+
     /// Become a listener for the intent named by `intent` (needs READ: the
     /// handler's original capability, or a copy it delegated to workers).
     pub fn listen(&self, reg: &mut Registry, agent: AgentId, intent: CapId) -> Result<Listener, BusError> {
@@ -715,6 +775,42 @@ mod tests {
         assert_eq!(calls, 0);
         assert_eq!(conn.reap().unwrap(), Some(Cqe { user_data: 9, result: status::EBADMSG }));
         assert_eq!(inbound.counts(), (0, 1));
+    }
+
+    #[test]
+    fn brokered_messages_are_checked_audited_and_retired() {
+        let mut w = world();
+        let (intent, client_intent) = serve_files(&mut w);
+        let msg = zeroed(64);
+        let n = MessageWriter::new(&file_open(), &msg[..]).str("path", "/etc/motd").finish().unwrap();
+        let (entry, hash) = w.bus.admit(&mut w.reg, w.client, client_intent, &msg[..n]).unwrap();
+        assert_eq!((entry.handler(), entry.schema().name()), (w.fs, "file.open"));
+        w.bus.handled(&mut w.reg, w.fs, entry.id(), hash);
+        // No EXECUTE (the handler's capability is not in the client's table)
+        // and malformed messages are refused and audited like invoke's.
+        assert!(matches!(w.bus.admit(&mut w.reg, w.client, intent, &msg[..n]), Err(BusError::Denied(_))));
+        let bad = MessageWriter::new(&file_open(), &msg[..]).u64("flags", 1).finish().unwrap();
+        assert!(matches!(
+            w.bus.admit(&mut w.reg, w.client, client_intent, &msg[..bad]),
+            Err(BusError::Message(MessageError::MissingField(0)))
+        ));
+        let log = w.reg.agent(w.client).unwrap().audit();
+        let counts = [AuditKind::IntentSent, AuditKind::IntentDenied, AuditKind::IntentRejected].map(|k| log.count(k));
+        assert_eq!(counts, [1, 1, 1]);
+        assert_eq!(w.reg.agent(w.fs).unwrap().audit().count(AuditKind::IntentHandled), 1);
+        // Only the handler retires, and only with its own capability.
+        assert!(w.bus.retire(&mut w.reg, w.client, client_intent).is_err());
+        w.bus.retire(&mut w.reg, w.fs, intent).unwrap();
+        assert_eq!(w.bus.find("file.open"), None);
+        assert!(matches!(w.bus.admit(&mut w.reg, w.client, client_intent, &msg[..n]), Err(BusError::Denied(_))));
+        // The name can be registered again; an orphan goes only once its
+        // handler does.
+        let (id, _) = w.bus.register(&mut w.reg, w.fs, w.fs_ns, file_open()).unwrap();
+        assert!(!w.bus.retire_orphan(&w.reg, id.get()), "the handler is alive");
+        w.reg.exit(w.fs).unwrap();
+        w.reg.forget(w.fs);
+        assert!(w.bus.retire_orphan(&w.reg, id.get()));
+        assert_eq!((w.bus.find("file.open"), w.bus.schema_count()), (None, 0));
     }
 
     #[test]

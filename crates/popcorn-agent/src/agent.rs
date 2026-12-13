@@ -429,6 +429,23 @@ impl Registry {
         Ok(copy)
     }
 
+    /// Kernel use only: like [`delegate`](Self::delegate), but the target is
+    /// named by id instead of by a capability `from` holds. For brokers in
+    /// the kernel that decide on an agent's behalf who may receive a copy
+    /// (the Linux personality handing a process's intent to another
+    /// process). Still needs GRANT on `cap`; the copy is `cap`'s child, so
+    /// revoking `cap` removes it. Audited `Delegated` in both chains.
+    pub fn grant_copy(&mut self, from: AgentId, cap: CapId, to: AgentId, rights: Rights) -> Result<CapId, AgentError> {
+        self.live(to)?;
+        let get = |id| self.agents.get(&id).map(|a: &Agent| &a.caps).ok_or(AgentError::NoSuchAgent);
+        let (src, dst) = (get(from)?, get(to)?);
+        let copy = self.caps.derive(src, cap, dst, rights)?;
+        let r = u64::from(rights.bits());
+        self.live_mut(from)?.audit.append(AuditKind::Delegated, to.0, r);
+        self.live_mut(to)?.audit.append(AuditKind::Delegated, from.0, r);
+        Ok(copy)
+    }
+
     /// Revoke everything derived from `agent`'s `cap` (needs REVOKE).
     pub fn revoke(&mut self, agent: AgentId, cap: CapId) -> Result<usize, AgentError> {
         let table = &self.agents.get(&agent).ok_or(AgentError::NoSuchAgent)?.caps;
@@ -585,6 +602,24 @@ mod tests {
     fn child(r: &mut Registry, parent: AgentId, budget: Budget, rights: Rights) -> (AgentId, CapId) {
         let auth = r.agent(parent).unwrap().self_cap();
         r.spawn(parent, auth, "child", budget, rights).unwrap()
+    }
+
+    #[test]
+    fn grant_copy_needs_grant_and_follows_revocation() {
+        let (mut r, init) = registry();
+        let (a, _) = child(&mut r, init, Budget::ZERO, Rights::READ);
+        let (b, _) = child(&mut r, init, Budget::ZERO, Rights::READ);
+        let obj = r.grant_original(a, Object::Intent(7), Rights::ALL).unwrap();
+        let copy = r.grant_copy(a, obj, b, Rights::EXECUTE).unwrap();
+        assert_eq!(r.lookup(b, copy, Rights::EXECUTE), Ok(Object::Intent(7)));
+        assert!(r.lookup(b, copy, Rights::READ).is_err(), "attenuated");
+        // Amplification and copies of a GRANT-less capability are refused.
+        assert!(matches!(r.grant_copy(b, copy, a, Rights::EXECUTE), Err(AgentError::Cap(_))));
+        let weak = r.grant_original(a, Object::Intent(8), Rights::EXECUTE).unwrap();
+        assert!(matches!(r.grant_copy(a, weak, b, Rights::EXECUTE), Err(AgentError::Cap(_))));
+        assert_eq!(r.agent(b).unwrap().audit().count(AuditKind::Delegated), 1);
+        r.revoke(a, obj).unwrap();
+        assert!(r.lookup(b, copy, Rights::EXECUTE).is_err(), "the copy is the original's child");
     }
 
     #[test]

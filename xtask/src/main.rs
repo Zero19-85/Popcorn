@@ -903,7 +903,7 @@ const RING_EXPECT: &[&str] = &[
 ];
 
 const BUS_EXPECT: &[&str] = &[
-    "ipc         popcorn-ring (lock-free SPSC/MPSC, capability-gated); intent bus: namespaces file, window, agent, sys",
+    "ipc         popcorn-ring (lock-free SPSC/MPSC, capability-gated); intent bus: namespaces file, window, agent, sys, app",
     "file.open",
     "selftest: bus 5000 file.open intents app@cpu1 -> fs@cpu2",
     "messages read in place, every reply checked",
@@ -1005,6 +1005,12 @@ const LINUX_EXPECT: &[&str] = &[
     "zero leaks",
     "lxtest-cputime: spun ",
     "cpu line = sum of the cpuN lines, each CPU's ticks = elapsed, CPUs' user time = this process's, others ",
+    "nt-test: scope snapshot ",
+    "5 changes inside and 2 outside, rolled back; scope digest equal, outside untouched",
+    "nt-test: scope caps: child scope READ -> the child cannot write; RESTRICT drops WRITE for good",
+    "nt-test: scope bus: sys.status = ",
+    "selftest: scope run 3: nt-test scope",
+    "selftest: scope a later run left every count as the one before: zero leaks",
     "selftest: linux OK",
     BOOT_COMPLETE,
 ];
@@ -1014,6 +1020,7 @@ const LINUX_REBOOT_EXPECT: &[&str] = &[
     "init: run 4 (counter persisted",
     "suite: all 12 tests passed",
     "lxtest-cputime: spun ",
+    "selftest: scope a later run left every count as the one before: zero leaks",
     "selftest: linux OK",
     BOOT_COMPLETE,
 ];
@@ -1038,6 +1045,12 @@ const RAMROOT_EXPECT: &[&str] = &[
     "init: run 3 (counter persisted",
     "lxtest-ramroot: run 3: /tmp/ramroot-marker present (this boot) at start; written and read back",
     "selftest: ramroot third run left every count as the second: zero leaks",
+    "nt-test: scope snapshot ",
+    "5 changes inside and 2 outside, rolled back; scope digest equal, outside untouched",
+    "nt-test: scope caps: child scope READ -> the child cannot write; RESTRICT drops WRITE for good",
+    "nt-test: scope bus: sys.status = ",
+    "selftest: scope run 3: nt-test scope",
+    "selftest: scope a later run left every count as the one before: zero leaks",
     "unchanged after writes and a commit",
     "selftest: ramroot OK",
     "  root        PopcornFS on module ",

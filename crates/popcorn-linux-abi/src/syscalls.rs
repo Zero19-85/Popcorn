@@ -654,6 +654,7 @@ impl<S: UserSpace> Linux<S> {
             }
             nr::SET_ROBUST_LIST => v(0),
             nr::ARCH_PRCTL => self.arch_prctl(tid, ctx, a[0], a[1]),
+            nr::PRCTL if a[0] == crate::caps::PR_POPCORN_CAPS => self.caps_prctl(host, tid, pid, a),
             nr::PRCTL => self.prctl(tid, pid, ctx, a),
             nr::EXIT => {
                 let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
@@ -960,6 +961,11 @@ impl<S: UserSpace> Linux<S> {
             Obj::Input(_) => return self.input_ioctl(tid, file, req, arg),
             Obj::NetDev => return self.netdev_ioctl(host, tid, pid, req, arg),
             Obj::NetLane(l) => return self.netlane_ioctl(host, tid, l, req, arg),
+            Obj::Vol { dir: true, obj, .. } if crate::dirsnap::is_snap_ioctl(req) => {
+                let Obj::Vol { path, .. } = &self.files[&file].obj else { unreachable!() };
+                let path = path.clone();
+                return self.dirsnap_ioctl(tid, pid, obj, path, req, arg);
+            }
             Obj::BlkLanes => return self.blk_lanes_ioctl(host, tid, pid, req, arg),
             Obj::Lane { lane } => return self.lane_ioctl(host, pid, lane, req, arg),
             Obj::NtSyncDev { dev } => return self.ntsync_dev_ioctl(host, tid, pid, dev, req, arg, pending),
@@ -996,6 +1002,7 @@ impl<S: UserSpace> Linux<S> {
                     Obj::Dev(crate::vfs::Dev::Console, _) => self.tty_pending(),
                     Obj::Ptm(n) => self.pty_pending((*n, true)),
                     Obj::Pts(n) => self.pty_pending((*n, false)),
+                    Obj::BusDev(d) => self.busdev_pending(*d),
                     _ => 0,
                 };
                 self.put(tid, arg, &(n as i32).to_le_bytes())?;
@@ -1215,16 +1222,34 @@ impl<S: UserSpace> Linux<S> {
         // A new process: shared memory (vfork / CLONE_VM) or a copy (fork).
         let parent = &self.procs[&pid];
         let (comm, rights, parent_mm) = (parent.comm.clone(), parent.rights, parent.mm);
-        let crate::linux::NewAgent { agent, to: to_agent, vol, gpu, ntsync, blk, attest, input, power, net, netpolicy } =
-            match self.new_agent(host, &comm, rights) {
-                Ok(a) => a,
-                Err(e) => {
-                    if let Some(m) = forked {
-                        self.deferred.release.push(m);
-                    }
-                    return Err(e);
+        // A child holds at most its parent's rights, masked by the parent's
+        // child scope (`PR_POPCORN_CAPS`).
+        let (limits, scope) = (parent.child_limits(), parent.scope);
+        let narrowed = parent.narrowed || scope != crate::caps::Scope::default();
+        let crate::linux::NewAgent {
+            agent,
+            to: to_agent,
+            vol,
+            gpu,
+            ntsync,
+            blk,
+            attest,
+            input,
+            power,
+            net,
+            netpolicy,
+            app,
+            intents,
+            rights,
+        } = match self.new_agent(host, &comm, rights, &limits) {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(m) = forked {
+                    self.deferred.release.push(m);
                 }
-            };
+                return Err(e);
+            }
+        };
         let sealed = self.mms.get(&parent_mm).and_then(|m| m.sealed);
         let mm = match forked {
             Some(m) => {
@@ -1270,6 +1295,10 @@ impl<S: UserSpace> Linux<S> {
             power,
             net,
             netpolicy,
+            app,
+            intents,
+            scope,
+            narrowed,
             exe_digest: parent.exe_digest,
             session: None,
             actions: parent.actions.clone(),

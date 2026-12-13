@@ -117,6 +117,10 @@ pub(crate) enum FsJob {
         exchange: bool,
         commit: (AgentId, CapId),
     },
+    /// A directory-snapshot request ([`crate::dirsnap`]) on directory
+    /// object `obj` at `path`, with the process's authority (commits with
+    /// the personality's).
+    Snap { agent: AgentId, vol: CapId, op: crate::dirsnap::SnapOp, path: String, obj: u64, commit: (AgentId, CapId) },
 }
 
 /// What a [`FsJob::Chmod`] changes.
@@ -143,6 +147,8 @@ pub(crate) enum HostJob {
     NetPolicy { agent: AgentId, pol: CapId, op: crate::netdev::PolicyOp },
     /// A raw lane's NIC address and gateway.
     NetSetIpv4 { agent: AgentId, net: CapId, stream: u64, ip: [u8; 4], gw: Option<[u8; 6]> },
+    /// Intent-bus work (`/dev/popcorn-bus`).
+    Bus(crate::bus::BusJob),
 }
 
 /// What host work produced (`M`: shared memory).
@@ -153,6 +159,7 @@ pub(crate) enum HostVal<M> {
     Lane(crate::netdev::NetLane<M>),
     Nic(crate::netdev::NicFacts),
     Policy(crate::netdev::PolicyOut),
+    Bus(crate::bus::BusVal),
 }
 
 /// Where a write goes.
@@ -173,6 +180,7 @@ pub(crate) enum FsVal {
     Wrote { n: usize, at: u64 },
     Opened { cap: CapId, stat: Stat, dir: bool, changed: bool },
     Entries(Vec<DirEntry>),
+    Snap(crate::dirsnap::SnapOut),
 }
 
 /// Load a program into a fresh address space.
@@ -500,6 +508,8 @@ pub(crate) enum Close {
     Unseal { session: u64 },
     /// Close a Ring-3 mesh stream (the host's stream handle).
     Net { agent: AgentId, stream: u64 },
+    /// Withdraw an intent a closed `/dev/popcorn-bus` descriptor served.
+    Bus { agent: AgentId, cap: CapId, id: u64 },
 }
 
 /// A `MAP_SHARED` file cache to write back and drop ([`crate::shm`]).
@@ -579,6 +589,9 @@ impl<S: UserSpace> Deferred<S> {
                     host.attest(|a| a.unseal(session));
                 }
                 Close::Net { agent, stream } => host.net_close(agent, stream),
+                Close::Bus { agent, cap, id } => {
+                    let _ = host.bus(crate::bus::BusJob::Retire { agent, cap, id });
+                }
             }
         }
         for core in self.lanes {
@@ -649,13 +662,14 @@ fn run_host<H: Host>(host: &mut H, j: HostJob) -> HostResult<H::Space> {
         HostJob::NetSetIpv4 { agent, net, stream, ip, gw } => {
             host.net_set_ipv4(agent, net, stream, ip, gw).map(|()| HostVal::Unit)
         }
+        HostJob::Bus(j) => host.bus(j).map(HostVal::Bus),
     }
 }
 
 fn run_fs<H: Host>(host: &mut H, j: FsJob) -> Result<FsVal, Errno> {
     let missing = match &j {
         FsJob::Stat { .. } | FsJob::Open { .. } => ENOENT,
-        FsJob::Dir { .. } | FsJob::Rename { .. } | FsJob::Chmod { .. } => EROFS,
+        FsJob::Dir { .. } | FsJob::Rename { .. } | FsJob::Chmod { .. } | FsJob::Snap { .. } => EROFS,
         FsJob::Sync { .. } => return host.fs(|v, r| sync(v, r, &j)).unwrap_or(Ok(FsVal::Unit)),
         _ => EIO,
     };
@@ -739,6 +753,9 @@ fn fs_op<D: popcorn_fs::BlockDevice>(
         FsJob::Rename { agent, vol, from, to, noreplace, exchange, commit } => {
             v.rename(r, agent, vol, &from, &to, noreplace, exchange).map_err(e)?;
             v.sync(r, commit.0, commit.1).map(|_| FsVal::Unit).map_err(e)
+        }
+        FsJob::Snap { agent, vol, op, path, obj, commit } => {
+            crate::dirsnap::run(v, r, agent, vol, op, &path, obj, commit)
         }
     }
 }

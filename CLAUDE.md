@@ -297,7 +297,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   no clock) and CPU/cache topology.
 - `kmain` then brings up Ring 3 on every CPU (`platform::init_ring3`) and IPC (`ipc::init`):
   the `RINGS` table and the intent `BUS`, root namespace owned by `init`, top-level namespaces
-  `file`, `window`, `agent`, `sys` and the kernel intents `sys.status` and `agent.query`.
+  `file`, `window`, `agent`, `sys`, `app` (Ring-3 intents, `/dev/popcorn-bus`) and the kernel
+  intents `sys.status` and `agent.query` (answered in the kernel for Ring-3 callers:
+  `ipc::kernel_answer`).
   Then `usb::init`: every xHCI (class 0C:03:30, up to 8, address order) attached behind its own
   IOMMU domain (`popcorn_usb::hw::attach`: refused without an enforcing IOMMU, fresh domain
   *before* bus mastering, IOVAs below 4 GiB for controllers without AC64, interrupter 0 on MSI-X
@@ -357,7 +359,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `KvManager` and the `kv-governor` thread; then the unified accelerator scheduler (simulated NPU
   + CPU int8 engine), its `accel` executor thread and `Object::Accel(1)` for `init`.
 - `linux::init` (after storage, if a volume is served) starts the Linux personality: agent
-  `linux` (child of `init`) with a delegated READ|WRITE|GRANT volume capability (and, if a GPU is
+  `linux` (child of `init`) with a delegated READ|WRITE|EXECUTE|GRANT volume capability (EXECUTE:
+  Ring-3 directory snapshots), WRITE|GRANT on the `app` namespace and EXECUTE|GRANT on
+  `sys.status` / `agent.query` (`/dev/popcorn-bus`) (and, if a GPU is
   up, a READ|WRITE|EXECUTE|GRANT GPU capability). It also gets a READ|WRITE|GRANT
   `Object::NtSync(1)` capability (minted for `init` here) and, if lanes are served, a
   READ|WRITE|GRANT block-lane capability, and if attestation runs a READ|EXECUTE|GRANT
@@ -366,9 +370,11 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (`reboot`); `init` keeps both originals. The mesh starts later, so `linux::attach_net` (right
   after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` and
   READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/popcorn-net`, `Linux::set_net`).
-  Processes get attenuated copies at spawn: Input READ; Power EXECUTE, Net READ|WRITE|EXECUTE and
-  NetPolicy READ|WRITE only for processes that may write the volume (Net READ and NetPolicy READ
-  otherwise). Only the
+  Processes get attenuated copies at spawn: Input READ; Power EXECUTE, Net READ|WRITE|EXECUTE,
+  NetPolicy READ|WRITE, volume READ|WRITE|EXECUTE and `app` WRITE only for processes that may write
+  the volume (Net READ and NetPolicy READ otherwise); EXECUTE on the kernel intents for every
+  process. A forked child gets at most its parent's rights masked by the parent's child scope
+  (`PR_POPCORN_CAPS`, see the scopes bullet). Only the
   volume capability is required: a device capability that `init` has revoked is skipped, not
   fatal. With a USB keyboard attached (normal builds; the `desktop` self-test) the terminal
   follows it (`usb::attach_tty_if_keyboard`, or on a hot-plugged keyboard's first key). The idle hook
@@ -541,7 +547,8 @@ crates/popcorn-ring     safe zero-copy rings over shared memory: cache-line-padd
 crates/popcorn-bus      safe typed intent bus: dotted schemas (<=16 typed fields), namespaces
                         (Object::Namespace, WRITE registers), intents (Object::Intent: EXECUTE invokes,
                         READ listens), in-place validated wire format, one SPSC ring pair + arena per
-                        connection, audit of every send/refusal/handling (host-tested)
+                        connection, audit of every send/refusal/handling; admit/handled/retire =
+                        brokered calls for Ring 3 (the personality queues them) (host-tested)
 crates/popcorn-gpu      safe GPU stack (host-tested): VirtIO-GPU 1.x protocol encode/decode (2D + 3D command
                         set), split virtqueue (one page, chain bookkeeping, bogus completions refused),
                         VirtioGpu driver generic over Transport/Dma/Platform/InterruptRouter (feature
@@ -588,6 +595,9 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         SCM_RIGHTS), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
                         + the console terminal), tty.rs (the line discipline, controlling terminals,
                         setsid/getsid/TIOCSCTTY), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/popcorn-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
+                        bus.rs (/dev/popcorn-bus: record wire format, BusJob/BusHost = the kernel
+                        side, BusState = descriptors, served intents, calls), caps.rs (PR_POPCORN_CAPS:
+                        LIST/RESTRICT/child scopes), dirsnap.rs ('P' directory-snapshot ioctls),
                         power.rs (reboot); Linux<S>::syscall is the dispatcher, Host is the kernel side
 crates/popcorn-npu      safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
                         (kind NPU/GPU/CPU, cost model, engines, start/poll/next_event), Op::{Gemv, Present},
@@ -740,7 +750,9 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         memfd coherence across processes and write-back, `grab`: EVIOCGRAB keeps typed
                         keys, ^C and ^D from the console terminal, `net`: a hand-rolled DHCP/ARP/DNS/TCP
                         client on a /dev/popcorn-net raw lane (src/net.rs, safe) + the policy ioctls,
-                        `net ro`: the refusals); the one unsafe user program (src/sys.rs only, see
+                        `net ro`: the refusals, `scope`: directory snapshot + rollback of /tmp/scope,
+                        child scopes + RESTRICT, /dev/popcorn-bus kernel intents + a PUBLIC intent served
+                        to a child (src/scope.rs, safe)); the one unsafe user program (src/sys.rs only, see
                         rule 1); no dependencies
 xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test for x86_64-unknown-linux-musl and writes
@@ -777,7 +789,8 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
                                # PopcornFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
                                # PIE + interpreter, AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
-                               # tty, /dev/popcorn-net lanes, reboot, ntsync, signals/SUD, lanes, gaming
+                               # tty, /dev/popcorn-net lanes, /dev/popcorn-bus +
+                               # PR_POPCORN_CAPS + directory snapshots, reboot, ntsync, signals/SUD, lanes, gaming
                                # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF,
                                # SHA3/SHA-256/ML-KEM/ML-DSA incl. OpenSSL interop, PCRs/log/quotes/HID batches,
                                # TPM driver vs. SimTpm, attest.* intents, /dev/popcorn-attest + sealed enclaves,
@@ -813,11 +826,13 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # linux/linux-amd/linux-4level (Linux userland image under VT-d/AMD-Vi:
                                # /sbin/init run twice, refusals, zero-leak accounting, `lxtest cputime`:
                                # a 2 s spin's own ticks vs wall clock and CLOCK_PROCESS_CPUTIME_ID,
-                               # /proc/stat sums, per-CPU elapsed, idle other CPUs; reboot persistence),
+                               # /proc/stat sums, per-CPU elapsed, idle other CPUs; `nt-test scope` 3 runs
+                               # (4 if run 3 settles a lazily grown structure) with zero leaks, no Ring-3
+                               # snapshot or bus state left; reboot persistence),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
-                               # leaks, a commit, module BLAKE3 unchanged and equal to the image file's;
+                               # leaks, `nt-test scope` as in linux (snapshots on the RAM root), a commit, module BLAKE3 unchanged and equal to the image file's;
                                # booted twice: init's counter and /tmp start over, boot medium unchanged),
                                # win/win-amd (Linux image + 16 MiB lane namespace + virtio-gpu under VT-d/
                                # AMD-Vi: `nt-test` ntsync 8-thread stress, SUD SIGSYS round trips + FS/GS
@@ -1095,6 +1110,32 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   WRITE and `POLICY_LIST` READ on the process's `Object::NetPolicy`: Ring 3 adds **block** rules
   only (allow -> `EPERM`, <= 32 Ring-3 rules -> `ENOSPC`) and removes only Ring-3 rules (built-in
   or kernel rules -> `EPERM`). `Linux::net_residue()` must be 0 once every process is gone.
+- **`/dev/popcorn-bus`, capability scopes, directory snapshots** (`linux-abi/bus.rs`, `caps.rs`,
+  `dirsnap.rs`; the complete Ring-3 ABI is `docs/abi/popcorn-bus.md`, self-contained: keep it in
+  step with every change):
+  - *Bus* (misc 10:243): one command record per `write`, one event per `read` (16-byte header,
+    8-byte field TLVs, everything 8-aligned). `CALL` is admitted by `Bus::admit` (EXECUTE on the
+    intent, validated, audited) in a `HostJob::Bus` with `LINUX` dropped (`BUS` before the
+    registry); kernel intents are answered there (`ipc::kernel_answer`, no lock held, reply `i64`
+    only), Ring-3 intents are queued to the serving description (`DELIVERY`, answered by `ANSWER`,
+    <= 4 KiB of data). Writers `REGISTER` `app.*` intents (WRITE on the `app` namespace;
+    PUBLIC or `GRANT` to a pid: `Registry::grant_copy`). The last close retires the description's
+    intents as `Deferred` work (`Close::Bus`: `Bus::retire`, or `retire_orphan` once the handler
+    agent is gone) and fails pending calls with `-ECONNRESET`. Limits per description: 64
+    unanswered calls, 16 served intents, 256 queued events. `Linux::bus_residue()` must be
+    `(0, 0, 0)` once every process is gone.
+  - *Scopes* (`prctl(PR_POPCORN_CAPS)`): `LIST` (kind, rights, handle), `RESTRICT` (a narrower
+    copy derived from the personality's capability replaces the process's, `EBUSY` while anything
+    is derived from it; irreversible), `SET/GET_CHILD_SCOPE` (per-kind masks for forked children,
+    inherited; a child's volume without WRITE makes it a reader for every kind). Child
+    capabilities are always derived from the personality's, so revoking the personality's
+    reaches every process. A narrowed process (or one holding non-kernel intents, or a bus
+    descriptor) is not checkpointable (`EOPNOTSUPP`).
+  - *Directory snapshots* (`'P'` 0x10-0x13 on a volume directory descriptor): one `FsJob::Snap`
+    each, with the process's volume capability (create EXECUTE, list READ, rollback/drop
+    WRITE|EXECUTE); PopcornFS snapshots named `u-<dir object>-<n>` after a commit, <= 64 per volume;
+    rollback = `restore_subtree` + `tree_digest` check (`EBADMSG`), refused with `EBUSY` while any
+    shared file cache exists. The same on NVMe (persistent) and the RAM root (volatile).
 - **`reboot`** (`linux-abi/power.rs`): magic checked first (`EINVAL`), then EXECUTE on the
   process's `Object::Power` (`EPERM`, logged); RESTART/HALT/POWER_OFF run as a job: the kernel
   commits the volume (a failed commit refuses with `EIO`), then `frame::power` (soft-off with the
