@@ -16,6 +16,12 @@
 //!   `EVIOCGNAME` is host-tested) and the terminal: after the ready line the
 //!   harness types `hi!` + Enter and moves / clicks the mouse over QMP; the
 //!   keys must arrive as evdev events *and* as one canonical line on stdin.
+//! * `pty`: `lxtest sh` in its own session on a pseudo-terminal
+//!   (`/dev/ptmx` + `/dev/pts/N`, attached with `setsid` + `TIOCSCTTY`):
+//!   `echo hi` typed into the master comes back as the echo and the output
+//!   (`\r\n` line ends), `^D` ends the shell; `^C` ends a sleeping session
+//!   leader on a second pair with `SIGINT`; both pairs are gone afterwards
+//!   and the master reads `EIO` once its slave side has closed.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{IoSlice, IoSliceMut, Read, Write};
@@ -54,7 +60,16 @@ fn io<T, E: std::fmt::Display>(what: &str, r: Result<T, E>) -> Result<T, String>
 /// `lxtest desktop [RUN]`.
 pub fn run(args: &[String]) -> i32 {
     let run = args.first().map_or("1", String::as_str);
-    let tests: &[Test] = &[("pie", t_pie), ("unix", t_unix), ("rename", t_rename), ("drm", t_drm), ("winsize", t_winsize), ("input", t_input), ("ctrl", t_ctrl)];
+    let tests: &[Test] = &[
+        ("pie", t_pie),
+        ("unix", t_unix),
+        ("rename", t_rename),
+        ("drm", t_drm),
+        ("winsize", t_winsize),
+        ("input", t_input),
+        ("ctrl", t_ctrl),
+        ("pty", t_pty),
+    ];
     let mut failed = 0;
     for (name, t) in tests {
         let start = Instant::now();
@@ -548,4 +563,128 @@ fn t_ctrl() -> Outcome {
     let n = io("read stdin", stdin.read_line(&mut line))?;
     check!(n == 0, "Ctrl+D on an empty line read {line:?}, not end of file");
     Ok("Ctrl+C ended the foreground child with SIGINT; Ctrl+D on an empty line: end of file".into())
+}
+
+/// A new unlocked pair: (master, slave path).
+fn open_pty() -> Result<(File, String), String> {
+    use rustix::pty::{OpenptFlags, openpt, ptsname, unlockpt};
+    let m = io("open /dev/ptmx", openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC))?;
+    io("unlockpt", unlockpt(&m))?;
+    let name = io("ptsname", ptsname(&m, Vec::new()))?;
+    let name = name.into_string().map_err(|e| format!("ptsname: {e}"))?;
+    io("O_NONBLOCK", rustix::fs::fcntl_setfl(&m, rustix::fs::OFlags::NONBLOCK))?;
+    Ok((File::from(m), name))
+}
+
+/// `lxtest setsid CMD ARGS` with the slave `path` as its stdio.
+fn on_pty(path: &str, args: &[&str]) -> Result<std::process::Child, String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::process::CommandExt;
+    let slave = File::from(io(
+        "open the slave",
+        rustix::fs::open(path, OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()),
+    )?);
+    let (i, o) = (io("dup", slave.try_clone())?, io("dup", slave.try_clone())?);
+    // The Command owns its copies of the slave: dropping it closes them, so
+    // the child holds the only ones.
+    let mut c = Command::new(crate::SELF);
+    c.arg0("setsid").args(args).stdin(i).stdout(o).stderr(slave);
+    io("spawn on the pty", c.spawn())
+}
+
+/// Read the master until `want` has arrived (or 10 s passed).
+fn read_until(m: &mut File, want: &[u8]) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got = Vec::new();
+    let mut buf = [0u8; 256];
+    while !got.windows(want.len()).any(|w| w == want) {
+        match m.read(&mut buf) {
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() > deadline {
+                    return Err(format!(
+                        "waited for {:?}, read {:?}",
+                        String::from_utf8_lossy(want),
+                        String::from_utf8_lossy(&got)
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("read the master: {e} after {:?}", String::from_utf8_lossy(&got))),
+        }
+    }
+    Ok(got)
+}
+
+/// Wait for `child` (10 s at most).
+fn wait_child(child: &mut std::process::Child, what: &str) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(st) = io("wait", child.try_wait())? {
+            return Ok(st);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{what} did not end"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether process `pid`'s controlling terminal is `/dev/pts/N`
+/// (`/proc/PID/stat` `tty_nr`).
+fn has_ctty(pid: u32, path: &str) -> bool {
+    let Some(n) = path.strip_prefix("/dev/pts/").and_then(|n| n.parse::<u64>().ok()) else { return false };
+    let Ok(s) = fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    let f: Vec<&str> = s.rsplit_once(") ").map_or(Vec::new(), |(_, r)| r.split(' ').collect());
+    f.get(4).and_then(|t| t.parse::<u64>().ok()) == Some(136 << 8 | n)
+}
+
+fn t_pty() -> Outcome {
+    use std::os::unix::process::ExitStatusExt;
+    // A shell on a pty: typed text echoes, its output comes back with \r\n,
+    // ^D on an empty line ends it.
+    let (mut m, path) = open_pty()?;
+    let mut sh = on_pty(&path, &["sh"])?;
+    io("type", m.write_all(b"echo hi\n"))?;
+    let got = read_until(&mut m, b"hi\r\nhi\r\n").inspect_err(|_| {
+        let _ = sh.kill();
+        let _ = sh.wait();
+    })?;
+    check!(got.starts_with(b"echo hi\r\n"), "no echo first: {:?}", String::from_utf8_lossy(&got));
+    let sh_pid = sh.id();
+    check!(has_ctty(sh_pid, &path), "{path} is not the shell's controlling terminal");
+    io("type ^D", m.write_all(b"\x04"))?;
+    let st = wait_child(&mut sh, "the shell")?;
+    check!(st.code() == Some(0), "the shell ended with {st:?} after ^D");
+    // Its slave side is closed now: the master reads EIO.
+    let mut buf = [0u8; 16];
+    let eio = m.read(&mut buf).map_err(|e| e.raw_os_error());
+    check!(eio == Err(Some(5)), "master read after the slave closed: {eio:?}, not EIO");
+
+    // ^C ends the foreground group of a second pair (a sleeping session
+    // leader), with SIGINT.
+    let (mut m2, path2) = open_pty()?;
+    let mut sleeper = on_pty(&path2, &["sleep", "60000"])?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !has_ctty(sleeper.id(), &path2) {
+        if Instant::now() > deadline {
+            let _ = sleeper.kill();
+            let _ = sleeper.wait();
+            return Err(format!("{path2} never became the sleeper's controlling terminal"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    io("type ^C", m2.write_all(b"\x03"))?;
+    let st = wait_child(&mut sleeper, "the sleeper")?;
+    check!(st.signal() == Some(2), "the sleeper ended with {st:?}, not SIGINT");
+    read_until(&mut m2, b"^C\r\n")?;
+    drop((m, m2));
+    let left: Vec<_> =
+        io("/dev/pts", fs::read_dir("/dev/pts"))?.filter_map(Result::ok).map(|e| e.file_name()).collect();
+    check!(left.is_empty(), "pairs left in /dev/pts: {left:?}");
+    Ok(format!(
+        "sh on {path}: \"echo hi\" echoed and answered (\\r\\n), ^D ended it, master EIO; ^C ended a session leader on {path2} with SIGINT; /dev/pts empty again"
+    ))
 }

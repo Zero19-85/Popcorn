@@ -129,7 +129,9 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
         | Obj::Memfd(_)
         | Obj::Input(_)
         | Obj::NetDev
-        | Obj::NetLane(_) => return None,
+        | Obj::NetLane(_)
+        | Obj::Ptm(_)
+        | Obj::Pts(_) => return None,
     })
 }
 
@@ -770,6 +772,9 @@ impl<S: UserSpace> Linux<S> {
             cpu_exited: crate::linux::CpuTime::default(),
             cpu_children: crate::linux::CpuTime::default(),
             umask: inst.proc.umask,
+            // A restored process leads its own session on the console.
+            sid: pid,
+            ctty: crate::tty::Ctty::Console,
             frozen: false,
             win32: None,
         };

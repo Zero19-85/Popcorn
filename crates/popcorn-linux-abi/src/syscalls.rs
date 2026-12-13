@@ -574,7 +574,9 @@ impl<S: UserSpace> Linux<S> {
                 }
                 v(0)
             }
-            nr::GETPGRP | nr::GETPGID | nr::GETSID | nr::SETSID => v(i64::from(pid)),
+            nr::GETPGRP | nr::GETPGID => v(i64::from(pid)),
+            nr::GETSID => v(i64::from(self.getsid(pid, a[0] as i32)?)),
+            nr::SETSID => v(i64::from(self.setsid(pid)?)),
             nr::SETPGID => v(0),
             nr::SET_TID_ADDRESS => {
                 if let Some(t) = self.threads.get_mut(&tid) {
@@ -896,10 +898,24 @@ impl<S: UserSpace> Linux<S> {
             Obj::NtObject { obj, .. } => return self.ntsync_obj_ioctl(host, tid, pid, obj, req, arg),
             _ => {}
         }
-        let console = matches!(self.files[&file].obj, Obj::Dev(crate::vfs::Dev::Console, _));
-        if console
+        let obj = &self.files[&file].obj;
+        let pty = obj.pty();
+        let term = match (obj, pty) {
+            (Obj::Dev(crate::vfs::Dev::Console, _), _) => Some(crate::tty::Term::Console),
+            (_, Some((n, _))) => Some(crate::tty::Term::Pty(n)),
+            _ => None,
+        };
+        if let Some((n, true)) = pty {
+            if let Some(r) = self.ptm_ioctl(tid, n, req, arg) {
+                return r.map(|()| Ret::Val(0));
+            }
+            if req == 0x540e {
+                return Err(EINVAL); // TIOCSCTTY: only a slave can become one
+            }
+        }
+        if let Some(t) = term
             && req != 0x541b
-            && let Some(r) = self.tty_ioctl(tid, pid, req, arg)
+            && let Some(r) = self.term_ioctl(tid, pid, t, req, arg)
         {
             return r;
         }
@@ -910,6 +926,8 @@ impl<S: UserSpace> Linux<S> {
                     Obj::Synth { data, .. } => data.len().saturating_sub(self.files[&file].off as usize),
                     Obj::Unix(s) => self.unix.socks.get(s).map_or(0, |s| s.rx_bytes()),
                     Obj::Dev(crate::vfs::Dev::Console, _) => self.tty_pending(),
+                    Obj::Ptm(n) => self.pty_pending((*n, true)),
+                    Obj::Pts(n) => self.pty_pending((*n, false)),
                     _ => 0,
                 };
                 self.put(tid, arg, &(n as i32).to_le_bytes())?;
@@ -1195,6 +1213,8 @@ impl<S: UserSpace> Linux<S> {
             cpu_exited: crate::linux::CpuTime::default(),
             cpu_children: crate::linux::CpuTime::default(),
             umask: parent.umask,
+            sid: parent.sid,
+            ctty: parent.ctty,
             // Windows has no fork: handles and imports are not inherited.
             win32: None,
         };

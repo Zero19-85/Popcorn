@@ -21,6 +21,7 @@ use crate::jobs::{FsJob, FsVal, WriteAt};
 use crate::linux::{Fd, Host, Id, Linux, Obj, OpenFile, PIPE_BUF_BYTES, Pipe, kind_of};
 use crate::mm::UserSpace;
 use crate::procfs;
+use crate::tty::Ctty;
 use crate::vfs::{self, DEVICES, Dev, Dirent, Kind, Route, StatBuf};
 
 /// `open` flags (the full Linux table, some only for reference).
@@ -133,6 +134,8 @@ impl<S: UserSpace> Linux<S> {
             Obj::Unix(sock) => self.close_sock(host, sock),
             Obj::Memfd(_) => self.shm_note(),
             Obj::Input(_) => self.input_closed(id),
+            Obj::Ptm(n) => self.pty_closed(n, true),
+            Obj::Pts(n) => self.pty_closed(n, false),
             Obj::NetLane(lane) => self.close_netlane(lane),
             Obj::Drm { client, .. } => self.deferred.close.push(crate::jobs::Close::Gpu { client }),
             Obj::NtObject { obj, .. } => {
@@ -210,6 +213,14 @@ impl<S: UserSpace> Linux<S> {
             Route::DevDir => Ok(StatBuf::new(DEV_PROC + 2, 1, Kind::Dir, 0)),
             Route::DriDir => Ok(StatBuf::new(DEV_PROC + 2, 2, Kind::Dir, 0)),
             Route::InputDir => Ok(StatBuf::new(DEV_PROC + 2, 3, Kind::Dir, 0)),
+            Route::PtsDir => Ok(StatBuf::new(DEV_PROC + 2, 4, Kind::Dir, 0)),
+            Route::Pts(n) if !self.pts_exists(n) => Err(ENOENT),
+            Route::Pts(n) => {
+                let rdev = vfs::makedev(136, n);
+                let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+                st.rdev = rdev;
+                Ok(st)
+            }
             Route::Dev(_, rdev) | Route::Dri(_, rdev) => {
                 let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
                 st.rdev = rdev;
@@ -281,7 +292,25 @@ impl<S: UserSpace> Linux<S> {
                     .collect();
                 entries.push(Dirent { ino: 2, kind: Kind::Dir, name: "dri".into() });
                 entries.push(Dirent { ino: 3, kind: Kind::Dir, name: "input".into() });
+                entries.push(Dirent { ino: 4, kind: Kind::Dir, name: "pts".into() });
                 Obj::SynthDir { path, entries }
+            }
+            Route::PtsDir => {
+                if wants_write {
+                    return Err(EISDIR);
+                }
+                let entries = self
+                    .pts_list()
+                    .into_iter()
+                    .map(|n| Dirent { ino: vfs::makedev(136, n), kind: Kind::Char, name: alloc::format!("{n}") })
+                    .collect();
+                Obj::SynthDir { path, entries }
+            }
+            Route::Pts(n) => {
+                if flags & o::DIRECTORY != 0 {
+                    return Err(ENOTDIR);
+                }
+                self.open_pts(pid, n, flags & o::NOCTTY != 0)?
             }
             Route::InputDir => {
                 if wants_write {
@@ -332,6 +361,15 @@ impl<S: UserSpace> Linux<S> {
                     self.open_netdev(host, pid)?
                 } else if let Dev::Input(dev) = d {
                     self.open_input(host, pid, dev)?
+                } else if d == Dev::Ptmx {
+                    self.open_ptmx()?
+                } else if d == Dev::Tty {
+                    // The opener's controlling terminal.
+                    match self.procs.get(&pid).map(|p| p.ctty) {
+                        Some(Ctty::Console) => Obj::Dev(Dev::Console, rdev),
+                        Some(Ctty::Pty(n)) => self.open_pts(pid, n, true)?,
+                        _ => return Err(ENXIO),
+                    }
                 } else {
                     Obj::Dev(d, rdev)
                 }
@@ -426,11 +464,19 @@ impl<S: UserSpace> Linux<S> {
             Obj::Unix(_) => return if at.is_some() { Err(ESPIPE) } else { self.sock_read(host, tid, fd, iov) },
             Obj::Input(_) => return if at.is_some() { Err(ESPIPE) } else { self.input_read(tid, id, iov) },
             Obj::Dev(Dev::Console, _) => return self.tty_read(tid, iov, nonblock),
+            Obj::Ptm(n) => {
+                return if at.is_some() { Err(ESPIPE) } else { self.pty_read(tid, (*n, true), iov, nonblock) };
+            }
+            Obj::Pts(n) => {
+                return if at.is_some() { Err(ESPIPE) } else { self.pty_read(tid, (*n, false), iov, nonblock) };
+            }
             Obj::NetDev | Obj::NetLane(_) | Obj::Dev(Dev::Net | Dev::Input(_), _) => return Err(EINVAL),
             Obj::Memfd(_) => return Err(EBADF),
             Obj::NtSyncDev { .. } | Obj::NtObject { .. } | Obj::Dev(Dev::NtSync, _) => return Err(EINVAL),
             Obj::BlkLanes | Obj::Lane { .. } | Obj::Dev(Dev::NvmeLane, _) => return Err(EINVAL),
             Obj::Dev(Dev::Attest, _) => return Err(EINVAL),
+            // Resolved at open: never a description's object.
+            Obj::Dev(Dev::Tty | Dev::Ptmx, _) => return Err(EINVAL),
             Obj::AttestDev { .. } => self.attest_reply(id, len),
             Obj::Vol { cap, .. } => {
                 let (agent, cap) = (self.cfg.agent, *cap);
@@ -570,6 +616,13 @@ impl<S: UserSpace> Linux<S> {
             }
             return self.sock_send(tid, pid, fd, iov, 0, None, Vec::new());
         }
+        if let Some(end) = f.obj.pty() {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            let nonblock = f.flags & o::NONBLOCK != 0;
+            return self.pty_write(host, tid, end, iov, len, nonblock);
+        }
         let shared = match &f.obj {
             Obj::Memfd(m) => Some(*m),
             Obj::Vol { obj, dir: false, .. } => self.file_cache(*obj),
@@ -657,6 +710,8 @@ impl<S: UserSpace> Linux<S> {
             Obj::Unix(s) => StatBuf::new(DEV_PROC + 7, *s, Kind::Sock, 0),
             Obj::Memfd(m) => StatBuf::new(DEV_PROC + 8, *m, Kind::File, self.shm_size(*m)),
             Obj::Input(r) => chardev(vfs::makedev(13, 64 + u32::from(r.dev))),
+            Obj::Ptm(_) => chardev(vfs::makedev(5, 2)),
+            Obj::Pts(n) => chardev(vfs::makedev(136, *n)),
             Obj::NetDev => chardev(vfs::makedev(10, 242)),
             Obj::NetLane(l) => StatBuf::new(DEV_PROC + 9, *l, Kind::File, 0),
             Obj::Synth { data, path } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::File, data.len() as u64),
@@ -875,6 +930,8 @@ impl<S: UserSpace> Linux<S> {
                     | (if pipe.readers == 0 { ev::ERR } else { 0 })
             }),
             Obj::Dev(Dev::Console, _) => self.tty_readiness(),
+            Obj::Ptm(n) => self.pty_readiness((*n, true)),
+            Obj::Pts(n) => self.pty_readiness((*n, false)),
             Obj::Epoll { .. } | Obj::NetDev => 0,
             Obj::Unix(s) => self.sock_readiness(*s),
             Obj::Input(_) => self.input_readiness(file),
@@ -907,6 +964,14 @@ impl<S: UserSpace> Linux<S> {
                 }
                 Some(Obj::Input(_)) => self.input_wait(tid, f),
                 Some(Obj::Dev(Dev::Console, _)) => self.tty_wait(tid),
+                Some(Obj::Ptm(n)) => {
+                    let n = *n;
+                    self.pty_wait(tid, (n, true));
+                }
+                Some(Obj::Pts(n)) => {
+                    let n = *n;
+                    self.pty_wait(tid, (n, false));
+                }
                 Some(Obj::NetLane(l)) => {
                     let l = *l;
                     self.netlane_wait(tid, l);
@@ -1021,8 +1086,8 @@ impl<S: UserSpace> Linux<S> {
         match vfs::route(path)? {
             Route::Volume => {}
             Route::Proc(_) | Route::Sys(_) => return Err(EACCES),
-            Route::DevDir | Route::DriDir | Route::InputDir => return Err(EISDIR),
-            Route::Dev(..) | Route::Dri(..) => return Err(EINVAL),
+            Route::DevDir | Route::DriDir | Route::InputDir | Route::PtsDir => return Err(EISDIR),
+            Route::Dev(..) | Route::Dri(..) | Route::Pts(_) => return Err(EINVAL),
         }
         self.authorize(host, pid, Rights::WRITE)?;
         let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);

@@ -509,6 +509,7 @@ impl World {
         assert_eq!(self.l.socket_residue(), (0, 0), "sockets, bound names");
         assert_eq!(self.l.shm_residue(), (0, 0), "shared objects, pages");
         assert_eq!(self.l.net_residue(), 0, "Ring-3 mesh lanes");
+        assert_eq!(self.l.pty_residue(), 0, "pseudo-terminal pairs");
         assert!(self.h.net.is_empty(), "mesh streams left open");
         assert_eq!(self.h.blk.as_ref().map_or(0, |b| b.attached.len()), 0, "lane memory still device-visible");
         assert_eq!(self.l.thread_count(), 0);
@@ -3379,3 +3380,6 @@ fn cpu_time_reaches_getrusage_times_clocks_and_procfs() {
     w.l.reap(pid);
     w.assert_no_leaks();
 }
+
+#[path = "tests_pty.rs"]
+mod pty;

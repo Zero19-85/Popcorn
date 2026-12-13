@@ -17,9 +17,10 @@
 //!   `^C`. Starting the grab discards a half-typed line; the terminal gets
 //!   text again once the grab is released or its description closes
 //!   (including when its process dies).
-//! * **The console terminal** (stdin of every process, `/dev/tty`,
-//!   `/dev/console`): keyboard text (ASCII / UTF-8 from the USB keyboard)
-//!   goes through a small line discipline. Canonical mode (the default)
+//! * **The console terminal** (stdin of every process, `/dev/console`, and
+//!   `/dev/tty` while it is the controlling terminal): keyboard text (ASCII /
+//!   UTF-8 from the USB keyboard) goes through the line discipline of
+//!   [`crate::tty`], as pseudo-terminals do ([`crate::pty`]). Canonical mode (the default)
 //!   edits a line (erase, kill, `^D` end of file), echoes it (control
 //!   characters as `^X` with `ECHOCTL`, on by default) and hands it
 //!   to readers when Enter is pressed; non-canonical mode hands every byte
@@ -48,11 +49,11 @@ use crate::errno::*;
 use crate::files::ev;
 use crate::linux::{Host, Id, Linux, Obj, Ret, SysResult};
 use crate::mm::UserSpace;
+pub use crate::tty::TTY_BUF;
+use crate::tty::{Term, Tty, Winsize};
 
 /// Events one description queues.
 pub const QUEUE: usize = 1024;
-/// Bytes the terminal holds (typed but unread).
-pub const TTY_BUF: usize = 4096;
 /// `sizeof(struct input_event)` on x86-64.
 pub const EVENT: usize = 24;
 
@@ -94,126 +95,6 @@ pub(crate) struct Reader {
 impl Reader {
     fn new(dev: u8) -> Self {
         Self { dev, queue: VecDeque::new(), waiters: BTreeSet::new(), monotonic: false }
-    }
-}
-
-/// termios as stored (`struct termios`, kernel layout, 36 bytes used of 60).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Termios {
-    iflag: u32,
-    oflag: u32,
-    cflag: u32,
-    lflag: u32,
-    line: u8,
-    cc: [u8; 19],
-}
-
-const ICRNL: u32 = 0x100;
-const ISIG: u32 = 0x1;
-const ICANON: u32 = 0x2;
-const ECHO: u32 = 0x8;
-const ECHOE: u32 = 0x10;
-/// Echo control characters as `^X` (DEL as `^?`), as Linux does by default.
-const ECHOCTL: u32 = 0x200;
-const VINTR: usize = 0;
-const VERASE: usize = 2;
-const VKILL: usize = 3;
-const VEOF: usize = 4;
-
-/// Echo byte `b` under local modes `lflag` (with `ECHO` set): a control
-/// character other than Tab and newline as `^X` with `ECHOCTL` (so an ESC
-/// typed on a line never starts an escape sequence on the console), else
-/// the byte itself.
-fn echo_byte(echo: &mut Vec<u8>, lflag: u32, b: u8) {
-    if lflag & ECHOCTL != 0 && (b < 0x20 && b != b'\t' && b != b'\n' || b == 0x7f) {
-        echo.extend_from_slice(&[b'^', b ^ 0x40]);
-    } else {
-        echo.push(b);
-    }
-}
-
-impl Default for Termios {
-    fn default() -> Self {
-        let mut cc = [0u8; 19];
-        cc[VINTR] = 3;
-        cc[1] = 0x1c; // VQUIT
-        cc[VERASE] = 0x7f;
-        cc[VKILL] = 0x15;
-        cc[VEOF] = 4;
-        cc[6] = 1; // VMIN
-        Self { iflag: ICRNL | 0x400, oflag: 0x5, cflag: 0xbf, lflag: 0x8a3b, line: 0, cc }
-    }
-}
-
-impl Termios {
-    fn encode(&self) -> [u8; 36] {
-        let mut b = [0u8; 36];
-        for (i, v) in [self.iflag, self.oflag, self.cflag, self.lflag].into_iter().enumerate() {
-            b[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        b[16] = self.line;
-        b[17..36].copy_from_slice(&self.cc);
-        b
-    }
-    fn decode(b: &[u8; 36]) -> Self {
-        let w = |i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().expect("4"));
-        let mut cc = [0u8; 19];
-        cc.copy_from_slice(&b[17..36]);
-        Self { iflag: w(0), oflag: w(1), cflag: w(2), lflag: w(3), line: b[16], cc }
-    }
-}
-
-/// The console terminal's line discipline.
-#[derive(Debug, Default)]
-pub(crate) struct Tty {
-    attached: bool,
-    termios: Termios,
-    /// The line being edited (canonical mode).
-    line: Vec<u8>,
-    /// Completed input: lines (canonical) or bytes (raw); an empty chunk is
-    /// an end-of-file mark (`^D` on an empty line).
-    ready: VecDeque<Vec<u8>>,
-    waiters: BTreeSet<Id>,
-    /// Foreground process group (0: none set; then `^C` reaches nobody).
-    fg: Id,
-    /// `struct winsize`: rows, columns, width and height in pixels.
-    winsize: Winsize,
-}
-
-/// The terminal's `struct winsize`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Winsize {
-    rows: u16,
-    cols: u16,
-    xpixel: u16,
-    ypixel: u16,
-}
-
-impl Default for Winsize {
-    /// 80x25 with no pixel size: a serial-only boot.
-    fn default() -> Self {
-        Self { rows: 25, cols: 80, xpixel: 0, ypixel: 0 }
-    }
-}
-
-impl Winsize {
-    fn encode(self) -> [u8; 8] {
-        let mut w = [0u8; 8];
-        for (i, v) in [self.rows, self.cols, self.xpixel, self.ypixel].into_iter().enumerate() {
-            w[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
-        }
-        w
-    }
-
-    fn decode(b: &[u8; 8]) -> Self {
-        let h = |i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
-        Self { rows: h(0), cols: h(1), xpixel: h(2), ypixel: h(3) }
-    }
-}
-
-impl Tty {
-    fn held(&self) -> usize {
-        self.line.len() + self.ready.iter().map(Vec::len).sum::<usize>()
     }
 }
 
@@ -339,67 +220,7 @@ impl<S: UserSpace> Linux<S> {
             return;
         }
         let mut echo = Vec::new();
-        let mut interrupt = false;
-        {
-            let t = &mut self.input.tty;
-            let tm = t.termios;
-            for &b0 in bytes {
-                let b = if b0 == b'\r' && tm.iflag & ICRNL != 0 { b'\n' } else { b0 };
-                if tm.lflag & ISIG != 0 && b == tm.cc[VINTR] && b != 0 {
-                    t.line.clear();
-                    interrupt = true;
-                    if tm.lflag & ECHO != 0 {
-                        echo.extend_from_slice(b"^C\n");
-                    }
-                    continue;
-                }
-                if t.held() >= TTY_BUF && b != b'\n' {
-                    continue; // full: drop (Linux beeps)
-                }
-                if tm.lflag & ICANON == 0 {
-                    match t.ready.back_mut() {
-                        Some(last) if !last.is_empty() => last.push(b),
-                        _ => t.ready.push_back(alloc::vec![b]),
-                    }
-                    if tm.lflag & ECHO != 0 {
-                        echo_byte(&mut echo, tm.lflag, b);
-                    }
-                    continue;
-                }
-                if b == tm.cc[VERASE] || b == 8 {
-                    // Erase one character (a whole UTF-8 sequence).
-                    while let Some(c) = t.line.pop() {
-                        if c & 0xc0 != 0x80 {
-                            break;
-                        }
-                    }
-                    if tm.lflag & ECHOE != 0 {
-                        echo.extend_from_slice(b"\x08 \x08");
-                    }
-                } else if b == tm.cc[VKILL] {
-                    t.line.clear();
-                    if tm.lflag & ECHO != 0 {
-                        echo.push(b'\n');
-                    }
-                } else if b == tm.cc[VEOF] {
-                    // ^D: hand over the line as it is; on an empty line, EOF.
-                    let line = core::mem::take(&mut t.line);
-                    t.ready.push_back(line);
-                } else if b == b'\n' {
-                    let mut line = core::mem::take(&mut t.line);
-                    line.push(b'\n');
-                    t.ready.push_back(line);
-                    if tm.lflag & ECHO != 0 {
-                        echo.push(b'\n');
-                    }
-                } else {
-                    t.line.push(b);
-                    if tm.lflag & ECHO != 0 {
-                        echo_byte(&mut echo, tm.lflag, b);
-                    }
-                }
-            }
-        }
+        let interrupt = self.input.tty.feed(bytes, &mut echo, false).interrupt;
         if !echo.is_empty() {
             host.console(&echo);
         }
@@ -410,22 +231,8 @@ impl<S: UserSpace> Linux<S> {
             self.wake_all(w);
         }
         if interrupt {
-            self.interrupt_fg(host);
-        }
-    }
-
-    /// `^C`: end the foreground group's processes with `SIGINT` (those that
-    /// ignore it stay).
-    fn interrupt_fg<H: Host<Space = S>>(&mut self, host: &mut H) {
-        let fg = self.input.tty.fg;
-        if fg <= 0 {
-            return;
-        }
-        // Process groups are processes here (`getpgrp() == getpid()`).
-        let ignores = self.procs.get(&fg).is_none_or(|p| p.zombie.is_some() || p.actions.get(2).handler == 1);
-        if !ignores {
-            self.stats.kills += 1;
-            self.exit_group(host, fg, crate::linux::ExitStatus::Signal(2), None);
+            let fg = self.input.tty.fg;
+            self.interrupt_group(host, fg);
         }
     }
 
@@ -570,33 +377,7 @@ impl<S: UserSpace> Linux<S> {
 
     /// Read typed input from the terminal. `Ok(None)`: would block.
     pub(crate) fn tty_read(&mut self, tid: Id, iov: &[(u64, usize)], nonblock: bool) -> Result<Option<usize>, Errno> {
-        let room = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1));
-        let t = &mut self.input.tty;
-        if !t.attached || room == 0 {
-            return Ok(Some(0));
-        }
-        let Some(front) = t.ready.front() else {
-            if nonblock {
-                return Err(EAGAIN);
-            }
-            t.waiters.insert(tid);
-            return Ok(None);
-        };
-        if front.is_empty() {
-            t.ready.pop_front(); // end of file, once
-            return Ok(Some(0));
-        }
-        let k = front.len().min(room);
-        let data = front[..k].to_vec();
-        let n = self.scatter(tid, iov, &data)?;
-        let t = &mut self.input.tty;
-        if let Some(front) = t.ready.front_mut() {
-            front.drain(..n);
-            if front.is_empty() {
-                t.ready.pop_front();
-            }
-        }
-        Ok(Some(n))
+        self.term_read(tid, Term::Console, iov, nonblock)
     }
 
     pub(crate) fn tty_readiness(&self) -> u32 {
@@ -610,82 +391,6 @@ impl<S: UserSpace> Linux<S> {
 
     /// Bytes ready to read (`FIONREAD`).
     pub(crate) fn tty_pending(&self) -> usize {
-        self.input.tty.ready.iter().map(Vec::len).sum()
-    }
-
-    /// Terminal ioctls (`None`: not a terminal request).
-    pub(crate) fn tty_ioctl(&mut self, tid: Id, pid: Id, req: u32, arg: u64) -> Option<SysResult> {
-        const TCGETS: u32 = 0x5401;
-        const TCSETS: u32 = 0x5402;
-        const TCSETSF: u32 = 0x5404;
-        const TIOCGPGRP: u32 = 0x540f;
-        const TIOCSPGRP: u32 = 0x5410;
-        const TIOCGWINSZ: u32 = 0x5413;
-        const TIOCSWINSZ: u32 = 0x5414;
-        const TCFLSH: u32 = 0x540b;
-        const TCXONC: u32 = 0x540a;
-        const TIOCSCTTY: u32 = 0x540e;
-        Some(match req {
-            TCGETS => {
-                let mut t = [0u8; 60];
-                t[..36].copy_from_slice(&self.input.tty.termios.encode());
-                self.mm(tid).and_then(|m| m.copy_out(arg, &t[..36])).map(|()| Ret::Val(0))
-            }
-            TCSETS..=TCSETSF => {
-                let mut b = [0u8; 36];
-                match self.mm(tid).and_then(|m| m.copy_in(arg, &mut b)) {
-                    Ok(()) => {
-                        let t = &mut self.input.tty;
-                        let was_canon = t.termios.lflag & ICANON != 0;
-                        t.termios = Termios::decode(&b);
-                        if req == TCSETSF {
-                            t.ready.clear();
-                            t.line.clear();
-                        } else if was_canon && t.termios.lflag & ICANON == 0 && !t.line.is_empty() {
-                            // Leaving canonical mode hands the partial line over.
-                            let line = core::mem::take(&mut t.line);
-                            t.ready.push_back(line);
-                        }
-                        Ok(Ret::Val(0))
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            TCFLSH => {
-                if arg != 1 {
-                    self.input.tty.ready.clear();
-                    self.input.tty.line.clear();
-                }
-                Ok(Ret::Val(0))
-            }
-            TCXONC | TIOCSCTTY => Ok(Ret::Val(0)),
-            TIOCGWINSZ => {
-                let w = self.input.tty.winsize.encode();
-                self.mm(tid).and_then(|m| m.copy_out(arg, &w)).map(|()| Ret::Val(0))
-            }
-            TIOCSWINSZ => {
-                let mut b = [0u8; 8];
-                match self.mm(tid).and_then(|m| m.copy_in(arg, &mut b)) {
-                    Ok(()) => {
-                        self.input.tty.winsize = Winsize::decode(&b);
-                        Ok(Ret::Val(0))
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            TIOCGPGRP => {
-                let fg = if self.input.tty.fg > 0 { self.input.tty.fg } else { pid };
-                self.mm(tid).and_then(|m| m.write_u32(arg, fg as u32)).map(|()| Ret::Val(0))
-            }
-            TIOCSPGRP => match self.mm(tid).and_then(|m| m.read_u32(arg)) {
-                Ok(g) if self.procs.contains_key(&(g as Id)) => {
-                    self.input.tty.fg = g as Id;
-                    Ok(Ret::Val(0))
-                }
-                Ok(_) => Err(EPERM),
-                Err(e) => Err(e),
-            },
-            _ => return None,
-        })
+        self.input.tty.pending()
     }
 }

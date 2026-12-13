@@ -67,8 +67,12 @@ pub enum Dev {
     Zero,
     /// Reads zeros, writes fail with ENOSPC.
     Full,
-    /// The kernel console (write: kernel log; read: EOF).
+    /// The kernel console (write: kernel log; read: the console terminal).
     Console,
+    /// `/dev/tty`: the opener's controlling terminal (resolved at open).
+    Tty,
+    /// `/dev/ptmx`: a new pseudo-terminal pair (opened as its master).
+    Ptmx,
     /// Random bytes.
     Random,
     /// `/dev/ntsync` (NT synchronization; opened as its own object).
@@ -90,8 +94,9 @@ pub const DEVICES: &[(&str, Dev, u32, u32)] = &[
     ("full", Dev::Full, 1, 7),
     ("random", Dev::Random, 1, 8),
     ("urandom", Dev::Random, 1, 9),
-    ("tty", Dev::Console, 5, 0),
+    ("tty", Dev::Tty, 5, 0),
     ("console", Dev::Console, 5, 1),
+    ("ptmx", Dev::Ptmx, 5, 2),
     ("ntsync", Dev::NtSync, 10, 125),
     ("nvme-lane", Dev::NvmeLane, 10, 240),
     ("popcorn-attest", Dev::Attest, 10, 241),
@@ -130,6 +135,10 @@ pub enum Route {
     Dri(popcorn_gpu::kms::Node, u64),
     /// `/dev/input`.
     InputDir,
+    /// `/dev/pts`.
+    PtsDir,
+    /// `/dev/pts/N` (whether pair `N` exists is the personality's to say).
+    Pts(u32),
 }
 
 /// Route a normalised path.
@@ -156,6 +165,17 @@ pub fn route(path: &str) -> Result<Route, Errno> {
         }
         if r == "input" {
             return Ok(Route::InputDir);
+        }
+        if r == "pts" {
+            return Ok(Route::PtsDir);
+        }
+        if let Some(name) = r.strip_prefix("pts/") {
+            return name
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n < crate::pty::MAX_PTYS && name == alloc::format!("{n}"))
+                .map(Route::Pts)
+                .ok_or(ENOENT);
         }
         if let Some(name) = r.strip_prefix("input/") {
             return INPUT_NODES.iter().find(|d| d.0 == name).map(|d| Route::Dev(d.1, makedev(d.2, d.3))).ok_or(ENOENT);

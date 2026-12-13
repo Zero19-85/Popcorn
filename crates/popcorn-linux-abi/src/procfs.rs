@@ -166,11 +166,22 @@ fn open_pid<S: UserSpace, H: Host<Space = S>>(
             let start = p.start_ns.saturating_sub(l.boot_ns) / crate::syscalls::TICK_NS;
             let (own, kids) = l.proc_cpu(host, pid);
             let t = |ns: u64| ns / crate::syscalls::TICK_NS;
+            // The controlling terminal and its foreground group (-1: none).
+            let tty_nr = p.ctty.dev();
+            let fg = match p.ctty {
+                crate::tty::Ctty::None => 0,
+                crate::tty::Ctty::Console => l.input.tty.fg,
+                crate::tty::Ctty::Pty(n) => l.ptys.pairs.get(&n).map_or(0, |q| q.tty.fg),
+            };
+            let tpgid = if fg > 0 { i64::from(fg) } else { -1 };
             format!(
-                "{pid} ({}) {state} {} {pid} {pid} 0 -1 4194304 0 0 0 0 {} {} {} {} 20 0 {} 0 {start} {vsize} {rss} \
+                "{pid} ({}) {state} {} {pid} {} {} {} 4194304 0 0 0 0 {} {} {} {} 20 0 {} 0 {start} {vsize} {rss} \
                  18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
                 p.comm,
                 p.ppid,
+                p.sid,
+                tty_nr,
+                tpgid,
                 t(own.user_ns),
                 t(own.system_ns),
                 t(kids.user_ns),
@@ -250,8 +261,9 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
             Ok(match l.files.get(&file).map(|f| &f.obj) {
                 Some(Obj::Vol { path, .. } | Obj::Synth { path, .. } | Obj::SynthDir { path, .. }) => path.clone(),
                 Some(Obj::PipeR(id) | Obj::PipeW(id)) => format!("pipe:[{id}]"),
-                Some(Obj::Dev(d, rdev)) => {
-                    match crate::vfs::DEVICES.iter().find(|x| x.1 == *d && makedev(x.2, x.3) == *rdev) {
+                Some(Obj::Dev(_, rdev)) => {
+                    // By number: `/dev/tty` opens as the console device.
+                    match crate::vfs::DEVICES.iter().find(|x| makedev(x.2, x.3) == *rdev) {
                         Some(x) => format!("/dev/{}", x.0),
                         None => format!("/dev/char/{}:{}", rdev >> 8, rdev & 0xff),
                     }
@@ -271,6 +283,8 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
                 Some(Obj::Input(r)) => format!("/dev/input/event{}", r.dev),
                 Some(Obj::NetDev) => "/dev/popcorn-net".into(),
                 Some(Obj::NetLane(_)) => "anon_inode:popcorn-net-lane".into(),
+                Some(Obj::Ptm(_)) => "/dev/ptmx".into(),
+                Some(Obj::Pts(n)) => format!("/dev/pts/{n}"),
                 None => return Err(ENOENT),
             })
         }

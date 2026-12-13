@@ -396,6 +396,21 @@ pub(crate) enum Obj {
     NetDev,
     /// A Ring-3 mesh stream lane ([`crate::netdev`]).
     NetLane(u64),
+    /// The master of pseudo-terminal pair `n` ([`crate::pty`]).
+    Ptm(u32),
+    /// The slave of pseudo-terminal pair `n` (`/dev/pts/N`).
+    Pts(u32),
+}
+
+impl Obj {
+    /// A pseudo-terminal end: (pair, is the master).
+    pub(crate) fn pty(&self) -> Option<(u32, bool)> {
+        match *self {
+            Obj::Ptm(n) => Some((n, true)),
+            Obj::Pts(n) => Some((n, false)),
+            _ => None,
+        }
+    }
 }
 
 /// An open file description (shared by `dup` and `fork`).
@@ -524,6 +539,10 @@ pub(crate) struct Proc {
     /// CPU time of its reaped children (theirs and their own children's).
     pub cpu_children: CpuTime,
     pub umask: u32,
+    /// The session it belongs to (its leader's pid; process groups are
+    /// processes) and its controlling terminal ([`crate::tty`]).
+    pub sid: Id,
+    pub ctty: crate::tty::Ctty,
     /// Frozen for a checkpoint: its threads park ([`crate::snap`]).
     pub frozen: bool,
     /// Native Win32 state ([`crate::win32`]), once it used the fast paths.
@@ -600,6 +619,8 @@ pub struct Linux<S: UserSpace> {
     pub(crate) shm: crate::shm::ShmTable<S::Shared>,
     /// The console terminal (stdin line discipline) and the evdev devices.
     pub(crate) input: crate::input::InputState,
+    /// Pseudo-terminal pairs.
+    pub(crate) ptys: crate::pty::Ptys,
     /// Ring-3 mesh lanes.
     pub(crate) net: crate::netdev::NetLanes<S::Shared>,
     /// A handler that returned "would block" asks to be woken by then
@@ -653,6 +674,7 @@ impl<S: UserSpace> Linux<S> {
             unix: Default::default(),
             shm: Default::default(),
             input: Default::default(),
+            ptys: Default::default(),
             net: Default::default(),
             block_until: None,
         }
@@ -990,6 +1012,9 @@ impl<S: UserSpace> Linux<S> {
             cpu_exited: CpuTime::default(),
             cpu_children: CpuTime::default(),
             umask: 0o022,
+            // Every process the kernel starts leads a session on the console.
+            sid: pid,
+            ctty: crate::tty::Ctty::Console,
             frozen: false,
             win32: None,
         };
@@ -1141,6 +1166,7 @@ impl<S: UserSpace> Linux<S> {
                 self.adapt_events.push(crate::win32::AdaptEvent::Gone { pid });
             }
         }
+        self.session_gone(pid);
         self.close_all(host, pid);
         let Some(p) = self.procs.get_mut(&pid) else { return };
         let status = p.exiting.unwrap_or(ExitStatus::Code(0));

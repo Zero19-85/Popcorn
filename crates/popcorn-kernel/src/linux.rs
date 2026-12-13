@@ -499,6 +499,8 @@ pub struct Snapshot {
     pub shm: (usize, usize),
     /// Ring-3 mesh lanes.
     pub net_lanes: usize,
+    /// Pseudo-terminal pairs.
+    pub ptys: usize,
 }
 
 /// Current counters (`None`: no personality).
@@ -517,6 +519,7 @@ pub fn snapshot() -> Option<Snapshot> {
         sockets: l.socket_residue(),
         shm: l.shm_residue(),
         net_lanes: l.net_residue(),
+        ptys: l.pty_residue(),
     })
 }
 

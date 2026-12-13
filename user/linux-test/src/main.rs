@@ -8,9 +8,14 @@
 //!
 //! * `init`: the first process: bumps `/var/boot-count`, runs `/etc/rc` with
 //!   `/bin/sh` and exits with its status.
-//! * `sh`: a tiny shell: one pipeline per line (`a | b | c`), stops at the
-//!   first failing line. Words name commands of this binary (run with
-//!   `argv[0]` set to the word) or absolute paths.
+//! * `sh`: a tiny shell: one pipeline per line (`a | b | c`). Words name
+//!   commands of this binary (run with `argv[0]` set to the word) or
+//!   absolute paths. A script (`sh FILE`, `sh -c CMD`) stops at the first
+//!   failing line; with no arguments it reads stdin line by line, as a
+//!   terminal delivers them, and runs each one as it arrives until end of
+//!   file (`^D`), exiting with the last line's status.
+//! * `setsid CMD [ARGS]`: starts a new session, makes stdin (a terminal)
+//!   its controlling terminal (`TIOCSCTTY`) and runs `CMD` in its place.
 //! * `suite`: the integration tests (processes, threads, futexes, pipes,
 //!   `/proc`, memory, files, preemption); prints one line per test.
 //! * `drm [HOLD_MS]`: the DRM/KMS test: opens `/dev/dri/card0`, queries
@@ -65,6 +70,7 @@ fn main() -> ExitCode {
     let code = match cmd.as_str() {
         "init" => init(),
         "sh" => sh(rest),
+        "setsid" => setsid(rest),
         "suite" => suite(),
         "echo" => {
             println!("{}", rest.join(" "));
@@ -173,11 +179,7 @@ fn sh(args: &[String]) -> i32 {
                 return 127;
             }
         },
-        [] => {
-            let mut s = String::new();
-            let _ = std::io::stdin().read_to_string(&mut s);
-            s
-        }
+        [] => return interactive(),
     };
     for line in script.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let status = pipeline(line);
@@ -187,6 +189,68 @@ fn sh(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// `sh` on stdin: one line at a time, read a byte at a time so nothing
+/// meant for the commands it runs is taken from their shared stdin.
+fn interactive() -> i32 {
+    use std::os::fd::AsFd;
+    let stdin = std::io::stdin();
+    let mut status = 0;
+    loop {
+        let mut line = Vec::new();
+        let eof = loop {
+            let mut b = [0u8; 1];
+            match rustix::io::read(stdin.as_fd(), &mut b) {
+                Ok(0) => break true,
+                Ok(_) if b[0] == b'\n' => break false,
+                Ok(_) => line.push(b[0]),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => {
+                    eprintln!("sh: stdin: {e}");
+                    return 1;
+                }
+            }
+        };
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim();
+        if !text.is_empty() && !text.starts_with('#') {
+            status = pipeline(text);
+        }
+        if eof {
+            return status;
+        }
+    }
+}
+
+/// `setsid CMD [ARGS]`: a new session whose controlling terminal is stdin.
+fn setsid(args: &[String]) -> i32 {
+    let Some((cmd, rest)) = args.split_first() else {
+        eprintln!("setsid: no command");
+        return 2;
+    };
+    if let Err(e) = rustix::process::setsid() {
+        eprintln!("setsid: {e}");
+        return 1;
+    }
+    if let Err(e) = rustix::process::ioctl_tiocsctty(std::io::stdin()) {
+        eprintln!("setsid: TIOCSCTTY: {e}");
+        return 1;
+    }
+    let e = command(cmd).args(rest).exec();
+    eprintln!("setsid: {cmd}: {e}");
+    127
+}
+
+/// The command a word names: an absolute path, or this binary as `word`.
+fn command(word: &str) -> Command {
+    if word.starts_with('/') {
+        Command::new(word)
+    } else {
+        let mut c = Command::new(SELF);
+        c.arg0(word);
+        c
+    }
 }
 
 /// Run `a | b | c`; returns the status of the last command.
@@ -199,13 +263,7 @@ fn pipeline(line: &str) -> i32 {
     let mut children: Vec<Child> = Vec::new();
     let mut prev = None;
     for (i, words) in stages.iter().enumerate() {
-        let mut c = if words[0].starts_with('/') {
-            Command::new(words[0])
-        } else {
-            let mut c = Command::new(SELF);
-            c.arg0(words[0]);
-            c
-        };
+        let mut c = command(words[0]);
         c.args(&words[1..]);
         if let Some(out) = prev.take() {
             c.stdin(Stdio::from(out));

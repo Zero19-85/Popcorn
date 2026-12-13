@@ -583,7 +583,8 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         into popcorn-win32-rs, LxEnv, soft-start blocking + sandbox containment +
                         AdaptEvents, Win32 state in checkpoints), unix.rs (AF_UNIX stream/datagram,
                         SCM_RIGHTS), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
-                        + the terminal line discipline), netdev.rs (/dev/popcorn-net Ring-3 mesh lanes),
+                        + the console terminal), tty.rs (the line discipline, controlling terminals,
+                        setsid/getsid/TIOCSCTTY), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/popcorn-net Ring-3 mesh lanes),
                         power.rs (reboot); Linux<S>::syscall is the dispatcher, Host is the kernel side
 crates/popcorn-npu      safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
                         (kind NPU/GPU/CPU, cost model, engines, start/poll/next_event), Op::{Gemv, Present},
@@ -713,7 +714,7 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock
                         in collect/hook/settle rounds, lane setup; selftest meshtest.rs), usb.rs (USB
                         sleeping mutex: xHCI attach, usbd thread, HID_QUEUE for attest's UsbHid source,
                         console echo / live key test; selftest usbtest.rs), linker.ld
-user/linux-test         static musl multi-call test program (init, sh, suite, cputime, drm, game, enclave, intruder,
+user/linux-test         static musl multi-call test program (init, sh, setsid, suite, cputime, drm, game, enclave, intruder,
                         tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
@@ -863,7 +864,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # console draining a backlog: the framebuffer stays the client's picture pixel
                                # for pixel, and turning the scanout off repaints the console; `nt-test grab`:
                                # with event0 grabbed, the injected text, Ctrl+C and Ctrl+D arrive as evdev
-                               # events only (the terminal reads nothing, ^C ends no one); `nt-test shared` =
+                               # events only (the terminal reads nothing, ^C ends no one); `lxtest desktop`
+                               # pty: `lxtest setsid sh` on /dev/pts/0 answers `echo hi` typed into the
+                               # master (echo + output, \r\n), ^D ends it, the master then reads EIO,
+                               # ^C on /dev/pts/1 ends a sleeping session leader with SIGINT, /dev/pts
+                               # empty again; `nt-test shared` =
                                # MAP_SHARED file + memfd coherence and write-back; 3 runs, zero leaks),
                                # reboot (lxtest reboot: EPERM without the power capability, then a real
                                # restart: volume committed, reset register; QEMU -no-reboot exits 0),
@@ -1000,7 +1005,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   reaches the terminal (no line, no echo, no ^C/^D) and the kernel's after-init key echo is off; the
   grab starts by discarding a half-typed line and ends on `EVIOCGRAB 0` or when its description
   closes (its process dying included). The
-  terminal (`/dev/tty`, stdin of console processes): until a keyboard is attached
+  console terminal (`/dev/console`, stdin of console processes): until a keyboard is attached
   (`Linux::attach_tty`) stdin reads EOF; then a line discipline (canonical with ICRNL/ECHO/ERASE/
   KILL/EOF, or raw), non-blocking reads, TCGETS/TCSETS*/TCFLSH/TIOCGWINSZ/TIOCSWINSZ/TIOCGPGRP/
   TIOCSPGRP/FIONREAD; readers wake only on a complete line in canonical mode. ^C (ISIG) ends the
@@ -1010,6 +1015,26 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   the framebuffer console's grid (`console::grid()`, handed over by `linux::init` through
   `Linux::set_console_size`; 80x25 on a serial-only boot) until TIOCSWINSZ sets another (no
   SIGWINCH); the desktop self-test checks it against the `console CxR cells` boot line.
+- **Terminals and sessions** (`linux-abi/tty.rs`, `pty.rs`): the line discipline above is
+  `tty::Tty`, one per terminal (the console's in `InputState`, one per pty pair). Each process has
+  a session (`Proc::sid`; the kernel starts session leaders, children inherit) and a controlling
+  terminal (`Proc::ctty`: `Console` for kernel-started processes, `None` after `setsid`, `Pty(n)`);
+  `/dev/tty` (5:0) opens it (`ENXIO` with none). `setsid` gives `EPERM` only to a session leader
+  (every process leads its own process group here). A session leader with no ctty gets one by
+  opening a pty slave without `O_NOCTTY` or by `TIOCSCTTY` (a terminal another session owns:
+  `EPERM`); it becomes that terminal's foreground group. `/proc/<pid>/stat` reports session,
+  tty_nr and tpgid. **Ptys:** `/dev/ptmx` (5:2) makes a locked pair (at most 64, then `ENOSPC`)
+  and returns the master (`Obj::Ptm`); `TIOCGPTN`/`TIOCSPTLCK`/`TIOCGPTLCK`; `/dev/pts/N` (136:N,
+  listed while the pair exists) opens the slave (`Obj::Pts`; locked or hung up: `EIO`). The master
+  writes typed input through the slave's line discipline (`^C` ends the pair's foreground group
+  only) and reads the slave's output and echo, `\n` as `\r\n` under the default OPOST|ONLCR; 4 KiB
+  each way, a writer to a full side blocks (`EAGAIN` with O_NONBLOCK; a canonical line with no
+  reader in sight is dropped as on the console); poll/epoll on both ends. Hang-up: the master's
+  last close makes slave reads EOF, slave writes `EIO`, poll `HUP`, and clears every ctty
+  pointing at the pair; once every slave description closed, master reads drain then `EIO`, poll
+  `HUP`, writes `EIO`. A pair is freed when both sides are closed; a session leader's exit
+  detaches its session's pty. `Linux::pty_residue()` must be 0 once every process is gone (the
+  kernel desktop self-test checks it per run). Not checkpointable (`snap.rs` refuses pty fds).
 - **`/dev/popcorn-net`** (`linux-abi/netdev.rs`, misc 10:242): Ring-3 stream lanes of the mesh for
   a user-space network daemon. The NIC drivers stay in the kernel (`netd`); Ring 3 maps the lane's
   ring (offset 0, rw-), transmit area (1<<32, rw-) and the NIC's receive area (2<<32, **r--**),

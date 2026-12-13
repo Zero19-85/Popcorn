@@ -203,12 +203,15 @@ fn one_run(run: u32) {
     run_one(run, "/bin/nt-test", &["nt-test", "shared"]);
     let snap = linux::snapshot().expect("personality");
     assert_eq!(
-        (snap.processes, snap.threads, snap.residue, snap.sockets, snap.shm, snap.net_lanes),
-        (0, 0, (0, 0, 0), (0, 0), (0, 0), 0),
+        (snap.processes, snap.threads, snap.residue, snap.sockets, snap.shm, snap.net_lanes, snap.ptys),
+        (0, 0, (0, 0, 0), (0, 0), (0, 0), 0, 0),
         "selftest: desktop personality residue"
     );
     assert!(!crate::gpu::GOP_ACTIVE.load(core::sync::atomic::Ordering::Acquire), "selftest: GOP scanout left on");
-    kprintln!("selftest: desktop run {}: OK (0 processes, sockets, memfds, caches, lanes left; console back)", run);
+    kprintln!(
+        "selftest: desktop run {}: OK (0 processes, sockets, memfds, caches, lanes, ptys left; console back)",
+        run
+    );
 }
 
 /// Boot-time self-test entry.

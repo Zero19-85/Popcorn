@@ -1212,7 +1212,9 @@ const DESKTOP_EXPECT: &[&str] = &[
     // The terminal's echo of Ctrl+C (ECHOCTL), on the console.
     "^C",
     "desktop: ctrl    ok   Ctrl+C ended the foreground child with SIGINT; Ctrl+D on an empty line: end of file",
-    "desktop: run 1: all 7 tests passed",
+    // A shell on a pseudo-terminal, ^D and ^C through the master.
+    "desktop: pty     ok   sh on /dev/pts/0: \"echo hi\" echoed and answered (\\r\\n), ^D ended it, master EIO; ^C ended a session leader on /dev/pts/1 with SIGINT; /dev/pts empty again",
+    "desktop: run 1: all 8 tests passed",
     // A client's scanout held while two CPUs keep the console draining.
     "selftest: desktop screen: ",
     "scanout untouched, pixel for pixel, while 2 CPUs drained",
@@ -1224,9 +1226,9 @@ const DESKTOP_EXPECT: &[&str] = &[
     "nt-test: shared file: two MAP_SHARED views, read/write coherent, a child's store seen, written back by fsync",
     "nt-test: shared memfd: MAP_SHARED view coherent with read(), shared with a child through its stdin",
     "selftest: desktop run 1: OK",
-    "desktop: run 2: all 7 tests passed",
+    "desktop: run 2: all 8 tests passed",
     "selftest: desktop run 2: OK",
-    "desktop: run 3: all 7 tests passed",
+    "desktop: run 3: all 8 tests passed",
     "selftest: desktop run 3: OK",
     "selftest: desktop third run left every count as the second: zero leaks",
     "selftest: desktop OK",
