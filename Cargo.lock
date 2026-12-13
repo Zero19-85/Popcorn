@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "popcorn-adapt"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-bus",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-agent"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-cap",
  "popcorn-frame",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-attest"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-bus",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-bus"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-cap",
@@ -47,19 +47,19 @@ dependencies = [
 
 [[package]]
 name = "popcorn-cap"
-version = "3.1.1"
+version = "3.1.2"
 
 [[package]]
 name = "popcorn-console"
-version = "3.1.1"
+version = "3.1.2"
 
 [[package]]
 name = "popcorn-crypto"
-version = "3.1.1"
+version = "3.1.2"
 
 [[package]]
 name = "popcorn-ext"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-bus",
@@ -70,11 +70,11 @@ dependencies = [
 
 [[package]]
 name = "popcorn-frame"
-version = "3.1.1"
+version = "3.1.2"
 
 [[package]]
 name = "popcorn-fs"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-bus",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-gpu"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-cap",
  "popcorn-frame",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-hal"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-attest",
  "popcorn-frame",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-hv"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-bus",
@@ -114,14 +114,14 @@ dependencies = [
 
 [[package]]
 name = "popcorn-iommu"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-frame",
 ]
 
 [[package]]
 name = "popcorn-kernel"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-adapt",
  "popcorn-agent",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-kv"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-bus",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-linux-abi"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-attest",
@@ -178,14 +178,14 @@ dependencies = [
 
 [[package]]
 name = "popcorn-mm"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-frame",
 ]
 
 [[package]]
 name = "popcorn-net-mesh"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-bus",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-npu"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-cap",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-nvme"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-frame",
  "popcorn-iommu",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-ring"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-cap",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-snap"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-bus",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-usb"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-frame",
  "popcorn-hal",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "popcorn-win32-rs"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-agent",
  "popcorn-cap",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "popcorn-fs",
 ]
