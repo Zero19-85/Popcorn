@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v3.2.0
+## Status: v3.2.1
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -47,7 +47,11 @@ kernel's network and capability model to Ring 3: raw-frame lanes, NIC info and b
 `/dev/popcorn-net` (a user-space DHCP/ARP/DNS/TCP stack runs on them), `/dev/popcorn-bus` for
 calling and serving typed intents, per-process capability scopes (`PR_POPCORN_CAPS`), directory
 snapshots with rollback, file modes with the `chmod`/`chown` family, and F13..F24 from USB
-keyboards. The Ring-3 ABIs are specified in `docs/abi/`. What exists today:
+keyboards. The Ring-3 ABIs are specified in `docs/abi/`. v3.2.1 adds real process groups
+(`setpgid`, `kill` to a group or to everyone, `wait4` by group, `^\` as `SIGQUIT`, `SIG_IGN`
+honoured), reads media keys and the Copilot/assistant key (`KEY_ASSISTANT`) from USB keyboards'
+Consumer-page report interfaces, and removes the last intermittent one-heap-block differences
+from the zero-leak self-tests. What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -65,7 +69,7 @@ keyboards. The Ring-3 ABIs are specified in `docs/abi/`. What exists today:
 
 Every change must pass:
 
-- **501 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **515 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA.
 - **58/58 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
@@ -137,7 +141,7 @@ cargo xtask selftest mesh hv        # selected self-tests
 cargo xtask check-unsafe            # framekernel unsafe-code guardrails only
 ```
 
-A successful boot prints its version and commit (`popcorn     v3.2.0 (<commit>)`) under the banner
+A successful boot prints its version and commit (`popcorn     v3.2.1 (<commit>)`) under the banner
 and ends with `Popcorn Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
