@@ -596,7 +596,8 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         AdaptEvents, Win32 state in checkpoints), unix.rs (AF_UNIX stream/datagram,
                         SCM_RIGHTS), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
                         + the console terminal), tty.rs (the line discipline, controlling terminals,
-                        setsid/getsid/TIOCSCTTY), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/popcorn-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
+                        setsid/getsid/TIOCSCTTY, process groups: setpgid/getpgid, kill to a group /
+                        everyone), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/popcorn-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
                         bus.rs (/dev/popcorn-bus: record wire format, BusJob/BusHost = the kernel
                         side, BusState = descriptors, served intents, calls), caps.rs (PR_POPCORN_CAPS:
                         LIST/RESTRICT/child scopes), dirsnap.rs ('P' directory-snapshot ioctls),
@@ -733,7 +734,7 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock
                         meshtest.rs, nettest.rs), usb.rs (USB
                         sleeping mutex: xHCI attach, usbd thread, HID_QUEUE for attest's UsbHid source,
                         console echo / live key test; selftest usbtest.rs), linker.ld
-user/linux-test         static musl multi-call test program (init, sh, setsid, suite, cputime, drm, game, enclave, intruder,
+user/linux-test         static musl multi-call test program (init, sh, setsid, family, suite, cputime, drm, game, enclave, intruder,
                         tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
@@ -906,7 +907,8 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # events only (the terminal reads nothing, ^C ends no one); `lxtest desktop`
                                # pty: `lxtest setsid sh` on /dev/pts/0 answers `echo hi` typed into the
                                # master (echo + output, \r\n), ^D ends it, the master then reads EIO,
-                               # ^C on /dev/pts/1 ends a sleeping session leader with SIGINT, /dev/pts
+                               # ^C on /dev/pts/1 ends a sleeping session leader and its child (one
+                               # foreground group) with SIGINT, /dev/pts
                                # empty again; `nt-test shared` =
                                # MAP_SHARED file + memfd coherence and write-back; 3 runs, zero leaks),
                                # reboot (lxtest reboot: EPERM without the power capability, then a real
@@ -1002,7 +1004,9 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   handlers run for one source only: a SUD `SIGSYS` (`signals.rs`; `rt_sigaction` per process,
   mask and `sigaltstack` per thread; a blocked, ignored or default SIGSYS kills, as do an
   unreadable selector (SIGSEGV) and a refused `rt_sigreturn` frame (SIGSEGV)). Every other
-  signal takes its default action (SIGCHLD/URG/WINCH/CONT ignored, everything else kills).
+  signal takes its default action (SIGCHLD/URG/WINCH/CONT ignored, everything else kills),
+  unless the process set it to `SIG_IGN` (never possible for SIGKILL/SIGSTOP): `Linux::deliver`
+  is the one place that decides. There is no job control: stop signals kill, no `^Z`.
   `execve` clears the SUD configuration and resets handled signals. W^X is absolute: no W+X
   segment, mmap or mprotect, ever (DRM dumb buffers, memfds and shared file mappings are
   `MAP_SHARED` rw-/r--, never executable; device mappings cannot be mprotect'ed or mremap'ed).
@@ -1063,8 +1067,9 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   console terminal (`/dev/console`, stdin of console processes): until a keyboard is attached
   (`Linux::attach_tty`) stdin reads EOF; then a line discipline (canonical with ICRNL/ECHO/ERASE/
   KILL/EOF, or raw), non-blocking reads, TCGETS/TCSETS*/TCFLSH/TIOCGWINSZ/TIOCSWINSZ/TIOCGPGRP/
-  TIOCSPGRP/FIONREAD; readers wake only on a complete line in canonical mode. ^C (ISIG) ends the
-  foreground process with signal 2 unless it ignores SIGINT (no async handlers). Echo follows
+  TIOCSPGRP/FIONREAD; readers wake only on a complete line in canonical mode. ^C / ^\ (ISIG) send
+  SIGINT / SIGQUIT to every process of the foreground group (those that ignore it stay; no async
+  handlers), echoed as `^C` / `^\`. Echo follows
   ECHOCTL (default on): control characters other than Tab/newline echo as `^X`, DEL as `^?`, so a
   typed ESC never reaches the console raw; the kernel's after-boot key echo does the same. TIOCGWINSZ reports
   the framebuffer console's grid (`console::grid()`, handed over by `linux::init` through
@@ -1072,12 +1077,21 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   SIGWINCH); the desktop self-test checks it against the `console CxR cells` boot line.
 - **Terminals and sessions** (`linux-abi/tty.rs`, `pty.rs`): the line discipline above is
   `tty::Tty`, one per terminal (the console's in `InputState`, one per pty pair). Each process has
-  a session (`Proc::sid`; the kernel starts session leaders, children inherit) and a controlling
+  a session (`Proc::sid`; the kernel starts session leaders, children inherit), a process group
+  (`Proc::pgid`: the kernel's processes lead one, children inherit) and a controlling
   terminal (`Proc::ctty`: `Console` for kernel-started processes, `None` after `setsid`, `Pty(n)`);
-  `/dev/tty` (5:0) opens it (`ENXIO` with none). `setsid` gives `EPERM` only to a session leader
-  (every process leads its own process group here). A session leader with no ctty gets one by
+  `/dev/tty` (5:0) opens it (`ENXIO` with none). Linux's rules: `setsid` makes the caller leader of
+  a new session and group, `EPERM` if a group with its pid exists (it leads one); `setpgid(who,
+  pgid)` moves the caller or a child (`ESRCH` otherwise) of its session (`EPERM`) that has not
+  exec'd since the fork (`EACCES`, `Proc::execed`), never a session leader (`EPERM`), into a new
+  group or a live one of the same session (`EPERM`); `TIOCSPGRP` takes only a live group of the
+  caller's session (`EPERM`). `kill(pid)`, `kill(0)` (the caller's group), `kill(-pgid)` /
+  `killpg` and `kill(-1)` (everyone but pid 1 and the caller) signal every live member (`ESRCH`
+  when there is none; the caller last); `wait4(0)` / `wait4(-pgid)` wait by group. Checkpoints
+  carry no group: a restored or forked-from-checkpoint process leads its own session and group.
+  A session leader with no ctty gets one by
   opening a pty slave without `O_NOCTTY` or by `TIOCSCTTY` (a terminal another session owns:
-  `EPERM`); it becomes that terminal's foreground group. `/proc/<pid>/stat` reports session,
+  `EPERM`); it becomes that terminal's foreground group. `/proc/<pid>/stat` reports pgrp, session,
   tty_nr and tpgid. **Ptys:** `/dev/ptmx` (5:2) makes a locked pair (at most 64, then `ENOSPC`)
   and returns the master (`Obj::Ptm`); `TIOCGPTN`/`TIOCSPTLCK`/`TIOCGPTLCK`; `/dev/pts/N` (136:N,
   listed while the pair exists) opens the slave (`Obj::Pts`; locked or hung up: `EIO`). The master

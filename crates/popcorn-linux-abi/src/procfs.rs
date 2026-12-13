@@ -175,10 +175,11 @@ fn open_pid<S: UserSpace, H: Host<Space = S>>(
             };
             let tpgid = if fg > 0 { i64::from(fg) } else { -1 };
             format!(
-                "{pid} ({}) {state} {} {pid} {} {} {} 4194304 0 0 0 0 {} {} {} {} 20 0 {} 0 {start} {vsize} {rss} \
+                "{pid} ({}) {state} {} {} {} {} {} 4194304 0 0 0 0 {} {} {} {} 20 0 {} 0 {start} {vsize} {rss} \
                  18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
                 p.comm,
                 p.ppid,
+                p.pgid,
                 p.sid,
                 tty_nr,
                 tpgid,

@@ -1,11 +1,12 @@
 //! The terminal line discipline, shared by the console terminal
 //! ([`crate::input`]) and every pseudo-terminal slave ([`crate::pty`]):
 //! termios, canonical editing (erase, kill, `^D` end of file), echo (control
-//! characters as `^X` with `ECHOCTL`), `ISIG` (`^C`), the foreground process
-//! group and the window size; output processing (`OPOST | ONLCR`: `\n` as
-//! `\r\n`) for pty output. Also each process's controlling terminal
-//! ([`Ctty`]) and the session calls around it (`setsid`, `getsid`,
-//! `TIOCSCTTY`, `/dev/tty`).
+//! characters as `^X` with `ECHOCTL`), `ISIG` (`^C` / `^\`), the foreground
+//! process group and the window size; output processing (`OPOST | ONLCR`:
+//! `\n` as `\r\n`) for pty output. Also each process's controlling terminal
+//! ([`Ctty`]), the session and process-group calls around it (`setsid`,
+//! `getsid`, `setpgid`, `getpgid`, `TIOCSCTTY`, `/dev/tty`) and signals sent
+//! to processes and groups (`kill`).
 
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -38,6 +39,9 @@ const ECHOE: u32 = 0x10;
 /// Echo control characters as `^X` (DEL as `^?`), as Linux does by default.
 const ECHOCTL: u32 = 0x200;
 const VINTR: usize = 0;
+const VQUIT: usize = 1;
+const SIGINT: i32 = 2;
+const SIGQUIT: i32 = 3;
 const VERASE: usize = 2;
 const VKILL: usize = 3;
 const VEOF: usize = 4;
@@ -58,7 +62,7 @@ impl Default for Termios {
     fn default() -> Self {
         let mut cc = [0u8; 19];
         cc[VINTR] = 3;
-        cc[1] = 0x1c; // VQUIT
+        cc[VQUIT] = 0x1c;
         cc[VERASE] = 0x7f;
         cc[VKILL] = 0x15;
         cc[VEOF] = 4;
@@ -148,8 +152,17 @@ impl Winsize {
 pub(crate) struct Fed {
     /// Input bytes taken.
     pub(crate) used: usize,
-    /// `^C` was typed (with `ISIG`): interrupt the foreground group.
+    /// `^C` was typed (with `ISIG`): `SIGINT` to the foreground group.
     pub(crate) interrupt: bool,
+    /// `^\` was typed (with `ISIG`): `SIGQUIT` to the foreground group.
+    pub(crate) quit: bool,
+}
+
+impl Fed {
+    /// The signals to send to the foreground group, in typed order of kind.
+    pub(crate) fn signals(&self) -> impl Iterator<Item = i32> {
+        [(self.interrupt, SIGINT), (self.quit, SIGQUIT)].into_iter().filter_map(|(on, s)| on.then_some(s))
+    }
 }
 
 impl Tty {
@@ -174,20 +187,25 @@ impl Tty {
     /// a pty master's writer waits for it).
     pub(crate) fn feed(&mut self, bytes: &[u8], echo: &mut Vec<u8>, stop: bool) -> Fed {
         let tm = self.termios;
-        let mut interrupt = false;
+        let (mut interrupt, mut quit) = (false, false);
         for (i, &b0) in bytes.iter().enumerate() {
             let b = if b0 == b'\r' && tm.iflag & ICRNL != 0 { b'\n' } else { b0 };
-            if tm.lflag & ISIG != 0 && b == tm.cc[VINTR] && b != 0 {
+            if tm.lflag & ISIG != 0 && b != 0 && (b == tm.cc[VINTR] || b == tm.cc[VQUIT]) {
                 self.line.clear();
-                interrupt = true;
+                if b == tm.cc[VINTR] {
+                    interrupt = true;
+                } else {
+                    quit = true;
+                }
                 if tm.lflag & ECHO != 0 {
-                    echo.extend_from_slice(b"^C\n");
+                    echo_byte(echo, tm.lflag | ECHOCTL, b);
+                    echo.push(b'\n');
                 }
                 continue;
             }
             if self.held() >= TTY_BUF && b != b'\n' {
                 if stop && self.full() {
-                    return Fed { used: i, interrupt };
+                    return Fed { used: i, interrupt, quit };
                 }
                 continue; // full: drop (Linux beeps)
             }
@@ -234,7 +252,7 @@ impl Tty {
                 }
             }
         }
-        Fed { used: bytes.len(), interrupt }
+        Fed { used: bytes.len(), interrupt, quit }
     }
 }
 
@@ -287,17 +305,14 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
-    /// `^C`: end the foreground group `fg`'s processes with `SIGINT` (those
-    /// that ignore it stay).
-    pub(crate) fn interrupt_group<H: Host<Space = S>>(&mut self, host: &mut H, fg: Id) {
+    /// `^C` / `^\`: send `signo` to every live process of the foreground
+    /// group `fg` (those that ignore it stay).
+    pub(crate) fn signal_group<H: Host<Space = S>>(&mut self, host: &mut H, fg: Id, signo: i32) {
         if fg <= 0 {
             return;
         }
-        // Process groups are processes here (`getpgrp() == getpid()`).
-        let ignores = self.procs.get(&fg).is_none_or(|p| p.zombie.is_some() || p.actions.get(2).handler == 1);
-        if !ignores {
-            self.stats.kills += 1;
-            self.exit_group(host, fg, crate::linux::ExitStatus::Signal(2), None);
+        for pid in self.group_members(fg) {
+            self.deliver(host, pid, signo, None);
         }
     }
 
@@ -449,34 +464,153 @@ impl<S: UserSpace> Linux<S> {
             }
             TIOCGPGRP => {
                 let fg = tty(self, t).fg;
-                let fg = if fg > 0 { fg } else { pid };
-                self.mm(tid).and_then(|m| m.write_u32(arg, fg as u32)).map(|()| Ret::Val(0))
+                let fg = if fg > 0 { Ok(fg) } else { self.getpgid(pid, 0) };
+                fg.and_then(|fg| self.mm(tid).and_then(|m| m.write_u32(arg, fg as u32))).map(|()| Ret::Val(0))
             }
+            // The new foreground group must have a live member in the
+            // caller's session.
             TIOCSPGRP => match self.mm(tid).and_then(|m| m.read_u32(arg)) {
-                Ok(g) if self.procs.contains_key(&(g as Id)) => {
-                    tty(self, t).fg = g as Id;
-                    Ok(Ret::Val(0))
+                Ok(g) if (g as Id) < 0 => Err(EINVAL),
+                Ok(g) => {
+                    let sid = self.procs.get(&pid).map(|p| p.sid);
+                    if sid.is_some_and(|s| {
+                        self.procs.values().any(|p| p.zombie.is_none() && p.pgid == g as Id && p.sid == s)
+                    }) {
+                        tty(self, t).fg = g as Id;
+                        Ok(Ret::Val(0))
+                    } else {
+                        Err(EPERM)
+                    }
                 }
-                Ok(_) => Err(EPERM),
                 Err(e) => Err(e),
             },
             _ => unreachable!("filtered above"),
         })
     }
 
-    // ---- sessions and the controlling terminal ---------------------------------
+    // ---- sessions, process groups and the controlling terminal -----------------
 
-    /// `setsid`: process `pid` leads a new session with no controlling
-    /// terminal. `EPERM` if it already leads one (every process leads its
-    /// own process group here, so Linux's group-leader rule cannot apply).
+    /// `setsid`: process `pid` leads a new session and a new process group
+    /// (both its pid) with no controlling terminal. `EPERM` if a process
+    /// group with its pid exists already: it leads a group (a session leader
+    /// always does), or a group it once led still has members.
     pub(crate) fn setsid(&mut self, pid: Id) -> Result<Id, Errno> {
-        let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
-        if p.sid == pid {
+        if self.procs.values().any(|p| p.zombie.is_none() && p.pgid == pid) {
             return Err(EPERM);
         }
+        let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
         p.sid = pid;
+        p.pgid = pid;
         p.ctty = Ctty::None;
         Ok(pid)
+    }
+
+    /// `getpgid(who)` (0: the caller; `getpgrp` is `getpgid(0)`).
+    pub(crate) fn getpgid(&self, pid: Id, who: Id) -> Result<Id, Errno> {
+        let target = if who == 0 { pid } else { who };
+        self.procs.get(&target).filter(|p| p.zombie.is_none()).map(|p| p.pgid).ok_or(ESRCH)
+    }
+
+    /// `setpgid(who, pgid)` from process `pid` (0 for either: the caller /
+    /// `who` itself), Linux's rules: `who` is the caller or a child of it
+    /// (`ESRCH`) in the caller's session (`EPERM`) that has not called
+    /// `execve` since its fork (`EACCES`); it does not lead a session
+    /// (`EPERM`); `pgid` is `who` (a new group) or a group with a live member
+    /// in the same session (`EPERM`).
+    pub(crate) fn setpgid(&mut self, pid: Id, who: Id, pgid: Id) -> Result<(), Errno> {
+        if pgid < 0 {
+            return Err(EINVAL);
+        }
+        let target = if who == 0 { pid } else { who };
+        let pgid = if pgid == 0 { target } else { pgid };
+        let sid = self.procs.get(&pid).ok_or(ESRCH)?.sid;
+        let t = self.procs.get(&target).filter(|p| p.zombie.is_none()).ok_or(ESRCH)?;
+        if target != pid {
+            if t.ppid != pid {
+                return Err(ESRCH);
+            }
+            if t.sid != sid {
+                return Err(EPERM);
+            }
+            if t.execed {
+                return Err(EACCES);
+            }
+        }
+        if t.sid == target {
+            return Err(EPERM);
+        }
+        if pgid != target && !self.procs.values().any(|p| p.zombie.is_none() && p.pgid == pgid && p.sid == sid) {
+            return Err(EPERM);
+        }
+        self.procs.get_mut(&target).expect("checked").pgid = pgid;
+        Ok(())
+    }
+
+    /// The live processes of process group `pgid`, in pid order.
+    pub(crate) fn group_members(&self, pgid: Id) -> Vec<Id> {
+        self.procs.iter().filter(|(_, p)| p.zombie.is_none() && p.pgid == pgid).map(|(&id, _)| id).collect()
+    }
+
+    /// Send `signo` to live process `target`. Handlers run only for a SUD
+    /// `SIGSYS` ([`crate::signals`]), so a signal either does nothing
+    /// (signal 0; SIGCHLD, SIGCONT, SIGURG and SIGWINCH, ignored by default;
+    /// a signal the process ignores with `SIG_IGN`, which SIGKILL and SIGSTOP
+    /// cannot be) or ends the process. `by` is the calling thread when
+    /// `target` is its own process: it exits now. Whether `target` ends.
+    pub(crate) fn deliver<H: Host<Space = S>>(&mut self, host: &mut H, target: Id, signo: i32, by: Option<Id>) -> bool {
+        let Some(p) = self.procs.get(&target).filter(|p| p.zombie.is_none()) else { return false };
+        if matches!(signo, 0 | 17 | 18 | 23 | 28) || (!matches!(signo, 9 | 19) && p.actions.get(signo).handler == 1) {
+            return false;
+        }
+        self.stats.kills += 1;
+        self.exit_group(host, target, crate::linux::ExitStatus::Signal(signo), by);
+        true
+    }
+
+    /// `kill(target, signo)` from thread `tid` of process `pid`: one process
+    /// (`target > 0`), the caller's process group (0), every process but
+    /// pid 1 and the caller (-1), or process group `-target`. `ESRCH` when no
+    /// live process matches; the caller, if it is among them, is signalled
+    /// last (and exits now if the signal ends it).
+    pub(crate) fn sys_kill<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        pid: Id,
+        target: Id,
+        signo: i32,
+    ) -> SysResult {
+        if !(0..=64).contains(&signo) {
+            return Err(EINVAL);
+        }
+        let live = |l: &Self, id: Id| l.procs.get(&id).is_some_and(|p| p.zombie.is_none());
+        let targets: Vec<Id> = match target {
+            1.. => {
+                if !live(self, target) {
+                    return Err(ESRCH);
+                }
+                alloc::vec![target]
+            }
+            0 => self.group_members(self.getpgid(pid, 0)?),
+            -1 => self
+                .procs
+                .iter()
+                .filter(|&(&id, p)| p.zombie.is_none() && id != 1 && id != pid)
+                .map(|(&id, _)| id)
+                .collect(),
+            i32::MIN => return Err(ESRCH),
+            _ => self.group_members(-target),
+        };
+        if targets.is_empty() {
+            return Err(ESRCH);
+        }
+        for &t in targets.iter().filter(|&&t| t != pid) {
+            self.deliver(host, t, signo, None);
+        }
+        if targets.contains(&pid) && self.deliver(host, pid, signo, Some(tid)) {
+            return Ok(Ret::Exit);
+        }
+        Ok(Ret::Val(0))
     }
 
     /// `getsid(who)` (0: the caller).

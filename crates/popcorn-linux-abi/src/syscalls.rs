@@ -642,10 +642,11 @@ impl<S: UserSpace> Linux<S> {
                 }
                 v(0)
             }
-            nr::GETPGRP | nr::GETPGID => v(i64::from(pid)),
+            nr::GETPGRP => v(i64::from(self.getpgid(pid, 0)?)),
+            nr::GETPGID => v(i64::from(self.getpgid(pid, a[0] as i32)?)),
             nr::GETSID => v(i64::from(self.getsid(pid, a[0] as i32)?)),
             nr::SETSID => v(i64::from(self.setsid(pid)?)),
-            nr::SETPGID => v(0),
+            nr::SETPGID => self.setpgid(pid, a[0] as i32, a[1] as i32).map(|()| Ret::Val(0)),
             nr::SET_TID_ADDRESS => {
                 if let Some(t) = self.threads.get_mut(&tid) {
                     t.clear_tid = a[0];
@@ -688,39 +689,18 @@ impl<S: UserSpace> Linux<S> {
             }
             nr::EXECVE => self.execve(host, tid, ctx, a[0], a[1], a[2]),
             nr::WAIT4 => self.wait4(tid, pid, a[0] as i32, a[1], a[2] as u32, a[3]),
-            nr::KILL | nr::TKILL | nr::TGKILL => {
-                let (target, signo) = match n {
-                    nr::KILL => (a[0] as i32, a[1] as i32),
-                    nr::TKILL => (self.threads.get(&(a[0] as i32)).ok_or(ESRCH)?.pid, a[1] as i32),
-                    _ => {
-                        let t = self.threads.get(&(a[1] as i32)).ok_or(ESRCH)?;
-                        if t.pid != a[0] as i32 {
-                            return Err(ESRCH);
-                        }
-                        (t.pid, a[2] as i32)
+            nr::KILL => self.sys_kill(host, tid, pid, a[0] as i32, a[1] as i32),
+            nr::TKILL | nr::TGKILL => {
+                let (target, signo) = if n == nr::TKILL {
+                    (self.threads.get(&(a[0] as i32)).ok_or(ESRCH)?.pid, a[1] as i32)
+                } else {
+                    let t = self.threads.get(&(a[1] as i32)).ok_or(ESRCH)?;
+                    if t.pid != a[0] as i32 {
+                        return Err(ESRCH);
                     }
+                    (t.pid, a[2] as i32)
                 };
-                if target <= 0 {
-                    return Err(EPERM);
-                }
-                if !(0..=64).contains(&signo) {
-                    return Err(EINVAL);
-                }
-                if self.procs.get(&target).is_none_or(|p| p.zombie.is_some()) {
-                    return Err(ESRCH);
-                }
-                // No handlers: SIGCHLD/SIGURG/SIGWINCH/SIGCONT are ignored by
-                // default; everything else terminates.
-                if matches!(signo, 0 | 17 | 18 | 23 | 28) {
-                    return v(0);
-                }
-                self.stats.kills += 1;
-                if target == pid {
-                    self.exit_group(host, pid, ExitStatus::Signal(signo), Some(tid));
-                    return Ok(Ret::Exit);
-                }
-                self.exit_group(host, target, ExitStatus::Signal(signo), None);
-                v(0)
+                self.sys_kill(host, tid, pid, target, signo)
             }
             nr::RT_SIGACTION => self.rt_sigaction(tid, a[0] as i32, a[1], a[2], a[3]),
             nr::RT_SIGPROCMASK => self.rt_sigprocmask(tid, a[0], a[1], a[2], a[3]),
@@ -1312,7 +1292,9 @@ impl<S: UserSpace> Linux<S> {
             cpu_children: crate::linux::CpuTime::default(),
             umask: parent.umask,
             sid: parent.sid,
+            pgid: parent.pgid,
             ctty: parent.ctty,
+            execed: false,
             // Windows has no fork: handles and imports are not inherited.
             win32: None,
         };
@@ -1365,6 +1347,7 @@ impl<S: UserSpace> Linux<S> {
         let old_mm = core::mem::replace(&mut p.mm, new_mm);
         p.exe = loaded.exe;
         p.exe_digest = loaded.digest;
+        p.execed = true;
         // A new program leaves the enclave (the session was the old image's).
         let ended = p.session.take();
         p.comm = comm_of(&p.exe);
@@ -1394,7 +1377,23 @@ impl<S: UserSpace> Linux<S> {
     fn wait4(&mut self, tid: Id, pid: Id, which: i32, status: u64, options: u32, rusage: u64) -> SysResult {
         const WNOHANG: u32 = 1;
         let me = self.procs.get(&pid).ok_or(ESRCH)?;
-        let matching: Vec<Id> = me.children.iter().copied().filter(|&c| which <= 0 || c == which).collect();
+        // which > 0: that child; -1: any; 0: any in the caller's process
+        // group; < -1: any in group -which.
+        let group = match which {
+            0 => Some(me.pgid),
+            i32::MIN..=-2 => Some(which.saturating_neg()),
+            _ => None,
+        };
+        let matching: Vec<Id> = me
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| match (which, group) {
+                (_, Some(g)) => self.procs.get(&c).is_some_and(|p| p.pgid == g),
+                (-1, None) => true,
+                _ => c == which,
+            })
+            .collect();
         if matching.is_empty() {
             return Err(ECHILD);
         }

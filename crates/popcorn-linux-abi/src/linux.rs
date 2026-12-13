@@ -604,10 +604,15 @@ pub(crate) struct Proc {
     /// CPU time of its reaped children (theirs and their own children's).
     pub cpu_children: CpuTime,
     pub umask: u32,
-    /// The session it belongs to (its leader's pid; process groups are
-    /// processes) and its controlling terminal ([`crate::tty`]).
+    /// The session it belongs to (its leader's pid), its process group
+    /// (inherited at fork, `setpgid`, `setsid`) and its controlling terminal
+    /// ([`crate::tty`]).
     pub sid: Id,
+    pub pgid: Id,
     pub ctty: crate::tty::Ctty,
+    /// It called `execve` since it was forked (`setpgid` from its parent
+    /// then fails with `EACCES`).
+    pub execed: bool,
     /// Frozen for a checkpoint: its threads park ([`crate::snap`]).
     pub frozen: bool,
     /// Native Win32 state ([`crate::win32`]), once it used the fast paths.
@@ -1154,9 +1159,12 @@ impl<S: UserSpace> Linux<S> {
             cpu_exited: CpuTime::default(),
             cpu_children: CpuTime::default(),
             umask: 0o022,
-            // Every process the kernel starts leads a session on the console.
+            // Every process the kernel starts leads a session (and its
+            // process group) on the console.
             sid: pid,
+            pgid: pid,
             ctty: crate::tty::Ctty::Console,
+            execed: false,
             frozen: false,
             win32: None,
         };

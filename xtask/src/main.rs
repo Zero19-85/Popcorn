@@ -995,8 +995,9 @@ const LINUX_EXPECT: &[&str] = &[
     "suite: preemption     ok",
     "suite: spawn-exec     ok",
     "suite: pipes          ok",
+    "suite: process-groups ok   a child inherits the group (setpgid after its exec: EACCES), one in its own group ends by kill(-pgid), then ESRCH",
     "suite: file-modes     ok   std::fs::copy of 20000 bytes kept mode 0640",
-    "suite: all 12 tests passed",
+    "suite: all 13 tests passed",
     "1 4 30",
     "init: /etc/rc finished: exit status: 0",
     "selftest: linux run 1: /sbin/init exit code 0",
@@ -1018,7 +1019,7 @@ const LINUX_EXPECT: &[&str] = &[
 const LINUX_REBOOT_EXPECT: &[&str] = &[
     "init: run 3 (counter persisted",
     "init: run 4 (counter persisted",
-    "suite: all 12 tests passed",
+    "suite: all 13 tests passed",
     "lxtest-cputime: spun ",
     "selftest: scope third run left every count as the second: zero leaks",
     "selftest: linux OK",
@@ -1038,7 +1039,7 @@ const RAMROOT_EXPECT: &[&str] = &[
     "/tmp/ramroot-marker absent at boot",
     "init: run 1 (counter persisted in /var/boot-count on PopcornFS)",
     "suite: file-modes     ok   std::fs::copy of 20000 bytes kept mode 0640",
-    "suite: all 12 tests passed",
+    "suite: all 13 tests passed",
     "lxtest-ramroot: run 1: /tmp/ramroot-marker absent at start; written and read back",
     "init: run 2 (counter persisted",
     "lxtest-ramroot: run 2: /tmp/ramroot-marker present (this boot) at start; written and read back",
@@ -1240,7 +1241,7 @@ const DESKTOP_EXPECT: &[&str] = &[
     "^C",
     "desktop: ctrl    ok   Ctrl+C ended the foreground child with SIGINT; Ctrl+D on an empty line: end of file",
     // A shell on a pseudo-terminal, ^D and ^C through the master.
-    "desktop: pty     ok   sh on /dev/pts/0: \"echo hi\" echoed and answered (\\r\\n), ^D ended it, master EIO; ^C ended a session leader on /dev/pts/1 with SIGINT; /dev/pts empty again",
+    "desktop: pty     ok   sh on /dev/pts/0: \"echo hi\" echoed and answered (\\r\\n), ^D ended it, master EIO; ^C ended a session leader and its child on /dev/pts/1 with SIGINT; /dev/pts empty again",
     "desktop: run 1: all 8 tests passed",
     // A client's scanout held while two CPUs keep the console draining.
     "selftest: desktop screen: ",

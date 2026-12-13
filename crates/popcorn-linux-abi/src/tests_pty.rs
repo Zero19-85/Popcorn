@@ -172,9 +172,12 @@ fn ctrl_c_and_ctrl_d_reach_the_slaves_session_not_the_console() {
     let (m, n) = new_pty(&mut w, pid);
     set_nonblock(&mut w, pid, m);
     let b = w.scratch(pid, 4096);
-    // The console's foreground group: a child ^C on the console would end.
+    // The console's foreground group: a child (in a group of its own) ^C on
+    // the console would end.
     let console_fg = w.call(pid, nr::FORK, &[]) as Id;
     w.poke(pid, b, &(console_fg as u32).to_le_bytes());
+    assert_eq!(w.call(pid, nr::IOCTL, &[0, TIOCSPGRP, b]), -EPERM, "no such group yet");
+    assert_eq!(w.call(pid, nr::SETPGID, &[console_fg as u64, 0]), 0);
     assert_eq!(w.call(pid, nr::IOCTL, &[0, TIOCSPGRP, b]), 0);
 
     // A shell's start: fork, setsid (no controlling terminal: /dev/tty is

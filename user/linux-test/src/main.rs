@@ -16,6 +16,8 @@
 //!   file (`^D`), exiting with the last line's status.
 //! * `setsid CMD [ARGS]`: starts a new session, makes stdin (a terminal)
 //!   its controlling terminal (`TIOCSCTTY`) and runs `CMD` in its place.
+//! * `family MS`: starts `sleep MS` as a child, prints its pid and sleeps
+//!   `MS` itself (a process group of two for `^C`).
 //! * `suite`: the integration tests (processes, threads, futexes, pipes,
 //!   `/proc`, memory, files, preemption); prints one line per test.
 //! * `drm [HOLD_MS]`: the DRM/KMS test: opens `/dev/dri/card0`, queries
@@ -85,6 +87,7 @@ fn main() -> ExitCode {
             thread::sleep(Duration::from_millis(rest.first().and_then(|s| s.parse().ok()).unwrap_or(1000)));
             0
         }
+        "family" => family(rest),
         "exit" => rest.first().and_then(|s| s.parse().ok()).unwrap_or(0),
         "true" => 0,
         "false" => 1,
@@ -221,6 +224,22 @@ fn interactive() -> i32 {
             return status;
         }
     }
+}
+
+/// `family MS`: start `sleep MS` as a child (in this process's group),
+/// print `family-child PID`, then sleep `MS` too.
+fn family(args: &[String]) -> i32 {
+    let ms = args.first().cloned().unwrap_or_else(|| "1000".into());
+    let child = match Command::new(SELF).arg0("sleep").arg(&ms).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("family: {e}");
+            return 1;
+        }
+    };
+    println!("family-child {}", child.id());
+    thread::sleep(Duration::from_millis(ms.parse().unwrap_or(1000)));
+    0
 }
 
 /// `setsid CMD [ARGS]`: a new session whose controlling terminal is stdin.
@@ -390,6 +409,7 @@ fn suite() -> i32 {
         ("spawn-exec", t_spawn),
         ("pipes", t_pipes),
         ("signals", t_kill),
+        ("process-groups", t_pgrp),
         ("time", t_time),
     ];
     println!("suite: pid {}, {} tests", process::id(), tests.len());
@@ -801,6 +821,41 @@ fn t_kill() -> Outcome {
     let st = io("wait", child.wait())?;
     check!(st.signal() == Some(9), "status {st}");
     Ok("SIGKILL ends a child sleeping in nanosleep; wait4 reports signal 9".into())
+}
+
+/// Process groups: a child inherits the group, moves to its own, is
+/// signalled through it (`kill(-pgid)`) and the group is gone afterwards;
+/// `wait4(-pgid)` collects it; `kill(0, 0)` reaches the caller's group.
+fn t_pgrp() -> Outcome {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal, getpgid, getpgrp, kill_process_group, setpgid, test_kill_process_group};
+    let me = getpgrp();
+    // A child inherits the group; once it has exec'd, setpgid on it is EACCES.
+    let mut child = io("spawn sleep", Command::new(SELF).arg0("sleep").arg("60000").spawn())?;
+    let pid = Pid::from_child(&child);
+    let (inherited, moved) = (getpgid(Some(pid)), setpgid(Some(pid), None));
+    let _ = child.kill();
+    let _ = child.wait();
+    check!(inherited == Ok(me), "the child's group is {inherited:?}, not the parent's {me:?}");
+    check!(moved == Err(Errno::ACCESS), "setpgid(child, 0) after its exec: {moved:?}, not EACCES");
+    // A child that moved itself into a group of its own (setpgid(0, 0)
+    // before its exec) leads it alone; kill(-pgid) ends it, then ESRCH.
+    let mut child = io("spawn sleep", Command::new(SELF).arg0("sleep").arg("60000").process_group(0).spawn())?;
+    let pid = Pid::from_child(&child);
+    let own = getpgid(Some(pid));
+    if own != Ok(pid) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("the child's own group is {own:?}, not {pid:?}"));
+    }
+    check!(getpgrp() == me, "the child's setpgid moved the parent");
+    rustix::process::test_kill_current_process_group().map_err(|e| format!("kill(0, 0): {e}"))?;
+    kill_process_group(pid, Signal::TERM).map_err(|e| format!("kill(-child, SIGTERM): {e}"))?;
+    let st = io("wait", child.wait())?;
+    check!(st.signal() == Some(15), "the child ended with {st}, not SIGTERM");
+    let gone = test_kill_process_group(pid);
+    check!(gone == Err(Errno::SRCH), "kill(-pgid, 0) after its last member: {gone:?}");
+    Ok("a child inherits the group (setpgid after its exec: EACCES), one in its own group ends by kill(-pgid), then ESRCH".into())
 }
 
 fn t_time() -> Outcome {

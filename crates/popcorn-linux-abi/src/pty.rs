@@ -8,8 +8,8 @@
 //!   Without `O_NOCTTY` the opener becomes the session's controlling
 //!   terminal if it leads a session that has none (as `TIOCSCTTY` does).
 //! * Each slave has its own instance of the console's line discipline
-//!   ([`crate::tty`]): termios, canonical editing and echo, `^C` (`ISIG`)
-//!   to its own foreground group, `^D`, window size. Bytes the master writes
+//!   ([`crate::tty`]): termios, canonical editing and echo, `^C` / `^\`
+//!   (`ISIG`) to its own foreground group, `^D`, window size. Bytes the master writes
 //!   are its typed input; what the slave writes (`\n` as `\r\n` under the
 //!   default `OPOST | ONLCR`) and the echo are what the master reads. Each
 //!   direction holds [`TTY_BUF`] bytes: a writer to a full side waits (or
@@ -238,8 +238,8 @@ impl<S: UserSpace> Linux<S> {
             if output {
                 self.pty_wake_master(n);
             }
-            if fed.interrupt {
-                self.interrupt_group(host, fg);
+            for signo in fed.signals() {
+                self.signal_group(host, fg, signo);
             }
             return Ok(Some(fed.used));
         }

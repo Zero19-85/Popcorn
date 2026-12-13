@@ -797,9 +797,12 @@ impl<S: UserSpace> Linux<S> {
             cpu_exited: crate::linux::CpuTime::default(),
             cpu_children: crate::linux::CpuTime::default(),
             umask: inst.proc.umask,
-            // A restored process leads its own session on the console.
+            // A restored process leads its own session (and process group)
+            // on the console.
             sid: pid,
+            pgid: pid,
             ctty: crate::tty::Ctty::Console,
+            execed: false,
             frozen: false,
             win32: None,
         };

@@ -553,8 +553,9 @@ fn evdev_nodes_and_the_terminal_carry_keyboard_and_mouse_input() {
     w.l.tty_input(&mut w.h, b"q");
     w.pump();
     assert_eq!(w.call(pid, nr::READ, &[0, buf, 64]), 1);
-    // ^C ends the foreground process.
+    // ^C ends the foreground process group (a child in a group of its own).
     let child = w.call(pid, nr::FORK, &[]) as Id;
+    assert_eq!(w.call(child, nr::SETPGID, &[0, 0]), 0);
     let g = w.scratch(pid, 4096);
     w.poke(pid, g, &(child as u32).to_le_bytes());
     assert_eq!(w.call(pid, nr::IOCTL, &[0, 0x5410, g]), 0);
@@ -599,6 +600,7 @@ fn control_characters_from_the_keyboard_drive_the_line_discipline() {
     // ^C in canonical mode with ECHO: echoed as ^C, the foreground child
     // ends with SIGINT, the half-typed line is gone.
     let child = w.call(pid, nr::FORK, &[]) as Id;
+    assert_eq!(w.call(child, nr::SETPGID, &[0, 0]), 0);
     let g = w.scratch(pid, 4096);
     w.poke(pid, g, &(child as u32).to_le_bytes());
     assert_eq!(w.call(pid, nr::IOCTL, &[0, 0x5410, g]), 0);
@@ -625,8 +627,10 @@ fn a_keyboard_grab_keeps_typed_text_from_the_console_terminal() {
     let ioc = |dir: u64, nr: u64, size: u64| dir << 30 | size << 16 | u64::from(b'E') << 8 | nr;
     let grab = ioc(1, 0x90, 4);
     w.l.attach_tty();
-    // The terminal's foreground group: a child that ^C would end.
+    // The terminal's foreground group: a child (in a group of its own) that
+    // ^C would end.
     let child = w.call(pid, nr::FORK, &[]) as Id;
+    assert_eq!(w.call(child, nr::SETPGID, &[0, 0]), 0);
     let g = w.scratch(pid, 4096);
     w.poke(pid, g, &(child as u32).to_le_bytes());
     assert_eq!(w.call(pid, nr::IOCTL, &[0, 0x5410, g]), 0);

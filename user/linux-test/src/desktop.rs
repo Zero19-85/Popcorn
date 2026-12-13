@@ -20,7 +20,8 @@
 //!   (`/dev/ptmx` + `/dev/pts/N`, attached with `setsid` + `TIOCSCTTY`):
 //!   `echo hi` typed into the master comes back as the echo and the output
 //!   (`\r\n` line ends), `^D` ends the shell; `^C` ends a sleeping session
-//!   leader on a second pair with `SIGINT`; both pairs are gone afterwards
+//!   leader and the child it forked (its foreground process group) on a
+//!   second pair with `SIGINT`; both pairs are gone afterwards
 //!   and the master reads `EIO` once its slave side has closed.
 
 use std::fs::{self, File, OpenOptions};
@@ -530,11 +531,13 @@ pub fn reboot(args: &[String]) -> i32 {
 /// the ready line): a sleeping child in the terminal's foreground ends with
 /// `SIGINT`, then `^D` on an empty line gives this process end of file.
 fn t_ctrl() -> Outcome {
-    use std::os::unix::process::ExitStatusExt;
     use rustix::process::{Pid, getpid};
     use rustix::termios::{tcgetpgrp, tcsetpgrp};
+    use std::os::unix::process::CommandExt;
+    use std::os::unix::process::ExitStatusExt;
     let stdin = std::io::stdin();
-    let mut child = io("spawn sleep", Command::new(crate::SELF).args(["sleep", "60000"]).spawn())?;
+    // In a process group of its own, as a shell starts a foreground job.
+    let mut child = io("spawn sleep", Command::new(crate::SELF).args(["sleep", "60000"]).process_group(0).spawn())?;
     let pid = Pid::from_child(&child);
     let fg = tcsetpgrp(stdin.as_fd(), pid).and_then(|()| tcgetpgrp(stdin.as_fd()));
     if fg != Ok(pid) {
@@ -664,9 +667,19 @@ fn t_pty() -> Outcome {
     check!(eio == Err(Some(5)), "master read after the slave closed: {eio:?}, not EIO");
 
     // ^C ends the foreground group of a second pair (a sleeping session
-    // leader), with SIGINT.
+    // leader and the child it forked), with SIGINT.
     let (mut m2, path2) = open_pty()?;
-    let mut sleeper = on_pty(&path2, &["sleep", "60000"])?;
+    let mut sleeper = on_pty(&path2, &["family", "60000"])?;
+    let got = read_until(&mut m2, b"\r\n").inspect_err(|_| {
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    })?;
+    let text = String::from_utf8_lossy(&got);
+    let Some(kid) = text.trim().strip_prefix("family-child ").and_then(|p| p.parse::<u32>().ok()) else {
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        return Err(format!("family printed {text:?}"));
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     while !has_ctty(sleeper.id(), &path2) {
         if Instant::now() > deadline {
@@ -679,12 +692,19 @@ fn t_pty() -> Outcome {
     io("type ^C", m2.write_all(b"\x03"))?;
     let st = wait_child(&mut sleeper, "the sleeper")?;
     check!(st.signal() == Some(2), "the sleeper ended with {st:?}, not SIGINT");
+    // Its child was in the same foreground group: gone too (an orphan is
+    // reaped as it ends).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::metadata(format!("/proc/{kid}")).is_ok() {
+        check!(Instant::now() < deadline, "the sleeper's child {kid} outlived ^C");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     read_until(&mut m2, b"^C\r\n")?;
     drop((m, m2));
     let left: Vec<_> =
         io("/dev/pts", fs::read_dir("/dev/pts"))?.filter_map(Result::ok).map(|e| e.file_name()).collect();
     check!(left.is_empty(), "pairs left in /dev/pts: {left:?}");
     Ok(format!(
-        "sh on {path}: \"echo hi\" echoed and answered (\\r\\n), ^D ended it, master EIO; ^C ended a session leader on {path2} with SIGINT; /dev/pts empty again"
+        "sh on {path}: \"echo hi\" echoed and answered (\\r\\n), ^D ended it, master EIO; ^C ended a session leader and its child on {path2} with SIGINT; /dev/pts empty again"
     ))
 }

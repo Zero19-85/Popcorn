@@ -24,8 +24,8 @@
 //!   edits a line (erase, kill, `^D` end of file), echoes it (control
 //!   characters as `^X` with `ECHOCTL`, on by default) and hands it
 //!   to readers when Enter is pressed; non-canonical mode hands every byte
-//!   over at once. `^C` (with `ISIG`) ends the foreground process group's
-//!   processes with `SIGINT` (unless they ignore it). `TCGETS` and the
+//!   over at once. `^C` / `^\` (with `ISIG`) end the foreground process
+//!   group's processes with `SIGINT` / `SIGQUIT` (unless they ignore it). `TCGETS` and the
 //!   `TCSETS*` family store and return the termios; `TIOCGPGRP` /
 //!   `TIOCSPGRP` name the foreground group. `TIOCGWINSZ` reports the
 //!   framebuffer console's grid ([`Linux::set_console_size`]; 80x25 on a
@@ -220,7 +220,7 @@ impl<S: UserSpace> Linux<S> {
             return;
         }
         let mut echo = Vec::new();
-        let interrupt = self.input.tty.feed(bytes, &mut echo, false).interrupt;
+        let fed = self.input.tty.feed(bytes, &mut echo, false);
         if !echo.is_empty() {
             host.console(&echo);
         }
@@ -230,9 +230,9 @@ impl<S: UserSpace> Linux<S> {
             let w: Vec<Id> = core::mem::take(&mut self.input.tty.waiters).into_iter().collect();
             self.wake_all(w);
         }
-        if interrupt {
-            let fg = self.input.tty.fg;
-            self.interrupt_group(host, fg);
+        let fg = self.input.tty.fg;
+        for signo in fed.signals() {
+            self.signal_group(host, fg, signo);
         }
     }
 
