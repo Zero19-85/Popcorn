@@ -4,8 +4,11 @@
 //!   from the firmware (USB Legacy Support handoff, SMIs off), resets it,
 //!   gives it a device-context array, scratchpads, a command ring and one
 //!   event ring (interrupter 0, MSI-X or MSI), and enumerates devices on the
-//!   USB2 and USB3 root ports its Supported Protocol capabilities describe.
-//!   Devices behind hubs are not enumerated (hubs are reported).
+//!   USB2 and USB3 root ports its Supported Protocol capabilities describe
+//!   and behind USB 2.0 hubs (route strings up to five tiers, transaction
+//!   translators for low- and full-speed devices, Single- and Multi-TT,
+//!   hot plug through each hub's status-change endpoint). USB3 hubs are
+//!   listed only; their USB2 half is enumerated like any USB2 hub.
 //! * [`hid`]: the boot protocol of HID keyboards (8-byte reports, diffed
 //!   into Linux key codes + an ASCII echo) and mice (buttons, relative
 //!   motion, wheel), read from interrupt-IN endpoints. The kernel stamps
@@ -22,8 +25,9 @@
 //!
 //! The driver is generic over [`Regs`], [`Dma`], [`Platform`] and
 //! [`InterruptRouter`], and host-tested against `sim`, a simulated xHCI
-//! with a keyboard, a mouse, a mass-storage stick and a hub behind an IOMMU
-//! model. Every wait is bounded by the platform clock; a controller that
+//! with keyboards, mice, a mass-storage stick and full-, high- and
+//! super-speed hubs (nested, Single- and Multi-TT) behind an IOMMU model
+//! that enforces route strings and TT fields. Every wait is bounded by the platform clock; a controller that
 //! misbehaves is reported and left alone, never a panic.
 
 #![cfg_attr(not(test), no_std)]
@@ -40,6 +44,8 @@ mod sim;
 pub mod spec;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_hub;
 pub mod xhci;
 
 use core::fmt;
@@ -139,6 +145,9 @@ pub enum UsbError {
     Exhausted,
     /// No such device.
     NoDevice,
+    /// A hub at the last tier a route string can describe: nothing behind
+    /// it can be addressed.
+    TooDeep,
 }
 
 impl fmt::Display for UsbError {
@@ -155,6 +164,7 @@ impl fmt::Display for UsbError {
             UsbError::BadDescriptor(w) => write!(f, "bad descriptor: {w}"),
             UsbError::Exhausted => write!(f, "out of slots"),
             UsbError::NoDevice => write!(f, "no such device"),
+            UsbError::TooDeep => write!(f, "hub beyond the 5-tier route string"),
         }
     }
 }

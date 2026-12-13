@@ -61,6 +61,18 @@ pub const CTRL_READY: &str = "ready for control keys";
 /// line gets one [`inject_fkeys`].
 pub const FKEY_READY: &str = "ready for function keys";
 
+/// What the hub self-test prints when the keyboard behind the hub should
+/// leave: each line gets one [`unplug`] of [`HUB_KEYBOARD`].
+pub const UNPLUG_READY: &str = "ready for unplug";
+
+/// What the hub self-test prints when the keyboard should come back on the
+/// same hub port: each line gets one [`replug`] of [`HUB_KEYBOARD`].
+pub const REPLUG_READY: &str = "ready for replug";
+
+/// The hub self-test's keyboard: (QEMU id, driver, bus, port), port 1 of
+/// the hub on root port 1.
+pub const HUB_KEYBOARD: (&str, &str, &str, &str) = ("kbd0", "usb-kbd", "xhci.0", "1.1");
+
 fn connect(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>), String> {
     let mut stream = UnixStream::connect(socket).map_err(|e| format!("qmp connect {}: {e}", socket.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
@@ -127,6 +139,26 @@ pub fn inject_fkeys(socket: &Path) -> Result<(), String> {
         &format!(r#"{{"execute":"send-key","arguments":{{"keys":[{keys}],"hold-time":60}}}}"#),
     )?;
     std::thread::sleep(Duration::from_millis(150));
+    Ok(())
+}
+
+/// Remove device `id` (`device_del`; a USB device leaves at once).
+pub fn unplug(socket: &Path, id: &str) -> Result<(), String> {
+    let (mut stream, mut reader) = connect(socket)?;
+    command(&mut stream, &mut reader, &format!(r#"{{"execute":"device_del","arguments":{{"id":"{id}"}}}}"#))?;
+    Ok(())
+}
+
+/// Add a USB device `driver` as `id` on `port` of `bus` (`device_add`).
+pub fn replug(socket: &Path, (id, driver, bus, port): (&str, &str, &str, &str)) -> Result<(), String> {
+    let (mut stream, mut reader) = connect(socket)?;
+    command(
+        &mut stream,
+        &mut reader,
+        &format!(
+            r#"{{"execute":"device_add","arguments":{{"driver":"{driver}","bus":"{bus}","port":"{port}","id":"{id}"}}}}"#
+        ),
+    )?;
     Ok(())
 }
 

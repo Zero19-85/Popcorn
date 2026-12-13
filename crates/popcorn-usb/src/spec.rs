@@ -248,6 +248,8 @@ pub mod cc {
     pub const BABBLE: u8 = 3;
     /// Stall.
     pub const STALL: u8 = 6;
+    /// No slots available (Enable Slot).
+    pub const NO_SLOTS: u8 = 9;
     /// Short packet.
     pub const SHORT_PACKET: u8 = 13;
     /// Event ring full.
@@ -353,14 +355,64 @@ pub mod ep_type {
 pub mod ctx {
     use super::ep_type;
 
-    /// Slot context dwords for a device on root port `port`.
-    pub fn slot(speed: u8, port: u8, entries: u8) -> [u32; 4] {
-        [
-            (u32::from(speed) << 20) | (u32::from(entries) << 27),
-            u32::from(port) << 16,
-            0, // interrupter target 0
-            0,
-        ]
+    /// A slot context: where the device is (root port, route string),
+    /// its speed, its transaction translator (a low- or full-speed device
+    /// behind a high-speed hub) and, for a hub, its hub fields.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Slot {
+        /// Route string (4 bits per hub tier, tier 1 lowest).
+        pub route: u32,
+        /// Speed ID.
+        pub speed: u8,
+        /// The device is low/full speed behind a Multi-TT hub, or is a hub
+        /// running Multi-TT.
+        pub mtt: bool,
+        /// The device is a hub.
+        pub hub: bool,
+        /// Context entries (the last valid DCI).
+        pub entries: u8,
+        /// Root hub port number (1-based).
+        pub root_port: u8,
+        /// A hub's downstream ports.
+        pub ports: u8,
+        /// TT hub slot ID (0: none).
+        pub tt_slot: u8,
+        /// TT port number on that hub.
+        pub tt_port: u8,
+        /// A high-speed hub's TT think time (0..=3).
+        pub ttt: u8,
+    }
+
+    impl Slot {
+        /// The four dwords of the slot context (interrupter target 0).
+        pub const fn dwords(&self) -> [u32; 4] {
+            [
+                (self.route & 0xf_ffff)
+                    | ((self.speed as u32 & 0xf) << 20)
+                    | ((self.mtt as u32) << 25)
+                    | ((self.hub as u32) << 26)
+                    | ((self.entries as u32 & 0x1f) << 27),
+                ((self.root_port as u32) << 16) | ((self.ports as u32) << 24),
+                (self.tt_slot as u32) | ((self.tt_port as u32) << 8) | ((self.ttt as u32 & 3) << 16),
+                0,
+            ]
+        }
+
+        /// Decode the fields back (host tests, the simulator).
+        pub const fn from_dwords(d: [u32; 4]) -> Self {
+            Self {
+                route: d[0] & 0xf_ffff,
+                speed: ((d[0] >> 20) & 0xf) as u8,
+                mtt: d[0] & (1 << 25) != 0,
+                hub: d[0] & (1 << 26) != 0,
+                entries: (d[0] >> 27) as u8,
+                root_port: (d[1] >> 16) as u8,
+                ports: (d[1] >> 24) as u8,
+                tt_slot: d[2] as u8,
+                tt_port: (d[2] >> 8) as u8,
+                ttt: ((d[2] >> 16) & 3) as u8,
+            }
+        }
     }
 
     /// Endpoint context dwords.
@@ -412,6 +464,14 @@ pub mod usb {
     pub const SET_IDLE: u8 = 0x0a;
     /// HID SET_PROTOCOL.
     pub const SET_PROTOCOL: u8 = 0x0b;
+    /// GET_STATUS.
+    pub const GET_STATUS: u8 = 0;
+    /// CLEAR_FEATURE.
+    pub const CLEAR_FEATURE: u8 = 1;
+    /// SET_FEATURE.
+    pub const SET_FEATURE: u8 = 3;
+    /// SET_INTERFACE.
+    pub const SET_INTERFACE: u8 = 11;
 
     /// Device descriptor type.
     pub const DEVICE: u8 = 1;
@@ -429,6 +489,8 @@ pub mod usb {
     pub const HID: u8 = 0x21;
     /// HID report descriptor type (`GET_DESCRIPTOR` to the interface).
     pub const REPORT: u8 = 0x22;
+    /// Hub descriptor type (USB 2.0 hubs; class request).
+    pub const HUB: u8 = 0x29;
 
     /// Hub class.
     pub const CLASS_HUB: u8 = 9;
@@ -472,6 +534,9 @@ pub struct DeviceDescriptor {
     pub usb: u16,
     /// Device class.
     pub class: u8,
+    /// bDeviceProtocol (hubs: 0 full speed, 1 single TT, 2 multi TT, 3
+    /// SuperSpeed).
+    pub protocol: u8,
     /// bMaxPacketSize0 (an exponent for SuperSpeed).
     pub max_packet0: u8,
     /// Vendor ID.
@@ -495,6 +560,7 @@ impl DeviceDescriptor {
         Some(Self {
             usb: u16::from_le_bytes([b[2], b[3]]),
             class: b[4],
+            protocol: b[6],
             max_packet0: b[7],
             vendor: u16::from_le_bytes([b[8], b[9]]),
             product: u16::from_le_bytes([b[10], b[11]]),
@@ -554,6 +620,24 @@ pub struct Configuration {
     pub first_class: u8,
     /// Interfaces described.
     pub interfaces: u8,
+    /// A hub's interface: its status-change endpoint (alternate setting
+    /// 0) and the alternate setting that selects Multi-TT, if it has one.
+    pub hub: Option<HubInterface>,
+}
+
+/// A hub's interface (class 9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HubInterface {
+    /// Interface number.
+    pub interface: u8,
+    /// The status-change interrupt-IN endpoint (0x8N; 0 if none found).
+    pub endpoint: u8,
+    /// Its wMaxPacketSize.
+    pub max_packet: u16,
+    /// Its bInterval.
+    pub interval: u8,
+    /// The alternate setting with interface protocol 2 (Multi-TT).
+    pub mtt_alternate: Option<u8>,
 }
 
 /// Boot interfaces used per device (combo receivers have two or three).
@@ -593,6 +677,12 @@ impl Configuration {
                     iface = Some((d[2], d[3], d[5], d[6], d[7]));
                     taken_for_iface = false;
                     report_len = 0;
+                    if d[5] == usb::CLASS_HUB {
+                        let h = c.hub.get_or_insert(HubInterface { interface: d[2], ..Default::default() });
+                        if h.interface == d[2] && d[3] != 0 && d[7] == 2 && h.mtt_alternate.is_none() {
+                            h.mtt_alternate = Some(d[3]);
+                        }
+                    }
                 }
                 usb::HID if len >= 6 => {
                     // bNumDescriptors entries of (type, length) from byte 6.
@@ -604,6 +694,17 @@ impl Configuration {
                     }
                 }
                 usb::ENDPOINT if len >= 7 => {
+                    if let Some((num, 0, usb::CLASS_HUB, _, _)) = iface
+                        && let Some(h) = c.hub.as_mut()
+                        && h.interface == num
+                        && h.endpoint == 0
+                        && d[2] & 0x80 != 0
+                        && d[3] & 3 == 3
+                    {
+                        h.endpoint = d[2];
+                        h.max_packet = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
+                        h.interval = d[6];
+                    }
                     if let Some((num, alt, class, sub, proto)) = iface
                         && class == usb::CLASS_HID
                         && alt == 0
@@ -651,6 +752,113 @@ impl Configuration {
             at += len;
         }
         Some(c)
+    }
+}
+
+/// USB 2.0 hub class (chapter 11): descriptor, features, port status.
+pub mod hub {
+    /// Hub ports a route string can name (4 bits per tier).
+    pub const MAX_ROUTED_PORTS: u8 = 15;
+    /// Hub tiers below the root a route string can describe.
+    pub const MAX_DEPTH: u8 = 5;
+
+    /// Port feature selectors (SET_FEATURE / CLEAR_FEATURE to a port).
+    pub mod feature {
+        /// PORT_ENABLE (clear only).
+        pub const PORT_ENABLE: u16 = 1;
+        /// PORT_RESET.
+        pub const PORT_RESET: u16 = 4;
+        /// PORT_POWER.
+        pub const PORT_POWER: u16 = 8;
+        /// C_PORT_CONNECTION.
+        pub const C_PORT_CONNECTION: u16 = 16;
+        /// C_PORT_ENABLE.
+        pub const C_PORT_ENABLE: u16 = 17;
+        /// C_PORT_SUSPEND.
+        pub const C_PORT_SUSPEND: u16 = 18;
+        /// C_PORT_OVER_CURRENT.
+        pub const C_PORT_OVER_CURRENT: u16 = 19;
+        /// C_PORT_RESET.
+        pub const C_PORT_RESET: u16 = 20;
+        /// C_HUB_LOCAL_POWER (to the hub).
+        pub const C_HUB_LOCAL_POWER: u16 = 0;
+        /// C_HUB_OVER_CURRENT (to the hub).
+        pub const C_HUB_OVER_CURRENT: u16 = 1;
+    }
+
+    /// wPortStatus bits.
+    pub mod status {
+        /// A device is connected.
+        pub const CONNECTION: u16 = 1 << 0;
+        /// The port is enabled.
+        pub const ENABLE: u16 = 1 << 1;
+        /// Over-current.
+        pub const OVER_CURRENT: u16 = 1 << 3;
+        /// Reset in progress.
+        pub const RESET: u16 = 1 << 4;
+        /// Powered.
+        pub const POWER: u16 = 1 << 8;
+        /// A low-speed device.
+        pub const LOW_SPEED: u16 = 1 << 9;
+        /// A high-speed device.
+        pub const HIGH_SPEED: u16 = 1 << 10;
+    }
+
+    /// wPortChange bits, each with the feature that clears it.
+    pub const CHANGES: [(u16, u16); 5] = [
+        (1 << 0, feature::C_PORT_CONNECTION),
+        (1 << 1, feature::C_PORT_ENABLE),
+        (1 << 2, feature::C_PORT_SUSPEND),
+        (1 << 3, feature::C_PORT_OVER_CURRENT),
+        (1 << 4, feature::C_PORT_RESET),
+    ];
+    /// wPortChange: connection changed.
+    pub const C_CONNECTION: u16 = 1 << 0;
+    /// wPortChange: over-current changed.
+    pub const C_OVER_CURRENT: u16 = 1 << 3;
+    /// wPortChange: reset completed.
+    pub const C_RESET: u16 = 1 << 4;
+
+    /// The xHCI speed ID of a device on a hub port (`wPortStatus`).
+    pub const fn speed(status: u16) -> u8 {
+        if status & status::LOW_SPEED != 0 {
+            super::speed::LOW
+        } else if status & status::HIGH_SPEED != 0 {
+            super::speed::HIGH
+        } else {
+            super::speed::FULL
+        }
+    }
+
+    /// The fields of a hub descriptor the driver uses.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Descriptor {
+        /// bNbrPorts.
+        pub ports: u8,
+        /// wHubCharacteristics.
+        pub characteristics: u16,
+        /// bPwrOn2PwrGood (2 ms units).
+        pub power_on_2ms: u8,
+    }
+
+    impl Descriptor {
+        /// Parse a USB 2.0 hub descriptor (at least 7 bytes, type 0x29).
+        pub fn parse(b: &[u8]) -> Option<Self> {
+            if b.len() < 7 || usize::from(b[0]) < 7 || b[1] != super::usb::HUB {
+                return None;
+            }
+            Some(Self { ports: b[2], characteristics: u16::from_le_bytes([b[3], b[4]]), power_on_2ms: b[5] })
+        }
+
+        /// TT think time (wHubCharacteristics bits 6:5).
+        pub const fn think_time(&self) -> u8 {
+            ((self.characteristics >> 5) & 3) as u8
+        }
+
+        /// Ports this driver uses: a route string names 1..=15.
+        pub fn routed_ports(&self) -> u8 {
+            self.ports.min(MAX_ROUTED_PORTS)
+        }
     }
 }
 

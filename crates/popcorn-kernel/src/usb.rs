@@ -2,8 +2,10 @@
 //! order) attached behind its own IOMMU domain (`popcorn_usb::hw::attach`:
 //! refused without an enforcing IOMMU, fresh default-deny domain *before*
 //! bus mastering, interrupter 0 on MSI-X entry 0 or MSI, on CPU 0), its
-//! root ports enumerated, HID boot keyboards and mice read by the `usbd`
-//! thread.
+//! root ports and the USB 2.0 hubs behind them enumerated (route strings,
+//! transaction translators; USB3 hubs listed only), HID boot keyboards and
+//! mice read by the `usbd` thread, which also follows hot plug on root
+//! ports and hub ports alike.
 //!
 //! `usbd` services every controller under `USB`, then (with `USB`
 //! dropped) stamps what arrived with the TSC and queues it on `HID_QUEUE`,
@@ -55,6 +57,8 @@ pub struct Ctrl {
     pub x: HwXhci,
     /// Its PCI function, domain and interrupt.
     pub binding: Binding,
+    /// Over-current reports from its hubs already logged.
+    over_current: u64,
 }
 
 /// Every attached controller.
@@ -119,12 +123,25 @@ fn version(v: u16) -> alloc::string::String {
     alloc::format!("{:x}.{:02x}", v >> 8, v & 0xff)
 }
 
-/// One device line.
+/// One device line: its port path (`root.hub-port...`), speed, kind, IDs.
 pub fn describe(d: &DeviceInfo) -> alloc::string::String {
     let mut s =
-        alloc::format!("port {} {} {} {:04x}:{:04x}", d.port, speed::name(d.speed), d.kind(), d.vendor, d.product);
+        alloc::format!("port {} {} {} {:04x}:{:04x}", d.topo(), speed::name(d.speed), d.kind(), d.vendor, d.product);
     if let Some(n) = &d.name {
         s.push_str(&alloc::format!(" \"{}\"", n));
+    }
+    if d.hub_ports > 0 {
+        if d.hub_total_ports > d.hub_ports {
+            s.push_str(&alloc::format!(", {} ports, 1..={} used (the rest unpowered)", d.hub_total_ports, d.hub_ports));
+        } else {
+            s.push_str(&alloc::format!(", {} ports", d.hub_ports));
+        }
+        if d.multi_tt {
+            s.push_str(", Multi-TT");
+        }
+    }
+    if let Some(tt) = d.tt {
+        s.push_str(&alloc::format!(" (TT: slot {} port {})", tt.hub_slot, tt.port));
     }
     if d.keyboards + d.mice > 0 {
         s.push_str(" (HID boot protocol)");
@@ -170,7 +187,7 @@ fn attach(addr: PciAddress, log: bool) -> Option<Ctrl> {
             kprintln!("                {}", describe(d));
         }
     }
-    Some(Ctrl { x, binding })
+    Some(Ctrl { x, binding, over_current: 0 })
 }
 
 /// Attach every xHCI, enumerate, start `usbd`.
@@ -240,6 +257,17 @@ fn usbd() {
                 Some(u) => {
                     for c in &mut u.ctrls {
                         c.x.service(&mut inputs);
+                        // Hub over-current is only logged (no bus-power
+                        // budgeting); the hub has switched the port off.
+                        let oc = c.x.stats().over_current;
+                        if oc > c.over_current {
+                            c.over_current = oc;
+                            kprintln!(
+                                "  usb         {}: \x1b[93ma hub reported over-current\x1b[0m ({} so far)",
+                                c.binding.addr(),
+                                oc
+                            );
+                        }
                     }
                     (u.hid_devices() > 0, cpu::rdtsc())
                 }
@@ -290,9 +318,10 @@ fn deliver(inputs: &[Input], tsc: u64) {
 }
 
 /// Whether Ring-3 stdin / `/dev/tty` follow the USB keyboard (self-test
-/// builds: only the `desktop` case, so other cases' programs keep reading
-/// EOF from stdin).
-const TTY_FOLLOWS_KEYBOARD: bool = cfg!(any(not(feature = "selftest"), feature = "selftest-desktop"));
+/// builds: only the `desktop` and `hub` cases, so other cases' programs
+/// keep reading EOF from stdin).
+const TTY_FOLLOWS_KEYBOARD: bool =
+    cfg!(any(not(feature = "selftest"), feature = "selftest-desktop", feature = "selftest-hub"));
 
 /// Hand input to the Linux personality (`USB` dropped; `LINUX` is taken
 /// with nothing held): evdev events on `/dev/input/event0` (keyboard) and

@@ -220,12 +220,21 @@ fn device_lines() {
                 )
             })
             .collect();
-        let others = c.devices.len() - hid.len();
+        let hubs = c.devices.iter().filter(|d| d.hub).count();
+        let others = c.devices.len() - hid.len() - hubs;
+        let behind = c.devices.iter().filter(|d| d.depth > 0).count();
+        let mut extra = alloc::string::String::new();
+        if hubs > 0 {
+            extra.push_str(&alloc::format!(" ({} hub(s), {} device(s) behind them)", hubs, behind));
+        }
+        if others > 0 {
+            extra.push_str(&alloc::format!(" (+{} other)", others));
+        }
         kprintln!(
             "  usb         {}: {}{}",
             c.addr,
             if hid.is_empty() { alloc::string::String::from("no HID device") } else { hid.join(", ") },
-            if others > 0 { alloc::format!(" (+{} other)", others) } else { alloc::string::String::new() }
+            extra
         );
     }
     let nics = net::summaries();

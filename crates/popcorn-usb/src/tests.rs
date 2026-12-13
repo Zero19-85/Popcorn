@@ -74,9 +74,15 @@ fn enumerates_root_ports() {
     let mouse = on(2);
     assert_eq!((mouse.keyboards, mouse.mice), (0, 1));
     assert!(mouse.error.is_none(), "{:?}", mouse.error);
+    // An empty high-speed hub: enumerated (status endpoint running), its
+    // slot context carries the hub fields.
     let hub = on(3);
-    assert!(hub.hub && hub.slot == 0);
-    assert_eq!(hub.kind(), "hub (not supported)");
+    assert!(hub.hub && hub.slot != 0 && hub.error.is_none(), "{hub:?}");
+    assert_eq!((hub.kind(), hub.hub_ports, hub.multi_tt), ("hub", 4, false));
+    let h = x.device_at(crate::xhci::Topo::root(3)).expect("hub");
+    assert_eq!(x.hub_endpoint_state(h), Some(1));
+    let sc = x.slot_context(h).expect("slot context");
+    assert_eq!((sc.hub, sc.ports, sc.ttt, sc.mtt), (true, 4, 2, false));
     let combo = on(4);
     assert_eq!((combo.keyboards, combo.mice), (1, 1));
     assert_eq!(combo.kind(), "keyboard + mouse");
@@ -86,7 +92,7 @@ fn enumerates_root_ports() {
     // USB2 ports were reset, the USB3 one trained on its own.
     assert_eq!((sim.port_resets(1), sim.port_resets(5)), (1, 0));
     // Released slots are gone from the controller.
-    assert_eq!(sim.slots_in_use(), 3);
+    assert_eq!(sim.slots_in_use(), 4);
     // Contexts the controller wrote back: Configured, running endpoints.
     let d = x.find(true).expect("keyboard");
     assert_eq!(x.slot_state(d).map(|s| s.0), Some(3));
@@ -512,7 +518,7 @@ fn copilot_key_reports_meta_shift_f23() {
 // keys as one-bit variables.
 
 /// Consumer Control (Application): one 16-bit array slot, usages 0..=0x3FF.
-const CONSUMER_ARRAY: &[u8] = &[
+pub(crate) const CONSUMER_ARRAY: &[u8] = &[
     0x05, 0x0c, // Usage Page (Consumer)
     0x09, 0x01, // Usage (Consumer Control)
     0xa1, 0x01, // Collection (Application)

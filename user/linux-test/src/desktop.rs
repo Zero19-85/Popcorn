@@ -23,6 +23,9 @@
 //!   leader and the child it forked (its foreground process group) on a
 //!   second pair with `SIGINT`; both pairs are gone afterwards
 //!   and the master reads `EIO` once its slave side has closed.
+//!
+//! `lxtest hub [RUN]` runs `input` and `ctrl` alone, for the hub self-test:
+//! the keyboard and the mouse sit behind a USB hub there.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{IoSlice, IoSliceMut, Read, Write};
@@ -60,7 +63,6 @@ fn io<T, E: std::fmt::Display>(what: &str, r: Result<T, E>) -> Result<T, String>
 
 /// `lxtest desktop [RUN]`.
 pub fn run(args: &[String]) -> i32 {
-    let run = args.first().map_or("1", String::as_str);
     let tests: &[Test] = &[
         ("pie", t_pie),
         ("unix", t_unix),
@@ -71,22 +73,35 @@ pub fn run(args: &[String]) -> i32 {
         ("ctrl", t_ctrl),
         ("pty", t_pty),
     ];
+    run_tests("desktop", args, tests)
+}
+
+/// `lxtest hub [RUN]`: evdev + the terminal from a keyboard and a mouse
+/// behind a USB hub (the hub self-test).
+pub fn hub(args: &[String]) -> i32 {
+    let tests: &[Test] = &[("input", || input_as("lxtest-hub")), ("ctrl", || ctrl_as("lxtest-hub"))];
+    run_tests("hub", args, tests)
+}
+
+/// Run `tests`, one `SUITE: NAME ok|FAILED` line each, then the verdict.
+fn run_tests(suite: &str, args: &[String], tests: &[Test]) -> i32 {
+    let run = args.first().map_or("1", String::as_str);
     let mut failed = 0;
     for (name, t) in tests {
         let start = Instant::now();
         match t() {
-            Ok(detail) => println!("desktop: {name:<7} ok   {detail} [{} ms]", start.elapsed().as_millis()),
+            Ok(detail) => println!("{suite}: {name:<7} ok   {detail} [{} ms]", start.elapsed().as_millis()),
             Err(e) => {
                 failed += 1;
-                println!("desktop: {name:<7} FAILED: {e}");
+                println!("{suite}: {name:<7} FAILED: {e}");
             }
         }
     }
     if failed == 0 {
-        println!("desktop: run {run}: all {} tests passed", tests.len());
+        println!("{suite}: run {run}: all {} tests passed", tests.len());
         0
     } else {
-        println!("desktop: run {run}: {failed} of {} tests FAILED", tests.len());
+        println!("{suite}: run {run}: {failed} of {} tests FAILED", tests.len());
         1
     }
 }
@@ -461,6 +476,11 @@ fn collect(
 }
 
 fn t_input() -> Outcome {
+    input_as("lxtest-desktop")
+}
+
+/// The evdev + terminal check; `who` names the ready line.
+fn input_as(who: &str) -> Outcome {
     const EV_SYN: u16 = 0;
     const EV_KEY: u16 = 1;
     const EV_REL: u16 = 2;
@@ -472,7 +492,7 @@ fn t_input() -> Outcome {
     check!(canonical, "stdin is not in canonical mode");
     // The harness injects input when it sees this line (the same line the
     // xhci self-test prints).
-    println!("lxtest-desktop: ready for input, run (evdev + tty)");
+    println!("{who}: ready for input, run (evdev + tty)");
     let _ = std::io::stdout().flush();
     let deadline = Instant::now() + Duration::from_secs(30);
     let presses = |evs: &[(u16, u16, i32)]| -> Vec<u16> {
@@ -531,6 +551,11 @@ pub fn reboot(args: &[String]) -> i32 {
 /// the ready line): a sleeping child in the terminal's foreground ends with
 /// `SIGINT`, then `^D` on an empty line gives this process end of file.
 fn t_ctrl() -> Outcome {
+    ctrl_as("lxtest-desktop")
+}
+
+/// The Ctrl+C / Ctrl+D check; `who` names the ready line.
+fn ctrl_as(who: &str) -> Outcome {
     use rustix::process::{Pid, getpid};
     use rustix::termios::{tcgetpgrp, tcsetpgrp};
     use std::os::unix::process::CommandExt;
@@ -545,7 +570,7 @@ fn t_ctrl() -> Outcome {
         let _ = child.wait();
         return Err(format!("TIOCSPGRP to the child: {fg:?}"));
     }
-    println!("lxtest-desktop: ready for control keys");
+    println!("{who}: ready for control keys");
     let _ = std::io::stdout().flush();
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {

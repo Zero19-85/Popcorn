@@ -27,6 +27,8 @@ mod exttest;
 mod gpu;
 #[cfg(feature = "selftest-gpu")]
 mod gputest;
+#[cfg(feature = "selftest-hub")]
+mod hubtest;
 mod hv;
 #[cfg(feature = "selftest-hv")]
 mod hvtest;

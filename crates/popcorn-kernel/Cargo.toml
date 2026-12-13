@@ -49,6 +49,7 @@ selftest-netraw = ["selftest"]           # raw lanes from Ring 3: a user-space T
 selftest-snap = ["selftest"]             # Live checkpoints: freeze a Ring-3 process, capture registers/pages/fds + a PopcornFS scope, mutate, rewind, fork, BLAKE3 tamper rejection, zero leaks
 selftest-xhci = ["selftest"]             # xHCI + HID under the IOMMU: BIOS handoff, rings (wrap), USB keyboard + mouse enumerated, QMP-injected keys and motion decoded and TSC-stamped, rogue DMA blocked + logged, zero leaks
 selftest-usb = ["selftest"]              # bare-metal bring-up from the raw USB image (xHCI stick): CMOS RTC wall clock, HPET rate vs. TSC, xHCI enumerated, hardware inventory
+selftest-hub = ["selftest"]             # USB2 hub under the IOMMU: keyboard + mouse behind a QEMU usb-hub (route strings, slot contexts), hot unplug/replug over QMP, evdev + TTY from Ring 3, rogue DMA through the hub blocked, zero leaks
 selftest-desktop = ["selftest"]         # OS-ready ABI: dynamic PIE + interpreter, AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED, rename, GOP simpledrm page flips / vblank, evdev + TTY from QMP-injected USB input, zero leaks
 selftest-reboot = ["selftest"]          # reboot(2) from Ring 3: refused without the power capability, then a real restart (volume committed, ACPI reset register / 0xCF9)
 selftest-ramroot = ["selftest"]         # RAM root from a Limine boot module, no NVMe: /sbin/init + /tmp writes 3 runs with zero leaks, module bytes unchanged (BLAKE3) after a commit; booted twice: nothing survives

@@ -1189,6 +1189,20 @@ const HV_EXPECT: &[&str] = &[
 const XHCI_DEVICES: [&str; 6] =
     ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-mouse,bus=xhci.0"];
 
+/// qemu-xhci with a (full-speed) usb-hub on root port 1 and a keyboard and
+/// a mouse on its ports 1 and 2; the keyboard's id and port are
+/// [`screen::HUB_KEYBOARD`]'s (the hot-plug step removes and re-adds it).
+const HUB_DEVICES: [&str; 8] = [
+    "-device",
+    "qemu-xhci,id=xhci",
+    "-device",
+    "usb-hub,bus=xhci.0,port=1,id=hub0",
+    "-device",
+    "usb-kbd,bus=xhci.0,port=1.1,id=kbd0",
+    "-device",
+    "usb-mouse,bus=xhci.0,port=1.2,id=mouse0",
+];
+
 const XHCI_EXPECT: &[&str] = &[
     " xHCI ",
     " 1b36:000d: IOMMU domain ",
@@ -1262,6 +1276,56 @@ const DESKTOP_EXPECT: &[&str] = &[
     "selftest: desktop OK",
     BOOT_COMPLETE,
 ];
+
+const HUB_EXPECT: &[&str] = &[
+    " xHCI ",
+    " 1b36:000d: IOMMU domain ",
+    "selftest: hub attach: full-speed hub ",
+    "status-change endpoint running, slot context given Hub + ",
+    "(slot ",
+    "route 0x1) and mouse at ",
+    "route 0x2), full-speed, no TT: Configured, interrupt-IN endpoints running; the domain maps exactly the driver's",
+    "selftest: hub ready for unplug, run 1",
+    "selftest: hub ready for replug, run 1",
+    "selftest: hub hot plug: keyboard at ",
+    "removed over QMP (slot released, ",
+    "untouched) and added back (",
+    "hub port change(s) reported",
+    "lxtest-hub: ready for input, run (evdev + tty)",
+    "hub: input   ok ",
+    "keys [35, 23, 42, 2, 28], dx 20 dy -10 + click), tty line \"hi!\"",
+    "lxtest-hub: ready for control keys",
+    "hub: ctrl    ok   Ctrl+C ended the foreground child with SIGINT; Ctrl+D on an empty line: end of file",
+    "hub: run 1: all 2 tests passed",
+    "selftest: hub DMA firewall: rogue GET_DESCRIPTOR data stage through the keyboard behind the hub at kernel page ",
+    "page unchanged",
+    "selftest: hub run 1: OK",
+    "selftest: hub ready for unplug, run 2",
+    "hub: run 2: all 2 tests passed",
+    "selftest: hub run 2: OK",
+    "selftest: hub ready for unplug, run 3",
+    "hub: run 3: all 2 tests passed",
+    "selftest: hub run 3: OK",
+    "selftest: hub third run left every count as the second: zero leaks",
+    "selftest: hub OK",
+    "(1 hub(s), 2 device(s) behind them)",
+    BOOT_COMPLETE,
+];
+
+/// USB2 hub enumeration and hot plug: the Linux image on NVMe behind the
+/// IOMMU `iommu` names, a qemu-xhci with a usb-hub and a keyboard + mouse
+/// behind it ([`HUB_DEVICES`]), input injected and the keyboard unplugged /
+/// replugged over QMP.
+const fn hub_case(name: &'static str, iommu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        qemu: iommu,
+        feature: "hub",
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        hid_input: true,
+        ..case(name, EXIT_FINISHED, HUB_EXPECT)
+    }
+}
 
 /// The OS-ready ABI from Ring 3 on a desktop-shaped VM: the Linux image on
 /// NVMe behind the IOMMU `iommu` names, no VirtIO-GPU (the GOP fallback
@@ -2008,6 +2072,8 @@ const SELFTESTS: &[SelfTest] = &[
     ),
     xhci_case("xhci", &["-device", "intel-iommu"]),
     xhci_case("xhci-amd", &["-device", "amd-iommu,dma-remap=on"]),
+    hub_case("hub", &["-device", "intel-iommu"]),
+    hub_case("hub-amd", &["-device", "amd-iommu,dma-remap=on"]),
     desktop_case("desktop", &["-device", "intel-iommu"]),
     desktop_case("desktop-amd", &["-device", "amd-iommu,dma-remap=on"]),
     // `reboot(2)` resets the VM; QEMU runs with -no-reboot, so it exits 0.
@@ -2178,7 +2244,9 @@ type ShotResult = std::result::Result<(), String>;
 /// `input` (a QMP socket), inject keyboard and mouse input each time the
 /// guest prints [`screen::HID_READY`], and Ctrl+C then Ctrl+D each time it
 /// prints [`screen::CTRL_READY`], and Left Meta + Left Shift + a key past
-/// F12 each time it prints [`screen::FKEY_READY`].
+/// F12 each time it prints [`screen::FKEY_READY`]; remove the hub's
+/// keyboard on each [`screen::UNPLUG_READY`] and add it back on each
+/// [`screen::REPLUG_READY`].
 fn run_watched(
     mut cmd: Command,
     timeout: Duration,
@@ -2198,6 +2266,7 @@ fn run_watched(
         let mut buf = Vec::new();
         let mut taken = None;
         let (mut injected, mut ctrl_injected, mut fkeys_injected) = (0, 0, 0);
+        let (mut unplugged, mut replugged) = (0, 0);
         let mut chunk = [0u8; 4096];
         loop {
             match stdout.read(&mut chunk) {
@@ -2225,6 +2294,20 @@ fn run_watched(
                     fkeys_injected += 1;
                     if let Err(e) = screen::inject_fkeys(sock) {
                         eprintln!("xtask: QMP Meta+Shift+F23 injection {fkeys_injected} failed: {e}");
+                    }
+                }
+                let unplug = text.split(screen::UNPLUG_READY).skip(1).filter(|rest| rest.contains('\n')).count();
+                while unplugged < unplug {
+                    unplugged += 1;
+                    if let Err(e) = screen::unplug(sock, screen::HUB_KEYBOARD.0) {
+                        eprintln!("xtask: QMP device_del {unplugged} failed: {e}");
+                    }
+                }
+                let replug = text.split(screen::REPLUG_READY).skip(1).filter(|rest| rest.contains('\n')).count();
+                while replugged < replug {
+                    replugged += 1;
+                    if let Err(e) = screen::replug(sock, screen::HUB_KEYBOARD) {
+                        eprintln!("xtask: QMP device_add {replugged} failed: {e}");
                     }
                 }
             }
@@ -2419,7 +2502,8 @@ fn selftest(opts: &Opts) -> Result {
     for case in &cases {
         let mut qemu_extra: Vec<OsString> = case.qemu.iter().map(OsString::from).collect();
         if case.hid_input {
-            qemu_extra.extend(XHCI_DEVICES.iter().map(OsString::from));
+            let devices: &[&str] = if case.feature == "hub" { &HUB_DEVICES } else { &XHCI_DEVICES };
+            qemu_extra.extend(devices.iter().map(OsString::from));
         }
         if case.disk_mib > 0 {
             // A fresh sparse image every run; the IOMMU device (if any) comes first.

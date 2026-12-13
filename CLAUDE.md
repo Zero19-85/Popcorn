@@ -303,8 +303,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   Then `usb::init`: every xHCI (class 0C:03:30, up to 8, address order) attached behind its own
   IOMMU domain (`popcorn_usb::hw::attach`: refused without an enforcing IOMMU, fresh domain
   *before* bus mastering, IOVAs below 4 GiB for controllers without AC64, interrupter 0 on MSI-X
-  entry 0 or MSI on CPU 0), BIOS handoff, reset, root ports enumerated; HID boot keyboards and
-  mice (and Consumer-page media / assistant keys) are read by the `usbd` thread. Devices behind hubs are not enumerated (hubs are listed).
+  entry 0 or MSI on CPU 0), BIOS handoff, reset, root ports and the USB 2.0 hubs behind them
+  enumerated (up to five hub tiers; USB3 hubs listed only); HID boot keyboards and mice (and
+  Consumer-page media / assistant keys) are read by the `usbd` thread, which also follows hot plug
+  on root ports and hub ports.
   Then `attest::init` (before storage: the volume key derives from the machine key): TPM probe,
   entropy (RDRAND, TSC jitter, TPM `GetRandom`), the **machine key** (TPM NV index
   `attest::NV_MACHINE_SEED`, created once; without persistent NV a per-boot key), the ML-DSA-65
@@ -412,7 +414,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   - Online cores vs. the MADT, packages, SMT, L3 domains with V-Cache, and 4/5-level paging.
   - Usable RAM and the GOP mode, format and stride.
   - IOMMU state, TPM 2.0 status (`attest::tpm_status`), and AMD-V/VT-x with SME/SEV/SEV-SNP.
-  - One `usb` line per attached xHCI (its HID keyboards / mice, a count of other devices) and
+  - One `usb` line per attached xHCI (its HID keyboards / mice, its hubs and the devices behind
+    them, a count of other devices) and
     one `ethernet` line per attached NIC (driver, chip, MAC, live link: up/down + speed).
   - PCIe: GPU, NVMe, USB (0C:03) and network (02:00/02:80) functions highlighted, the rest
     packed, then bridges whose secondary bus is unassigned or outside ECAM.
@@ -692,10 +695,14 @@ crates/popcorn-net-mesh safe streaming mesh (host-tested against sim.rs: a simul
                         settle pipeline); service.rs = net.status/net.policy/net.stream + stream Table; hw.rs = frame
                         binding (virtio windows, RTL8125 register BAR, IOMMU DmaSpace, MSI-X / MSI
                         router, HwNic = either driver)
-crates/popcorn-usb      safe USB stack (host-tested against sim.rs: a simulated xHCI with keyboard, mouse, hub,
-                        combo receiver and mass storage behind an IOMMU model): spec.rs = xHCI registers,
-                        TRBs, contexts (32/64-byte), USB descriptors (config walk -> HID boot interfaces +
-                        HID report interfaces with their report descriptor length, SS companions);
+crates/popcorn-usb      safe USB stack (host-tested against sim.rs: a simulated xHCI with keyboards, mice,
+                        full/high/super-speed hubs (nested, Single-/Multi-TT, each port's status, power, reset
+                        and changes), a combo receiver and mass storage behind an IOMMU model that refuses a
+                        slot context whose route string, speed or TT does not match the tree): spec.rs = xHCI
+                        registers, TRBs, contexts (32/64-byte; ctx::Slot = every slot-context field), USB
+                        descriptors (config walk -> HID boot interfaces + HID report interfaces with their
+                        report descriptor length, SS companions, the hub interface + its Multi-TT alternate),
+                        hub class (hub descriptor 0x29, port status/change bits, features);
                         report.rs = bounded HID report-descriptor parser (short items, report IDs, array
                         and variable fields; only the Consumer keys below are kept); ring.rs = producer rings (Link TRB + toggle cycle) and the event ring
                         (one-segment ERST, consumer cycle state, ERDP | EHB); xhci.rs = Xhci (USB Legacy
@@ -704,7 +711,9 @@ crates/popcorn-usb      safe USB stack (host-tested against sim.rs: a simulated 
                         Slot / Address Device / Evaluate Context / Configure Endpoint, GET_DESCRIPTOR +
                         strings, SET_CONFIGURATION, SET_PROTOCOL(boot), SET_IDLE, Normal TRBs IOC|ISP, halted
                         endpoint reset + Set TR Dequeue, hot plug, every wait bounded, a timed-out command
-                        marks the controller broken); hid.rs = boot keyboard diff -> Linux key codes (Linux's
+                        marks the controller broken; USB 2.0 hubs: Topo = root port + route string, TT
+                        propagation, hub bring-up, port power/reset/debounce, status-change endpoint,
+                        deepest-first teardown); hid.rs = boot keyboard diff -> Linux key codes (Linux's
                         full hid_keyboard table: F13..F24, Menu, keypad extras, LANG keys) + US ASCII echo,
                         Consumer reports -> the six media keys + KEY_ASSISTANT, boot mouse -> buttons /
                         REL_X / REL_Y / wheel; hw.rs = frame binding
@@ -737,9 +746,9 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock
                         in collect/hook/settle rounds, lane setup, Ring-3 lanes + policy edits; selftests
                         meshtest.rs, nettest.rs), usb.rs (USB
                         sleeping mutex: xHCI attach, usbd thread, HID_QUEUE for attest's UsbHid source,
-                        console echo / live key test; selftest usbtest.rs), linker.ld
+                        console echo / live key test; selftests usbtest.rs, hubtest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, setsid, family, suite, cputime, drm, game, enclave, intruder,
-                        tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
+                        desktop, hub, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
                         workspace's popcorn-attest (no `service`) + popcorn-crypto by path for `lxtest
@@ -748,7 +757,8 @@ user/linux-test         static musl multi-call test program (init, sh, setsid, f
                         DIR CTL` is the live-checkpoint subject (memory, a sleeping TLS thread, files, an
                         open descriptor; mutate/verify on command); `lxtest desktop` (dynamic PIE, AF_UNIX +
                         SCM_RIGHTS via `unix-peer`/`unix-client` children, rename/renameat2, DRM page flips +
-                        vblank through epoll, evdev + the terminal) and `lxtest reboot`; also depends on
+                        vblank through epoll, evdev + the terminal), `lxtest hub` (its evdev + terminal and
+                        Ctrl+C / Ctrl+D checks alone, for the hub self-test) and `lxtest reboot`; also depends on
                         rustix (already drm's dependency) for safe sendmsg/recvmsg ancillary data, memfd
                         seals, renameat2, epoll, termios, reboot
 user/nt-test            static musl Ring-3 test of the Windows primitives (ntsync stress, SUD -> SIGSYS ->
@@ -815,7 +825,12 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # between two NICs, beside a PCM1 stream), stream sessions/tamper/replay, mesh + net.* intents,
                                # xHCI driver vs. a simulated controller + IOMMU model (handoff incl. forced,
                                # enumeration of keyboard/mouse/hub/combo/storage, EP0 size fix-up, stall
-                               # recovery, ring wraps, hot plug, rogue DMA, wedged controller, shutdown), HID
+                               # recovery, ring wraps, hot plug, rogue DMA, wedged controller, shutdown; USB2
+                               # hubs: a QEMU-like full-speed hub, high-speed TTs (Single- and Multi-TT, the
+                               # STT fallback), a full-speed hub behind a high-speed one, five tiers and no
+                               # sixth, unplug/replug behind a hub releasing keys and memory, a USB3 hub listed
+                               # beside its working USB2 half, hostile hub descriptors / hanging resets /
+                               # over-current, slots running out behind a hub, shutdown with hubs), HID
                                # boot report decoding, descriptor parsing, HID report descriptors + Consumer
                                # keys (fixtures written from the HID spec's layouts) + fuzzing, GOP simpledrm blits, FADT reset /
                                # PM1 blocks + DSDT `\_S5_`, the hand-assembled dynamic pair)
@@ -898,6 +913,17 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # cannot send F23: its `f13` arrives as usage 0x6c = F17; the Copilot chord
                                # Meta + Shift + F23 is host-tested); rogue GET_DESCRIPTOR DMA to a kernel page and
                                # an unmapped IOVA blocked + logged; 3 attach/detach runs with zero leaks),
+                               # hub/hub-amd (Linux image under VT-d/AMD-Vi + qemu-xhci with a usb-hub on root
+                               # port 1 and usb-kbd + usb-mouse on its ports 1 and 2: the hub Configured with its
+                               # status-change endpoint running and the Hub + port count given, the devices at
+                               # root.1 / root.2 (route strings, root port, full speed, no TT, in the controller's
+                               # slot contexts), the domain = the driver's pages; xtask `device_del`s the keyboard
+                               # and `device_add`s it on the same hub port over QMP: slot and pages released, the
+                               # mouse untouched, then re-enumerated with the same pages; `lxtest hub` reads the
+                               # injected keys and motion through evdev and the same keys as a terminal line, then
+                               # Ctrl+C / Ctrl+D; rogue GET_DESCRIPTOR DMA through the keyboard behind the hub
+                               # blocked + logged; 3 attach/detach runs, the third leaving every count as the
+                               # second; QEMU's usb-hub is full speed only, so the TT paths are host-tested),
                                # desktop/desktop-amd (Linux image under VT-d/AMD-Vi, no VirtIO-GPU: /dev/dri/card0
                                # is the GOP simpledrm fallback; qemu-xhci keyboard + mouse fed over QMP:
                                # `lxtest desktop` = /bin/pie through /lib/ld-popcorn-x86_64.so.1, AF_UNIX
@@ -984,7 +1010,9 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   screen. AGESA may hide x2APIC from CPUID: the xAPIC fallback then brings every thread online
   (`timer xAPIC timer ...`, `smp ... (xAPIC MMIO, one shared UC page)`). Every xHCI is reset and
   owned by Popcorn after boot (the firmware's USB keyboard support ends at the handoff); a USB
-  keyboard on a root port drives the live key test after `BOOT_COMPLETE`.
+  keyboard on a root port or behind USB 2.0 hubs (a desktop's internal hub, a monitor's, a dock's)
+  drives the live key test after `BOOT_COMPLETE`. A USB3 hub's SuperSpeed half is listed only;
+  keyboards and mice are USB2 devices on its USB2 half, which is enumerated.
 - PopcornFS volume key (xattr MACs) is `storage::volume_key(uuid)` = keyed derivation of
   (`attest::machine_key()`, uuid): sealed in TPM NV when a TPM is present, **per boot** otherwise
   (QEMU has no TPM here: attributes MAC'd in an earlier boot read as `Tampered` and must be
@@ -1445,8 +1473,29 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     Volume Down/Up, Next/Previous Track, Play/Pause and AL Context-aware Desktop Assistant
     (0x1CB -> KEY_ASSISTANT 583, the Copilot key's report-protocol form); they arrive as keyboard
     keys on event0. A malformed, oversized or key-less report descriptor releases that interface
-    only. Other devices and hubs are listed and their slots released. Unplugging releases held
+    only. Other devices are listed and their slots released. Unplugging releases held
     keys and buttons first.
+  - **Hubs (USB 2.0 class 9):** a device is keyed by `Topo` (root port + 20-bit route string, 4 bits
+    per tier, at most five tiers; hub ports 1..=15 only: a hub with more powers and uses 1..=15 and
+    logs the rest unpowered; a sixth tier is `TooDeep`). Bring-up order (real hubs stall class
+    requests before configuration): Address Device -> SET_CONFIGURATION -> hub descriptor (0x29)
+    -> SET_INTERFACE(alt) for Multi-TT (a high-speed hub with `bDeviceProtocol` 2 and an MTT
+    alternate; a stall falls back to Single-TT) -> Configure Endpoint with the slot context's Hub,
+    Number of Ports, TTT (high speed only) and MTT -> PORT_POWER on every used port, wait
+    max(`bPwrOn2PwrGood` x 2, 100) ms -> scan. A connected port is debounced (100 ms), reset
+    (bounded 500 ms, 10 ms recovery) and its device set up like a root port's. TT: a low/full-speed
+    device behind a high-speed hub gets (that hub's slot, its port, the hub's MTT); a full-speed hub
+    passes its own TT (and MTT) on; nothing behind a full-speed hub on a root port has one. The
+    status-change endpoint keeps one TRB in flight; its bitmap marks the hub and ports dirty and they
+    are handled after the event loop (GET_STATUS, change bits cleared, over-current only counted
+    and logged: no bus-power budgeting), synchronously in `usbd`. A disconnect (or a new connection
+    over a recorded device) tears the subtree down deepest first: held keys/buttons released (boot
+    and Consumer), slots disabled, pages freed. A hub that fails during its scan takes what was
+    attached behind it down first. SuperSpeed hubs are listed only (`USB3 hub (listed only)`).
+    QEMU's xHCI keeps only Context Entries of a Configure Endpoint's slot context (real controllers
+    apply the hub fields, as Linux relies on), so the self-test reads the driver's given context
+    (`given_slot_context`) for them; QEMU's usb-hub is full speed only and its xHCI ignores TT
+    fields, so the high-speed / TT paths are covered by host tests only.
   - Input reaches `HID_QUEUE` (bounded, oldest dropped; `attestd` drains it only while a sealed
     session has the focus), the Linux personality (`usb::to_linux`: evdev events on
     `/dev/input/event0` keyboard / `event1` mouse, each device's run closed by `SYN_REPORT`, and

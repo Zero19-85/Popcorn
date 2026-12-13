@@ -6,9 +6,22 @@
 //! scratchpads, and devices: boot keyboards and mice (one stalls
 //! SET_IDLE, one needs its EP0 packet size fixed), a keyboard with a
 //! consumer-control interface (report descriptor answered per interface),
-//! a hub, a combo receiver and a mass-storage stick. Every device access to memory goes through
-//! the IOMMU model: an IOVA the driver did not map is a fault, never a
-//! read or write.
+//! hubs, a combo receiver and a mass-storage stick. Every device access to
+//! memory goes through the IOMMU model: an IOVA the driver did not map is a
+//! fault, never a read or write.
+//!
+//! Hubs (USB 2.0 chapter 11): full speed (as QEMU's usb-hub), high speed
+//! with one TT or Multi-TT (alternate setting 1), SuperSpeed. Devices sit
+//! in a tree behind root ports; class requests stall before
+//! SET_CONFIGURATION; ports have power, reset (completed on the next
+//! GET_STATUS), enable and change state, and the status-change endpoint
+//! reports the change bitmap while any change bit is set. Address Device
+//! resolves the slot context's root port + route string through the tree
+//! (every hub port on the way powered and enabled) and refuses, with a
+//! parameter error, a speed, TT hub slot, TT port or MTT that is not what
+//! the xHCI rules give for that path; Configure Endpoint checks a hub's
+//! Hub / Number of Ports / TTT / MTT fields. A hub slot disabled while a
+//! slot behind it still exists is counted in `order_violations`.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
@@ -47,6 +60,150 @@ pub struct SimDevice {
     pub reports: BTreeMap<u8, VecDeque<Vec<u8>>>,
     /// HID report descriptors per interface number (others stall).
     pub report_descs: BTreeMap<u8, Vec<u8>>,
+    /// bDeviceProtocol.
+    pub protocol: u8,
+    /// A hub's state.
+    pub hub: Option<SimHub>,
+    /// Class requests received (bmRequestType type 1).
+    pub class_requests: u32,
+}
+
+/// A hub's downstream side.
+#[derive(Clone, Debug, Default)]
+pub struct SimHub {
+    pub ports: Vec<HubPort>,
+    pub characteristics: u16,
+    pub power_on_2ms: u8,
+    /// Offers alternate setting 1 (interface protocol 2: Multi-TT).
+    pub mtt_alt: bool,
+    pub stall_set_interface: bool,
+    /// The interface's current alternate setting.
+    pub alt: u8,
+    /// Hub-level change bits (local power, over-current).
+    pub hub_change: u16,
+    /// Answer this instead of the hub descriptor.
+    pub desc_override: Option<Vec<u8>>,
+}
+
+/// One downstream port of a hub.
+#[derive(Clone, Debug, Default)]
+pub struct HubPort {
+    pub dev: Option<alloc::boxed::Box<SimDevice>>,
+    pub power: bool,
+    pub enabled: bool,
+    pub resetting: bool,
+    pub change: u16,
+    pub over_current: bool,
+    /// A reset that never completes.
+    pub reset_hangs: bool,
+    pub resets: u32,
+}
+
+impl SimHub {
+    fn bitmap(&self) -> u32 {
+        let mut b = u32::from(self.hub_change != 0);
+        for (i, p) in self.ports.iter().enumerate().take(31) {
+            if p.change != 0 && p.power {
+                b |= 1 << (i + 1);
+            }
+        }
+        b
+    }
+
+    /// A hub class request other than GET_DESCRIPTOR(HUB).
+    fn request(&mut self, rt: u8, req: u8, value: u16, index: u16) -> Result<Vec<u8>, u8> {
+        use crate::spec::hub::{C_CONNECTION, C_RESET, feature as f, status as st};
+        if rt & 3 == 0 {
+            // To the hub itself.
+            return match (rt, req) {
+                (0xa0, usb::GET_STATUS) => {
+                    let c = self.hub_change.to_le_bytes();
+                    Ok(vec![0, 0, c[0], c[1]])
+                }
+                (0x20, usb::CLEAR_FEATURE) if value < 16 => {
+                    self.hub_change &= !(1 << value);
+                    Ok(Vec::new())
+                }
+                _ => Err(cc::STALL),
+            };
+        }
+        let Some(p) = usize::from(index).checked_sub(1).and_then(|i| self.ports.get_mut(i)) else {
+            return Err(cc::STALL);
+        };
+        match (rt, req, value) {
+            (0xa3, usb::GET_STATUS, 0) => {
+                let connected = p.dev.is_some() && p.power;
+                let speed = match p.dev.as_ref().map(|d| d.speed) {
+                    Some(2) if connected => st::LOW_SPEED,
+                    Some(3) if connected => st::HIGH_SPEED,
+                    _ => 0,
+                };
+                let bit = |on: bool, b: u16| if on { b } else { 0 };
+                let status = bit(connected, st::CONNECTION)
+                    | bit(p.enabled, st::ENABLE)
+                    | bit(p.over_current, st::OVER_CURRENT)
+                    | bit(p.resetting, st::RESET)
+                    | bit(p.power, st::POWER)
+                    | speed;
+                let out = [status.to_le_bytes(), p.change.to_le_bytes()].concat();
+                // A reset is seen in progress once, then completes.
+                if p.resetting && !p.reset_hangs {
+                    p.resetting = false;
+                    p.enabled = connected;
+                    p.change |= C_RESET;
+                }
+                Ok(out)
+            }
+            (0x23, usb::SET_FEATURE, f::PORT_POWER) => {
+                if !p.power {
+                    p.power = true;
+                    if p.dev.is_some() {
+                        p.change |= C_CONNECTION;
+                    }
+                }
+                Ok(Vec::new())
+            }
+            (0x23, usb::SET_FEATURE, f::PORT_RESET) => {
+                if p.power && p.dev.is_some() {
+                    p.resetting = true;
+                    p.enabled = false;
+                    p.resets += 1;
+                    if let Some(d) = p.dev.as_mut() {
+                        d.reset_tree();
+                    }
+                }
+                Ok(Vec::new())
+            }
+            (0x23, usb::CLEAR_FEATURE, f::PORT_ENABLE) => {
+                p.enabled = false;
+                Ok(Vec::new())
+            }
+            (0x23, usb::CLEAR_FEATURE, f::PORT_POWER) => {
+                p.power = false;
+                p.enabled = false;
+                Ok(Vec::new())
+            }
+            (0x23, usb::CLEAR_FEATURE, c @ 16..=20) => {
+                p.change &= !(1 << (c - 16));
+                Ok(Vec::new())
+            }
+            _ => Err(cc::STALL),
+        }
+    }
+
+    fn descriptor(&self) -> Vec<u8> {
+        if let Some(d) = &self.desc_override {
+            return d.clone();
+        }
+        let n = self.ports.len();
+        let bytes = (n + 1).div_ceil(8);
+        let mut d = vec![(7 + 2 * bytes) as u8, usb::HUB, n as u8];
+        d.extend_from_slice(&self.characteristics.to_le_bytes());
+        d.extend_from_slice(&[self.power_on_2ms, 0]);
+        d.extend(core::iter::repeat_n(0u8, bytes)); // DeviceRemovable
+        d.extend(core::iter::repeat_n(0xffu8, bytes)); // PortPwrCtrlMask
+        d
+    }
 }
 
 impl SimDevice {
@@ -76,8 +233,38 @@ impl SimDevice {
     pub fn combo() -> Self {
         Self::new(1, 8, 0x046d, 0xc52b, 0, "Unifying Receiver", vec![(3, 1, 1, 0x81, 8, 8), (3, 1, 2, 0x82, 8, 2)])
     }
+    /// A high-speed hub with one TT and 4 ports.
     pub fn hub() -> Self {
-        Self::new(3, 64, 0x05e3, 0x0610, 9, "USB2.1 Hub", vec![(9, 0, 0, 0x81, 1, 12)])
+        Self::hs_hub(4, false)
+    }
+    /// A full-speed hub (as QEMU's usb-hub).
+    pub fn fs_hub(ports: usize) -> Self {
+        let mp = (ports + 1).div_ceil(8) as u16;
+        let mut h = Self::new(1, 8, 0x0409, 0x55aa, 9, "QEMU USB Hub", vec![(9, 0, 0, 0x81, mp, 0xff)]);
+        h.hub = Some(SimHub { ports: vec![HubPort::default(); ports], power_on_2ms: 10, ..Default::default() });
+        h
+    }
+    /// A high-speed hub: one TT, or Multi-TT offered as alternate setting 1.
+    /// TT think time 2 (24 FS bit times).
+    pub fn hs_hub(ports: usize, mtt: bool) -> Self {
+        let mp = (ports + 1).div_ceil(8) as u16;
+        let mut h = Self::new(3, 64, 0x05e3, 0x0610, 9, "USB2.1 Hub", vec![(9, 0, 1, 0x81, mp, 12)]);
+        h.protocol = if mtt { 2 } else { 1 };
+        h.hub = Some(SimHub {
+            ports: vec![HubPort::default(); ports],
+            characteristics: 2 << 5,
+            power_on_2ms: 50,
+            mtt_alt: mtt,
+            ..Default::default()
+        });
+        h
+    }
+    /// A SuperSpeed hub (the USB3 half of a USB3 hub).
+    pub fn usb3_hub(ports: usize) -> Self {
+        let mut h = Self::new(4, 9, 0x05e3, 0x0620, 9, "USB3.1 Hub", vec![(9, 0, 0, 0x81, 2, 12)]);
+        h.protocol = 3;
+        h.hub = Some(SimHub { ports: vec![HubPort::default(); ports], ..Default::default() });
+        h
     }
     pub fn storage() -> Self {
         Self::new(4, 9, 0x46f4, 0x0001, 0, "QEMU USB HARDDRIVE", vec![(8, 6, 0x50, 0x81, 1024, 0)])
@@ -106,6 +293,30 @@ impl SimDevice {
             idle_set: Vec::new(),
             reports: BTreeMap::new(),
             report_descs: BTreeMap::new(),
+            protocol: 0,
+            hub: None,
+            class_requests: 0,
+        }
+    }
+
+    /// Back to the default state (a bus or port reset): unaddressed,
+    /// unconfigured; a hub's ports lose power and everything behind them
+    /// is reset too.
+    fn reset_tree(&mut self) {
+        self.address = 0;
+        self.configured = 0;
+        if let Some(h) = self.hub.as_mut() {
+            h.alt = 0;
+            h.hub_change = 0;
+            for p in &mut h.ports {
+                p.power = false;
+                p.enabled = false;
+                p.resetting = false;
+                p.change = 0;
+                if let Some(d) = p.dev.as_mut() {
+                    d.reset_tree();
+                }
+            }
         }
     }
 
@@ -113,7 +324,7 @@ impl SimDevice {
         let usb = if self.speed >= 4 { 0x0300u16 } else { 0x0200 };
         let mut d = vec![18, usb::DEVICE];
         d.extend_from_slice(&usb.to_le_bytes());
-        d.extend_from_slice(&[self.class, 0, 0, self.max_packet0]);
+        d.extend_from_slice(&[self.class, 0, self.protocol, self.max_packet0]);
         d.extend_from_slice(&self.vendor.to_le_bytes());
         d.extend_from_slice(&self.product.to_le_bytes());
         d.extend_from_slice(&[0x00, 0x01, 1, 2, 0, 1]);
@@ -129,11 +340,18 @@ impl SimDevice {
                 body.extend_from_slice(&[9, 0x21, 0x11, 0x01, 0, 1, 0x22, len[0], len[1]]); // HID descriptor
             }
             let attr = if class == 8 { 2 } else { 3 };
-            body.extend_from_slice(&[7, usb::ENDPOINT, ep, attr]);
-            body.extend_from_slice(&mp.to_le_bytes());
-            body.push(interval);
-            if self.speed >= 4 {
-                body.extend_from_slice(&[6, usb::SS_COMPANION, 0, 0, 0, 0]);
+            let endpoint = |body: &mut Vec<u8>| {
+                body.extend_from_slice(&[7, usb::ENDPOINT, ep, attr]);
+                body.extend_from_slice(&mp.to_le_bytes());
+                body.push(interval);
+                if self.speed >= 4 {
+                    body.extend_from_slice(&[6, usb::SS_COMPANION, 0, 0, 0, 0]);
+                }
+            };
+            endpoint(&mut body);
+            if class == 9 && self.hub.as_ref().is_some_and(|h| h.mtt_alt) {
+                body.extend_from_slice(&[9, usb::INTERFACE, i as u8, 1, 1, 9, 0, 2, 0]);
+                endpoint(&mut body);
             }
         }
         let total = (9 + body.len()) as u16;
@@ -182,6 +400,12 @@ struct Ep {
 #[derive(Clone, Debug, Default)]
 struct Slot {
     port: u8,
+    route: u32,
+    /// Hub fields given with Configure Endpoint: (ports, TTT, MTT).
+    hub: Option<(u8, u8, bool)>,
+    /// The MTT bit given at Address Device (a low/full-speed device or
+    /// full-speed hub behind a Multi-TT hub).
+    mtt: bool,
     output: u64,
     addressed: bool,
     eps: [Option<Ep>; 32],
@@ -235,6 +459,21 @@ pub struct Hc {
     slots: Vec<Option<Slot>>,
     pub commands: Vec<u8>,
     pub requests: Vec<(u8, u8, u16, u16)>,
+    /// Hub slots disabled while a slot behind them still existed.
+    pub order_violations: u32,
+    /// Address Device refusals for a slot context that does not match the
+    /// device's place (speed, TT, MTT).
+    pub tt_refusals: u32,
+}
+
+/// Route-string bits of the first `depth` tiers.
+fn route_mask(depth: u32) -> u32 {
+    (1u32 << (4 * depth.min(5))) - 1
+}
+
+/// Tiers a route string names.
+fn route_depth(route: u32) -> u32 {
+    (0..5).take_while(|i| (route >> (4 * i)) & 0xf != 0).count() as u32
 }
 
 /// Handle to the simulator.
@@ -321,9 +560,122 @@ impl Sim {
     pub fn slots_in_use(&self) -> usize {
         self.0.borrow().slots.iter().filter(|s| s.is_some()).count()
     }
+
+    /// Plug `dev` into a hub port: `path` = root port, then hub ports.
+    pub fn plug_at(&self, path: &[u8], dev: SimDevice) {
+        let mut hc = self.0.borrow_mut();
+        if let Some(p) = hc.hub_port(path) {
+            p.dev = Some(alloc::boxed::Box::new(dev));
+            if p.power {
+                p.change |= crate::spec::hub::C_CONNECTION;
+            }
+        }
+        hc.pump();
+    }
+
+    /// Pull whatever is on a hub port (and everything behind it).
+    pub fn unplug_at(&self, path: &[u8]) {
+        let mut hc = self.0.borrow_mut();
+        if let Some(p) = hc.hub_port(path) {
+            p.dev = None;
+            p.enabled = false;
+            if p.power {
+                p.change |= crate::spec::hub::C_CONNECTION;
+            }
+        }
+        hc.pump();
+    }
+
+    /// Queue a report on endpoint `ep` of the device at `path`.
+    pub fn report_at(&self, path: &[u8], ep: u8, r: &[u8]) {
+        let mut hc = self.0.borrow_mut();
+        if let Some(d) = hc.dev_path(path) {
+            d.reports.entry(ep).or_default().push_back(r.to_vec());
+        }
+        hc.pump();
+    }
+
+    /// Change a hub port's state (fault injection) and let the hub report.
+    pub fn with_hub_port(&self, path: &[u8], f: impl FnOnce(&mut HubPort)) {
+        let mut hc = self.0.borrow_mut();
+        if let Some(p) = hc.hub_port(path) {
+            f(p);
+        }
+        hc.pump();
+    }
+
+    /// Change a device in the tree (fault injection).
+    pub fn with_device(&self, path: &[u8], f: impl FnOnce(&mut SimDevice)) {
+        let mut hc = self.0.borrow_mut();
+        if let Some(d) = hc.dev_path(path) {
+            f(d);
+        }
+        hc.pump();
+    }
 }
 
 impl Hc {
+    // ---- the device tree ----
+
+    /// The device at `path` (root port, then hub ports), whatever state the
+    /// ports on the way are in.
+    fn dev_path(&mut self, path: &[u8]) -> Option<&mut SimDevice> {
+        let (&root, rest) = path.split_first()?;
+        let mut d = self.ports.get_mut(usize::from(root).checked_sub(1)?)?.dev.as_mut()?;
+        for &p in rest {
+            d = d.hub.as_mut()?.ports.get_mut(usize::from(p).checked_sub(1)?)?.dev.as_mut()?;
+        }
+        Some(d)
+    }
+
+    /// The hub port at `path` (its last element is the port number).
+    fn hub_port(&mut self, path: &[u8]) -> Option<&mut HubPort> {
+        let (&last, hub) = path.split_last()?;
+        self.dev_path(hub)?.hub.as_mut()?.ports.get_mut(usize::from(last).checked_sub(1)?)
+    }
+
+    /// The device a slot context names (root port + route string), if every
+    /// hub port on the way is powered and enabled and every hub on the way
+    /// configured: what the bus can reach.
+    fn reachable(&mut self, root: u8, route: u32) -> Option<&mut SimDevice> {
+        let mut d = self.ports.get_mut(usize::from(root).checked_sub(1)?)?.dev.as_mut()?;
+        for i in 0..route_depth(route) {
+            let p = ((route >> (4 * i)) & 0xf) as usize;
+            if d.configured == 0 {
+                return None;
+            }
+            let port = d.hub.as_mut()?.ports.get_mut(p - 1)?;
+            if !(port.power && port.enabled) {
+                return None;
+            }
+            d = port.dev.as_mut()?;
+        }
+        Some(d)
+    }
+
+    /// What the xHCI rules give a device at (root, route): its speed and
+    /// (TT hub slot, TT port, MTT); `None` if it cannot be reached or a hub
+    /// on the way has not been given its hub fields.
+    fn expected_place(&mut self, root: u8, route: u32) -> Option<(u8, (u8, u8, bool))> {
+        let mut d: &SimDevice = self.ports.get(usize::from(root).checked_sub(1)?)?.dev.as_ref()?;
+        let mut tt = (0u8, 0u8, false);
+        for i in 0..route_depth(route) {
+            let p = ((route >> (4 * i)) & 0xf) as u8;
+            let h = d.hub.as_ref()?;
+            let fields = self.slots.get(usize::from(d.address))?.as_ref()?.hub?;
+            let port = h.ports.get(usize::from(p) - 1)?;
+            if !(port.power && port.enabled) || d.configured == 0 {
+                return None;
+            }
+            let child = port.dev.as_ref()?;
+            if d.speed == 3 {
+                tt = if child.speed == 1 || child.speed == 2 { (d.address, p, fields.2) } else { (0, 0, false) };
+            }
+            d = child;
+        }
+        Some((d.speed, tt))
+    }
+
     // ---- IOMMU model: device-side accesses ----
 
     fn dev_read(&mut self, iova: u64, out: &mut [u8]) -> bool {
@@ -462,8 +814,7 @@ impl Hc {
             p.ped = p.usb3 && p.dev.is_some();
             p.changes = if p.dev.is_some() { crate::spec::port::CSC } else { 0 };
             if let Some(d) = p.dev.as_mut() {
-                d.address = 0;
-                d.configured = 0;
+                d.reset_tree();
             }
         }
     }
@@ -631,6 +982,9 @@ impl Hc {
         self.ports[i].changes &= !(v & ps::CHANGES);
         self.ports[i].pp = v & ps::PP != 0;
         if v & (ps::PR | ps::WPR) != 0 && self.ports[i].dev.is_some() {
+            if let Some(d) = self.ports[i].dev.as_mut() {
+                d.reset_tree();
+            }
             self.ports[i].ped = true;
             self.ports[i].resets += 1;
             self.ports[i].changes |= if v & ps::WPR != 0 { ps::WRC | ps::PRC } else { ps::PRC };
@@ -673,13 +1027,28 @@ impl Hc {
                         None => (9, 0),
                     }
                 }
-                trb::DISABLE_SLOT => match self.slots.get_mut(usize::from(slot)) {
-                    Some(s @ Some(_)) => {
-                        *s = None;
-                        (cc::SUCCESS, slot)
+                trb::DISABLE_SLOT => {
+                    if let Some(Some(s)) = self.slots.get(usize::from(slot)) {
+                        let (port, route) = (s.port, s.route);
+                        let depth = route_depth(route);
+                        let behind = self.slots.iter().flatten().any(|t| {
+                            t.addressed
+                                && t.port == port
+                                && route_depth(t.route) > depth
+                                && t.route & route_mask(depth) == route
+                        });
+                        if behind && s.hub.is_some() {
+                            self.order_violations += 1;
+                        }
                     }
-                    _ => (11, slot),
-                },
+                    match self.slots.get_mut(usize::from(slot)) {
+                        Some(s @ Some(_)) => {
+                            *s = None;
+                            (cc::SUCCESS, slot)
+                        }
+                        _ => (11, slot),
+                    }
+                }
                 trb::ADDRESS_DEVICE => (self.address_device(slot, param), slot),
                 trb::EVALUATE_CONTEXT => (self.evaluate(slot, param), slot),
                 trb::CONFIGURE_ENDPOINT => (self.configure(slot, param), slot),
@@ -739,23 +1108,40 @@ impl Hc {
         if add & 3 != 3 {
             return 17;
         }
-        let port = ((self.rd32(input + 32 + 4) >> 16) & 0xff) as u8;
-        if port == 0 || usize::from(port) > PORTS || self.ports[usize::from(port) - 1].dev.is_none() {
+        let sc = self.slot_ctx(input);
+        let (port, route) = (sc.root_port, sc.route);
+        if port == 0 || usize::from(port) > PORTS || self.reachable(port, route).is_none() {
             return 4;
+        }
+        // The xHCI rules for where the device is: its speed, and the TT of
+        // a low/full-speed device behind a high-speed hub.
+        match self.expected_place(port, route) {
+            Some((speed, tt)) if speed == sc.speed && tt == (sc.tt_slot, sc.tt_port, sc.mtt) => {}
+            _ => {
+                self.tt_refusals += 1;
+                return 17;
+            }
         }
         let ep0 = self.read_ep_ctx(input, 1);
         let output = self.rd64(self.dcbaap + 8 * u64::from(slot));
         if output == 0 {
             return 17;
         }
-        if let Some(d) = self.ports[usize::from(port) - 1].dev.as_mut() {
+        if let Some(d) = self.reachable(port, route) {
             d.address = slot;
         }
-        // Output context: slot state Addressed (2), address; EP0 running.
+        // Output context: the slot context as given, slot state Addressed
+        // (2), address; EP0 running.
+        let w = sc.dwords();
+        for (i, x) in w.iter().take(3).enumerate() {
+            self.wr32(output + 4 * i as u64, *x);
+        }
         self.wr32(output + 12, (2 << 27) | u32::from(slot));
         self.wr32(output + 32, 1);
         let s = self.slots[usize::from(slot)].as_mut().expect("slot");
         s.port = port;
+        s.route = route;
+        s.mtt = sc.mtt;
         s.output = output;
         s.addressed = true;
         s.eps[1] = Some(ep0);
@@ -777,10 +1163,41 @@ impl Hc {
         }
     }
 
+    /// The slot context of an input context.
+    fn slot_ctx(&mut self, input: u64) -> crate::spec::ctx::Slot {
+        let mut w = [0u32; 4];
+        for (i, x) in w.iter_mut().enumerate() {
+            *x = self.rd32(input + 32 + 4 * i as u64);
+        }
+        crate::spec::ctx::Slot::from_dwords(w)
+    }
+
     fn configure(&mut self, slot: u8, input: u64) -> u8 {
         let Some(Some(s)) = self.slots.get(usize::from(slot)) else { return 11 };
-        let output = s.output;
+        let (output, port, route, addressed_mtt) = (s.output, s.port, s.route, s.mtt);
         let add = self.rd32(input + 4);
+        let mut hub_fields = None;
+        if add & 1 != 0 {
+            // A0: the slot context must still say where the device is, and
+            // a hub's fields must be what its descriptor and alternate
+            // setting say.
+            let sc = self.slot_ctx(input);
+            if sc.root_port != port || sc.route != route {
+                return 17;
+            }
+            if sc.hub {
+                let Some(d) = self.reachable(port, route) else { return 4 };
+                let Some(h) = d.hub.as_ref() else { return 17 };
+                let ttt = if d.speed == 3 { ((h.characteristics >> 5) & 3) as u8 } else { 0 };
+                // A high-speed hub: its own Multi-TT; any other hub keeps the
+                // MTT of the TT it is behind.
+                let mtt = if d.speed == 3 { h.alt == 1 } else { addressed_mtt };
+                if d.configured == 0 || usize::from(sc.ports) != h.ports.len() || sc.ttt != ttt || sc.mtt != mtt {
+                    return 17;
+                }
+                hub_fields = Some((sc.ports, sc.ttt, sc.mtt));
+            }
+        }
         let mut eps = Vec::new();
         for dci in 2..32u8 {
             if add & (1 << dci) != 0 {
@@ -795,6 +1212,15 @@ impl Hc {
         for (dci, e) in &eps {
             s.eps[usize::from(*dci)] = Some(*e);
         }
+        if hub_fields.is_some() {
+            s.hub = hub_fields;
+        }
+        if add & 1 != 0 {
+            let w = self.slot_ctx(input).dwords();
+            for (i, x) in w.iter().take(3).enumerate() {
+                self.wr32(output + 4 * i as u64, *x);
+            }
+        }
         self.wr32(output + 12, (3 << 27) | u32::from(slot));
         for (dci, _) in eps {
             self.wr32(output + 32 * u64::from(dci), 1);
@@ -805,8 +1231,12 @@ impl Hc {
     // ---- transfers ----
 
     fn device_of(&mut self, slot: u8) -> Option<&mut SimDevice> {
-        let port = self.slots.get(usize::from(slot))?.as_ref()?.port;
-        self.ports.get_mut(usize::from(port).checked_sub(1)?)?.dev.as_mut()
+        let s = self.slots.get(usize::from(slot))?.as_ref()?;
+        let (port, route) = (s.port, s.route);
+        let d = self.reachable(port, route)?;
+        // A slot whose device was replaced (a new one at the same place)
+        // reaches nothing.
+        (d.address == slot).then_some(d)
     }
 
     /// Next valid TRB of an endpoint, following Link TRBs.
@@ -878,7 +1308,27 @@ impl Hc {
             let mp = self.ep(slot, 1).map_or(0, |e| e.max_packet);
             let Some(dev) = self.device_of(slot) else { return };
             let real_mp = if dev.speed >= 4 { 512 } else { u16::from(dev.max_packet0) };
+            if rt & 0x60 == 0x20 {
+                dev.class_requests += 1;
+            }
+            let configured = dev.configured != 0;
             let answer: Result<Vec<u8>, u8> = match (rt, req) {
+                // Hub class requests: undefined (stalled) before
+                // SET_CONFIGURATION.
+                (0xa0 | 0x20 | 0xa3 | 0x23, _) if !configured || dev.hub.is_none() => Err(cc::STALL),
+                (0xa0, usb::GET_DESCRIPTOR) if (value >> 8) as u8 == usb::HUB => {
+                    Ok(dev.hub.as_ref().map(SimHub::descriptor).unwrap_or_default())
+                }
+                (0xa0 | 0x20 | 0xa3 | 0x23, _) => {
+                    dev.hub.as_mut().map_or(Err(cc::STALL), |h| h.request(rt, req, value, index))
+                }
+                (0x01, usb::SET_INTERFACE) => match dev.hub.as_mut() {
+                    Some(h) if configured && !h.stall_set_interface && (value == 0 || (value == 1 && h.mtt_alt)) => {
+                        h.alt = value as u8;
+                        Ok(Vec::new())
+                    }
+                    _ => Err(cc::STALL),
+                },
                 (0x80, usb::GET_DESCRIPTOR) if mp != real_mp && length > 8 => Err(cc::BABBLE),
                 (0x80, usb::GET_DESCRIPTOR) => match (value >> 8) as u8 {
                     usb::DEVICE => Ok(dev.device_descriptor()),
@@ -942,15 +1392,27 @@ impl Hc {
                         break;
                     }
                     let ep_addr = 0x80 | (dci / 2);
-                    let has = self
-                        .device_of(slot)
-                        .is_some_and(|d| d.configured != 0 && d.reports.get(&ep_addr).is_some_and(|q| !q.is_empty()));
+                    let has = self.device_of(slot).is_some_and(|d| {
+                        d.configured != 0
+                            && match &d.hub {
+                                Some(h) => ep_addr == 0x81 && h.bitmap() != 0,
+                                None => d.reports.get(&ep_addr).is_some_and(|q| !q.is_empty()),
+                            }
+                    });
                     if !has {
                         break;
                     }
                     let Some((at, buf, status, control)) = self.next_trb(slot, dci) else { break };
-                    let report =
-                        self.device_of(slot).and_then(|d| d.reports.get_mut(&ep_addr)?.pop_front()).unwrap_or_default();
+                    let report = self
+                        .device_of(slot)
+                        .and_then(|d| match &d.hub {
+                            Some(h) => {
+                                let n = (h.ports.len() + 1).div_ceil(8);
+                                Some(h.bitmap().to_le_bytes()[..n.min(4)].to_vec())
+                            }
+                            None => d.reports.get_mut(&ep_addr)?.pop_front(),
+                        })
+                        .unwrap_or_default();
                     self.advance(slot, dci);
                     let len = status & 0x1ffff;
                     if report.len() as u32 > len || report.len() > usize::from(e.max_packet) {

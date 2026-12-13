@@ -97,6 +97,7 @@ fn main() -> ExitCode {
         "intruder" => enclave::intruder(rest),
         "snap" => snap::run(rest),
         "desktop" => desktop::run(rest),
+        "hub" => desktop::hub(rest),
         "unix-peer" => desktop::peer(),
         "unix-client" => desktop::client(rest),
         "reboot" => desktop::reboot(rest),

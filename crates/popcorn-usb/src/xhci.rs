@@ -13,7 +13,9 @@
 //!
 //! [`Xhci::enumerate`] resets every connected root port (USB2: PR, USB3:
 //! warm reset when not enabled by link training), enables a slot,
-//! addresses the device, fixes up the default control endpoint's packet
+//! addresses the device (slot context: root port, route string, speed and,
+//! for a low/full-speed device behind a high-speed hub, its TT), fixes up
+//! the default control endpoint's packet
 //! size, reads its device, string and configuration descriptors, and
 //! configures the HID boot keyboards and mice it finds: Configure Endpoint
 //! (interrupt IN), SET_CONFIGURATION, SET_PROTOCOL(boot), SET_IDLE(0) and
@@ -23,13 +25,26 @@
 //! report descriptor is fetched and parsed ([`crate::report`]); only one
 //! with Consumer page keys gets a second Configure Endpoint, SET_IDLE(0) and
 //! transfers, anything else is released (the boot interfaces keep
-//! working). Other devices (hubs included) are listed and their slots
-//! released.
+//! working).
+//!
+//! USB 2.0 hubs (full or high speed) are enumerated: SET_CONFIGURATION, the
+//! hub descriptor, Multi-TT through SET_INTERFACE when the hub offers it
+//! (one TT if that stalls), one Configure Endpoint with the slot's hub
+//! fields (Hub, Number of Ports, TTT, MTT) and the status-change endpoint;
+//! then ports 1..=15 are powered (bPwrOn2PwrGood x 2 ms, at least 100 ms)
+//! and scanned one at a time (debounce, PORT_RESET, the device's own
+//! set-up). Devices are keyed by [`Topo`] (root port + route string, at
+//! most 5 hub tiers); a low/full-speed device behind a high-speed hub gets
+//! that hub's slot and port as its TT (and MTT when the hub runs one TT
+//! per port), and a full-speed hub passes its own TT on. A SuperSpeed hub
+//! is listed only (its USB2 half is enumerated on the companion port).
+//! Other devices are listed and their slots released.
 //!
 //! [`Xhci::service`] consumes the event ring: HID reports become
-//! [`Input`]s (and the TRB is re-queued); port status changes attach or
-//! detach devices (hot plug, held keys released on unplug); halted
-//! endpoints are reset and re-queued.
+//! [`Input`]s (and the TRB is re-queued); root port status changes and
+//! hub status-change reports attach or detach devices (hot plug; a hub
+//! goes with everything behind it, deepest first, held keys released);
+//! halted endpoints are reset and re-queued.
 //!
 //! Every wait is bounded by [`Platform::now_ns`]. A command that times out
 //! marks the controller *broken*: nothing more is sent to it.
@@ -41,8 +56,8 @@ use alloc::vec::Vec;
 use crate::hid::{Consumer, Input, Keyboard, Mouse};
 use crate::ring::{EventRing, Producer};
 use crate::spec::{
-    BootInterface, Configuration, DeviceDescriptor, Trb, cap, cc, ctx, ep_type, ext, op, port, rt, speed, string_ascii,
-    trb, usb,
+    BootInterface, Configuration, DeviceDescriptor, Trb, cap, cc, ctx, ep_type, ext, hub, op, port, rt, speed,
+    string_ascii, trb, usb,
 };
 use crate::{Dma, InterruptRouter, PAGE, Platform, Regs, UsbError};
 
@@ -69,6 +84,17 @@ const MAX_DEFERRED: usize = 1024;
 const MAX_EP_ERRORS: u32 = 8;
 /// Bytes of a configuration descriptor read at most.
 const MAX_CONFIG: u16 = 1024;
+/// A hub's port power: at least this long, whatever bPwrOn2PwrGood says
+/// (Linux waits 100 ms too).
+const HUB_POWER_MIN_MS: u64 = 100;
+/// Connection debounce before a hub port is reset (USB 2.0 TATTDB).
+const HUB_DEBOUNCE_MS: u64 = 100;
+/// A hub port reset.
+const HUB_RESET_MS: u64 = 500;
+/// Between GET_STATUS polls of a resetting hub port.
+const HUB_POLL_MS: u64 = 10;
+/// Bytes of a hub descriptor read at most (255 ports).
+const MAX_HUB_DESC: u16 = 71;
 
 /// Driver options.
 #[derive(Clone, Copy, Debug)]
@@ -168,11 +194,96 @@ impl Info {
     }
 }
 
-/// A device seen on a root port.
+/// Where a device sits: its root port and the route string of hub ports
+/// below it (xHCI slot context; 4 bits per tier, tier 1 in bits 3:0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Topo {
+    /// Root port (1-based).
+    pub root: u8,
+    /// Route string.
+    pub route: u32,
+    /// Hubs between the root port and the device (0..=5).
+    pub depth: u8,
+}
+
+impl Topo {
+    /// A device on root port `port`.
+    pub const fn root(port: u8) -> Self {
+        Self { root: port, route: 0, depth: 0 }
+    }
+
+    /// The device on port `port` of the hub at `self`, if a route string
+    /// can name it (ports 1..=15, at most 5 tiers).
+    pub fn child(self, port: u8) -> Option<Self> {
+        if self.depth >= hub::MAX_DEPTH || port == 0 || port > hub::MAX_ROUTED_PORTS {
+            return None;
+        }
+        Some(Self {
+            root: self.root,
+            route: self.route | (u32::from(port) << (4 * u32::from(self.depth))),
+            depth: self.depth + 1,
+        })
+    }
+
+    /// The hub port the device is on (0 on a root port).
+    pub fn hub_port(self) -> u8 {
+        if self.depth == 0 { 0 } else { ((self.route >> (4 * u32::from(self.depth - 1))) & 0xf) as u8 }
+    }
+
+    /// The hub the device is behind.
+    pub fn parent(self) -> Option<Self> {
+        (self.depth > 0).then(|| Self {
+            root: self.root,
+            route: self.route & mask(self.depth - 1),
+            depth: self.depth - 1,
+        })
+    }
+
+    /// Whether the device is behind the hub at `hub` (at any depth).
+    pub fn within(self, hub: Topo) -> bool {
+        self.root == hub.root && self.depth > hub.depth && self.route & mask(hub.depth) == hub.route
+    }
+}
+
+/// The route-string bits of the first `depth` tiers.
+fn mask(depth: u8) -> u32 {
+    (1u32 << (4 * u32::from(depth.min(hub::MAX_DEPTH)))) - 1
+}
+
+impl core::fmt::Display for Topo {
+    /// `root.port.port...`, as QEMU and Linux name USB ports.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.root)?;
+        for i in 0..u32::from(self.depth) {
+            write!(f, ".{}", (self.route >> (4 * i)) & 0xf)?;
+        }
+        Ok(())
+    }
+}
+
+/// The transaction translator of a low- or full-speed device behind a
+/// high-speed hub.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tt {
+    /// Slot of the high-speed hub whose TT serves the device.
+    pub hub_slot: u8,
+    /// That hub's port the device (or its full-speed hub) is on.
+    pub port: u8,
+    /// The hub runs one TT per port (Multi-TT).
+    pub multi: bool,
+}
+
+/// A device seen on a root port or behind a hub.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceInfo {
     /// Root port (1-based).
     pub port: u8,
+    /// Route string below the root port (0 on a root port).
+    pub route: u32,
+    /// Hubs between the root port and the device.
+    pub depth: u8,
+    /// Its transaction translator (low/full speed behind a high-speed hub).
+    pub tt: Option<Tt>,
     /// Speed ID.
     pub speed: u8,
     /// Slot ID while the device is in use (0 once released).
@@ -191,20 +302,33 @@ pub struct DeviceInfo {
     pub mice: u8,
     /// Report-protocol interfaces read for Consumer page keys.
     pub consumer: u8,
-    /// A hub (devices behind it are not enumerated).
+    /// A hub.
     pub hub: bool,
+    /// A hub's bNbrPorts.
+    pub hub_total_ports: u8,
+    /// A hub's ports in use (1..=15; 0: not enumerated).
+    pub hub_ports: u8,
+    /// A high-speed hub running Multi-TT.
+    pub multi_tt: bool,
     /// Why enumeration stopped, if it did.
     pub error: Option<UsbError>,
 }
 
 impl DeviceInfo {
+    /// Where it sits.
+    pub fn topo(&self) -> Topo {
+        Topo { root: self.port, route: self.route, depth: self.depth }
+    }
+
     /// What it is, for the log.
     pub fn kind(&self) -> &'static str {
         match (self.keyboards > 0, self.mice > 0) {
             (true, true) => "keyboard + mouse",
             (true, false) => "keyboard",
             (false, true) => "mouse",
-            _ if self.hub => "hub (not supported)",
+            _ if self.hub && self.hub_ports > 0 => "hub",
+            _ if self.hub && speed::is_super(self.speed) => "USB3 hub (listed only)",
+            _ if self.hub => "hub (not enumerated)",
             _ if self.consumer > 0 => "consumer keys",
             _ => usb::class_name(self.class),
         }
@@ -238,6 +362,12 @@ pub struct Stats {
     pub deferred_dropped: u64,
     /// Events that matched nothing.
     pub stray: u64,
+    /// Hubs enumerated (ports powered and scanned).
+    pub hubs: u64,
+    /// Hub status-change reports handled.
+    pub hub_changes: u64,
+    /// Over-current changes reported by hubs (logged only).
+    pub over_current: u64,
 }
 
 /// A HID boot endpoint.
@@ -259,15 +389,25 @@ struct HidEp {
     dead: bool,
 }
 
-/// A device on a root port.
-#[derive(Debug)]
+/// A device on a root port or behind a hub.
+#[derive(Debug, Default)]
 struct Dev {
     info: DeviceInfo,
+    /// Its slot context as last given to the controller.
+    slot_ctx: ctx::Slot,
     input: u64,
     output: u64,
     data: u64,
     ep0: Option<Producer>,
     hid: Vec<HidEp>,
+    /// A hub's status-change endpoint (one transfer queued at a time).
+    hub_ep: Option<HidEp>,
+}
+
+impl Dev {
+    fn new(info: DeviceInfo) -> Self {
+        Self { info, ..Default::default() }
+    }
 }
 
 /// The driver.
@@ -288,6 +428,10 @@ pub struct Xhci<R: Regs, D: Dma, P: Platform> {
     devices: Vec<Dev>,
     deferred: VecDeque<Trb>,
     dirty_ports: Vec<u8>,
+    /// Hub ports with a reported change: (hub, port; 0 = the hub itself).
+    dirty_hubs: Vec<(Topo, u8)>,
+    /// Hubs whose status-change endpoint needs its transfer queued again.
+    rearm: Vec<Topo>,
     stats: Stats,
     running: bool,
     broken: bool,
@@ -366,6 +510,8 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             devices: Vec::new(),
             deferred: VecDeque::new(),
             dirty_ports: Vec::new(),
+            dirty_hubs: Vec::new(),
+            rearm: Vec::new(),
             stats: Stats::default(),
             running: false,
             broken: false,
@@ -782,7 +928,7 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         let deq = if dci == 1 {
             dev.ep0.as_ref().map(Producer::dequeue_pointer)
         } else {
-            dev.hid.iter().find(|h| h.dci == dci).map(|h| h.ring.dequeue_pointer())
+            dev.hid.iter().chain(dev.hub_ep.as_ref()).find(|h| h.dci == dci).map(|h| h.ring.dequeue_pointer())
         }
         .ok_or(UsbError::NoDevice)?;
         self.command(Trb { param: deq, status: 0, control: ctl(trb::SET_TR_DEQUEUE) }, "set dequeue pointer")?;
@@ -792,8 +938,15 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
 
     /// GET_DESCRIPTOR into the device's data page.
     fn get_descriptor(&mut self, d: usize, kind: u8, index: u8, lang: u16, len: u16) -> Result<Vec<u8>, UsbError> {
-        let page = self.devices[d].data;
         let setup = usb::setup(0x80, usb::GET_DESCRIPTOR, (u16::from(kind) << 8) | u16::from(index), lang, len);
+        self.control_in(d, setup)
+    }
+
+    /// A control transfer with an IN data stage (the setup packet's
+    /// wLength, at most a page) into the device's data page.
+    fn control_in(&mut self, d: usize, setup: u64) -> Result<Vec<u8>, UsbError> {
+        let len = ((setup >> 48) as u16).min(PAGE as u16);
+        let page = self.devices[d].data;
         let n = self.control(d, setup, Some((page, len, true)))?.min(usize::from(len));
         let mut out = alloc::vec![0u8; n];
         if !self.dma.read_bytes(page, 0, &mut out) {
@@ -859,21 +1012,25 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         }
     }
 
-    /// Enumerate every connected root port without a device yet. Returns
-    /// the devices attached.
+    /// Enumerate every connected root port without a device yet (and,
+    /// through each hub found, what is behind it). Returns the devices
+    /// recorded, hubs and devices behind them included.
     pub fn enumerate(&mut self) -> usize {
-        let mut n = 0;
+        let before = self.devices.len();
         for p in 1..=self.info.max_ports {
-            if self.attach_port(p) {
-                n += 1;
-            }
+            self.attach_port(p);
         }
-        n
+        self.devices.len().saturating_sub(before)
+    }
+
+    /// Index of the device at `t`.
+    fn dev_at(&self, t: Topo) -> Option<usize> {
+        self.devices.iter().position(|d| d.info.topo() == t)
     }
 
     /// Attach whatever is on root port `p`.
     fn attach_port(&mut self, p: u8) -> bool {
-        if self.broken || self.devices.iter().any(|d| d.info.port == p) {
+        if self.broken || self.dev_at(Topo::root(p)).is_some() {
             return false;
         }
         let Ok(sc) = self.clear_changes(p) else { return false };
@@ -886,32 +1043,49 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             Err(e) => {
                 info.speed = port::speed(sc);
                 info.error = Some(e);
-                self.devices.push(Dev { info, input: 0, output: 0, data: 0, ep0: None, hid: Vec::new() });
+                self.devices.push(Dev::new(info));
                 return true;
             }
         };
         info.speed = port::speed(sc);
-        self.devices.push(Dev { info, input: 0, output: 0, data: 0, ep0: None, hid: Vec::new() });
-        let d = self.devices.len() - 1;
+        self.devices.push(Dev::new(info));
+        self.bring_up_device(self.devices.len() - 1);
+        true
+    }
+
+    /// Set up a freshly reset device record `d` (root port or hub port):
+    /// on failure, or when nothing on it is used, its slot is released
+    /// and the record stays for the listing.
+    fn bring_up_device(&mut self, d: usize) {
         if let Err(e) = self.setup_device(d) {
+            // A hub that failed after its scan began: what was attached
+            // behind it goes first (nothing can be held yet).
+            let at = self.devices[d].info.topo();
+            let behind: Vec<Topo> = self.devices.iter().map(|x| x.info.topo()).filter(|x| x.within(at)).collect();
+            let mut none = Vec::new();
+            for x in behind.iter().rev() {
+                self.detach_tree(*x, &mut none);
+            }
+            let Some(d) = self.dev_at(at) else { return };
             self.devices[d].info.error = Some(e);
             self.release_slot(d);
-        } else if self.devices[d].hid.is_empty() {
+        } else if self.devices[d].hid.is_empty() && self.devices[d].hub_ep.is_none() {
             // Nothing this driver uses: give the slot back.
             self.release_slot(d);
         }
-        true
     }
 
     /// Enable a slot, address the device, read its descriptors and set up
     /// its HID boot interfaces.
     fn setup_device(&mut self, d: usize) -> Result<(), UsbError> {
-        let (p, spd) = (self.devices[d].info.port, self.devices[d].info.speed);
-        let slot_type = self.info.protocol_of(p).map_or(0, |pr| pr.slot_type);
-        let ev = self.command(
-            Trb { control: trb::with_kind(trb::ENABLE_SLOT) | (u32::from(slot_type) << 16), ..Default::default() },
-            "enable slot",
-        )?;
+        let (topo, spd, tt) = (self.devices[d].info.topo(), self.devices[d].info.speed, self.devices[d].info.tt);
+        let slot_type = self.info.protocol_of(topo.root).map_or(0, |pr| pr.slot_type);
+        let ev = self
+            .command(
+                Trb { control: trb::with_kind(trb::ENABLE_SLOT) | (u32::from(slot_type) << 16), ..Default::default() },
+                "enable slot",
+            )
+            .map_err(|e| if e == UsbError::Command(cc::NO_SLOTS) { UsbError::Exhausted } else { e })?;
         let slot = trb::slot(ev.control);
         if slot == 0 || slot > self.info.slots_enabled {
             return Err(UsbError::Exhausted);
@@ -937,10 +1111,21 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             return Err(UsbError::Dma);
         }
 
-        // Address Device: slot context + EP0.
+        // Address Device: slot context (route string, TT) + EP0.
+        let slot_ctx = ctx::Slot {
+            route: topo.route,
+            speed: spd,
+            mtt: tt.is_some_and(|t| t.multi),
+            entries: 1,
+            root_port: topo.root,
+            tt_slot: tt.map_or(0, |t| t.hub_slot),
+            tt_port: tt.map_or(0, |t| t.port),
+            ..Default::default()
+        };
+        self.devices[d].slot_ctx = slot_ctx;
         let mut mp0 = speed::ep0_packet(spd);
         self.write_ctx(input, 0, &[0, 0b11])?;
-        self.write_ctx(input, 1, &ctx::slot(spd, p, 1))?;
+        self.write_ctx(input, 1, &slot_ctx.dwords())?;
         self.write_ctx(input, 2, &ctx::endpoint(ep_type::CONTROL, mp0, 0, 0, ring, 8))?;
         self.command(
             Trb { param: input, status: 0, control: trb::with_kind(trb::ADDRESS_DEVICE) | (u32::from(slot) << 24) },
@@ -995,7 +1180,15 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         if self.devices[d].info.class == 0 {
             self.devices[d].info.class = config.first_class;
         }
-        if self.devices[d].info.hub || (config.boot.is_empty() && config.report.is_empty()) {
+        if self.devices[d].info.hub {
+            // A SuperSpeed hub is listed only: its USB2 half (on the
+            // companion USB2 root port) is the one enumerated.
+            if speed::is_super(spd) {
+                return Ok(());
+            }
+            return self.configure_hub(d, &desc, &config);
+        }
+        if config.boot.is_empty() && config.report.is_empty() {
             return Ok(());
         }
         self.configure_hid(d, &config)
@@ -1043,16 +1236,24 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
     /// Configure Endpoint adding device `d`'s HID endpoints from index
     /// `from` on (the slot context names every one it has).
     fn add_endpoints(&mut self, d: usize, from: usize) -> Result<(), UsbError> {
-        let (slot, p, spd, input) =
-            (self.devices[d].info.slot, self.devices[d].info.port, self.devices[d].info.speed, self.devices[d].input);
-        let max_dci = self.devices[d].hid.iter().map(|h| h.dci).max().unwrap_or(1);
         let eps: Vec<(u8, BootInterface, u64)> =
             self.devices[d].hid[from..].iter().map(|h| (h.dci, h.iface, h.ring.base())).collect();
+        self.configure_endpoints(d, &eps)
+    }
+
+    /// Configure Endpoint with the slot context (A0: context entries, the
+    /// hub fields) and the interrupt-IN endpoints `eps`.
+    fn configure_endpoints(&mut self, d: usize, eps: &[(u8, BootInterface, u64)]) -> Result<(), UsbError> {
+        let (slot, spd, input) = (self.devices[d].info.slot, self.devices[d].info.speed, self.devices[d].input);
+        let dev = &self.devices[d];
+        let max_dci = dev.hid.iter().chain(dev.hub_ep.as_ref()).map(|h| h.dci).max().unwrap_or(1);
+        let mut slot_ctx = dev.slot_ctx;
+        slot_ctx.entries = max_dci;
         let add = eps.iter().fold(1u32, |a, e| a | (1 << e.0));
         self.zero_page(input)?;
         self.write_ctx(input, 0, &[0, add])?;
-        self.write_ctx(input, 1, &ctx::slot(spd, p, max_dci))?;
-        for (dci, b, ring) in &eps {
+        self.write_ctx(input, 1, &slot_ctx.dwords())?;
+        for (dci, b, ring) in eps {
             let interval = ctx::interval(spd, b.interval);
             let burst = if speed::is_super(spd) { b.burst } else { 0 };
             let e = ctx::endpoint(ep_type::INTERRUPT_IN, b.max_packet, burst, interval, *ring, b.max_packet);
@@ -1061,8 +1262,9 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         self.command(
             Trb { param: input, status: 0, control: trb::with_kind(trb::CONFIGURE_ENDPOINT) | (u32::from(slot) << 24) },
             "configure endpoint",
-        )
-        .map(|_| ())
+        )?;
+        self.devices[d].slot_ctx = slot_ctx;
+        Ok(())
     }
 
     /// A string descriptor in the device's first language.
@@ -1167,6 +1369,283 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         Ok(())
     }
 
+    // ---- hubs (USB 2.0 chapter 11) ----
+
+    /// Set up hub `d`: SET_CONFIGURATION (class requests before it are
+    /// undefined, and real hubs stall them), its hub descriptor, Multi-TT
+    /// when it offers it (SET_INTERFACE to the protocol-2 alternate; a
+    /// stall falls back to one TT), then one Configure Endpoint with the
+    /// slot's hub fields and the status-change endpoint. Then its ports are
+    /// powered and scanned, and the status-change endpoint is armed.
+    fn configure_hub(&mut self, d: usize, desc: &DeviceDescriptor, config: &Configuration) -> Result<(), UsbError> {
+        let topo = self.devices[d].info.topo();
+        if topo.depth >= hub::MAX_DEPTH {
+            return Err(UsbError::TooDeep);
+        }
+        let hi = config
+            .hub
+            .filter(|h| h.endpoint != 0 && h.max_packet != 0)
+            .ok_or(UsbError::BadDescriptor("hub interface"))?;
+        self.control(d, usb::setup(0x00, usb::SET_CONFIGURATION, u16::from(config.value), 0, 0), None)?;
+        let raw =
+            self.control_in(d, usb::setup(0xa0, usb::GET_DESCRIPTOR, u16::from(usb::HUB) << 8, 0, MAX_HUB_DESC))?;
+        let hd = hub::Descriptor::parse(&raw).ok_or(UsbError::BadDescriptor("hub descriptor"))?;
+        if hd.ports == 0 {
+            return Err(UsbError::BadDescriptor("hub without ports"));
+        }
+        let high = self.devices[d].info.speed == speed::HIGH;
+        let mut multi = false;
+        if high
+            && desc.protocol == 2
+            && let Some(alt) = hi.mtt_alternate
+        {
+            let setup = usb::setup(0x01, usb::SET_INTERFACE, u16::from(alt), u16::from(hi.interface), 0);
+            match self.control(d, setup, None) {
+                Ok(_) => multi = true,
+                Err(e) if self.broken => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let iface = BootInterface {
+            interface: hi.interface,
+            endpoint: hi.endpoint,
+            max_packet: hi.max_packet,
+            interval: hi.interval,
+            ..Default::default()
+        };
+        let ep = self.new_hid_ep(iface, Consumer::default())?;
+        let eps = [(ep.dci, ep.iface, ep.ring.base())];
+        self.devices[d].hub_ep = Some(ep);
+        {
+            let sc = &mut self.devices[d].slot_ctx;
+            sc.hub = true;
+            sc.ports = hd.ports;
+            sc.ttt = if high { hd.think_time() } else { 0 };
+            // A high-speed hub: its own Multi-TT. A full-speed hub keeps the
+            // MTT of the TT it is behind (set at Address Device).
+            if high {
+                sc.mtt = multi;
+            }
+        }
+        self.configure_endpoints(d, &eps)?;
+        let ports = hd.routed_ports();
+        {
+            let info = &mut self.devices[d].info;
+            info.hub_total_ports = hd.ports;
+            info.hub_ports = ports;
+            info.multi_tt = multi;
+        }
+        self.stats.hubs += 1;
+        // Power every routed port; ports past 15 stay unpowered.
+        for p in 1..=ports {
+            let setup = usb::setup(0x23, usb::SET_FEATURE, hub::feature::PORT_POWER, u16::from(p), 0);
+            self.control(d, setup, None)?;
+        }
+        self.delay_ms((u64::from(hd.power_on_2ms) * 2).max(HUB_POWER_MIN_MS));
+        for p in 1..=ports {
+            if self.broken {
+                return Err(UsbError::HostError);
+            }
+            self.hub_port_scan(topo, p);
+        }
+        // `d` is unchanged: the scan only appends records.
+        self.fill_hub(d)
+    }
+
+    /// wPortStatus and wPortChange of port `p` of hub `h`.
+    fn hub_port_status(&mut self, h: usize, p: u8) -> Result<(u16, u16), UsbError> {
+        let b = self.control_in(h, usb::setup(0xa3, usb::GET_STATUS, 0, u16::from(p), 4))?;
+        if b.len() < 4 {
+            return Err(UsbError::BadDescriptor("hub port status"));
+        }
+        Ok((u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]])))
+    }
+
+    /// Acknowledge the change bits `change` of port `p` of hub `h`.
+    fn hub_clear_changes(&mut self, h: usize, p: u8, change: u16) {
+        for (bit, feature) in hub::CHANGES {
+            if change & bit != 0 {
+                let _ = self.control(h, usb::setup(0x23, usb::CLEAR_FEATURE, feature, u16::from(p), 0), None);
+            }
+        }
+    }
+
+    /// Reset port `p` of hub `h` until it is enabled; returns wPortStatus.
+    fn hub_port_reset(&mut self, h: usize, p: u8) -> Result<u16, UsbError> {
+        self.control(h, usb::setup(0x23, usb::SET_FEATURE, hub::feature::PORT_RESET, u16::from(p), 0), None)?;
+        let start = self.platform.now_ns();
+        loop {
+            self.delay_ms(HUB_POLL_MS);
+            let (st, ch) = self.hub_port_status(h, p)?;
+            if ch & hub::C_RESET != 0 && st & hub::status::RESET == 0 {
+                self.hub_clear_changes(h, p, hub::C_RESET);
+                if st & hub::status::CONNECTION == 0 {
+                    return Err(UsbError::NoDevice);
+                }
+                if st & hub::status::ENABLE == 0 {
+                    return Err(UsbError::Timeout("hub port not enabled after reset"));
+                }
+                self.delay_ms(RESET_RECOVERY_MS);
+                return Ok(st);
+            }
+            if self.platform.now_ns().saturating_sub(start) > HUB_RESET_MS * MS {
+                return Err(UsbError::Timeout("hub port reset"));
+            }
+        }
+    }
+
+    /// Look at port `p` of the hub at `hub_at` during its scan: clear its
+    /// changes and attach what is connected there.
+    fn hub_port_scan(&mut self, hub_at: Topo, p: u8) -> bool {
+        let Some(h) = self.dev_at(hub_at) else { return false };
+        let Ok((st, ch)) = self.hub_port_status(h, p) else { return false };
+        self.hub_clear_changes(h, p, ch);
+        let Some(child) = hub_at.child(p) else { return false };
+        st & hub::status::CONNECTION != 0 && self.dev_at(child).is_none() && self.attach_child(hub_at, p)
+    }
+
+    /// Attach the device on port `p` of the hub at `hub_at`: debounce,
+    /// reset, then the device's own set-up with its route string and TT.
+    fn attach_child(&mut self, hub_at: Topo, p: u8) -> bool {
+        let (Some(h), Some(child)) = (self.dev_at(hub_at), hub_at.child(p)) else { return false };
+        if self.broken {
+            return false;
+        }
+        self.delay_ms(HUB_DEBOUNCE_MS);
+        let mut info = DeviceInfo { port: child.root, route: child.route, depth: child.depth, ..Default::default() };
+        let reset = self.hub_port_reset(h, p);
+        let parent = &self.devices[h].info;
+        match reset {
+            Ok(st) => {
+                info.speed = hub::speed(st);
+                info.tt = child_tt(parent, p, info.speed);
+                self.devices.push(Dev::new(info));
+                self.bring_up_device(self.devices.len() - 1);
+            }
+            Err(UsbError::NoDevice) => return false,
+            Err(e) => {
+                info.error = Some(e);
+                self.devices.push(Dev::new(info));
+            }
+        }
+        true
+    }
+
+    /// Queue the transfer of hub `d`'s status-change endpoint (one at a
+    /// time: it is queued again only once the change it reported was
+    /// handled and cleared).
+    fn fill_hub(&mut self, d: usize) -> Result<(), UsbError> {
+        let slot = self.devices[d].info.slot;
+        let Some(ep) = self.devices[d].hub_ep.as_mut() else { return Ok(()) };
+        if ep.dead || !ep.inflight.is_empty() || slot == 0 {
+            return Ok(());
+        }
+        let len = u32::from(ep.iface.max_packet).min(ep.stride as u32);
+        let t = Trb { param: ep.buf, status: len, control: trb::with_kind(trb::NORMAL) | trb::IOC | trb::ISP };
+        let at = ep.ring.push(&mut self.dma, t)?;
+        ep.inflight.push_back((at, 0, len));
+        let dci = ep.dci;
+        self.doorbell(slot, dci)
+    }
+
+    /// A completion on hub `d`'s status-change endpoint: the ports named in
+    /// its bitmap are looked at after the event loop.
+    fn on_hub_status(&mut self, d: usize, e: Trb) {
+        let topo = self.devices[d].info.topo();
+        let ports = self.devices[d].info.hub_ports;
+        let code = trb::code(e.status);
+        let ptr = e.param & !0xf;
+        let Some(ep) = self.devices[d].hub_ep.as_mut() else { return };
+        let Some(pos) = ep.inflight.iter().position(|x| x.0 == ptr) else {
+            self.stats.stray += 1;
+            return;
+        };
+        let (_, _, len) = ep.inflight[pos];
+        ep.inflight.drain(..=pos);
+        if code == cc::SUCCESS || code == cc::SHORT_PACKET {
+            ep.errors = 0;
+            let n = (len.saturating_sub(e.status & 0xff_ffff) as usize).min(4);
+            let mut bitmap = [0u8; 4];
+            let buf = ep.buf;
+            if self.dma.read_bytes(buf, 0, &mut bitmap[..n]) {
+                self.stats.hub_changes += 1;
+                let bits = u32::from_le_bytes(bitmap);
+                for p in 0..=ports {
+                    if bits & (1 << p) != 0 && !self.dirty_hubs.contains(&(topo, p)) {
+                        self.dirty_hubs.push((topo, p));
+                    }
+                }
+            }
+        } else {
+            self.stats.transfer_errors += 1;
+            ep.errors += 1;
+            if ep.errors > MAX_EP_ERRORS {
+                ep.dead = true;
+                return;
+            }
+            let dci = ep.dci;
+            if matches!(code, cc::STALL | cc::TRANSACTION | cc::BABBLE)
+                && self.recover_endpoint(d, dci).is_ok()
+                && let Some(ep) = self.devices[d].hub_ep.as_mut()
+            {
+                ep.inflight.clear();
+            }
+        }
+        if !self.rearm.contains(&topo) {
+            self.rearm.push(topo);
+        }
+    }
+
+    /// Port `p` of the hub at `hub_at` reported a change: a disconnect (or a
+    /// new connection over a recorded device) detaches what was there and
+    /// everything behind it; a connection attaches.
+    fn hub_port_changed(&mut self, hub_at: Topo, p: u8, out: &mut Vec<Input>) {
+        let (Some(h), Some(child)) = (self.dev_at(hub_at), hub_at.child(p)) else { return };
+        let Ok((st, ch)) = self.hub_port_status(h, p) else { return };
+        if ch & hub::C_OVER_CURRENT != 0 {
+            self.stats.over_current += 1;
+        }
+        if (st & hub::status::CONNECTION == 0 || ch & hub::C_CONNECTION != 0) && self.dev_at(child).is_some() {
+            self.detach_tree(child, out);
+            self.stats.hotplug += 1;
+        }
+        let Some(h) = self.dev_at(hub_at) else { return };
+        self.hub_clear_changes(h, p, ch);
+        if st & hub::status::CONNECTION != 0 && self.dev_at(child).is_none() && self.attach_child(hub_at, p) {
+            self.stats.hotplug += 1;
+        }
+    }
+
+    /// The hub at `hub_at` reported a change of its own (local power,
+    /// over-current): acknowledged and counted.
+    fn hub_changed(&mut self, hub_at: Topo) {
+        let Some(h) = self.dev_at(hub_at) else { return };
+        let Ok(b) = self.control_in(h, usb::setup(0xa0, usb::GET_STATUS, 0, 0, 4)) else { return };
+        let change = if b.len() >= 4 { u16::from_le_bytes([b[2], b[3]]) } else { 0 };
+        if change & 2 != 0 {
+            self.stats.over_current += 1;
+        }
+        for (bit, feature) in [(1, hub::feature::C_HUB_LOCAL_POWER), (2, hub::feature::C_HUB_OVER_CURRENT)] {
+            if change & bit != 0 {
+                let _ = self.control(h, usb::setup(0x20, usb::CLEAR_FEATURE, feature, 0, 0), None);
+            }
+        }
+    }
+
+    /// Detach the device at `t` and everything behind it, deepest first (a
+    /// low/full-speed device never outlives the TT hub slot its context
+    /// names).
+    fn detach_tree(&mut self, t: Topo, out: &mut Vec<Input>) {
+        let mut gone: Vec<Topo> =
+            self.devices.iter().map(|d| d.info.topo()).filter(|x| *x == t || x.within(t)).collect();
+        gone.sort_by_key(|t| core::cmp::Reverse(t.depth));
+        for x in gone {
+            if let Some(d) = self.dev_at(x) {
+                self.detach(d, out);
+            }
+        }
+    }
+
     /// Disable device `d`'s slot (if any) and free its memory; the record
     /// stays for the listing.
     fn release_slot(&mut self, d: usize) {
@@ -1189,7 +1668,8 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         dev.output = 0;
         dev.data = 0;
         let ep0 = dev.ep0.take();
-        let hid: Vec<HidEp> = core::mem::take(&mut dev.hid);
+        let mut hid: Vec<HidEp> = core::mem::take(&mut dev.hid);
+        hid.extend(dev.hub_ep.take());
         for p in pages {
             if p != 0 {
                 self.dma.free_page(p);
@@ -1260,6 +1740,21 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         for p in ports {
             self.port_changed(p, out);
         }
+        // Then hub ports (a root-port change above may have taken the hub
+        // away: entries are looked up again).
+        let hubs = core::mem::take(&mut self.dirty_hubs);
+        for (t, p) in hubs {
+            if p == 0 {
+                self.hub_changed(t);
+            } else {
+                self.hub_port_changed(t, p, out);
+            }
+        }
+        for t in core::mem::take(&mut self.rearm) {
+            if let Some(d) = self.dev_at(t) {
+                let _ = self.fill_hub(d);
+            }
+        }
         handled
     }
 
@@ -1269,6 +1764,10 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             self.stats.stray += 1;
             return;
         };
+        if self.devices[d].hub_ep.as_ref().is_some_and(|h| h.dci == dci) {
+            self.on_hub_status(d, e);
+            return;
+        }
         let Some(h) = self.devices[d].hid.iter().position(|x| x.dci == dci) else {
             self.stats.stray += 1;
             return;
@@ -1317,16 +1816,15 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
 
     fn port_changed(&mut self, p: u8, out: &mut Vec<Input>) {
         let Some(sc) = self.portsc(p) else { return };
-        let have = self.devices.iter().position(|x| x.info.port == p);
-        // Gone, or replaced (a new connection while one was recorded).
-        if (sc & port::CCS == 0 || sc & port::CSC != 0)
-            && let Some(d) = have
-        {
-            self.detach(d, out);
+        let at = Topo::root(p);
+        // Gone, or replaced (a new connection while one was recorded): a
+        // hub goes with everything behind it.
+        if (sc & port::CCS == 0 || sc & port::CSC != 0) && self.dev_at(at).is_some() {
+            self.detach_tree(at, out);
             self.stats.hotplug += 1;
         }
         let _ = self.clear_changes(p);
-        if sc & port::CCS != 0 && self.devices.iter().all(|x| x.info.port != p) && self.attach_port(p) {
+        if sc & port::CCS != 0 && self.dev_at(at).is_none() && self.attach_port(p) {
             self.stats.hotplug += 1;
         }
     }
@@ -1338,7 +1836,8 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         &self.info
     }
 
-    /// Devices seen on root ports (port order of discovery).
+    /// Devices on root ports and behind hubs (order of discovery; a hub
+    /// before what is behind it).
     pub fn devices(&self) -> impl Iterator<Item = &DeviceInfo> {
         self.devices.iter().map(|d| &d.info)
     }
@@ -1380,7 +1879,7 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         for d in &self.devices {
             n += [d.input, d.output, d.data].iter().filter(|&&p| p != 0).count();
             n += usize::from(d.ep0.is_some());
-            n += 2 * d.hid.len();
+            n += 2 * (d.hid.len() + usize::from(d.hub_ep.is_some()));
         }
         n
     }
@@ -1394,6 +1893,39 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         }
         let dw3 = self.dma.read_u32(dev.output, 12)?;
         Some(((dw3 >> 27) as u8, dw3 as u8))
+    }
+
+    /// Device `d`'s slot context as the driver last gave it to the
+    /// controller (Address Device, then Configure Endpoint: the hub fields).
+    pub fn given_slot_context(&self, d: usize) -> Option<ctx::Slot> {
+        let dev = self.devices.get(d)?;
+        (dev.output != 0).then_some(dev.slot_ctx)
+    }
+
+    /// Device `d`'s slot context as the controller wrote it back.
+    pub fn slot_context(&self, d: usize) -> Option<ctx::Slot> {
+        let dev = self.devices.get(d)?;
+        if dev.output == 0 {
+            return None;
+        }
+        let mut w = [0u32; 4];
+        for (i, x) in w.iter_mut().enumerate() {
+            *x = self.dma.read_u32(dev.output, 4 * i as u64)?;
+        }
+        Some(ctx::Slot::from_dwords(w))
+    }
+
+    /// Endpoint state of hub `d`'s status-change endpoint (1 = running).
+    pub fn hub_endpoint_state(&self, d: usize) -> Option<u8> {
+        let dev = self.devices.get(d)?;
+        let ep = dev.hub_ep.as_ref()?;
+        let dw0 = self.dma.read_u32(dev.output, u64::from(ep.dci) * self.info.context_size)?;
+        Some((dw0 & 7) as u8)
+    }
+
+    /// Index of the device at `t`.
+    pub fn device_at(&self, t: Topo) -> Option<usize> {
+        self.dev_at(t)
     }
 
     /// Endpoint state of HID endpoint `h` of device `d` (1 = running).
@@ -1435,5 +1967,20 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             self.dma.free_page(d);
         }
         (self.regs, self.dma)
+    }
+}
+
+/// The TT a device of speed `child_speed` on port `p` of hub `parent` uses:
+/// a low/full-speed device behind a high-speed hub uses that hub's TT on
+/// that port; behind a full-speed hub, whatever TT the hub itself uses
+/// (none when it sits on a root port); a high-speed device none.
+fn child_tt(parent: &DeviceInfo, p: u8, child_speed: u8) -> Option<Tt> {
+    if child_speed != speed::LOW && child_speed != speed::FULL {
+        return None;
+    }
+    if parent.speed == speed::HIGH {
+        Some(Tt { hub_slot: parent.slot, port: p, multi: parent.multi_tt })
+    } else {
+        parent.tt
     }
 }
