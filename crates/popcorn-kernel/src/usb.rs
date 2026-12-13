@@ -273,7 +273,9 @@ fn deliver(inputs: &[Input], tsc: u64) {
     if !attest::input_sealed() {
         to_linux(inputs);
     }
-    if ECHO.load(Ordering::Acquire) && !attest::input_sealed() {
+    // Typed text goes to a keyboard grabber alone: no echo (it may be a
+    // password typed into a window).
+    if ECHO.load(Ordering::Acquire) && !attest::input_sealed() && !crate::linux::keyboard_grabbed() {
         for c in inputs.iter().filter_map(|i| i.ascii) {
             match c {
                 0x08 => kprint!("\x08 \x08"),

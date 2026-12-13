@@ -1214,6 +1214,10 @@ const DESKTOP_EXPECT: &[&str] = &[
     "selftest: desktop screen: ",
     "scanout untouched, pixel for pixel, while 2 CPUs drained",
     "backlog lines; console repainted on release",
+    // A keyboard grab: the injected keys reach the grabber only.
+    "nt-test-grab: ready for input, run (keyboard grabbed)",
+    "nt-test-grab: ready for control keys (keyboard grabbed)",
+    "nt-test: grab: keys [35, 23, 42, 2, 28] and Ctrl+C, Ctrl+D read from the grabbed evdev node only; the terminal read nothing and ^C ended no one",
     "nt-test: shared file: two MAP_SHARED views, read/write coherent, a child's store seen, written back by fsync",
     "nt-test: shared memfd: MAP_SHARED view coherent with read(), shared with a child through its stdin",
     "selftest: desktop run 1: OK",

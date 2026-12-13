@@ -614,8 +614,15 @@ pub fn attach_tty() {
     with_linux(|l, _| l.attach_tty());
 }
 
+/// Whether a Ring-3 description grabs the keyboard (`EVIOCGRAB`): typed
+/// text is then its alone (the terminal and the kernel's key echo get none).
+pub fn keyboard_grabbed() -> bool {
+    LINUX.lock().as_ref().is_some_and(|l| l.keyboard_grabbed())
+}
+
 /// Deliver USB input: evdev events (`dev` 0 keyboard, 1 mouse) and typed
-/// text for the terminal. Called by `usbd` with `USB` dropped.
+/// text for the terminal (dropped by the personality while a description
+/// grabs the keyboard). Called by `usbd` with `USB` dropped.
 pub fn input(events: &[(u8, u16, u16, i32)], text: &[u8]) {
     if events.is_empty() && text.is_empty() {
         return;

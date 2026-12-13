@@ -617,6 +617,76 @@ fn control_characters_from_the_keyboard_drive_the_line_discipline() {
 }
 
 #[test]
+fn a_keyboard_grab_keeps_typed_text_from_the_console_terminal() {
+    use crate::input::KEYBOARD;
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let buf = w.scratch(pid, 4096);
+    let ioc = |dir: u64, nr: u64, size: u64| dir << 30 | size << 16 | u64::from(b'E') << 8 | nr;
+    let grab = ioc(1, 0x90, 4);
+    w.l.attach_tty();
+    // The terminal's foreground group: a child that ^C would end.
+    let child = w.call(pid, nr::FORK, &[]) as Id;
+    let g = w.scratch(pid, 4096);
+    w.poke(pid, g, &(child as u32).to_le_bytes());
+    assert_eq!(w.call(pid, nr::IOCTL, &[0, 0x5410, g]), 0);
+    let fionread = |w: &mut World| {
+        assert_eq!(w.call(pid, nr::IOCTL, &[0, 0x541b, buf]), 0);
+        u32::from_le_bytes(w.peek(pid, buf, 4).try_into().unwrap())
+    };
+
+    // Half a line typed before the grab: discarded when it starts.
+    w.l.tty_input(&mut w.h, b"rm -rf");
+    let kbd = w.open(pid, "/dev/input/event0", O_NONBLOCK) as u64;
+    assert!(!w.l.keyboard_grabbed());
+    assert_eq!(w.call(pid, nr::IOCTL, &[kbd, grab, 1]), 0);
+    assert!(w.l.keyboard_grabbed());
+
+    // While grabbed: the key reaches the grabber, the terminal gets nothing:
+    // no echo, no line, no ^C to its foreground group, no ^D end of file.
+    w.h.console.clear();
+    w.l.input_event(&mut w.h, KEYBOARD, 1, 46, 1);
+    w.l.tty_input(&mut w.h, b"secret\n\x03\x04");
+    w.pump();
+    assert!(w.h.console.is_empty(), "echoed {:?}", String::from_utf8_lossy(&w.h.console));
+    assert_eq!(fionread(&mut w), 0, "the terminal holds nothing");
+    assert_eq!(w.sys(child, nr::GETPID, &[]), Out::Val(i64::from(child)), "^C reached the foreground group");
+    assert_eq!(w.call(pid, nr::READ, &[kbd, buf, 72]), 24, "the grabber has the key");
+
+    // Released: typed text reaches the terminal again, without what was
+    // half-typed before the grab or typed during it.
+    assert_eq!(w.call(pid, nr::IOCTL, &[kbd, grab, 0]), 0);
+    assert!(!w.l.keyboard_grabbed());
+    w.l.tty_input(&mut w.h, b"ls\n");
+    w.pump();
+    assert_eq!(w.call(pid, nr::READ, &[0, buf, 64]), 3);
+    assert_eq!(w.peek(pid, buf, 3), b"ls\n");
+
+    // A grab ends when its description closes...
+    assert_eq!(w.call(pid, nr::IOCTL, &[kbd, grab, 1]), 0);
+    assert_eq!(w.call(pid, nr::CLOSE, &[kbd]), 0);
+    assert!(!w.l.keyboard_grabbed());
+    // ...including when the grabbing process dies.
+    let grabber = w.call(pid, nr::FORK, &[]) as Id;
+    let k2 = w.open(grabber, "/dev/input/event0", O_NONBLOCK) as u64;
+    assert_eq!(w.call(grabber, nr::IOCTL, &[k2, grab, 1]), 0);
+    assert!(w.l.keyboard_grabbed());
+    w.exit(grabber, 139);
+    assert!(!w.l.keyboard_grabbed(), "a crashed grabber keeps no grab");
+    w.l.reap(grabber);
+
+    // ^C reaches the foreground group again.
+    w.l.tty_input(&mut w.h, &[3]);
+    w.pump();
+    assert_eq!(w.sys(child, nr::GETPID, &[]), Out::Exit);
+    assert_eq!(w.l.exit_status(child), Some(ExitStatus::Signal(2)), "SIGINT");
+    w.l.reap(child);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
 fn the_terminal_reports_the_console_grid_as_its_window_size() {
     const TIOCGWINSZ: u64 = 0x5413;
     const TIOCSWINSZ: u64 = 0x5414;

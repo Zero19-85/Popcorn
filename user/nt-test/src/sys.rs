@@ -30,6 +30,7 @@ pub type Errno = i32;
 pub const EINVAL: Errno = 22;
 
 mod nr {
+    pub const POLL: u64 = 7;
     pub const IOCTL: u64 = 16;
     pub const MMAP: u64 = 9;
     pub const MPROTECT: u64 = 10;
@@ -112,6 +113,29 @@ pub fn ioctl(fd: &impl AsRawFd, req: u32, buf: &mut [u8]) -> Result<u64, Errno> 
         return Err(EINVAL);
     }
     ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, u64::from(req), buf.as_mut_ptr() as u64, 0, 0, 0]))
+}
+
+/// `EVIOCGRAB` (`_IOW('E', 0x90, int)`) on an evdev node: `arg` is the
+/// value (grab or release), not a pointer.
+pub fn evdev_grab(fd: &impl AsRawFd, on: bool) -> Result<u64, Errno> {
+    ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, u64::from(ioc(1, b'E', 0x90, 4)), u64::from(on), 0, 0, 0]))
+}
+
+/// `TIOCSPGRP`: make process group `pgrp` the foreground group of the
+/// terminal `fd` (the kernel reads the `pid_t` it points to).
+pub fn set_foreground(fd: &impl AsRawFd, pgrp: i32) -> Result<u64, Errno> {
+    let id = pgrp.to_le_bytes();
+    ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, 0x5410, id.as_ptr() as u64, 0, 0, 0]))
+}
+
+/// Whether `fd` is readable right now (`poll` with a zero timeout; the
+/// kernel writes `revents` into the local `struct pollfd`).
+pub fn readable_now(fd: &impl AsRawFd) -> Result<bool, Errno> {
+    let mut p = [0u8; 8];
+    p[..4].copy_from_slice(&fd.as_raw_fd().to_le_bytes());
+    p[4..6].copy_from_slice(&1i16.to_le_bytes()); // POLLIN
+    let n = ret(raw(nr::POLL, [p.as_mut_ptr() as u64, 1, 0, 0, 0, 0]))?;
+    Ok(n > 0 && i16::from_le_bytes([p[6], p[7]]) & 1 != 0)
 }
 
 /// Lane `ENTER` (`_IO('P', 2)`): `arg` is a count, not a pointer.

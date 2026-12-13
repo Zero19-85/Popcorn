@@ -31,6 +31,12 @@
 //!   save file must hold exactly one clean pass. A canary (`DIR/canary`)
 //!   lives in memory and on disk: it must never leave in a bundle.
 //!
+//! * `nt-test grab`: `EVIOCGRAB` on `/dev/input/event0` with this process
+//!   the console terminal's foreground group: the keys the harness types
+//!   (`hi!` + Enter, then Ctrl+C and Ctrl+D) arrive as evdev events only;
+//!   the terminal has nothing to read (no line, no end of file) and `^C`
+//!   ends no one.
+//!
 //! Exit code 0 when every check passed; failures print `nt-test: FAIL ...`.
 
 #![deny(unsafe_code)]
@@ -68,9 +74,10 @@ fn main() -> ExitCode {
         Some("lanes") => lanes(args.get(2).is_some_and(|a| a == "ro")),
         Some("adapt") => adapt(args.get(2).map_or("/var/adapt", String::as_str)),
         Some("shared") => shared(),
+        Some("grab") => grab(),
         Some("shared-child") => shared_child(args.get(2).map_or("-", String::as_str)),
         _ => {
-            println!("usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared");
+            println!("usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab");
             Err(())
         }
     };
@@ -910,5 +917,68 @@ fn shared_child(path: &str) -> R {
     };
     check!(map.is_ok(), "child mmap: {:?}", map.err());
     map.unwrap().words()[3].store(CHILD_MARK, Ordering::SeqCst);
+    Ok(())
+}
+
+// ---- keyboard grab ------------------------------------------------------------------
+
+/// Keys pressed on the grabbed keyboard (`EV_KEY` value 1) until `last` was
+/// pressed or `ms` passed.
+fn presses(kbd: &mut std::fs::File, last: u16, ms: u64) -> Vec<u16> {
+    use std::io::Read;
+    let mut keys = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+    let mut e = [0u8; 24];
+    while std::time::Instant::now() < deadline {
+        match kbd.read(&mut e) {
+            Ok(24) => {
+                let (ty, code, value) = (
+                    u16::from_le_bytes([e[16], e[17]]),
+                    u16::from_le_bytes([e[18], e[19]]),
+                    i32::from_le_bytes([e[20], e[21], e[22], e[23]]),
+                );
+                if ty == 1 && value == 1 {
+                    keys.push(code);
+                    if code == last {
+                        break;
+                    }
+                }
+            }
+            _ => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    keys
+}
+
+fn grab() -> R {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let stdin = std::io::stdin();
+    let kbd = OpenOptions::new().read(true).custom_flags(0o4000).open("/dev/input/event0");
+    check!(kbd.is_ok(), "open /dev/input/event0: {:?}", kbd.err());
+    let mut kbd = kbd.unwrap();
+    let r = sys::evdev_grab(&kbd, true);
+    check!(r.is_ok(), "EVIOCGRAB: {r:?}");
+    let r = sys::set_foreground(&stdin, std::process::id() as i32);
+    check!(r.is_ok(), "TIOCSPGRP: {r:?}");
+    println!("nt-test-grab: ready for input, run (keyboard grabbed)");
+    let _ = std::io::stdout().flush();
+    let keys = presses(&mut kbd, 28, 10_000);
+    check!(keys == [35, 23, 42, 2, 28], "evdev keys {keys:?}, expected h i shift 1 enter");
+    thread::sleep(Duration::from_millis(300));
+    let r = sys::readable_now(&stdin);
+    check!(r == Ok(false), "the console terminal got the grabbed keys: readable {r:?}");
+    println!("nt-test-grab: ready for control keys (keyboard grabbed)");
+    let _ = std::io::stdout().flush();
+    let keys = presses(&mut kbd, 32, 10_000);
+    check!(keys == [29, 46, 29, 32], "evdev keys {keys:?}, expected ctrl c ctrl d");
+    thread::sleep(Duration::from_millis(300));
+    let r = sys::readable_now(&stdin);
+    check!(r == Ok(false), "^D reached the console terminal: readable {r:?}");
+    let r = sys::evdev_grab(&kbd, false);
+    check!(r.is_ok(), "EVIOCGRAB(0): {r:?}");
+    println!(
+        "nt-test: grab: keys [35, 23, 42, 2, 28] and Ctrl+C, Ctrl+D read from the grabbed evdev node only; the terminal read nothing and ^C ended no one"
+    );
     Ok(())
 }

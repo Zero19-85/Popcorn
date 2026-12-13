@@ -11,7 +11,12 @@
 //!   keys, relative axes, LEDs...), `EVIOCGKEY` (keys held now),
 //!   `EVIOCGRAB` (one grabbing description gets the device's events
 //!   exclusively) and `EVIOCSCLOCKID`. Opening needs READ on the process's
-//!   `Object::Input` capability.
+//!   `Object::Input` capability. While a description grabs the keyboard,
+//!   typed text does not reach the console terminal either (as on Linux,
+//!   where a grabbed device no longer feeds the VT): no line, no echo, no
+//!   `^C`. Starting the grab discards a half-typed line; the terminal gets
+//!   text again once the grab is released or its description closes
+//!   (including when its process dies).
 //! * **The console terminal** (stdin of every process, `/dev/tty`,
 //!   `/dev/console`): keyboard text (ASCII / UTF-8 from the USB keyboard)
 //!   goes through a small line discipline. Canonical mode (the default)
@@ -277,6 +282,12 @@ impl<S: UserSpace> Linux<S> {
         self.input.tty.attached
     }
 
+    /// Whether a description grabs the keyboard (`EVIOCGRAB` on
+    /// `/dev/input/event0`): typed text is then the grabber's alone.
+    pub fn keyboard_grabbed(&self) -> bool {
+        self.input.grab[usize::from(KEYBOARD)].is_some()
+    }
+
     /// The console's grid (the framebuffer console's rows and columns and
     /// their size in pixels), reported by `TIOCGWINSZ` until a program sets
     /// another with `TIOCSWINSZ`. Never called on a serial-only boot: 80x25.
@@ -319,8 +330,14 @@ impl<S: UserSpace> Linux<S> {
         self.wake_all(woken);
     }
 
-    /// Typed text (UTF-8) for the console terminal.
+    /// Typed text (UTF-8) for the console terminal. Dropped while a
+    /// description grabs the keyboard ([`Linux::keyboard_grabbed`]): the
+    /// grabber reads it from evdev, and it must neither collect in the
+    /// terminal's line nor signal the terminal's foreground group.
     pub fn tty_input<H: Host<Space = S>>(&mut self, host: &mut H, bytes: &[u8]) {
+        if self.keyboard_grabbed() {
+            return;
+        }
         let mut echo = Vec::new();
         let mut interrupt = false;
         {
@@ -518,8 +535,13 @@ impl<S: UserSpace> Linux<S> {
                 let g = &mut self.input.grab[usize::from(dev)];
                 match (on, *g) {
                     (true, Some(o)) if o != file => Err(EBUSY),
-                    (true, _) => {
+                    (true, g0) => {
                         *g = Some(file);
+                        if dev == KEYBOARD && g0.is_none() {
+                            // Text typed just before the grab must not run
+                            // later: drop the half-typed line.
+                            self.input.tty.line.clear();
+                        }
                         Ok(Ret::Val(0))
                     }
                     (false, Some(o)) if o == file => {

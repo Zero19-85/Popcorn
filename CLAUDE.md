@@ -722,7 +722,8 @@ user/linux-test         static musl multi-call test program (init, sh, suite, dr
 user/nt-test            static musl Ring-3 test of the Windows primitives (ntsync stress, SUD -> SIGSYS ->
                         rt_sigreturn, per-thread GS TEBs, block + GPU lanes, `adapt DIR`: native Win32 fast
                         paths + a game loop calling a missing XInput symbol, `shared`: MAP_SHARED file +
-                        memfd coherence across processes and write-back); the one unsafe user program
+                        memfd coherence across processes and write-back, `grab`: EVIOCGRAB keeps typed
+                        keys, ^C and ^D from the console terminal); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
 xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test for x86_64-unknown-linux-musl and writes
@@ -851,7 +852,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # grid, Ctrl+C ends a foreground child with SIGINT (^C echoed) and Ctrl+D gives
                                # EOF; a GOP scanout held 300 ms while kernel writers on 2 other CPUs keep the
                                # console draining a backlog: the framebuffer stays the client's picture pixel
-                               # for pixel, and turning the scanout off repaints the console; `nt-test shared` =
+                               # for pixel, and turning the scanout off repaints the console; `nt-test grab`:
+                               # with event0 grabbed, the injected text, Ctrl+C and Ctrl+D arrive as evdev
+                               # events only (the terminal reads nothing, ^C ends no one); `nt-test shared` =
                                # MAP_SHARED file + memfd coherence and write-back; 3 runs, zero leaks),
                                # reboot (lxtest reboot: EPERM without the power capability, then a real
                                # restart: volume committed, reset register; QEMU -no-reboot exits 0),
@@ -983,7 +986,11 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   `Linux::shm_residue()` must be `(0, 0)` once every process is gone.
 - **Input** (`linux-abi/input.rs`): `/dev/input/event0` (keyboard) and `event1` (mouse), char
   13:64/65, gated by `Object::Input` READ at open: 24-byte `input_event` reads (per-description
-  queues of 1024), epoll, `EVIOCGVERSION/ID/NAME/PHYS/UNIQ/PROP/BIT/KEY/LED/GRAB/SCLOCKID`. The
+  queues of 1024), epoll, `EVIOCGVERSION/ID/NAME/PHYS/UNIQ/PROP/BIT/KEY/LED/GRAB/SCLOCKID`. While a
+  description grabs the keyboard (`EVIOCGRAB` on event0; `Linux::keyboard_grabbed`) typed text never
+  reaches the terminal (no line, no echo, no ^C/^D) and the kernel's after-init key echo is off; the
+  grab starts by discarding a half-typed line and ends on `EVIOCGRAB 0` or when its description
+  closes (its process dying included). The
   terminal (`/dev/tty`, stdin of console processes): until a keyboard is attached
   (`Linux::attach_tty`) stdin reads EOF; then a line discipline (canonical with ICRNL/ECHO/ERASE/
   KILL/EOF, or raw), non-blocking reads, TCGETS/TCSETS*/TCFLSH/TIOCGWINSZ/TIOCSWINSZ/TIOCGPGRP/

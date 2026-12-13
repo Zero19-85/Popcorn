@@ -11,7 +11,9 @@
 //! writers on two other CPUs keep the console draining a backlog (one
 //! holds the drain token while the other appends, as a boot log does): the
 //! framebuffer must stay the client's picture, pixel for pixel, and giving
-//! it back must repaint the console.
+//! it back must repaint the console. `nt-test grab` then grabs the keyboard
+//! as the terminal's foreground group: the injected keys (text, Ctrl+C,
+//! Ctrl+D) must reach it through evdev only.
 //! Three runs; the third must leave every count as the second.
 
 #![cfg_attr(not(all(feature = "selftest-desktop", feature = "selftest-reboot")), allow(dead_code))]
@@ -197,6 +199,7 @@ fn one_run(run: u32) {
     let n = alloc::format!("{run}");
     run_one(run, "/bin/lxtest", &["lxtest", "desktop", &n]);
     screen(run);
+    run_one(run, "/bin/nt-test", &["nt-test", "grab"]);
     run_one(run, "/bin/nt-test", &["nt-test", "shared"]);
     let snap = linux::snapshot().expect("personality");
     assert_eq!(
