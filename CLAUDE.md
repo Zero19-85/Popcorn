@@ -823,7 +823,8 @@ cargo xtask disk [PATH]        # build user/linux-test + user/nt-test, write tar
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
                                # PopcornFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
-                               # PIE + interpreter, demand-paged programs + file mappings (an 80 MiB program,
+                               # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
+                               # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
                                # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, fault signals (every vector, si_code, nesting,
@@ -869,7 +870,8 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # AMD-Vi: MSI-X controlq, rogue DMA blocked + logged, `lxtest drm` from Ring 3
                                # 3x with zero leaks, QMP screendump of gpu0 checked pixel for pixel),
                                # linux/linux-amd/linux-4level (Linux userland image under VT-d/AMD-Vi:
-                               # /sbin/init run twice, refusals, zero-leak accounting, `lxtest cputime`:
+                               # /sbin/init run twice (its programs' read-only pages prefilled at exec),
+                               # refusals, zero-leak accounting, `lxtest cputime`:
                                # a 2 s spin's own ticks vs wall clock and CLOCK_PROCESS_CPUTIME_ID,
                                # /proc/stat sums, per-CPU elapsed, idle other CPUs; the suite's eventfd/
                                # timerfd wake-ups and a thread stack overflow caught by Rust's SIGSEGV
@@ -1108,7 +1110,12 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     chunk (`CHUNK` = PopcornFS's extent size), and the bytes of writable segments, which are
     populated at once. Read-only segments become *pieces* of an `Arc<Backing>` (the personality's
     own READ handle, the object, the size and, for programs, the chunk digests: the image is
-    **pinned**) and are filled on demand.
+    **pinned**) and are filled on demand. A program (or interpreter) of at most `PREFILL_MAX` =
+    2 MiB keeps its stream buffers (never one larger than 1 MiB) and installs those pages at exec
+    instead (`Mm::prefill`: the bytes just measured, clean pages with their area's permissions, no
+    fill job), so a small program is read once; best effort: a page it cannot install (no memory,
+    `MAX_CLEAN`) is left to demand paging, never marked failed. `fork` children still fill the
+    clean pages they touch.
   - Fills are jobs (the volume needs `STORAGE`, never under `LINUX`): a Ring-3 fault returns
     `Dispatch::Job` and the kernel takes the fault again after `job_done`; a kernel copy
     (`copy_in`) answers the internal `EFILL`, the memory records what it wants, and the dispatcher
@@ -1134,7 +1141,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     (self-contained images, no format change).
   - The last holder of a backing closes its handle in `Deferred::run`;
     `Linux::backing_residue()` must be 0 once every process is gone (the self-tests check the
-    kernel snapshot's `backings`). Stats: `file_fills`, `fill_errors`.
+    kernel snapshot's `backings`). Stats: `file_fills`, `fill_errors`, `prefilled_pages`.
 - **File modes and ownership** (`files.rs` `chmod_path` / `chmod_fd`, PopcornFS `set_mode`): permission
   bits (`0o7777`) are stored per inode; a file `open(O_CREAT)` creates and a directory `mkdir` creates
   get `mode & ~umask`; never-set inodes report the defaults (files and directories `0o755`).

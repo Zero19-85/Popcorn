@@ -342,6 +342,10 @@ pub struct Stats {
     pub file_fills: u64,
     /// Fills that failed (I/O error, a program changed since it was measured).
     pub fill_errors: u64,
+    /// Read-only program pages installed at `execve` from the bytes it
+    /// measured (programs of at most [`PREFILL_MAX`](crate::jobs::PREFILL_MAX)
+    /// bytes), without a fill.
+    pub prefilled_pages: u64,
     /// Processes killed by faults or signals.
     pub kills: u64,
     /// System calls redirected to a `SIGSYS` handler (Syscall User Dispatch).
@@ -674,6 +678,10 @@ pub struct Linux<S: UserSpace> {
     pub(crate) deferred: Deferred<S>,
     /// Backings alive (leak accounting: [`Linux::backing_residue`]).
     pub(crate) tally: crate::mm::Tally,
+    /// Whether `execve` installs the read-only pages of small programs at
+    /// once ([`PREFILL_MAX`](crate::jobs::PREFILL_MAX)). Always on; host
+    /// tests turn it off to exercise demand paging on small programs.
+    pub(crate) prefill: bool,
     /// Job logs of calls in progress, by thread (0: kernel callers).
     pub(crate) logs: BTreeMap<Id, JobLog<S>>,
     /// Whose call is being dispatched (the thread; 0: a kernel caller).
@@ -747,6 +755,7 @@ impl<S: UserSpace> Linux<S> {
             effects: Effects::default(),
             deferred: Deferred::default(),
             tally: crate::mm::Tally::default(),
+            prefill: true,
             logs: BTreeMap::new(),
             caller: 0,
             stats: Stats::default(),
@@ -1112,6 +1121,7 @@ impl<S: UserSpace> Linux<S> {
             path: path.into(),
             argv: argv.iter().map(|s| s.as_bytes().to_vec()).collect(),
             envp: envp.iter().map(|s| s.as_bytes().to_vec()).collect(),
+            prefill: self.prefill,
         };
         let loaded = self.load_job(job)?;
         let pid = self.alloc_id();
@@ -1192,6 +1202,7 @@ impl<S: UserSpace> Linux<S> {
             proc.fds.insert(fd, Fd { file: console, cloexec: false });
         }
         self.procs.insert(pid, proc);
+        self.stats.prefilled_pages += loaded.mm.prefilled;
         let mm = self.install_mm(loaded.mm);
         let p = self.procs.get_mut(&pid).expect("inserted");
         p.mm = mm;

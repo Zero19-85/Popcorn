@@ -15,9 +15,11 @@
 //!   fills them again) and are dropped rather than parked by
 //!   `PROT_NONE`. A program's backing is **pinned**: its 64 KiB chunks were
 //!   hashed when it was measured, and a fill that reads anything else fails
-//!   (`SIGBUS`). Writable pages with file bytes are filled eagerly
-//!   (`.data`), and `mprotect` adding write fills a range first, so a
-//!   kernel write into user memory never needs a fill.
+//!   (`SIGBUS`). A small program's read-only pages are installed at exec
+//!   from the bytes just measured ([`Mm::prefill`]), as clean pages too.
+//!   Writable pages with file bytes are filled eagerly (`.data`), and
+//!   `mprotect` adding write fills a range first, so a kernel write into
+//!   user memory never needs a fill.
 //! * **W^X is strict**: no area or page is ever writable and executable;
 //!   `mmap`/`mprotect` asking for both fail with `EACCES`, and the frame's
 //!   user mappings cannot express RWX anyway.
@@ -373,6 +375,9 @@ pub struct Mm<S: UserSpace> {
     pub demand_faults: u64,
     /// Pages filled from a backing.
     pub file_fills: u64,
+    /// Read-only file pages installed by [`prefill`](Self::prefill) (from
+    /// the bytes `execve` measured, without a fill job).
+    pub prefilled: u64,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Mm<S> {
@@ -421,6 +426,7 @@ impl<S: UserSpace> Mm<S> {
             peak_pages: 0,
             demand_faults: 0,
             file_fills: 0,
+            prefilled: 0,
         }
     }
 
@@ -741,6 +747,48 @@ impl<S: UserSpace> Mm<S> {
                 }
             }
         }
+    }
+
+    /// Fill the read-only pages of `[start, end)` that `backing` holds the
+    /// bytes of now, from `chunk(c)` (the file's [`CHUNK`] `c`, as `execve`
+    /// just read and measured it: no job, no second read of the volume).
+    /// They become clean pages like those of a demand fill, with their
+    /// area's permissions. Best effort: a page that cannot be installed (no
+    /// memory, [`MAX_CLEAN`]) or a chunk `chunk` does not have ends it, and
+    /// what is left is filled on demand (never marked failed). Returns the
+    /// pages installed.
+    pub fn prefill<'a>(
+        &mut self,
+        start: u64,
+        end: u64,
+        backing: &Arc<Backing>,
+        chunk: impl Fn(u64) -> Option<&'a [u8]>,
+    ) -> usize {
+        let mut installed = 0;
+        let mut from = page_down(start);
+        while let Some(req) = self.unfilled_in(from, end, Some(backing.obj)) {
+            if req.handle != backing.handle {
+                break;
+            }
+            let Ok(data) = req.compose(|c| chunk(c).map(<[u8]>::to_vec).ok_or(EIO)) else { break };
+            for (i, (va, _)) in req.pages.iter().enumerate() {
+                let prot = match self.vma(*va) {
+                    Some((_, v)) => v.prot,
+                    None => return installed,
+                };
+                // Writable pages hold their bytes already; PROT_NONE ones
+                // are left to a later fill.
+                if prot.readable() && !prot.contains(Prot::WRITE) {
+                    if self.populate_clean(*va, prot, &data[i * PAGE as usize..][..PAGE as usize]).is_err() {
+                        return installed;
+                    }
+                    installed += 1;
+                    self.prefilled += 1;
+                }
+            }
+            from = req.pages.last().map_or(end, |(va, _)| va + PAGE);
+        }
+        installed
     }
 
     /// A page of `[start, end)` that still needs file bytes: its fill.

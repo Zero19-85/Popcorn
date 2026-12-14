@@ -148,6 +148,17 @@ fn run_init(run: u32) {
         d(|s| s.blocks),
         d(|s| s.kills),
     );
+    // Small programs (`/sbin/init`, `/bin/sh`, ...) are read once: their
+    // read-only pages come from the bytes execve measured, not fill jobs.
+    let (prefilled, fills, errors) = (d(|s| s.prefilled_pages), d(|s| s.file_fills), d(|s| s.fill_errors));
+    assert!(prefilled > 0, "selftest: linux run {run}: no program page prefilled at exec");
+    assert_eq!(errors, 0, "selftest: linux run {run}: {errors} fills failed");
+    kprintln!(
+        "selftest: linux run {}: {} read-only program pages prefilled at exec, {} page fills, none failed",
+        run,
+        prefilled,
+        fills
+    );
     kprintln!(
         "selftest: linux scheduler: {} wake-ups, {} steals by idle CPUs",
         sched1.wakeups - sched0.wakeups,
@@ -278,10 +289,12 @@ fn big() {
         let fills = snap.stats.file_fills - before.file_fills;
         let errors = snap.stats.fill_errors - before.fill_errors;
         assert_eq!(errors, 0, "selftest: ntbig fills failed in run {run}");
+        let prefilled = snap.stats.prefilled_pages - before.prefilled_pages;
+        assert_eq!(prefilled, 0, "selftest: ntbig run {run}: a 128 MiB program was prefilled");
         // Two images of 2048 windows each: a run reads a small part.
         assert!(fills > 0 && fills < 512, "selftest: ntbig run {run}: {fills} fills");
         kprintln!(
-            "selftest: big run {}: ntbig big (128 MiB program) exit 0 in {} ms; {} page fills of 64 KiB, none failed, no backing left",
+            "selftest: big run {}: ntbig big (128 MiB program) exit 0 in {} ms; {} page fills of 64 KiB, none failed, nothing prefilled, no backing left",
             run,
             (platform::now_ns() - start) / 1_000_000,
             fills

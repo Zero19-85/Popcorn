@@ -197,6 +197,10 @@ pub(crate) struct LoadJob {
     pub path: String,
     pub argv: Vec<Vec<u8>>,
     pub envp: Vec<Vec<u8>>,
+    /// Install the read-only pages of a program of at most [`PREFILL_MAX`]
+    /// bytes at once (the personality's `prefill` switch: always on but in
+    /// host tests of demand paging).
+    pub prefill: bool,
 }
 
 /// GPU work: one call into the KMS core, under the GPU lock.
@@ -916,6 +920,42 @@ fn open_file<D: popcorn_fs::BlockDevice>(
 pub const MAX_PROGRAM: u64 = 1 << 30;
 /// Bytes read per volume call while a program is measured.
 const STREAM: usize = 1 << 20;
+/// Largest program (or interpreter) whose read-only pages `execve` installs
+/// at once, from the bytes it just read and measured, instead of filling
+/// them on demand: a small program is read once, not twice. Larger ones
+/// stay demand-paged (their pages are only filled where they are touched).
+pub const PREFILL_MAX: u64 = 2 << 20;
+const _: () = assert!((STREAM as u64).is_multiple_of(CHUNK), "a chunk never spans two stream reads");
+
+/// A program read for loading: its backing, its SHA-256 and, for a program
+/// of at most [`PREFILL_MAX`] bytes, the bytes read (one buffer per
+/// [`STREAM`]).
+struct Streamed {
+    backing: Arc<Backing>,
+    digest: [u8; 32],
+    bytes: Option<Vec<Vec<u8>>>,
+}
+
+impl Streamed {
+    /// The file's [`CHUNK`] `c`, if the bytes were kept.
+    fn chunk(&self, c: u64) -> Option<&[u8]> {
+        let bytes = self.bytes.as_ref()?;
+        let at = c.checked_mul(CHUNK)?;
+        let buf = bytes.get((at / STREAM as u64) as usize)?;
+        let lo = (at % STREAM as u64) as usize;
+        buf.get(lo..(lo + CHUNK as usize).min(buf.len()))
+    }
+
+    /// Back `img`'s segments with this program and, if its bytes were kept,
+    /// install its read-only pages now ([`Mm::prefill`]).
+    fn back<S: UserSpace>(&self, img: &elf::Image, mm: &mut Mm<S>) {
+        mm.back_segments(img, &self.backing);
+        if self.bytes.is_some() {
+            let start = img.segments.iter().map(|s| s.vaddr).min().unwrap_or(0);
+            mm.prefill(start, img.end(), &self.backing, |c| self.chunk(c));
+        }
+    }
+}
 
 /// A program opened for loading: the personality's read handle (kept as
 /// the image's backing), its object and size, and its first bytes.
@@ -984,20 +1024,26 @@ fn open_program<H: Host>(host: &mut H, agent: AgentId, vol: Option<CapId>, path:
 /// Read program `p` once, start to end: its SHA-256 (the measurement), the
 /// BLAKE3 of every chunk (what its pages must be filled with from now on),
 /// and the bytes of its writable pages into `mm`. Returns the backing that
-/// pins it and the digest.
+/// pins it and the digest, and keeps the bytes of a program of at most
+/// [`PREFILL_MAX`] bytes (no buffer larger than a [`STREAM`], as when they
+/// are not kept).
 fn stream_program<S: UserSpace, H: Host<Space = S>>(
     host: &mut H,
     p: &Program,
     img: &elf::Image,
     mm: &mut Mm<S>,
     tally: &Tally,
-) -> Result<(Arc<Backing>, [u8; 32]), Errno> {
+    prefill: bool,
+) -> Result<Streamed, Errno> {
+    let keep = prefill && p.size <= PREFILL_MAX;
     let mut sha = popcorn_crypto::sha2::Sha256::new();
     let mut digests = Vec::with_capacity(p.size.div_ceil(CHUNK) as usize);
-    let mut buf = alloc::vec![0u8; STREAM.min(p.size as usize)];
+    let mut kept = Vec::new();
+    let mut spare = if keep { Vec::new() } else { alloc::vec![0u8; STREAM.min(p.size as usize)] };
     let mut off = 0u64;
     while off < p.size {
         let n = ((p.size - off) as usize).min(STREAM);
+        let mut buf = if keep { alloc::vec![0u8; n] } else { core::mem::take(&mut spare) };
         let chunk = &mut buf[..n];
         host.fs(|v, r| read_exact(v, r, p.agent, p.cap, off, chunk)).ok_or(EIO)??;
         // The headers were parsed from the first read: the bytes measured
@@ -1011,6 +1057,11 @@ fn stream_program<S: UserSpace, H: Host<Space = S>>(
         }
         mm.write_segments(img, off, chunk)?;
         off += n as u64;
+        if keep {
+            kept.push(buf);
+        } else {
+            spare = buf;
+        }
     }
     let backing = Backing {
         obj: p.obj,
@@ -1019,7 +1070,7 @@ fn stream_program<S: UserSpace, H: Host<Space = S>>(
         digests: Some(digests),
         ticket: tally.ticket(),
     };
-    Ok((Arc::new(backing), sha.finalize()))
+    Ok(Streamed { backing: Arc::new(backing), digest: sha.finalize(), bytes: keep.then_some(kept) })
 }
 
 /// Load `path` (following one `#!` line) into a fresh address space.
@@ -1154,14 +1205,18 @@ fn load_into<S: UserSpace, H: Host<Space = S>>(
     interp: Option<&(String, elf::Image, Program)>,
 ) -> Result<(UserContext, [u8; 32]), Errno> {
     mm.load_image(img)?;
-    let (backing, digest) = stream_program(host, prog, img, mm, tally)?;
-    mm.back_segments(img, &backing);
+    let streamed = stream_program(host, prog, img, mm, tally, j.prefill)?;
+    streamed.back(img, mm);
+    let digest = streamed.digest;
+    drop(streamed);
     let (base, start) = match interp {
         Some((ipath, iimg, iprog)) => {
             // Overlap with the program is refused (EEXIST -> ENOEXEC).
             mm.load_segments(iimg).map_err(|_| ENOEXEC)?;
-            let (ibacking, idigest) = stream_program(host, iprog, iimg, mm, tally)?;
-            mm.back_segments(iimg, &ibacking);
+            let istreamed = stream_program(host, iprog, iimg, mm, tally, j.prefill)?;
+            istreamed.back(iimg, mm);
+            let idigest = istreamed.digest;
+            drop(istreamed);
             host.attest(|a| a.measure_program(ipath, &idigest));
             (iimg.bias, iimg.entry)
         }

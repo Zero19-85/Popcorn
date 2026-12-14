@@ -2936,6 +2936,8 @@ mod checkpoints {
     #[test]
     fn a_frozen_process_is_captured_rewound_and_forked() {
         let mut w = world();
+        // Small programs are prefilled at exec: this is about demand paging.
+        w.l.prefill = false;
         let pid = w.start("/bin/prog", &["prog"], rw());
         let mem = w.scratch(pid, 8 * 4096);
         let (word, stack) = (mem, mem + 8 * 4096);

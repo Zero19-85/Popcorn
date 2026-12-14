@@ -216,6 +216,8 @@ fn fork_refills_clean_pages_and_copies_private_ones() {
 #[test]
 fn a_changed_program_is_refused_at_its_next_fill() {
     let mut w = world();
+    // Small programs are prefilled at exec: this is about demand paging.
+    w.l.prefill = false;
     let pid = w.start("/bin/prog", &["prog"], rw());
     // While it runs, the file cannot be opened for writing or truncated.
     assert_eq!(w.open(pid, "/bin/prog", O_WRONLY), -ETXTBSY);
@@ -264,6 +266,8 @@ fn a_changed_program_is_refused_at_its_next_fill() {
 #[test]
 fn unlink_and_rename_over_keep_what_is_mapped() {
     let mut w = world();
+    // Small programs are prefilled at exec: this is about demand paging.
+    w.l.prefill = false;
     let pid = w.start("/bin/prog", &["prog"], rw());
     assert!(w.l.mm(pid).unwrap().unfilled_pages() > 0);
     // Replace the program by renaming another file over it (an update).
@@ -353,6 +357,174 @@ fn programs_over_1_gib_are_refused() {
     let argv = w.scratch(pid, 4096);
     w.poke(pid, argv, &path.to_le_bytes());
     assert_eq!(w.call(pid, nr::EXECVE, &[path, argv, 0]), -ENOMEM);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+/// A small static program of exactly `size` bytes at `path`: headers (r--),
+/// text (r-x, 0x900 bytes) and `.rodata` (r--) sharing the text's last page
+/// (an unaligned segment start), and 0x123 bytes of `.data` (rw-) on a page
+/// of their own. The bytes are periodic per 64 KiB (PopcornFS stores one
+/// extent for most of them). Returns the file and where `.data` lives.
+fn put_sized(w: &mut World, path: &str, size: u64) -> (Vec<u8>, u64) {
+    let data_off = size - DATA_FILESZ;
+    let data_va = 0x40_0000 + data_off + PAGE;
+    let head = crate::elf::build(
+        2,
+        ENTRY,
+        &[
+            (1, 4, 0, 0x40_0000, 0x200, 0x200),
+            (1, 5, 0x1000, 0x40_1000, 0x900, 0x900),
+            (1, 4, 0x1900, 0x40_1900, data_off - 0x1900, data_off - 0x1900),
+            (1, 6, data_off, data_va, DATA_FILESZ, 0x2000),
+            (0x6474_e551, 6, 0, 0, 0, 0),
+        ],
+    );
+    let mut file: Vec<u8> = (0..size).map(|i| ((i % CHUNK) % 251) as u8 ^ 0x33).collect();
+    file[..0x200].copy_from_slice(&head[..0x200]);
+    let root = w.l.cfg.vol.unwrap();
+    let me = w.me;
+    let reg = &mut w.h.reg;
+    let vol = w.h.vol.as_mut().unwrap();
+    let f = vol.open(reg, me, root, path, open::WRITE | open::CREATE | open::TRUNCATE).unwrap();
+    for (i, piece) in file.chunks(CHUNK as usize).enumerate() {
+        vol.write(reg, me, f, i as u64 * CHUNK, piece).unwrap();
+    }
+    reg.delete(me, f).unwrap();
+    vol.sync(reg, me, root).unwrap();
+    (file, data_va)
+}
+
+/// Read-only pages with file bytes of a [`put_sized`] program: the headers'
+/// page, then the text's through the last `.rodata` page.
+fn sized_ro_pages(size: u64) -> usize {
+    let last = page_down(0x40_0000 + size - DATA_FILESZ - 1);
+    1 + ((last - ENTRY) / PAGE + 1) as usize
+}
+
+#[test]
+fn small_programs_are_prefilled_from_the_execve_read() {
+    let mut w = world();
+    let size = 300 << 10;
+    let (file, data_va) = put_sized(&mut w, "/bin/small", size);
+    let ro = sized_ro_pages(size);
+    let pid = w.start("/bin/small", &["small"], rw());
+    // Every read-only page is in, filled from the bytes execve measured:
+    // no fill job, nothing left to fill.
+    assert_eq!(w.l.stats().file_fills, 0, "no fill job");
+    assert_eq!(w.l.stats().prefilled_pages, ro as u64);
+    let m = w.l.mm(pid).unwrap();
+    assert_eq!((m.clean_pages(), m.prefilled), (ro, ro as u64), "clean pages, charged as clean");
+    assert_eq!(m.unfilled_pages(), 0);
+    let private = m.private_pages();
+    // W^X: the pages carry their segment's permissions; the text page
+    // shared with .rodata is r-x, never writable.
+    assert_eq!(m.page_prot(0x40_0000), Some(Prot::READ));
+    assert_eq!(m.page_prot(ENTRY), Some(Prot::READ.union(Prot::EXEC)));
+    assert_eq!(m.page_prot(ENTRY + PAGE), Some(Prot::READ));
+    assert_eq!(m.page_prot(page_down(data_va)), Some(Prot::RW), ".data stays private");
+    let mut va = 0x40_0000;
+    while va < page_down(data_va) {
+        if let Some(p) = m.page_prot(va) {
+            assert!(!p.contains(Prot::WRITE) && !p.is_wx(), "{va:#x}: {p:?}");
+        }
+        va += PAGE;
+    }
+    // The bytes are the file's, the shared page included; reading them
+    // needs no fill.
+    let ro_end = 0x40_0000 + size - DATA_FILESZ;
+    assert_eq!(w.peek(pid, 0x40_0000, 0x200), file[..0x200]);
+    assert_eq!(w.peek(pid, ENTRY, (ro_end - ENTRY) as usize), file[0x1000..(size - DATA_FILESZ) as usize]);
+    assert_eq!(w.peek(pid, data_va, DATA_FILESZ as usize), file[(size - DATA_FILESZ) as usize..]);
+    let mut c = w.ctx[&pid].clone();
+    assert_eq!(w.fault_on(pid, &mut c, 14, 0x14, ENTRY + 0x10), Step::Resume, "a fetch from text");
+    assert_eq!(w.l.stats().file_fills, 0, "still no fill job");
+    // The same program demand-paged has exactly as many private pages.
+    w.l.prefill = false;
+    let lazy = w.start("/bin/small", &["small"], rw());
+    w.l.prefill = true;
+    let m = w.l.mm(lazy).unwrap();
+    assert_eq!((m.clean_pages(), m.private_pages()), (0, private), "prefilled pages are clean, not private");
+    assert_eq!(m.unfilled_pages(), ro);
+    // fork: clean pages are not copied; the child fills what it touches
+    // from the program's pinned backing, checked against its digests.
+    let child = w.call(pid, nr::FORK, &[]) as Id;
+    assert_eq!(w.l.mm(child).unwrap().clean_pages(), 0, "clean pages are not copied");
+    assert_eq!(w.l.mm(pid).unwrap().clean_pages(), ro, "the parent keeps its own");
+    let at = 0x40_0000 + 0x2_0123;
+    assert_eq!(w.peek(child, at, 32), file[0x2_0123..0x2_0143], "the child fills from the backing");
+    assert_eq!(w.l.stats().file_fills, 1);
+    // An exec of it through execve(2) prefills as well.
+    let path = w.cstr(child, "/bin/small");
+    let argv = w.scratch(child, 4096);
+    w.poke(child, argv, &path.to_le_bytes());
+    assert_eq!(w.call(child, nr::EXECVE, &[path, argv, 0]), 0);
+    assert_eq!(w.l.stats().prefilled_pages, 2 * ro as u64);
+    assert_eq!(w.l.mm(child).unwrap().unfilled_pages(), 0);
+    assert_eq!(w.l.stats().file_fills, 1, "execve read it once more, as before, and filled nothing");
+    for p in [pid, lazy, child] {
+        w.exit(p, 0);
+        w.l.reap(p);
+    }
+    assert_eq!(w.l.backing_residue(), 0);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn programs_up_to_2_mib_are_prefilled_larger_ones_demand_paged() {
+    assert_eq!(crate::jobs::PREFILL_MAX, 2 << 20, "2 MiB");
+    let mut w = world();
+    let max = crate::jobs::PREFILL_MAX;
+    let (_, _) = put_sized(&mut w, "/bin/at", max);
+    let (over, _) = put_sized(&mut w, "/bin/over", max + 1);
+    // Exactly 2 MiB (two stream reads): every read-only page in at exec.
+    let at = w.start("/bin/at", &["at"], rw());
+    let m = w.l.mm(at).unwrap();
+    assert_eq!((m.clean_pages(), m.unfilled_pages()), (sized_ro_pages(max), 0));
+    assert_eq!(w.l.stats().file_fills, 0);
+    // One byte more: demand-paged, nothing read-only populated.
+    let before = w.l.stats().prefilled_pages;
+    let pid = w.start("/bin/over", &["over"], rw());
+    let m = w.l.mm(pid).unwrap();
+    assert_eq!(m.clean_pages(), 0);
+    assert_eq!(m.unfilled_pages(), sized_ro_pages(max + 1));
+    assert_eq!(w.l.stats().prefilled_pages, before, "nothing prefilled");
+    // Its last .rodata page fills on demand (one job, digest-checked).
+    let end = (max + 1 - DATA_FILESZ) as usize;
+    assert_eq!(w.peek(pid, 0x40_0000 + end as u64 - 16, 16), over[end - 16..end]);
+    assert_eq!(w.l.stats().file_fills, 1);
+    for p in [at, pid] {
+        w.exit(p, 0);
+        w.l.reap(p);
+    }
+    w.assert_no_leaks();
+}
+
+#[test]
+fn a_prefilled_program_outlives_a_change_its_fork_refills_and_fails() {
+    let mut w = world();
+    let size = 200 << 10;
+    let (file, _) = put_sized(&mut w, "/bin/small", size);
+    let pid = w.start("/bin/small", &["small"], rw());
+    let child = w.call(pid, nr::FORK, &[]) as Id;
+    // Something with more authority changes the program while both run.
+    let root = w.l.cfg.vol.unwrap();
+    let me = w.me;
+    let reg = &mut w.h.reg;
+    let vol = w.h.vol.as_mut().unwrap();
+    let f = vol.open(reg, me, root, "/bin/small", open::WRITE).unwrap();
+    vol.write(reg, me, f, 0x1_0000, b"\xcc\xcc\xcc\xcc").unwrap();
+    reg.delete(me, f).unwrap();
+    // The parent has every page of what was measured: nothing to fill.
+    assert_eq!(w.peek(pid, 0x41_0000, 4), file[0x1_0000..0x1_0004]);
+    assert_eq!(w.l.stats().fill_errors, 0);
+    // The child fills from the pinned backing: the digest no longer
+    // matches, SIGBUS as for any changed program.
+    let mut c = w.ctx[&child].clone();
+    assert_eq!(w.fault_on(child, &mut c, 14, 4, 0x41_0000), Step::Exit);
+    assert_eq!(w.l.stats().fill_errors, 1);
+    assert_eq!(w.l.reap(child), Some(Signal(SIGBUS)));
     w.exit(pid, 0);
     w.l.reap(pid);
     w.assert_no_leaks();

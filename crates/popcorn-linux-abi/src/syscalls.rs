@@ -1432,12 +1432,20 @@ impl<S: UserSpace> Linux<S> {
             abs = procfs::readlink(self, pid, &rest).map_err(|_| EACCES)?;
         }
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        let job =
-            LoadJob { auth: Some((p.agent, p.vol)), agent: self.cfg.agent, vol: self.cfg.vol, path: abs, argv, envp };
+        let job = LoadJob {
+            auth: Some((p.agent, p.vol)),
+            agent: self.cfg.agent,
+            vol: self.cfg.vol,
+            path: abs,
+            argv,
+            envp,
+            prefill: self.prefill,
+        };
         let loaded = self.load_job(job)?;
         // Point of no return: the old image goes, other threads die.
         self.kill_threads(pid, Some(tid));
         self.win32_drop(host, pid);
+        self.stats.prefilled_pages += loaded.mm.prefilled;
         let new_mm = self.install_mm(loaded.mm);
         let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
         let old_mm = core::mem::replace(&mut p.mm, new_mm);

@@ -124,6 +124,11 @@ fn dynamic_pie_programs_start_in_their_interpreter() {
     w.install("/bin/pie", &pie);
     let pid = w.start("/bin/pie", &["pie"], rw());
     assert_eq!(w.ctx[&pid].regs.rip, INTERP_BASE + 0x100, "the interpreter runs first");
+    // Both images are small: their read-only pages are in at exec, from the
+    // bytes measured (the interpreter's text, the program's headers + text).
+    let m = w.l.mm(pid).unwrap();
+    assert_eq!((m.clean_pages(), m.unfilled_pages()), (3, 0));
+    assert_eq!((w.l.stats().prefilled_pages, w.l.stats().file_fills), (3, 0));
     let aux = w.auxv(pid);
     assert_eq!(aux[&at::BASE], INTERP_BASE, "AT_BASE: where the interpreter is");
     assert_eq!(aux[&at::ENTRY], DYN_BASE + 0x1000, "AT_ENTRY: the program's own entry");
