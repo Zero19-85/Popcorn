@@ -62,7 +62,7 @@ default-members = [
 version = "4.0.1"
 edition = "2024"
 authors = ["The Aetherion Project Developers"]
-repository = "https://github.com/Zero19-85/Aetherion"
+repository = "https://github.com/ZeroAetherion/Aetherion"
 # Kernel crates: GPL-2.0-only plus the Syscall, User-Space & Firmware Boundary
 # Exception (an additional permission, see LICENSING.md; SPDX has no
 # identifier for it). cherub-crypto, ophanim-attest and the user/ crates

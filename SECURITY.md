@@ -6,7 +6,7 @@ Please report vulnerabilities **privately**, through **GitHub Private Vulnerabil
 (GitHub Security Advisories). Do not open a public issue, pull request or discussion for them.
 
 Open the repository's **Security** tab and choose **Report a vulnerability**, or go to
-`https://github.com/Zero19-85/Aetherion/security/advisories/new`. Only you and the maintainers can
+`https://github.com/ZeroAetherion/Aetherion/security/advisories/new`. Only you and the maintainers can
 see the report, and the fix can be prepared in a private fork linked to the advisory.
 
 Please include the affected commit or tag, the component (crate and file if you know them), the

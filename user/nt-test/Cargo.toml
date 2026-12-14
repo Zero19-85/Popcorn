@@ -3,7 +3,7 @@ name = "nt-test"
 version = "0.1.0"
 edition = "2024"
 authors = ["The Aetherion Project Developers"]
-repository = "https://github.com/Zero19-85/Aetherion"
+repository = "https://github.com/ZeroAetherion/Aetherion"
 # User-space code: see user/LICENSE-MIT, user/LICENSE-APACHE and LICENSING.md.
 license = "MIT OR Apache-2.0"
 publish = false
