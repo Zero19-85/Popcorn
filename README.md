@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v4.0.0
+## Status: v4.0.1
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -72,7 +72,10 @@ already read. v4.0.0 is the Aetherion release: the kernel crates take their Nine
 (`seraph-*`, `cherub-*`, `ophanim-*`, `dominion-*`, `virtue-*`, `power-*`, united by
 `aetherion-kernel`), the Ring-3 devices are `/dev/aetherion-*`, and the on-disk, signing, Wasm
 and CPUID identifiers carry the new names, so AetherionFS volumes, quotes and shim bundles from
-earlier versions are not compatible. What exists today:
+earlier versions are not compatible. v4.0.1 fixes USB mice that send report-protocol reports
+(gaming and wireless mice, often with a leading report ID and 12- or 16-bit axes): a mouse is now
+read through its HID report descriptor, and only one without a usable descriptor falls back to the
+boot layout. What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -90,7 +93,7 @@ earlier versions are not compatible. What exists today:
 
 Every change must pass:
 
-- **567 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **577 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA.
 - **60/60 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
@@ -168,7 +171,7 @@ cargo xtask selftest mesh hv        # selected self-tests
 cargo xtask check-unsafe            # framekernel unsafe-code guardrails only
 ```
 
-A successful boot prints its version and commit (`aetherion   v4.0.0 (<commit>)`) under the banner
+A successful boot prints its version and commit (`aetherion   v4.0.1 (<commit>)`) under the banner
 and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
