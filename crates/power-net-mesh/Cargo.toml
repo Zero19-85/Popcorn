@@ -1,0 +1,22 @@
+[package]
+name = "power-net-mesh"
+description = "Aetherion streaming mesh (safe Rust): IOMMU-confined VirtIO-Net driver (MSI-X, split virtqueues), zero-copy RX into dominion-ring bypass lanes, Ring-0 telemetry blackholing (capability-gated policy table + power-ext filter hook, audited), TSC-stamped framed streams with optional ML-KEM-768 + keyed-BLAKE3 session auth, and the net.* intents."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+power-iommu.workspace = true
+ophanim-agent.workspace = true
+dominion-bus.workspace = true
+cherub-cap.workspace = true
+dominion-ring.workspace = true
+cherub-crypto.workspace = true
+seraph-hal.workspace = true
+
+[lints]
+workspace = true

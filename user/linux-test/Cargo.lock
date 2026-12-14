@@ -29,6 +29,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cherub-crypto"
+version = "3.4.2"
+
+[[package]]
 name = "drm"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -101,22 +105,18 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "lxtest"
 version = "0.1.0"
 dependencies = [
+ "cherub-crypto",
  "drm",
- "popcorn-attest",
- "popcorn-crypto",
+ "ophanim-attest",
  "rustix",
 ]
 
 [[package]]
-name = "popcorn-attest"
+name = "ophanim-attest"
 version = "3.4.2"
 dependencies = [
- "popcorn-crypto",
+ "cherub-crypto",
 ]
-
-[[package]]
-name = "popcorn-crypto"
-version = "3.4.2"
 
 [[package]]
 name = "proc-macro2"

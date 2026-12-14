@@ -1,0 +1,15 @@
+[package]
+name = "power-iommu"
+description = "Aetherion IOMMU DMA-firewall policy: default-deny assessment, IOVA allocation, DMA spaces, fault decoding."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+
+[lints]
+workspace = true

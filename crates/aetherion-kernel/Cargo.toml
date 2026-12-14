@@ -1,0 +1,85 @@
+[package]
+name = "aetherion-kernel"
+description = "Aetherion framekernel core (safe Rust only; hardware access via seraph-frame)."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aetherion-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# Boot self-tests: each deliberately raises one CPU exception and exits QEMU via
+# isa-debug-exit. Driven by `cargo xtask selftest`; never enable for real use.
+selftest = ["seraph-frame/selftest"]
+selftest-bp = ["selftest"]              # int3: handler resumes, GPRs preserved
+selftest-de = ["selftest"]              # divide by zero
+selftest-ud = ["selftest"]              # ud2 with sentinel registers
+selftest-gp = ["selftest"]              # non-canonical load
+selftest-pf = ["selftest"]              # read the unmapped boot-stack guard page
+selftest-stack-overflow = ["selftest"]  # unbounded recursion -> #PF -> #DF on IST1
+selftest-paging = ["selftest"]          # CR3 switch, W^X layout, 4K/2M/1G dynamic map/unmap
+selftest-wx-rodata = ["selftest"]       # store to .rodata -> #PF (write, protection)
+selftest-wx-stack-exec = ["selftest"]   # execute from the stack -> #PF (fetch, protection)
+selftest-vm-unmap-fault = ["selftest"]  # touch a page after unmap -> #PF (not-present)
+selftest-heap = ["selftest"]            # Vec/Box/BTreeMap/Arc on the frame-validated heap; trim
+selftest-agents = ["selftest"]          # two agents in two processes: context switch, CR3, caps, budgets
+selftest-thread-stack-overflow = ["selftest"]  # kernel thread recursion -> guard -> #DF on IST1
+selftest-smp = ["selftest"]             # APs online, per-CPU tables, local APIC ticks, IPIs, TLB shootdown, IRQ-safe locks
+selftest-iommu = ["selftest"]           # IOMMU default deny, domains, read-only IOVAs, detach, MSI/MSI-X routing
+selftest-ring = ["selftest"]            # cross-CPU zero-copy SPSC/MPSC ring throughput, capability-gated endpoints
+selftest-bus = ["selftest"]             # intent dispatch between two capability-scoped agents on two CPUs, audit
+selftest-user = ["selftest"]            # Ring 3: SYSCALL/SYSRET round trips (BSP + AP), user rings, faults, preemption
+selftest-nvme = ["selftest"]            # NVMe under the IOMMU: per-CPU queues + MSI-X, AetherionFS format/snapshot/corrupt/rollback/remount
+selftest-gpu = ["selftest"]             # VirtIO-GPU under the IOMMU: MSI-X controlq, 2D resources + scanout, rogue DMA blocked, zero leaks
+selftest-kv = ["selftest"]              # AI memory + scheduling: KV pool VRAM -> DDR -> NVMe under a Ring-3 game and back (BLAKE3-verified, lossless), NPU/CPU deadline jobs, gaming cores, kv.* intents, zero leaks
+selftest-win = ["selftest"]             # Windows primitives from Ring 3: ntsync stress, SUD -> SIGSYS -> rt_sigreturn, FS/GS, zero-copy NVMe/GPU lanes, zero leaks, revocation
+selftest-attest = ["selftest"]           # Measured boot + attestation: ML-DSA quotes over the bus and /dev/aetherion-attest, a sealed Ring-3 game (nonce-bound quote, tampered/wrong-nonce rejected, signed HID), an intruder blocked + audited, zero leaks
+selftest-ext = ["selftest"]              # Wasm extensions in Ring 0: ext.* intents, a packet-filter hook, an infinite loop trapped on fuel without stalling the kernel, unauthorized loads/host calls refused + audited, zero leaks
+selftest-adapt = ["selftest"]            # Native Win32 fast paths + Virtue soft-start: a Ring-3 program's QPC/NT-sync/W^X VM/NtCreateFile calls, a missing symbol checkpointed, a faulting Wasm shim rewound (RAM + AetherionFS), a good one promoted, an anonymous signed bundle exported, zero leaks
+selftest-hv = ["selftest"]               # Type-1 hypervisor: hv.* intents, the same guest on AMD-V (VMRUN + nested paging) and the emulated vCPU, rogue guests stopped + audited, edu passed through behind its own IOMMU domain (rogue DMA to host RAM blocked), a spinning guest preempted, zero leaks
+selftest-mesh = ["selftest"]             # streaming mesh: two VirtIO-Net NICs behind the IOMMU on a QEMU hub, ML-KEM sessions, zero-copy TSC-stamped frames over ring lanes, telemetry blackholed in Ring 0 (policy + Wasm filter hook) and audited, refusals, zero leaks
+selftest-netraw = ["selftest"]           # raw lanes from Ring 3: a user-space TCP/IP stack (DHCP, ARP, DNS, TCP) on a virtio-net behind the IOMMU and QEMU's user network, Ring-0 blackhole + policy ioctls, refusals, zero leaks
+selftest-snap = ["selftest"]             # Live checkpoints: freeze a Ring-3 process, capture registers/pages/fds + an AetherionFS scope, mutate, rewind, fork, BLAKE3 tamper rejection, zero leaks
+selftest-xhci = ["selftest"]             # xHCI + HID under the IOMMU: BIOS handoff, rings (wrap), USB keyboard + mouse enumerated, QMP-injected keys and motion decoded and TSC-stamped, rogue DMA blocked + logged, zero leaks
+selftest-usb = ["selftest"]              # bare-metal bring-up from the raw USB image (xHCI stick): CMOS RTC wall clock, HPET rate vs. TSC, xHCI enumerated, hardware inventory
+selftest-hub = ["selftest"]             # USB2 hub under the IOMMU: keyboard + mouse behind a QEMU usb-hub (route strings, slot contexts), hot unplug/replug over QMP, evdev + TTY from Ring 3, rogue DMA through the hub blocked, zero leaks
+selftest-desktop = ["selftest"]         # OS-ready ABI: dynamic PIE + interpreter, AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED, rename, GOP simpledrm page flips / vblank, evdev + TTY from QMP-injected USB input, zero leaks
+selftest-reboot = ["selftest"]          # reboot(2) from Ring 3: refused without the power capability, then a real restart (volume committed, ACPI reset register / 0xCF9)
+selftest-ramroot = ["selftest"]         # RAM root from a Limine boot module, no NVMe: /sbin/init + /tmp writes 3 runs with zero leaks, module bytes unchanged (BLAKE3) after a commit; booted twice: nothing survives
+selftest-linux = ["selftest"]           # Linux personality: a static musl ELF from AetherionFS (execve, pipes, /proc, mmap, futex, threads), run twice, zero leaks
+
+[dependencies]
+seraph-frame.workspace = true
+seraph-hal.workspace = true
+power-iommu.workspace = true
+cherub-mm.workspace = true
+cherub-cap.workspace = true
+ophanim-agent.workspace = true
+dominion-ring.workspace = true
+dominion-bus.workspace = true
+seraph-nvme.workspace = true
+cherub-fs.workspace = true
+virtue-linux.workspace = true
+seraph-gpu.workspace = true
+dominion-kv.workspace = true
+dominion-npu.workspace = true
+seraph-console.workspace = true
+ophanim-attest.workspace = true
+cherub-crypto.workspace = true
+power-ext.workspace = true
+ophanim-snap.workspace = true
+virtue-win32.workspace = true
+virtue-adapt.workspace = true
+seraph-hv.workspace = true
+power-net-mesh.workspace = true
+seraph-usb.workspace = true
+
+[lints]
+workspace = true

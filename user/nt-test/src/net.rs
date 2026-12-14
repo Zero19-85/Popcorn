@@ -1,5 +1,5 @@
 //! `nt-test net`: a user-space network stack on a raw lane of
-//! `/dev/popcorn-net` (the ABI of `docs/abi/popcorn-net.md`), against QEMU's
+//! `/dev/aetherion-net` (the ABI of `docs/abi/aetherion-net.md`), against QEMU's
 //! user-mode network (slirp: gateway 10.0.2.2, DNS 10.0.2.3, DHCP pool from
 //! 10.0.2.15, `guestfwd` 10.0.2.100:7 = a `cat` per connection).
 //!
@@ -559,10 +559,10 @@ fn parse_dns(b: &[u8], id: u16) -> Option<Result<[u8; 4], u8>> {
 // ---------------------------------------------------------------------------
 
 fn open_dev(write: bool) -> Result<OwnedFd, ()> {
-    match OpenOptions::new().read(true).write(write).open("/dev/popcorn-net") {
+    match OpenOptions::new().read(true).write(write).open("/dev/aetherion-net") {
         Ok(f) => Ok(f.into()),
         Err(e) => {
-            println!("nt-test: FAIL open /dev/popcorn-net: {e}");
+            println!("nt-test: FAIL open /dev/aetherion-net: {e}");
             Err(())
         }
     }
@@ -726,7 +726,7 @@ pub fn run() -> Result<(), ()> {
 
     // TCP to the echo target: SYN, SYN-ACK, data both ways, FIN both ways.
     let me = (raw.ip, 40000 + (std::process::id() % 20000) as u16);
-    let msg = b"popcorn raw lane: hello through slirp\n";
+    let msg = b"aetherion raw lane: hello through slirp\n";
     let isn: u32 = 0x1000_0000 ^ std::process::id();
     let syn = raw.ip_frame(gw, ECHO.0, 6, &tcp(me, ECHO, isn, 0, SYN, &[]));
     raw.send_wait(&syn).map_err(|e| println!("nt-test: FAIL SYN: errno {e}"))?;

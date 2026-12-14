@@ -1,4 +1,4 @@
-# Popcorn — 64-bit bare-metal Rust framekernel
+# Aetherion — 64-bit bare-metal Rust framekernel for custom operating systems
 
 `#![no_std]`, target `x86_64-unknown-none`, hardware floor **x86-64-v3**.
 Booted exclusively by **Limine (base revision 3) on UEFI**.
@@ -6,21 +6,21 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 ## Non-negotiable rules
 
 ### 1. Framekernel unsafe boundary
-- **`popcorn-frame` is the only crate permitted to contain `unsafe` code**: raw
+- **`seraph-frame` is the only crate permitted to contain `unsafe` code**: raw
   pointers, inline/naked asm, port I/O, MSRs, control registers, `link_section`,
   `no_mangle`/`export_name`, `UnsafeCell` + `unsafe impl Sync`, etc.
-- **Every other crate** (`popcorn-kernel`, `popcorn-hal`, `popcorn-iommu`, `popcorn-mm`, `popcorn-cap`,
-  `popcorn-agent`, `popcorn-ring`, `popcorn-bus`, `popcorn-nvme`, `popcorn-gpu`, `popcorn-fs`,
-  `popcorn-linux-abi`, `popcorn-console`, `popcorn-npu`, `popcorn-kv`, `popcorn-crypto`, `popcorn-attest`,
-  `popcorn-ext`, `popcorn-snap`, `popcorn-win32-rs`, `popcorn-adapt`, `popcorn-hv`, `popcorn-net-mesh`,
-  `popcorn-usb`, `xtask`, and any new crate)
+- **Every other crate** (`aetherion-kernel`, `seraph-hal`, `power-iommu`, `cherub-mm`, `cherub-cap`,
+  `ophanim-agent`, `dominion-ring`, `dominion-bus`, `seraph-nvme`, `seraph-gpu`, `cherub-fs`,
+  `virtue-linux`, `seraph-console`, `dominion-npu`, `dominion-kv`, `cherub-crypto`, `ophanim-attest`,
+  `power-ext`, `ophanim-snap`, `virtue-win32`, `virtue-adapt`, `seraph-hv`, `power-net-mesh`,
+  `seraph-usb`, `xtask`, and any new crate)
   MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
 - Never weaken this: no `#[allow(unsafe_code)]`, no `allow_internal_unsafe`, no
   `asm!`/`global_asm!` outside the frame. Do not move code into the frame just
   to get `unsafe`; first try to express it safely.
-- `popcorn-frame` itself does **not** inherit workspace lints; it sets its own.
+- `seraph-frame` itself does **not** inherit workspace lints; it sets its own.
 - User programs under `user/` (Linux binaries for the personality, outside the workspace) are
   safe Rust too: `#![forbid(unsafe_code)]` + `[lints.rust] unsafe_code = "forbid"`.
   **One documented exception:** `user/nt-test` (the Windows-primitives Ring-3 test: raw
@@ -32,7 +32,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   treats as hostile, not part of the TCB. Do not extend the exception to another file or crate.
 - `cargo xtask check-unsafe` enforces these rules and runs on every `build`/`iso`/`run`.
 
-### 2. Rules inside `popcorn-frame`
+### 2. Rules inside `seraph-frame`
 - Every `unsafe` block has a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks = deny`).
 - Every `unsafe fn` documents its contract under `# Safety`; prefer `pub(crate)` for them.
 - Export **safe and sound** APIs only: no caller of a safe frame function may be able
@@ -53,7 +53,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   frame (FREE/OWNED/PAGE_TABLE/RESERVED) and is the only ground truth for ownership.
   RAM is owned only through an unforgeable `PhysFrame` from `mem::claim` (atomic
   FREE→OWNED). Allocation *policy* (which frame, alignment search, per-CPU hints) lives
-  in `popcorn-mm`; never make soundness depend on mm being correct.
+  in `cherub-mm`; never make soundness depend on mm being correct.
 - Owned RAM is accessed by copy (`read_u64`/`write_u64`/`read_bytes`/`write_bytes`/`zero`, volatile
   via the HHDM, bounds-checked), never as `&`/`&mut` handed to safe code, so double-mapped frames
   can't create UB. `DmaSpace::read_bytes`/`write_bytes` build on these for driver DMA buffers.
@@ -96,7 +96,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   A suspended context is handed to safe code (`park`) only after it is fully saved, on
   the next context's stack. A dropped suspended `Task` **leaks** its stack (pinned data
   may live there); only a context whose entry function *returned* has its stack freed.
-  Interrupts stay off across a switch. Scheduling policy lives in `popcorn-agent::sched`.
+  Interrupts stay off across a switch. Scheduling policy lives in `ophanim-agent::sched`.
 - **SMP:** every CPU has its own `PerCpu` block (GS base; `gs:[0]` self pointer), GDT,
   TSS (IST1-3 + RSP0) and idle stack; APs come up through Limine MP into `smp::ap_entry`.
   `SpinLock` is IRQ-safe (saves IF, `cli`, restores on drop) and services TLB shootdowns
@@ -112,7 +112,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   parked (never half-enabled); an xAPIC ICR send runs with interrupts off (ICR_HIGH dest << 24,
   then ICR_LOW) between two bounded delivery-status waits, counted in `apic::icr_timeouts()`
   (must stay 0); x2APIC sends are one WRMSR. INIT/SIPI stay with Limine MP (no real-mode code
-  anywhere): Popcorn only ever sends fixed IPIs. No 8259, every I/O APIC pin masked. Vectors:
+  anywhere): Aetherion only ever sends fixed IPIs. No 8259, every I/O APIC pin masked. Vectors:
   0x30 timer, 0x40..0xEF allocatable via `irq::alloc_vector`, 0xF0 shootdown, 0xF1 wake,
   0xFE APIC error, 0xFF spurious. IPIs, MSI and MSI-X may only target *allocated* vectors
   on online CPUs (a device raising an exception vector would corrupt the trap frame);
@@ -164,9 +164,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   version or flags, RIP outside `[USER_MIN, limit)`, RSP/FS/GS at or above `limit` (clamped to
   2^47), a SUD configuration `SyscallDispatch` refuses, and an MXCSR this CPU's MXCSR_MASK
   refuses; RFLAGS are sanitised, the segment token is fresh and the context resumes with
-  IRETQ. Images are opaque bytes outside the frame (`popcorn-snap` stores and MACs them). Keep
-  every page-copy and register helper for checkpoints in the frame; `popcorn-ext` and
-  `popcorn-snap` stay `forbid(unsafe_code)`.
+  IRETQ. Images are opaque bytes outside the frame (`ophanim-snap` stores and MACs them). Keep
+  every page-copy and register helper for checkpoints in the frame; `power-ext` and
+  `ophanim-snap` stay `forbid(unsafe_code)`.
 - **User memory copies** go only through `AddressSpace::read_user` / `write_user`: every page
   of the range is checked under the regions lock first (any mapping for reads, a private rw-
   page for writes; shared regions refused), then copied through the owned frames. Nothing is
@@ -187,7 +187,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   then drops the handles, all of them kept if the invalidation fails). `DmaSpace::map_shared` /
   `unmap_shared` use them: per-page invalidation made a 1 MiB window cost 256 invalidations.
   Interrupt remapping is not enabled yet (MSIs pass through untranslated).
-  Drivers follow the order in `popcorn_nvme::hw::attach`: refuse unless `iommu::guards`,
+  Drivers follow the order in `seraph_nvme::hw::attach`: refuse unless `iommu::guards`,
   attach to a fresh domain, *then* bus mastering on, *then* show the device queue memory;
   detach in reverse (device shut down, MSI-X masked + vectors freed, bus mastering off,
   domain dropped last).
@@ -197,7 +197,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   bounds-checked `read*/write*(Window, offset)` and `notify`. Virtqueue rings and command
   buffers are ordinary DMA pages (`DmaSpace`), so the driver crate stays safe.
 - **Hardware virtualization (`frame::svm`, `frame::vmx`; mechanism only).** All of VMRUN, VMCBs,
-  nested page tables and the host save areas live in `svm.rs`; `popcorn-hv` only sets guest
+  nested page tables and the host save areas live in `svm.rs`; `seraph-hv` only sets guest
   registers and reads exits. Rules:
   - `svm::enable_all` sets `EFER.SVME` on every online CPU (CPUID-gated, refused when
     `VM_CR.SVMDIS`), with a per-CPU `VM_HSAVE_PA` page and a per-CPU host-state page; the I/O and
@@ -223,7 +223,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   ACPI `TPM2` table (start method 6 = FIFO/TIS or 7 = CRB with the PC-client control area
   `0xFED40040`; anything needing ACPI methods is refused) and claims only the locality-0 window
   `0xFED40000 + 4 KiB` as `MmioRegion` (`Owner::Tpm`); the command protocol is the safe
-  `popcorn_attest::tpm` driver. `cpu::confidential()` reads CPUID 0x8000001F / leaf 0x21 and the
+  `ophanim_attest::tpm` driver. `cpu::confidential()` reads CPUID 0x8000001F / leaf 0x21 and the
   `SEV_STATUS` MSR (only when CPUID reports SEV) and enables nothing; `cpu::protections()` reads
   CR4.SMEP/SMAP + EFER.NXE. `paging::audit_kernel_wx()` walks the live kernel half under `VM`
   (read-only, allocation-free) counting W+X and USER leaves; `paging::kernel_image()` is a
@@ -247,7 +247,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     snapshots. It never sets the NMI-disable bit, never reads status C and writes no CMOS
     register. It refuses a century index outside CMOS RAM (0x0E..=0x7F) and reports
     `NotPresent` when status A and B both float to 0xFF. It returns raw register bytes:
-    BCD/binary, 12/24 h and range decoding are `popcorn_hal::rtc`'s policy.
+    BCD/binary, 12/24 h and range decoding are `seraph_hal::rtc`'s policy.
   - `hpet::probe()` claims only the ACPI `HPET` table's 1 KiB block (system-memory GAS,
     non-zero, 1 KiB-aligned) as `MmioRegion` (`Owner::Hpet`). `MmioRegion::claim` stays
     `pub(crate)`: safe crates get device windows only through frame probes like this and
@@ -277,14 +277,14 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   fault. Don't move #DF off its IST or remove guards; `selftest stack-overflow` checks this.
 - Paging: Limine is asked for 5-level (LA57) and falls back to 4-level; the frame
   detects the mode from CR4.LA57 and supports both. `kmain` calls
-  `popcorn_mm::init()` then `paging::init_kernel_space()`, which builds Popcorn's root:
+  `cherub_mm::init()` then `paging::init_kernel_space()`, which builds Aetherion's root:
   kernel image 4K pages (text r-x, rodata+GOT r--, data/bss/stacks rw- NX, guard pages
   absent), HHDM rw- NX over RAM-like regions with 1G/2M pages (kernel frames aliased r--),
   framebuffer write-combining; then PAT (= Limine's layout), EFER.NXE, CR0.WP, CR3.
   Bootloader-reclaimable memory is not reclaimed yet; APs load the same kernel CR3.
-  `kmain` then calls `popcorn_mm::init_heap()` (sizes the arena, registers the policy,
+  `kmain` then calls `cherub_mm::init_heap()` (sizes the arena, registers the policy,
   `reconcile`s the frame bitmap with the frame's boot allocations) and bootstraps the
-  `init` agent. Boot allocations taken after `popcorn_mm::init()` must be followed by
+  `init` agent. Boot allocations taken after `cherub_mm::init()` must be followed by
   `FrameAllocator::reconcile()`. Then `platform`: ACPI walk (RSDP -> XSDT, falling back to the
   RSDT; checksums; up to 256 tables, which may span adjacent memory-map regions of one kind;
   copies of MADT/MCFG/DMAR/IVRS/FADT/HPET), IOMMU default deny, PCI (ECAM, bus mastering
@@ -301,15 +301,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   no clock) and CPU/cache topology.
 - `kmain` then brings up Ring 3 on every CPU (`platform::init_ring3`) and IPC (`ipc::init`):
   the `RINGS` table and the intent `BUS`, root namespace owned by `init`, top-level namespaces
-  `file`, `window`, `agent`, `sys`, `app` (Ring-3 intents, `/dev/popcorn-bus`) and the kernel
+  `file`, `window`, `agent`, `sys`, `app` (Ring-3 intents, `/dev/aetherion-bus`) and the kernel
   intents `sys.status` and `agent.query` (answered in the kernel for Ring-3 callers:
   `ipc::kernel_answer`).
   Then `usb::init`: every xHCI (class 0C:03:30, up to 8, address order) attached behind its own
-  IOMMU domain (`popcorn_usb::hw::attach`: refused without an enforcing IOMMU, fresh domain
+  IOMMU domain (`seraph_usb::hw::attach`: refused without an enforcing IOMMU, fresh domain
   *before* bus mastering, IOVAs below 4 GiB for controllers without AC64, interrupter 0 on MSI-X
   entry 0 or MSI on CPU 0), BIOS handoff, reset, root ports and the USB 2.0 hubs behind them
   enumerated (up to five hub tiers; USB3 hubs listed only); HID boot keyboards and mice (and
-  Consumer-page media / assistant keys) are read by the `usbd` thread, which also follows hot plug
+  Consumer-page media / assistant keys) are read by the `usb-keeper` thread, which also follows hot plug
   on root ports and hub ports.
   Then `attest::init` (before storage: the volume key derives from the machine key): TPM probe,
   entropy (RDRAND, TSC jitter, TPM `GetRandom`), the **machine key** (TPM NV index
@@ -317,41 +317,41 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   attestation key (from the machine seed: persistent with a TPM), measurements (kernel image ->
   PCR 8, AK + key source -> PCR 11, security invariants -> PCR 10), agent `attest` (child of
   `init`) serving `attest.quote` / `attest.verify` / `attest.hid_batch` in a new `attest`
-  namespace, thread `attestd`; `init` holds the original `Object::Attest(1)` capability.
+  namespace, thread `attest-keeper`; `init` holds the original `Object::Attest(1)` capability.
   Then `storage::init`: NVMe controllers (class 01:08:02, up to 8, address order) are attached
-  behind the IOMMU (one I/O queue + MSI-X vector per CPU), and the first PopcornFS volume on a
-  namespace 1 is mounted (boot never formats), served by agent `popcorn-fs` (`file.open`,
+  behind the IOMMU (one I/O queue + MSI-X vector per CPU), and the first AetherionFS volume on a
+  namespace 1 is mounted (boot never formats), served by agent `cherub-fs` (`file.open`,
   `file.snapshot.create`, `file.snapshot.rollback` in the `file` namespace; `init` holds
   the original `Object::Volume` capability). **Bare metal is non-destructive:** a controller
-  without a valid PopcornFS superblock is never written. Only its superblock slots are read,
+  without a valid AetherionFS superblock is never written. Only its superblock slots are read,
   nothing of it is served, and it is detached again; selftest builds keep the first one for
   the NVMe self-test, which formats its own scratch image. Never serve a raw namespace of a
   controller that does not hold the mounted volume: a desktop's Windows/Linux drive must never
   reach a writer. **RAM root:** if no NVMe volume was mounted and Limine loaded a module whose
   path ends in `.pfs` or `rootfs.img` (`module_path:`; `cargo xtask usb-image --rootfs`), it is
   copied into owned 4 KiB frames (`storage::RamDisk`, one frame per block, never one large
-  allocation) and mounted as the boot volume (`RootDisk::Ram`), logged as `popcornfs   mounted
+  allocation) and mounted as the boot volume (`RootDisk::Ram`), logged as `aetherionfs mounted
   module /boot/rootfs.img in RAM (volatile, N MiB)` and shown as the inventory's `root` line. It is
   writable and volatile: writes, commits, snapshots and the `reboot`/`poweroff` commit reach only
   the copy; the module bytes are never written (the frame exposes them as `boot::Module`, a
   KernelAndModules range checked against the memory map, mapped read-only in the HHDM, read only
   by copy). An NVMe volume always wins, nothing is formatted, and the volume key stays per boot
   without a TPM. If the mounted controller has namespace 2
-  (`storage::LANE_NSID`, never the PopcornFS namespace), it is served raw to bypass lanes
+  (`storage::LANE_NSID`, never the AetherionFS namespace), it is served raw to bypass lanes
   (`NvmeLanes`); `init` holds the original `Object::BlockLane(2)` capability. Namespace 3
   (`storage::KV_NSID`), if present, is reserved raw as the KV-cache cold tier
   (`Storage::kv_cold`, an `NvmeLanes` only `kv.rs` uses).
   Lock order: `STORAGE` before `RINGS` / `BUS` before the agent registry (`with_registry`).
 - `gpu::init` (after storage) attaches the first modern VirtIO-GPU (1AF4:1050) behind the IOMMU
-  (`popcorn_gpu::hw::attach`: refused without an enforcing IOMMU or without
+  (`seraph_gpu::hw::attach`: refused without an enforcing IOMMU or without
   `VIRTIO_F_ACCESS_PLATFORM`, fresh domain *before* bus mastering, controlq completion on an MSI-X
   vector on CPU 0) under the KMS core; `init` holds the original `Object::Gpu` capability.
   Without one (bare metal, an unsupported GPU) the **GOP fallback** drives `/dev/dri/card0`:
-  `kernel::gpu::KGpu` is `Virtio(PciGpu)` or `Gop(GopGpu)` (`popcorn_gpu::gop`, simpledrm-style:
+  `kernel::gpu::KGpu` is `Virtio(PciGpu)` or `Gop(GopGpu)` (`seraph_gpu::gop`, simpledrm-style:
   one fixed mode = the framebuffer's resolution, dumb buffers in `SharedMemory`, flushes blit the
   scanned-out buffer with format/stride conversion, no DMA and no IOMMU domain). While a client
   scans out, `gpu::GOP_ACTIVE` is set and the console stops drawing on the framebuffer, decided
-  **per byte** by `popcorn_hal::fbcon::Screen` (a drain that began before the client took the
+  **per byte** by `seraph_hal::fbcon::Screen` (a drain that began before the client took the
   screen draws nothing more; serial and the console's cell grid keep everything). Turning a
   scanout on waits for a console draw already in progress (`console::screen_taken`, so an
   in-flight scroll never lands on the client's first frame); turning the last one off repaints
@@ -367,15 +367,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - `linux::init` (after storage, if a volume is served) starts the Linux personality: agent
   `linux` (child of `init`) with a delegated READ|WRITE|EXECUTE|GRANT volume capability (EXECUTE:
   Ring-3 directory snapshots), WRITE|GRANT on the `app` namespace and EXECUTE|GRANT on
-  `sys.status` / `agent.query` (`/dev/popcorn-bus`) (and, if a GPU is
+  `sys.status` / `agent.query` (`/dev/aetherion-bus`) (and, if a GPU is
   up, a READ|WRITE|EXECUTE|GRANT GPU capability). It also gets a READ|WRITE|GRANT
   `Object::NtSync(1)` capability (minted for `init` here) and, if lanes are served, a
   READ|WRITE|GRANT block-lane capability, and if attestation runs a READ|EXECUTE|GRANT
-  `Object::Attest` capability (`/dev/popcorn-attest`). It also gets READ|GRANT on `Object::Input(1)`
+  `Object::Attest` capability (`/dev/aetherion-attest`). It also gets READ|GRANT on `Object::Input(1)`
   (`/dev/input/event*`, minted when an xHCI is up) and EXECUTE|GRANT on `Object::Power(1)`
   (`reboot`); `init` keeps both originals. The mesh starts later, so `linux::attach_net` (right
   after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` and
-  READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/popcorn-net`, `Linux::set_net`) and
+  READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/aetherion-net`, `Linux::set_net`) and
   hands it the NIC list (`Linux::set_nics`). `linux::init` also hands over the hardware inventory
   (`Linux::set_inventory`, built by `linux::inventory`: CPUID, every CPU's placement and caches
   from `platform::cpu_records`, the PCI functions with their subsystem IDs, the NVMe controller
@@ -384,34 +384,34 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   NetPolicy READ|WRITE, volume READ|WRITE|EXECUTE and `app` WRITE only for processes that may write
   the volume (Net READ and NetPolicy READ otherwise); EXECUTE on the kernel intents for every
   process. A forked child gets at most its parent's rights masked by the parent's child scope
-  (`PR_POPCORN_CAPS`, see the scopes bullet). Only the
+  (`PR_AETHERION_CAPS`, see the scopes bullet). Only the
   volume capability is required: a device capability that `init` has revoked is skipped, not
   fatal. With a USB keyboard attached (normal builds; the `desktop` self-test) the terminal
   follows it (`usb::attach_tty_if_keyboard`, or on a hot-plugged keyboard's first key). The idle hook
   is installed so APs run user threads. A normal boot then runs `/sbin/init` from the volume
   and waits for it.
 - `ext::init` (after `linux::init`): agent `ext` (child of `init`) with a new top-level `ext`
-  namespace serving `ext.load` / `ext.invoke` / `ext.unload`, thread `extd`; `init` holds the
+  namespace serving `ext.load` / `ext.invoke` / `ext.unload`, thread `ext-keeper`; `init` holds the
   originals `Object::ExtRuntime(1)` and `Object::ExtHost(Class::ALL)`. Then `snap::init`: agent
   `snap` (child of `init`), a top-level `snap` namespace serving `snap.create` / `snap.restore` /
-  `snap.fork` / `snap.drop`, thread `snapd`, a per-boot random MAC key; `init` holds the original
+  `snap.fork` / `snap.drop`, thread `snap-keeper`, a per-boot random MAC key; `init` holds the original
   `Object::Snap(1)`.
   Then `adapt::init` (needs the personality and `snap`): agent `adapt` (child of `init`), a
   top-level `adapt` namespace with `adapt.missing_symbol` (sent by the service; providers get
   READ to listen) / `adapt.install_shim` / `adapt.export_bundle` / `adapt.retire_shim`, a
   READ|WRITE|EXECUTE volume capability (working-directory snapshots), a per-boot secret bundle
-  seed, thread `adaptd`; `init` holds the original `Object::Adapt(1)`; the personality is told
+  seed, thread `adapt-keeper`; `init` holds the original `Object::Adapt(1)`; the personality is told
   to block missing Win32 symbols (`set_adapt`).
 - `hv::init` (after `adapt::init`): SVM enabled on every CPU when usable (`hw::bring_up`), agent
   `hv` (child of `init`) with a new top-level `hv` namespace serving `hv.create` / `hv.run` /
-  `hv.destroy`, thread `hvd`; `init` holds the original `Object::Hypervisor(1)` and one
+  `hv.destroy`, thread `hv-keeper`; `init` holds the original `Object::Hypervisor(1)` and one
   `Object::PciDevice(bdf)` per passthrough candidate. Then `net::init`: every modern VirtIO-Net
   (1AF4:1041) and Realtek RTL8125 (10EC:8125 / 10EC:3000), up to 4 together in address order,
-  attached behind its own IOMMU domain (`popcorn_net_mesh::hw::attach` / `attach_rtl8125`, same
+  attached behind its own IOMMU domain (`power_net_mesh::hw::attach` / `attach_rtl8125`, same
   order as the GPU; the RTL8125 on MSI-X entry 0, else MSI) with address `10.77.0.(i + 1)` and
   its receive area posted; the boot log shows each RTL8125's chip, MAC and live link. Agent `net`
   (child of `init`) with a top-level `net` namespace serving `net.status` / `net.policy` /
-  `net.stream`, thread `netd`; `init` holds the originals `Object::Net(1)` and
+  `net.stream`, thread `net-keeper`; `init` holds the originals `Object::Net(1)` and
   `Object::NetPolicy(1)`. Without a NIC nothing starts (`net         no VirtIO-Net or RTL8125`).
 - Last, after the self-tests or `/sbin/init`, `inventory::print` writes the **hardware inventory**
   to the framebuffer and serial, then `BOOT_COMPLETE`. A real desktop has no serial console,
@@ -430,7 +430,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 
   In a normal (non-selftest) build with a USB keyboard attached, `BOOT_COMPLETE` is followed by
   a **live key test** instead of a halt: the BSP stays in the scheduler (`usb::serve_console`,
-  where `usbd` and the controllers' interrupts run) and typed keys are echoed on the console,
+  where `usb-keeper` and the controllers' interrupts run) and typed keys are echoed on the console,
   never while a sealed session has the input focus (`attest::input_sealed`). Otherwise the BSP
   halts as before.
 
@@ -438,7 +438,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   **not applied**; default deny stays), alias/ACPI-HID/unknown entries and unknown or truncated
   blocks, and logs instead of panicking.
 - **Lock order** (kernel; also in `kernel/linux.rs`):
-  - Sleeping mutexes (`popcorn_agent::sync::Mutex`: may block, held with interrupts on):
+  - Sleeping mutexes (`ophanim_agent::sync::Mutex`: may block, held with interrupts on):
     `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`, `USB`. Never taken under any spinlock,
     never from IRQ context, and never held together with `LINUX`. `ATTEST` is never held with any other sleeping
     mutex (the personality reaches it only from jobs and deferred work, `Host::attest`; signing runs
@@ -448,33 +448,33 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     holding `GPU`, `STORAGE`, `ACCEL` or a spinlock, so the DRM path (which runs under `GPU`)
     reports pressure with atomics + a wake-up only (`kv::gpu_pressure`). `ACCEL` is never held
     with `KV`, `GPU` or `STORAGE` (operands are pinned `KvMem` handles, not the pool).
-    `EXT` is never held with another sleeping mutex; `extd` drops it between fuel slices (and
+    `EXT` is never held with another sleeping mutex; `ext-keeper` drops it between fuel slices (and
     blocks), and host calls under it take the registry for one lookup. `SNAP` guards only the
     checkpoint table and is never held with `STORAGE`, `LINUX` or any other lock but the
-    registry (an entry is taken out while it is worked on); `snapd` takes `LINUX` (freeze,
+    registry (an entry is taken out while it is worked on); `snap-keeper` takes `LINUX` (freeze,
     capture, restore) and `STORAGE` (snapshots, subtree restore) one at a time, never both.
     `ADAPT` (the soft-start service: engine, shims, pre-shim checkpoints) is never held with
-    `LINUX`, `SNAP`, `STORAGE` or any other sleeping mutex; `adaptd` drops it before it calls
+    `LINUX`, `SNAP`, `STORAGE` or any other sleeping mutex; `adapt-keeper` drops it before it calls
     into the personality or `snap`, and shim calls take it from personality jobs (`LINUX`
-    dropped). Under it the registry and `BUS` are taken for short sections only (`popcorn_adapt::Reg`):
+    dropped). Under it the registry and `BUS` are taken for short sections only (`virtue_adapt::Reg`):
     no shim, test vector or ML-DSA signature runs under a spinlock.
-    `HV` (VM table + hardware) is never held with another sleeping mutex; `hvd` drops it and
+    `HV` (VM table + hardware) is never held with another sleeping mutex; `hv-keeper` drops it and
     blocks on every guest yield / host interrupt (a spinning guest never starves its CPU), and
     the frame's SVM and IOMMU locks are taken inside frame calls under it. `NET` (the mesh) is
-    never held with another sleeping mutex: `netd` collects a round under it, **drops it** to
-    run the `popcorn-ext` filter hook (`EXT`) on every packet, then settles the round under it.
+    never held with another sleeping mutex: `net-keeper` collects a round under it, **drops it** to
+    run the `power-ext` filter hook (`EXT`) on every packet, then settles the round under it.
     The session DRBG is seeded once at init from `attest`, so `ATTEST` is never taken under
     `NET`. Lane setup / teardown takes `RINGS` then the registry, under `NET` or with it dropped.
-    `USB` (the xHCI controllers) is never held with another sleeping mutex: `usbd` services the
+    `USB` (the xHCI controllers) is never held with another sleeping mutex: `usb-keeper` services the
     controllers under it, **drops it**, then queues the stamped input, hands it to the personality
-    (`LINUX`, nothing else held) and echoes. `netd` takes `LINUX` (Ring-3 lane wake-ups) only with
+    (`LINUX`, nothing else held) and echoes. `net-keeper` takes `LINUX` (Ring-3 lane wake-ups) only with
     `NET` dropped; `net.rs`'s `USER_CLAIMS` spinlock is a leaf.
   - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` / `ADAPT` / `HV` / `NET` before the registry, `BUS`, `RINGS` and
     `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
     dropping its mutex, then wakes). `adapt.rs`'s `EVENTS` spinlock is a leaf (`with_linux`
     hands the personality's soft-start events over after `LINUX` drops). `usb.rs`'s `HID_QUEUE`
-    and `TAP` spinlocks are leaves (`usbd` pushes with nothing held; `attestd` drains `HID_QUEUE`
+    and `TAP` spinlocks are leaves (`usb-keeper` pushes with nothing held; `attest-keeper` drains `HID_QUEUE`
     under `ATTEST`).
   - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
     `STORAGE` before `RINGS` / `BUS` before the registry. `SCHED` is a leaf (the tick and the
@@ -493,9 +493,47 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   x86-64-v3 is verified via CPUID at boot; only its non-SIMD integer extensions
   (popcnt, lzcnt, bmi1/2, movbe, cx16) are enabled for kernel codegen.
 
+## Naming: Aetherion and the Nine-Choir crates
+- The project is **Aetherion**, a pure 64-bit bare-metal Rust framekernel for custom operating
+  systems. Write "Aetherion" or "the Aetherion kernel"; never "Aetherion Kernel" as a proper noun.
+  The project's former name appears nowhere (code, logs, tests, docs, identifiers).
+- Kernel crates are named after their rank in the Nine-Choir hierarchy. This workspace holds the
+  six Ring-0 ranks; `aetherion-kernel` unites them and is the only crate named after the project:
+  1. **Seraphim** `seraph-*`: bare-metal silicon and hardware core (`seraph-frame`, the only
+     crate allowed `unsafe`; `seraph-hal`, `seraph-console`, `seraph-hv`, `seraph-nvme`,
+     `seraph-gpu`, `seraph-usb`).
+  2. **Cherubim** `cherub-*`: memory gates, capabilities, crypto and filesystem truth
+     (`cherub-mm`, `cherub-cap`, `cherub-crypto`, `cherub-fs`).
+  3. **Thrones / Ophanim** `ophanim-*`: attestation, checkpoints and agent audit
+     (`ophanim-attest`, `ophanim-snap`, `ophanim-agent`, which also holds the scheduler).
+  4. **Dominions** `dominion-*`: accelerator scheduling, the KV-cache governor, rings and the
+     intent bus (`dominion-npu`, `dominion-kv`, `dominion-ring`, `dominion-bus`).
+  5. **Virtues** `virtue-*`: ABI personalities, Win32 and soft-start (`virtue-linux`,
+     `virtue-win32`, `virtue-adapt`).
+  6. **Powers** `power-*`: DMA, extension and network boundary defence (`power-iommu`,
+     `power-ext`, `power-net-mesh`).
+  A new crate takes the prefix of the rank whose role it has, keeps the framekernel rules
+  (rule 1) and is registered in `xtask` (check-unsafe list, `cargo xtask test`).
+- No Unix daemon terminology: no `daemon`, no `*d` service names. A kernel service thread is
+  `<service>-keeper` with entry function `<service>_keeper` (`attest-keeper`, `ext-keeper`,
+  `snap-keeper`, `adapt-keeper`, `hv-keeper`, `net-keeper`, `usb-keeper`) or a role name
+  (`kv-governor`, `accel`). A Ring-3 network program is a "user-space network service".
+- Ring-3 interfaces of our own carry the project name: `/dev/aetherion-bus`, `/dev/aetherion-net`,
+  `/dev/aetherion-attest`, `PR_AETHERION_CAPS`, `docs/abi/aetherion-*.md`. Standard Linux
+  interfaces (`/dev/dri`, `/dev/ntsync`, `/dev/input`, `/proc`, `/sys`, `/sbin/init`, syscall
+  numbers) keep their Linux names.
+- Format identifiers follow the same names and are part of the on-disk / wire / crypto format:
+  the AetherionFS superblock magic `AETHERFS` and `aetherion-fs 2026-12 ...` contexts, signing
+  contexts `ophanim-attest/quote/v1`, `ophanim-attest/hid/v1`, `virtue-adapt/bundle/v1`, the
+  `aetherion ...` / `<crate> ...` key-derivation and DRBG labels, the PCR 8 event name and PCR 10
+  statements, the Wasm host-import module `aetherion`, the hypervisor CPUID signature
+  `AetherionHV\0` (leaf 0x4000_0000) and vendor `AetherionCPU` (leaf 0), statfs `f_type`
+  `AETH`. Changing one is a format break (a major version): update its host-test vectors
+  (OpenSSL interop: `cherub-crypto/testdata/README`) in the same change.
+
 ## Layout
 ```
-crates/popcorn-frame    unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IST + GS (smp, AP entry,
+crates/seraph-frame     unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IST + GS (smp, AP entry,
                         cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, local APIC
                         (x2APIC or the xAPIC MMIO fallback: timer, IPIs), I/O APIC masking, PM timer,
                         ACPI table walker (+ the DSDT), MMIO claims (+ the frame-internal xAPIC page claim),
@@ -509,7 +547,7 @@ crates/popcorn-frame    unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IS
                         AMD memory encryption), CMOS RTC (rtc), HPET probe, hardware virtualization (svm:
                         EFER.SVME, VMCB, nested page tables, VMRUN; vmx: VT-x detection + VMCS/EPT
                         structures only), selftest (incl. the Ring-3 test program)
-crates/popcorn-hal      safe device services: framebuffer console + font (integer-scaled 2x/3x on
+crates/seraph-hal       safe device services: framebuffer console + font (integer-scaled 2x/3x on
                         >= 3200x1600 / 6400x3200 modes, any stride, BGRX/RGBX), ACPI parsers (MADT, MCFG,
                         DMAR, IVRS incl. IVMD, FADT incl. century/RTC-absent/reset support, DSDT
                         `\_S5_` scan, HPET), CPUID topology +
@@ -520,12 +558,12 @@ crates/popcorn-hal      safe device services: framebuffer console + font (intege
                         shared clamp: HID stamps and mesh frame timestamps), `poll_timed` (sources that
                         queue input report each event's arrival TSC: USB), SimulatedHid:
                         the deterministic keyboard/mouse/controller player under QEMU) (host-tested)
-crates/popcorn-iommu    safe DMA-firewall policy: firewall state, IOVA allocator, DmaSpace, fault text
-crates/popcorn-mm       safe memory policy: memory-map validation, lock-free bitmap frame allocator
+crates/power-iommu      safe DMA-firewall policy: firewall state, IOVA allocator, DmaSpace, fault text
+crates/cherub-mm        safe memory policy: memory-map validation, lock-free bitmap frame allocator
                         (4K/2M/1G aligned, FrameSource), kernel heap policy (slabs + page runs)
-crates/popcorn-cap      safe object capabilities: generation-tagged CapIds, attenuating derivation,
+crates/cherub-cap       safe object capabilities: generation-tagged CapIds, attenuating derivation,
                         cascading revocation across tables (host-tested)
-crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained audit ring, Registry
+crates/ophanim-agent    safe processes/threads/agents: budgets, hash-chained audit ring, Registry
                         (capability-mediated); scheduler (sched.rs): one IRQ-safe lock, per-CPU run
                         queues + a never-queued home context per CPU, pinned or floating threads (idle
                         CPUs steal floating ones), block/wake with no lost wake-ups, deadlines woken by
@@ -551,18 +589,18 @@ crates/popcorn-agent    safe processes/threads/agents: budgets, hash-chained aud
                         never CPU 0; admits/migrate_target/foreground_target/keeps); sched.rs also has
                         EDF urgency (set_urgency) and reservations (reserve_cores/set_foreground/
                         release_cores/gaming_stats) (host-tested)
-crates/popcorn-ring     safe zero-copy rings over shared memory: cache-line-padded SPSC + Vyukov MPSC
+crates/dominion-ring    safe zero-copy rings over shared memory: cache-line-padded SPSC + Vyukov MPSC
                         queues (acquire/release, free-running u64 indices, peer indices validated ->
                         Corrupt), io_uring-style Sqe(4 words)/Cqe(2 words), IoRing (SQ + optional CQ)
                         as capability object Object::Ring: Submit=WRITE, Reap=READ, Serve=EXECUTE,
                         attach_user=READ|WRITE; exclusive roles, epoch revocation, owner-only destroy,
                         audited (host-tested)
-crates/popcorn-bus      safe typed intent bus: dotted schemas (<=16 typed fields), namespaces
+crates/dominion-bus     safe typed intent bus: dotted schemas (<=16 typed fields), namespaces
                         (Object::Namespace, WRITE registers), intents (Object::Intent: EXECUTE invokes,
                         READ listens), in-place validated wire format, one SPSC ring pair + arena per
                         connection, audit of every send/refusal/handling; admit/handled/retire =
                         brokered calls for Ring 3 (the personality queues them) (host-tested)
-crates/popcorn-gpu      safe GPU stack (host-tested): VirtIO-GPU 1.x protocol encode/decode (2D + 3D command
+crates/seraph-gpu       safe GPU stack (host-tested): VirtIO-GPU 1.x protocol encode/decode (2D + 3D command
                         set), split virtqueue (one page, chain bookkeeping, bogus completions refused),
                         VirtioGpu driver generic over Transport/Dma/Platform/InterruptRouter (feature
                         negotiation requires VERSION_1 + ACCESS_PLATFORM, one controlq command in flight,
@@ -570,17 +608,17 @@ crates/popcorn-gpu      safe GPU stack (host-tested): VirtIO-GPU 1.x protocol en
                         GpuDevice/RenderQueue traits + the DRM/KMS core (clients, master, dumb buffers,
                         framebuffers, CRTC/encoder/connector, capability rights, master_owner, buffer
                         bytes; GpuDevice::map_window/unmap_window/window_pages = pinned device-visible
-                        windows for popcorn-kv's hot tier; page_flip / vblank_hz; DeviceInfo::fixed_mode
+                        windows for dominion-kv's hot tier; page_flip / vblank_hz; DeviceInfo::fixed_mode
                         = only the native mode; outputs = connectors + modes for /sys/class/drm); soft.rs = in-memory GpuDevice; gop.rs = GopGpu, the
                         simpledrm-style GOP framebuffer device; hw.rs binds frame virtio + IOMMU
                         DmaSpace + MSI-X (PciGpu)
-crates/popcorn-nvme     safe NVMe driver: spec encoding, admin + per-CPU I/O queue pairs (phase tags, PRP
+crates/seraph-nvme      safe NVMe driver: spec encoding, admin + per-CPU I/O queue pairs (phase tags, PRP
                         lists, timeouts), Identify/Read/Write/Flush, shutdown; generic over Registers/
                         DmaMemory/InterruptRouter (host-tested against a simulated controller); hw.rs binds
                         BAR0 MmioRegion + IOMMU DmaSpace + frame MSI-X; direct.rs = zero-copy DirectRegion
                         (shared pages at contiguous IOVAs + an r-- PRP table page, <= 512 pages) and
                         submit_direct (batches of depth-1 commands, one doorbell per batch)
-crates/popcorn-fs       safe PopcornFS: pure-Rust BLAKE3 (hash/keyed/derive_key), CoW Merkle B+tree (digest-
+crates/cherub-fs        safe AetherionFS: pure-Rust BLAKE3 (hash/keyed/derive_key), CoW Merkle B+tree (digest-
                         carrying pointers, verify on every read), content-addressed deduplicated extents,
                         A/B superblocks, O(1) snapshots + rollback, mark-and-sweep GC, content-bound MAC'd
                         xattrs; rename (noreplace / exchange, no directory into itself); restore_subtree
@@ -590,7 +628,7 @@ crates/popcorn-fs       safe PopcornFS: pure-Rust BLAKE3 (hash/keyed/derive_key)
                         bytes, so old images read "unset"; not in the content digests); service.rs =
                         Object::Volume/Object::File capabilities + file.* intents; MemDisk with write cache +
                         power-loss model (host-tested)
-crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 loader (static, static-pie, PIE +
+crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loader (static, static-pie, PIE +
                         PT_INTERP interpreter, strict W^X, no overlap, programs up to 1 GiB measured whole and
                         paged in on demand), SysV initial stack (argc/argv/envp/auxv), VMAs over a UserSpace
                         (demand paging, file-backed pieces filled by jobs (fill.rs), clean vs. private pages,
@@ -606,39 +644,39 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         blocked threads + read/write edge counters); epoll.rs (interest keyed by
                         (fd, description), wake-ups on ctl, EPOLLET edges, ONESHOT, EXCLUSIVE); signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
                         prctl, CPU exceptions -> Linux fault signals + si_code), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
-                        popcorn-ring), snap.rs (freeze/park threads, capture, restore, fork from a
+                        dominion-ring), snap.rs (freeze/park threads, capture, restore, fork from a
                         checkpoint), win32.rs (native Win32 fast paths: WIN32_IMPORT / WIN32_CALL syscalls
-                        into popcorn-win32-rs, LxEnv, soft-start blocking + sandbox containment +
+                        into virtue-win32, LxEnv, soft-start blocking + sandbox containment +
                         AdaptEvents, Win32 state in checkpoints), unix.rs (AF_UNIX stream/datagram,
                         SCM_RIGHTS), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
                         + the console terminal), tty.rs (the line discipline, controlling terminals,
                         setsid/getsid/TIOCSCTTY, process groups: setpgid/getpgid, kill to a group /
-                        everyone), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/popcorn-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
-                        bus.rs (/dev/popcorn-bus: record wire format, BusJob/BusHost = the kernel
-                        side, BusState = descriptors, served intents, calls), caps.rs (PR_POPCORN_CAPS:
+                        everyone), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/aetherion-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
+                        bus.rs (/dev/aetherion-bus: record wire format, BusJob/BusHost = the kernel
+                        side, BusState = descriptors, served intents, calls), caps.rs (PR_AETHERION_CAPS:
                         LIST/RESTRICT/child scopes), dirsnap.rs ('P' directory-snapshot ioctls),
                         power.rs (reboot), sysfs.rs (/sys hardware inventory + /proc/cpuinfo: Inventory,
                         CPUID decoding with Ring-3-unusable flags masked); Linux<S>::syscall is the
                         dispatcher, Host is the kernel side
-crates/popcorn-npu      safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
+crates/dominion-npu     safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
                         (kind NPU/GPU/CPU, cost model, engines, start/poll/next_event), Op::{Gemv, Present},
                         TensorMemory operands, software int8 GEMV; soft.rs = SoftDevice (modelled clock: the
                         simulated NPU under QEMU); unified.rs = Unified: exact non-preemptive EDF admission
                         per device, cheapest feasible placement (ties NPU < GPU < CPU), best-effort jobs
                         behind admitted ones, AccelMicros charged up front + refunds settled later,
                         per-agent results, cancel_agent
-crates/popcorn-kv       safe KV-cache page pool (host-tested): pool.rs = KvManager over Tiers (hot/warm/cold)
+crates/dominion-kv      safe KV-cache page pool (host-tested): pool.rs = KvManager over Tiers (hot/warm/cold)
                         + Accounting (Registry: hot -> VramBytes, warm -> MemoryBytes): pools per agent,
                         allocations (<= 512 pages), first-fit cold extents, all-or-nothing tier moves,
                         keyed BLAKE3 per cold page (bound to alloc, epoch, page), rebalance (vacate hot LRU
                         first, flush warm overflow to cold, restore MRU first), pins, parking; service.rs =
                         kv.status / kv.evict / kv.restore intents (capability-gated, audited)
-crates/popcorn-crypto   safe no_std crypto, zero dependencies (host-tested, OpenSSL 3.5 interop vectors in
-                        testdata/): BLAKE3 (moved from popcorn-fs, re-exported there), Keccak/SHA3/SHAKE,
+crates/cherub-crypto    safe no_std crypto, zero dependencies (host-tested, OpenSSL 3.5 interop vectors in
+                        testdata/): BLAKE3 (moved from cherub-fs, re-exported there), Keccak/SHA3/SHAKE,
                         SHA-256, ML-KEM-768 (FIPS 203: keygen/encaps/decaps, implicit rejection), ML-DSA-65
                         (FIPS 204: keygen/sign/verify, contexts, hedged signing), EntropyPool (RDRAND/jitter/
                         TPM, SHAKE256) + Drbg (ratcheting), ct_eq/ct_select
-crates/popcorn-attest   safe attestation (host-tested): pcr.rs = software PCR bank (SHA-256, PCRs 8-11) +
+crates/ophanim-attest   safe attestation (host-tested): pcr.rs = software PCR bank (SHA-256, PCRs 8-11) +
                         measurement log (IMA-style templates, PCL1 encoding, replay); quote.rs = PCQ1 quotes
                         (nonce, boot id, AK fingerprint, PCRs + digest, log length/digest, SecurityState, TSC,
                         session claim, optional ML-KEM ciphertext) signed with ML-DSA-65, verify order
@@ -648,7 +686,7 @@ crates/popcorn-attest   safe attestation (host-tested): pcr.rs = software PCR ba
                         read/write, machine_seed) + sim::SimTpm; attestor.rs = Attestor (measure, quote,
                         verify, sessions = sealed enclaves with their own ML-DSA keys, HID routing to the
                         focused session); service.rs = attest.* intents (feature `service`, default on)
-crates/popcorn-ext      safe Wasm extensions in Ring 0 (host-tested): reader/module/validate = binary parser +
+crates/power-ext        safe Wasm extensions in Ring 0 (host-tested): reader/module/validate = binary parser +
                         verifier of the MVP integer subset (no floats, tables, SIMD; operand/control stack
                         type checking, limits) lowering bodies to flat ops; exec.rs = resumable fuel-metered
                         interpreter (explicit value/call stacks, bounds-checked linear memory, deterministic
@@ -657,30 +695,30 @@ crates/popcorn-ext      safe Wasm extensions in Ring 0 (host-tested): reader/mod
                         slices, busy while paused, hooks: filter fail closed, telemetry fail open);
                         build.rs = ModuleBuilder + samples; service.rs = ext.* intents (ExtRuntime / ExtHost /
                         Extension capabilities, audited)
-crates/popcorn-snap     safe process checkpoints (host-tested): image.rs = Checkpoint (thread context images,
+crates/ophanim-snap     safe process checkpoints (host-tested): image.rs = Checkpoint (thread context images,
                         restart syscall, areas, private pages in a PageStore, handles, personality state,
-                        PopcornFS snapshot + scope digest), keyed BLAKE3 seal/verify (per-page digests bound to
+                        AetherionFS snapshot + scope digest), keyed BLAKE3 seal/verify (per-page digests bound to
                         id/address/protection + a manifest MAC), bounds-checked to_bytes/from_bytes; wire.rs =
                         Writer/Reader; service.rs = snap.* intents (Snap / Checkpoint capabilities, audited) +
                         the Table of live checkpoints (budget charge, sweep on revocation)
-crates/popcorn-win32-rs safe clean-room Win32/NT hot paths (host-tested): names.rs (strict DLL/symbol/hint/NT
+crates/virtue-win32     safe clean-room Win32/NT hot paths (host-tested): names.rs (strict DLL/symbol/hint/NT
                         path validation), nt.rs (NTSTATUS, access masks, page protections), registry.rs =
                         Win32Registry (symbol table of natives + promoted shims: Binding::{Native, Shim, Missing,
                         Unavailable}), handles.rs (handle table: each handle a capability derived from the
                         process's NT-sync / volume / GPU capability), process.rs = Win32Process (imports,
                         dispatch, NtCreateEvent/SetEvent/Wait*/Release* over the NT-sync engine, QPC/QPF
                         (10 MHz, TSC), NtAllocate/Free/ProtectVirtualMemory with W^X, NtCreateFile/Read/Write
-                        over PopcornFS, DxgiPresent/Submit over GPU lanes, MissingSymbol traps), env.rs = Env
+                        over AetherionFS, DxgiPresent/Submit over GPU lanes, MissingSymbol traps), env.rs = Env
                         (the host side: memory, waits, files, lanes, shims)
-crates/popcorn-adapt    safe "Borg" soft-start (host-tested): engine.rs = Engine (one case per process: checkpoint
+crates/virtue-adapt     safe "Virtue" soft-start (host-tested): engine.rs = Engine (one case per process: checkpoint
                         -> notify -> bind on trial -> promote / roll back, attempts, windows, queued symbols ->
-                        Actions), shim.rs = Shims (fuel-metered Wasm shims in their own popcorn-ext Runtime, no
+                        Actions), shim.rs = Shims (fuel-metered Wasm shims in their own power-ext Runtime, no
                         imports, verified against signature test vectors in a throw-away instance; registered
                         safe-Rust NativeShims), bundle.rs = Bundle (canonical PCSB body, custom sections
                         stripped) + Forbidden (identifier scan, ASCII + UTF-16) + SignedBundle (BLAKE3 digest,
                         fresh ML-DSA-65 key per bundle); service.rs = adapt.* intents + Adapt (audited,
                         capability-gated, outbox); Reg = registry access in short sections
-crates/popcorn-hv       safe Type-1 hypervisor (host-tested): mem.rs = GuestMemory (r--/rw-/r-x RAM regions,
+crates/seraph-hv        safe Type-1 hypervisor (host-tested): mem.rs = GuestMemory (r--/rw-/r-x RAM regions,
                         never rwx, below 4 GiB, MMIO windows trap and forward, nested-table plan); x86.rs =
                         deterministic transactional interpreter of a 32-bit protected-mode subset (the
                         emulated vCPU *and* the exit decoder); exit.rs = backend-neutral exits from AMD-V
@@ -689,7 +727,7 @@ crates/popcorn-hv       safe Type-1 hypervisor (host-tested): mem.rs = GuestMemo
                         VFIO-style assign/release; hw.rs = SVM backend over frame::svm + IOMMU-confined
                         PCIe function; service.rs = hv.create/hv.run/hv.destroy + the VM Table; guest.rs =
                         tiny guest assembler + sample guests
-crates/popcorn-net-mesh safe streaming mesh (host-tested against sim.rs: a simulated VirtIO-Net + IOMMU model,
+crates/power-net-mesh   safe streaming mesh (host-tested against sim.rs: a simulated VirtIO-Net + IOMMU model,
                         and rtl_tests.rs: a mock RTL8125 register file over the same DMA model):
                         nic.rs = NicDriver (the mesh is generic over it: MAC, IRQ vectors, post_slot /
                         poll_rx / poll_tx / send, Link, quiesce) + DriverStats/RxDone/Link;
@@ -704,13 +742,13 @@ crates/popcorn-net-mesh safe streaming mesh (host-tested against sim.rs: a simul
                         (first match, 5 built-in rules; `add_user`/`remove_user`: Ring-3 block rules, <= 32);
                         stream.rs = PCM1 frames (TSC-stamped, sequenced) + Session (ML-KEM-768
                         handshake in-band, optional PSK, keyed-BLAKE3 encrypt-then-MAC, replay/clock/downgrade
-                        checks); lane.rs = bypass-lane protocol over popcorn-ring (OP_SEND/OP_RECYCLE, slot
+                        checks); lane.rs = bypass-lane protocol over dominion-ring (OP_SEND/OP_RECYCLE, slot
                         layouts, `decode_raw`); mesh.rs = Mesh (NICs + receive areas, streams + lanes, raw
                         lanes (`open_raw`, one per NIC, beside a PCM1 receiver; `set_ipv4`), collect/filter/
                         settle pipeline); service.rs = net.status/net.policy/net.stream + stream Table; hw.rs = frame
                         binding (virtio windows, RTL8125 register BAR, IOMMU DmaSpace, MSI-X / MSI
                         router, HwNic = either driver)
-crates/popcorn-usb      safe USB stack (host-tested against sim.rs: a simulated xHCI with keyboards, mice,
+crates/seraph-usb       safe USB stack (host-tested against sim.rs: a simulated xHCI with keyboards, mice,
                         full/high/super-speed hubs (nested, Single-/Multi-TT, each port's status, power, reset
                         and changes), a combo receiver and mass storage behind an IOMMU model that refuses a
                         slot context whose route string, speed or TT does not match the tree): spec.rs = xHCI
@@ -733,12 +771,12 @@ crates/popcorn-usb      safe USB stack (host-tested against sim.rs: a simulated 
                         Consumer reports -> the six media keys + KEY_ASSISTANT, boot mouse -> buttons /
                         REL_X / REL_Y / wheel; hw.rs = frame binding
                         (BAR 0, IOMMU DmaSpace below 4 GiB, MSI-X entry 0 or MSI)
-crates/popcorn-console  safe lock-free MPSC crash ring buffer + non-blocking drain pipe
-crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
+crates/seraph-console   safe lock-free MPSC crash ring buffer + non-blocking drain pipe
+crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
                         inventory.rs (the boot-time hardware inventory screen), IPC objects (ipc.rs), storage
                         (storage.rs: NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
                         panic, selftests (selftest.rs; SMP/IOMMU in hwtest.rs, ring/bus in ipctest.rs,
-                        Ring 3 in usertest.rs, NVMe/PopcornFS in storagetest.rs, Linux in linuxtest.rs,
+                        Ring 3 in usertest.rs, NVMe/AetherionFS in storagetest.rs, Linux in linuxtest.rs,
                         Windows primitives in wintest.rs, bare-metal bring-up in bringuptest.rs; NvmeLanes
                         in storage.rs),
                         linux.rs (KSpace = frame AddressSpace + mm frames, KernelHost incl. power + net
@@ -748,25 +786,25 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock
                         GPU window / DDR / NVMe ns3 tiers, kv.* intents, the gaming pressure governor, the
                         agent API), accel.rs (ACCEL sleeping mutex: Unified scheduler + executor thread;
                         selftest kvtest.rs), attest.rs (ATTEST sleeping mutex: TPM over MmioRegion, entropy,
-                        machine key, boot measurements, attest.* intents + outbox, attestd thread: intents +
+                        machine key, boot measurements, attest.* intents + outbox, attest-keeper thread: intents +
                         HID polling; selftest attesttest.rs), ext.rs (EXT sleeping mutex: Wasm runtime, ext.*
-                        intents, extd thread running invocations in blocking fuel slices, filter/observe
+                        intents, ext-keeper thread running invocations in blocking fuel slices, filter/observe
                         hooks; selftest exttest.rs), snap.rs (SNAP sleeping mutex: checkpoint table, snap.*
-                        intents, snapd thread, frame-backed PageStore; selftest snaptest.rs), adapt.rs (ADAPT
-                        sleeping mutex: soft-start service, adapt.* intents, adaptd thread performing engine
+                        intents, snap-keeper thread, frame-backed PageStore; selftest snaptest.rs), adapt.rs (ADAPT
+                        sleeping mutex: soft-start service, adapt.* intents, adapt-keeper thread performing engine
                         actions through snap + the personality, shim calls for personality jobs, NATIVES;
                         selftest adapttest.rs), hv.rs (HV sleeping mutex: SVM bring-up, VM table, hv.*
-                        intents, hvd thread, passthrough candidates; selftest hvtest.rs), net.rs (NET
-                        sleeping mutex: NIC attach, Mesh, net.* intents, netd thread running the data plane
+                        intents, hv-keeper thread, passthrough candidates; selftest hvtest.rs), net.rs (NET
+                        sleeping mutex: NIC attach, Mesh, net.* intents, net-keeper thread running the data plane
                         in collect/hook/settle rounds, lane setup, Ring-3 lanes + policy edits; selftests
                         meshtest.rs, nettest.rs), usb.rs (USB
-                        sleeping mutex: xHCI attach, usbd thread, HID_QUEUE for attest's UsbHid source,
+                        sleeping mutex: xHCI attach, usb-keeper thread, HID_QUEUE for attest's UsbHid source,
                         console echo / live key test; selftests usbtest.rs, hubtest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, setsid, family, suite, cputime, drm, game, enclave, intruder,
                         desktop, hub, sysinfo, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
-                        workspace's popcorn-attest (no `service`) + popcorn-crypto by path for `lxtest
+                        workspace's ophanim-attest (no `service`) + cherub-crypto by path for `lxtest
                         enclave` (seals itself, verifies its quote, KEM secret and signed input in Ring 3)
                         and `lxtest intruder PID` (every attempt on the enclave must be refused); `lxtest snap
                         DIR CTL` is the live-checkpoint subject (memory, a sleeping TLS thread, files, an
@@ -781,19 +819,19 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         paths + a game loop calling a missing XInput symbol, `shared`: MAP_SHARED file +
                         memfd coherence across processes and write-back, `grab`: EVIOCGRAB keeps typed
                         keys, ^C and ^D from the console terminal, `net`: a hand-rolled DHCP/ARP/DNS/TCP
-                        client on a /dev/popcorn-net raw lane (src/net.rs, safe) + the policy ioctls,
+                        client on a /dev/aetherion-net raw lane (src/net.rs, safe) + the policy ioctls,
                         `net ro`: the refusals, `scope`: directory snapshot + rollback of /tmp/scope,
-                        child scopes + RESTRICT, /dev/popcorn-bus kernel intents + a PUBLIC intent served
+                        child scopes + RESTRICT, /dev/aetherion-bus kernel intents + a PUBLIC intent served
                         to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
                         that read si_code, si_addr and REG_TRAPNO/ERR/CR2 and resume past the
                         faulting instruction, and a fault inside a handler that kills; the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
-xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
+xtask                   host build runner (std + workspace cherub-fs, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test (and nt-test `--features big` with its 128 MiB
                         periodic blob, target/user-big) for x86_64-unknown-linux-musl and writes
-                        PopcornFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust
+                        AetherionFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust
                         (host-tested, including an independent FAT reader)
 boot/limine.conf        Limine config (copied into the ISO and the USB image)
 limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fetch-limine`)
@@ -803,13 +841,13 @@ limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fe
 ```
 cargo build                    # kernel graph for x86_64-unknown-none (xtask excluded)
 cargo xtask build [--release]  # guardrails + kernel ELF + ELF sanity check
-cargo xtask iso                # target/popcorn/popcorn.iso (UEFI-only, xorriso)
-cargo xtask usb-image [PATH]   # target/popcorn/popcorn-usb.img: raw 64 MiB GPT disk, one FAT32 ESP with
-                               # /EFI/BOOT/BOOTX64.EFI (Limine), /boot/limine/limine.conf, /boot/popcorn-kernel;
+cargo xtask iso                # target/aetherion/aetherion.iso (UEFI-only, xorriso)
+cargo xtask usb-image [PATH]   # target/aetherion/aetherion-usb.img: raw 64 MiB GPT disk, one FAT32 ESP with
+                               # /EFI/BOOT/BOOTX64.EFI (Limine), /boot/limine/limine.conf, /boot/aetherion-kernel;
                                # `dd` it to a stick or Rufus "DD image" mode; boot UEFI, Secure Boot off.
                                # --rootfs: also ship the Linux userland image as /boot/rootfs.img (Limine
                                # module_path; grows the image): with no NVMe volume it is the root, in RAM
-                               # (volatile). --rootfs-image IMG: ship an existing PopcornFS image instead.
+                               # (volatile). --rootfs-image IMG: ship an existing AetherionFS image instead.
                                # `iso` and `run` take both options too.
 cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--no-x2apic] [--smp 4] [--usb] [-- <qemu args>]
                                # QEMU q35 + OVMF pflash, serial on stdio (--usb: boot the USB image
@@ -819,12 +857,12 @@ cargo xtask run --selftest ud  # one self-test build interactively (adds isa-deb
 cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland: boots /sbin/init
                                # (namespace 2 = a 16 MiB lane.img served to /dev/nvme-lane, namespace 3 =
                                # a 16 MiB kv.img, the KV cold tier: with a GPU attached, kv + accel start)
-cargo xtask disk [PATH]        # build user/linux-test + user/nt-test, write target/popcorn/linux.img
-                               # (PopcornFS: /bin/lxtest = /sbin/init = /bin/sh, /bin/nt-test, /bin/ntbig
+cargo xtask disk [PATH]        # build user/linux-test + user/nt-test, write target/aetherion/linux.img
+                               # (AetherionFS: /bin/lxtest = /sbin/init = /bin/sh, /bin/nt-test, /bin/ntbig
                                # (128 MiB, a few deduplicated extents), /etc/rc, /etc/motd, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
-                               # PopcornFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
+                               # AetherionFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
@@ -832,14 +870,14 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), fault signals (every vector, si_code, nesting,
                                # altstack, the kill paths), /sys inventory + /proc/cpuinfo (CPUID decoding,
-                               # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link), /dev/popcorn-net lanes, /dev/popcorn-bus +
-                               # PR_POPCORN_CAPS + directory snapshots, reboot, ntsync, signals/SUD, lanes, gaming
+                               # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link), /dev/aetherion-net lanes, /dev/aetherion-bus +
+                               # PR_AETHERION_CAPS + directory snapshots, reboot, ntsync, signals/SUD, lanes, gaming
                                # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF,
                                # SHA3/SHA-256/ML-KEM/ML-DSA incl. OpenSSL interop, PCRs/log/quotes/HID batches,
-                               # TPM driver vs. SimTpm, attest.* intents, /dev/popcorn-attest + sealed enclaves,
+                               # TPM driver vs. SimTpm, attest.* intents, /dev/aetherion-attest + sealed enclaves,
                                # Wasm verifier/interpreter/fuel/host gating + ext.* intents, checkpoint seal/
                                # serialization/tamper rejection + snap.* intents, freeze/capture/restore/fork,
-                               # context images, PopcornFS subtree restore + tree digests, Win32 names/
+                               # context images, AetherionFS subtree restore + tree digests, Win32 names/
                                # handles-as-capabilities/NT sync/QPC/W^X VM/files/DXGI lanes/MissingSymbol,
                                # WIN32_IMPORT/CALL from Ring 3 + soft-start blocking/containment/Win32
                                # checkpoints, soft-start engine/shims/bundles/PII stripping/adapt.* intents,
@@ -867,7 +905,7 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
                                # bus (two scoped agents), user/user-4level (Ring 3 round trips),
                                # nvme/nvme-amd (64 MiB NVMe image under VT-d/AMD-Vi, booted twice:
-                               # queues + MSI-X, PopcornFS snapshot/corrupt/rollback/remount, persistence;
+                               # queues + MSI-X, AetherionFS snapshot/corrupt/rollback/remount, persistence;
                                # boot 2 sees boot 1's xattr as Tampered: no TPM, per-boot volume key),
                                # gpu/gpu-amd (Linux image + virtio-gpu-pci,iommu_platform=on under VT-d/
                                # AMD-Vi: MSI-X controlq, rogue DMA blocked + logged, `lxtest drm` from Ring 3
@@ -911,13 +949,13 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # thread keeps ticking, host capability dropped -> trap + ExtDenied, rogue and
                                # malformed loads refused; 3 runs with zero leaks),
                                # snap/snap-amd (Linux image under VT-d/AMD-Vi: `lxtest snap` frozen and
-                               # checkpointed with a PopcornFS scope, mutated, a flipped page bit -> -74,
+                               # checkpointed with an AetherionFS scope, mutated, a flipped page bit -> -74,
                                # restored (RAM, threads, fd offset, files rewound; the process verifies itself),
                                # forked from the checkpoint; 3 runs with zero frame/page-table/heap/cap leaks),
                                # adapt/adapt-amd (Linux image under VT-d/AMD-Vi: `nt-test adapt` calls QPC, NT
                                # events, W^X NtAllocate/NtProtect, NtCreateFile from Ring 3, then a missing
                                # XInput symbol: checkpoint + CoW snapshot, a faulting Wasm shim rewound (RAM +
-                               # PopcornFS), a correct one promoted, a signed bundle exported with zero
+                               # AetherionFS), a correct one promoted, a signed bundle exported with zero
                                # identifiers, rogue refused; 3 runs with zero leaks),
                                # hv/hv-amd (VT-d/AMD-Vi + edu: the same guest (`ID` via VMMCALL) on AMD-V VMRUN with
                                # nested paging and on the emulated vCPU, its VMCALL (#UD) variant on the emulated
@@ -965,7 +1003,7 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # second; QEMU's usb-hub is full speed only, so the TT paths are host-tested),
                                # desktop/desktop-amd (Linux image under VT-d/AMD-Vi, no VirtIO-GPU: /dev/dri/card0
                                # is the GOP simpledrm fallback; qemu-xhci keyboard + mouse fed over QMP:
-                               # `lxtest desktop` = /bin/pie through /lib/ld-popcorn-x86_64.so.1, AF_UNIX
+                               # `lxtest desktop` = /bin/pie through /lib/ld-aetherion-x86_64.so.1, AF_UNIX
                                # socketpair + SCM_RIGHTS (sealed memfd, pipe) to a child, named stream +
                                # datagram sockets, rename/renameat2, GOP page flip + vblank events read via
                                # epoll, evdev keys/motion + the same keys as a tty line, TIOCGWINSZ = the console
@@ -990,25 +1028,25 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # lines checked)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
-    -device nvme,serial=popcorn0,drive=nvm   # NVMe (mounts a PopcornFS volume, e.g. a selftest image)
+    -device nvme,serial=aetherion0,drive=nvm   # NVMe (mounts an AetherionFS volume, e.g. a selftest image)
 cargo xtask check-unsafe       # framekernel guardrails only
 cargo clippy --workspace --exclude xtask && cargo fmt --all
 ```
 Before declaring kernel work done: `cargo xtask check-unsafe`, `cargo fmt --all --check`,
-clippy clean (workspace, all `popcorn-kernel/selftest-*` features together, xtask, and the host
+clippy clean (workspace, all `aetherion-kernel/selftest-*` features together, xtask, and the host
 crates with `--tests`), `cargo xtask test`, `cargo xtask selftest` all PASS, and `cargo xtask run
---headless` boots to `Popcorn Framekernel: Boot complete` without panic.
-**Boot messages are version- and phase-neutral:** the kernel prints `BANNER` (`Popcorn
-Framekernel: Ring 0 Online`) at entry and `BOOT_COMPLETE` (`Popcorn Framekernel: Boot complete.
+--headless` boots to `Aetherion Framekernel: Boot complete` without panic.
+**Boot messages are version- and phase-neutral:** the kernel prints `BANNER` (`Aetherion
+Framekernel: Ring 0 Online`) at entry and `BOOT_COMPLETE` (`Aetherion Framekernel: Boot complete.
 Halting BSP.`) at the end; xtask matches both through its own `BANNER` / `BOOT_COMPLETE`
 constants (every finishing self-test expects `BOOT_COMPLETE`). The release is printed on its own
-line under the banner and on the inventory screen: `popcorn     v<version> (<commit>)`, the
+line under the banner and on the inventory screen: `aetherion   v<version> (<commit>)`, the
 version from `workspace.package.version` (`env!("CARGO_PKG_VERSION")`), the commit from xtask
-(`POPCORN_COMMIT`: `git rev-parse --short=12`, `-dirty` with uncommitted changes; `unknown` for a
+(`AETHERION_COMMIT`: `git rev-parse --short=12`, `-dirty` with uncommitted changes; `unknown` for a
 plain `cargo build`); every self-test checks that line against xtask's own version. A release
 changes only the workspace version. Never put a version or phase number in a boot message or a
 self-test expectation; change the kernel and xtask constants together.
-Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-reboot.log`; disk images
+Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-reboot.log`; disk images
 `<case>.img`). QEMU exit codes: 33 finished,
 35 trap dumped, 37 panic, 0 = VM reset (triple fault).
 
@@ -1028,11 +1066,11 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   Under WSL2 KVM, QEMU 10.2 itself can wedge before the kernel starts with the mesh cases' two
   hub-connected virtio-net NICs (about 1 boot in 3: main thread in `io_uring_enter`, vCPUs parked,
   SIGTERM ignored; the log ends at `BdsDxe: starting Boot0002` or is empty, the case times out).
-  Nothing of Popcorn has run; verify `mesh mesh-amd` with `--no-kvm` when that happens.
+  Nothing of Aetherion has run; verify `mesh mesh-amd` with `--no-kvm` when that happens.
   QEMU's NVMe completes a command *successfully* when the IOMMU dropped its DMA (bounce
   buffer, write-back error ignored): prove confinement by checking memory + the fault log.
-  **Nested KVM rewrites `VMCALL`:** when Popcorn runs under KVM (WSL2: Hyper-V -> KVM -> Popcorn),
-  a Popcorn guest's `VMCALL` never reaches Popcorn as the `#UD` that AMD silicon raises. KVM
+  **Nested KVM rewrites `VMCALL`:** when Aetherion runs under KVM (WSL2: Hyper-V -> KVM -> Aetherion),
+  an Aetherion guest's `VMCALL` never reaches Aetherion as the `#UD` that AMD silicon raises. KVM
   intercepts `#UD` itself, keeps exceptions it intercepts (`nested_svm_exit_special`) and
   patches the instruction into `VMMCALL` in guest memory (`KVM_X86_QUIRK_FIX_HYPERCALL_INSN`);
   on the guest's r-x code page that write arrives as a nested page fault (write, final
@@ -1044,21 +1082,21 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   `TPM2` start method needs ACPI methods is reported as unusable on the inventory screen (software
   PCR bank, per-boot keys), not fatal. Real-board firmware gets the same treatment: IVMD regions
   are logged, never applied, and unknown ACPI/IVRS structures are counted and logged, never a
-  panic. Nothing on a non-Popcorn NVMe drive is ever written (see `storage::init`). Without
+  panic. Nothing on a non-Aetherion NVMe drive is ever written (see `storage::init`). Without
   serial, the last screen (inventory + `BOOT_COMPLETE`) is the diagnostic, so keep it to one
   screen. AGESA may hide x2APIC from CPUID: the xAPIC fallback then brings every thread online
   (`timer xAPIC timer ...`, `smp ... (xAPIC MMIO, one shared UC page)`). Every xHCI is reset and
-  owned by Popcorn after boot (the firmware's USB keyboard support ends at the handoff); a USB
+  owned by Aetherion after boot (the firmware's USB keyboard support ends at the handoff); a USB
   keyboard on a root port or behind USB 2.0 hubs (a desktop's internal hub, a monitor's, a dock's)
   drives the live key test after `BOOT_COMPLETE`. A USB3 hub's SuperSpeed half is listed only;
   keyboards and mice are USB2 devices on its USB2 half, which is enumerated.
-- PopcornFS volume key (xattr MACs) is `storage::volume_key(uuid)` = keyed derivation of
+- AetherionFS volume key (xattr MACs) is `storage::volume_key(uuid)` = keyed derivation of
   (`attest::machine_key()`, uuid): sealed in TPM NV when a TPM is present, **per boot** otherwise
   (QEMU has no TPM here: attributes MAC'd in an earlier boot read as `Tampered` and must be
   re-attested). Never reintroduce a key constant in the image.
 - Hardware-independent logic goes in crates that are testable on the host
   (`#![cfg_attr(not(test), no_std)]`); add host tests to `cargo xtask test`.
-- **Linux personality** (`popcorn-linux-abi` + `kernel/linux.rs`): `LINUX` (IRQ-safe spinlock)
+- **Linux personality** (`virtue-linux` + `kernel/linux.rs`): `LINUX` (IRQ-safe spinlock)
   guards the personality's *bookkeeping* only (processes, threads, fds, pipes, futexes,
   address-space slots) and is never held across slow work. Slow work is a **job**
   (`jobs.rs`: volume I/O, program loading, fork copies, GPU/DRM commands): the handler asks
@@ -1092,10 +1130,10 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   segment, mmap or mprotect, ever (DRM dumb buffers, memfds and shared file mappings are
   `MAP_SHARED` rw-/r--, never executable; device mappings cannot be mprotect'ed or mremap'ed).
   Each syscall dispatch sets `Linux::now` (deadlines, the vblank clock) and ends with `shm_sweep`.
-  `rename`/`renameat`/`renameat2` (NOREPLACE, EXCHANGE) are one PopcornFS job (WRITE on the
+  `rename`/`renameat`/`renameat2` (NOREPLACE, EXCHANGE) are one AetherionFS job (WRITE on the
   volume; across `/proc`, `/sys`, `/dev` -> `EXDEV`; a directory into itself -> `EINVAL`); open
   descriptions and working directories under the moved path follow it. `CLOCK_REALTIME` is `platform::realtime_ns()` (CMOS RTC at boot + TSC; 2026-01-01 fallback).
-  Memory accounting in tests: run `PopcornFs::gc` + `drop_caches` before comparing heap counts
+  Memory accounting in tests: run `AetherionFs::gc` + `drop_caches` before comparing heap counts
   (and `Heap::trim(0)` before comparing page tables across a cold first run: freed small runs
   and slab pages stay mapped until a trim, so their page tables depend on where transient
   buffers fell).
@@ -1106,13 +1144,13 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   measured into PCR 9) is one job. The auxv carries AT_PHDR/PHENT/PHNUM of the *program*, AT_BASE
   (the interpreter's base, 0 without one), AT_ENTRY (the program's entry; execution starts at the
   interpreter's), AT_PAGESZ and AT_RANDOM. Relocation is the interpreter's job: the kernel never
-  writes into a loaded image. The image ships `/bin/pie` + `/lib/ld-popcorn-x86_64.so.1`
+  writes into a loaded image. The image ships `/bin/pie` + `/lib/ld-aetherion-x86_64.so.1`
   (hand-assembled in `xtask/src/dynelf.rs`; the same pair runs on a host Linux kernel); real
   ld-musl is not tested yet.
 - **Demand-paged programs and file mappings** (`linux-abi/fill.rs`, `mm.rs`, `jobs.rs` `load`):
   - `execve` streams the program once (1 MiB reads, at most `MAX_PROGRAM` = 1 GiB; an image may
     span `MAX_DYN_SPAN` = 4 GiB): SHA-256 for PCR 9 (before it runs), a BLAKE3 digest per 64 KiB
-    chunk (`CHUNK` = PopcornFS's extent size), and the bytes of writable segments, which are
+    chunk (`CHUNK` = AetherionFS's extent size), and the bytes of writable segments, which are
     populated at once. Read-only segments become *pieces* of an `Arc<Backing>` (the personality's
     own READ handle, the object, the size and, for programs, the chunk digests: the image is
     **pinned**) and are filled on demand. A program (or interpreter) of at most `PREFILL_MAX` =
@@ -1149,13 +1187,13 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   - The last holder of a backing closes its handle in `Deferred::run`;
     `Linux::backing_residue()` must be 0 once every process is gone (the self-tests check the
     kernel snapshot's `backings`). Stats: `file_fills`, `fill_errors`, `prefilled_pages`.
-- **File modes and ownership** (`files.rs` `chmod_path` / `chmod_fd`, PopcornFS `set_mode`): permission
+- **File modes and ownership** (`files.rs` `chmod_path` / `chmod_fd`, AetherionFS `set_mode`): permission
   bits (`0o7777`) are stored per inode; a file `open(O_CREAT)` creates and a directory `mkdir` creates
   get `mode & ~umask`; never-set inodes report the defaults (files and directories `0o755`).
   `chmod`/`fchmod`/`fchmodat`/`fchmodat2` need WRITE on the process's volume capability (`fchmod`
   also through a read-only descriptor) and commit at once; `/proc` and `/sys` -> `EPERM`; device
   nodes, socket names, pipes, sockets, ptys and memfds accept without effect. Modes are **reported,
-  never enforced**: Popcorn is single-user (uid/gid 0) and capabilities decide access. The `chown`
+  never enforced**: Aetherion is single-user (uid/gid 0) and capabilities decide access. The `chown`
   family succeeds only for owner/group 0 or -1 (no change), otherwise `EPERM`. `statx`,
   `sendfile` and `copy_file_range` are quiet `ENOSYS` (std falls back to `stat` and read/write),
   so `std::fs::copy` works (the suite's `file-modes` test, on NVMe and the RAM root).
@@ -1163,7 +1201,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   listen/accept4/connect/send*/recv*/shutdown/get+setsockopt, epoll readiness. Bookkeeping only:
   messages are byte vectors under `LINUX`, never shared memory. Limits: 256 KiB per stream
   direction, 256 queued datagrams of at most 208 KiB, backlog 128, 253 descriptors per
-  `SCM_RIGHTS`. Names live in the personality, not on PopcornFS (`Kind::Sock` on stat): binding a
+  `SCM_RIGHTS`. Names live in the personality, not on AetherionFS (`Kind::Sock` on stat): binding a
   path needs WRITE on the volume and an existing parent; a path outlives its socket as a stale
   name (connect -> `ECONNREFUSED`, bind -> `EADDRINUSE`) until unlinked, as on Linux; abstract
   names go with the socket. Opening a socket name -> `ENXIO`; unlink/rename move the name.
@@ -1274,12 +1312,12 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   `HUP`, writes `EIO`. A pair is freed when both sides are closed; a session leader's exit
   detaches its session's pty. `Linux::pty_residue()` must be 0 once every process is gone (the
   kernel desktop self-test checks it per run). Not checkpointable (`snap.rs` refuses pty fds).
-- **`/dev/popcorn-net`** (`linux-abi/netdev.rs`, misc 10:242; the complete Ring-3 ABI is
-  `docs/abi/popcorn-net.md`, self-contained: keep it in step with every change): Ring-3 lanes of
-  the mesh for a user-space network daemon. The NIC drivers stay in the kernel (`netd`); Ring 3
+- **`/dev/aetherion-net`** (`linux-abi/netdev.rs`, misc 10:242; the complete Ring-3 ABI is
+  `docs/abi/aetherion-net.md`, self-contained: keep it in step with every change): Ring-3 lanes of
+  the mesh for a user-space network service. The NIC drivers stay in the kernel (`net-keeper`); Ring 3
   maps the lane's ring (offset 0, rw-), transmit area (1<<32, rw-) and receive area (2<<32,
-  **r--**), never executable, and drives the ring itself; `ENTER` kicks `netd`, epoll follows the
-  CQ/SQ and `netd` wakes pollers (`linux::net_wake`, `LINUX` taken with `NET` dropped). Opening a
+  **r--**), never executable, and drives the ring itself; `ENTER` kicks `net-keeper`, epoll follows the
+  CQ/SQ and `net-keeper` wakes pollers (`linux::net_wake`, `LINUX` taken with `NET` dropped). Opening a
   lane needs READ|WRITE|EXECUTE on the process's `Object::Net`; the stream is minted in the
   process's agent (audited) by `net::open_user`, which also claims the ring's user roles
   (`USER_CLAIMS`, a fixed table behind a leaf spinlock); its memory is charged to the
@@ -1296,8 +1334,8 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   WRITE and `POLICY_LIST` READ on the process's `Object::NetPolicy`: Ring 3 adds **block** rules
   only (allow -> `EPERM`, <= 32 Ring-3 rules -> `ENOSPC`) and removes only Ring-3 rules (built-in
   or kernel rules -> `EPERM`). `Linux::net_residue()` must be 0 once every process is gone.
-- **`/dev/popcorn-bus`, capability scopes, directory snapshots** (`linux-abi/bus.rs`, `caps.rs`,
-  `dirsnap.rs`; the complete Ring-3 ABI is `docs/abi/popcorn-bus.md`, self-contained: keep it in
+- **`/dev/aetherion-bus`, capability scopes, directory snapshots** (`linux-abi/bus.rs`, `caps.rs`,
+  `dirsnap.rs`; the complete Ring-3 ABI is `docs/abi/aetherion-bus.md`, self-contained: keep it in
   step with every change):
   - *Bus* (misc 10:243): one command record per `write`, one event per `read` (16-byte header,
     8-byte field TLVs, everything 8-aligned). `CALL` is admitted by `Bus::admit` (EXECUTE on the
@@ -1310,7 +1348,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     agent is gone) and fails pending calls with `-ECONNRESET`. Limits per description: 64
     unanswered calls, 16 served intents, 256 queued events. `Linux::bus_residue()` must be
     `(0, 0, 0)` once every process is gone.
-  - *Scopes* (`prctl(PR_POPCORN_CAPS)`): `LIST` (kind, rights, handle), `RESTRICT` (a narrower
+  - *Scopes* (`prctl(PR_AETHERION_CAPS)`): `LIST` (kind, rights, handle), `RESTRICT` (a narrower
     copy derived from the personality's capability replaces the process's, `EBUSY` while anything
     is derived from it; irreversible), `SET/GET_CHILD_SCOPE` (per-kind masks for forked children,
     inherited; a child's volume without WRITE makes it a reader for every kind). Child
@@ -1319,15 +1357,15 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     descriptor) is not checkpointable (`EOPNOTSUPP`).
   - *Directory snapshots* (`'P'` 0x10-0x13 on a volume directory descriptor): one `FsJob::Snap`
     each, with the process's volume capability (create EXECUTE, list READ, rollback/drop
-    WRITE|EXECUTE); PopcornFS snapshots named `u-<dir object>-<n>` after a commit, <= 64 per volume;
+    WRITE|EXECUTE); AetherionFS snapshots named `u-<dir object>-<n>` after a commit, <= 64 per volume;
     rollback = `restore_subtree` + `tree_digest` check (`EBADMSG`), refused with `EBUSY` while any
     shared file cache exists. The same on NVMe (persistent) and the RAM root (volatile).
 - **`reboot`** (`linux-abi/power.rs`): magic checked first (`EINVAL`), then EXECUTE on the
   process's `Object::Power` (`EPERM`, logged); RESTART/HALT/POWER_OFF run as a job: the kernel
   commits the volume (a failed commit refuses with `EIO`), then `frame::power` (soft-off with the
-  DSDT/SSDT `\_S5_` sleep types from `popcorn_hal::acpi::parse_s5`; none -> halt). CAD_ON/OFF are
+  DSDT/SSDT `\_S5_` sleep types from `seraph_hal::acpi::parse_s5`; none -> halt). CAD_ON/OFF are
   accepted no-ops.
-- **`/dev/dri`** (`linux-abi/drm.rs` over `popcorn_gpu::kms`): `card0` (primary) and `renderD128`
+- **`/dev/dri`** (`linux-abi/drm.rs` over `seraph_gpu::kms`): `card0` (primary) and `renderD128`
   are gated by the process's `Object::Gpu` capability (attenuated from the personality's at
   spawn: READ opens/queries, WRITE creates buffers/framebuffers and mode-sets, EXECUTE submits
   3D). The first primary writer is DRM master; mode setting and DIRTYFB are master-only; the
@@ -1338,7 +1376,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   spawn): completion events (`DRM_EVENT_FLIP_COMPLETE` / `DRM_EVENT_VBLANK`) are queued with their
   due time; the card fd reads them (blocking or `O_NONBLOCK`) and polls readable once one is due.
   The same on VirtIO-GPU and the GOP fallback.
-- **`/dev/ntsync`** (`linux-abi/ntsync.rs` over `popcorn_agent::ntsync`, Linux's ntsync uapi):
+- **`/dev/ntsync`** (`linux-abi/ntsync.rs` over `ophanim_agent::ntsync`, Linux's ntsync uapi):
   gated by the process's `Object::NtSync` capability, re-checked on every ioctl (READ = open,
   wait, `*_READ`; WRITE = create objects, release/unlock/kill, event set/reset/pulse). Waits
   never spin and never leave the kernel: an unsatisfiable wait is queued and returns
@@ -1348,7 +1386,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   refcounted by descriptors and queued waits.
 - **Bypass lanes** (`linux-abi/lanes.rs`): `/dev/nvme-lane` (misc 10,240; `Object::BlockLane`:
   READ = create, read and flush, WRITE = write) and the DRM private ioctl `0x40` on
-  `card0` (GPU WRITE) create a lane fd. That fd holds a `popcorn_ring::IoRing` owned by the
+  `card0` (GPU WRITE) create a lane fd. That fd holds a `dominion_ring::IoRing` owned by the
   personality's agent (user mapping = `UserClaim` submit + reap, kernel = `Server`) and a
   `SharedMemory` data area. Rules:
   - Both mappings are `MAP_SHARED` rw-, **never executable**, and cannot be mprotect'ed or
@@ -1359,12 +1397,12 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   - Each `ENTER` re-checks the capability and runs the whole batch as one job, under an
     exclusive server check-out (a concurrent `ENTER` gets `EBUSY`). Every SQE is validated
     alone (bad ones complete with an errno; the rest still run). Block I/O goes only to the
-    lane namespace, never the PopcornFS one.
+    lane namespace, never the AetherionFS one.
   - Teardown (last close, or the first `ENTER` after a revocation, which then answers
     `EACCES` from then on): destroy the ring (endpoints revoked), unmap the data area from the
     IOMMU domain (IOTLB invalidated), and only then free the memory, as `Deferred` work.
   - `Linux::lane_residue()` must be `(0, 0)` after every process is gone.
-- **AI memory (`popcorn-kv` + `kernel/kv.rs`):**
+- **AI memory (`dominion-kv` + `kernel/kv.rs`):**
   - An allocation is in exactly one state: hot (pages + a device window), warm (pages), cold
     (an NVMe extent + per-page keyed BLAKE3 digests, no pages) or lost. Every move is all or
     nothing: the old state is released only after the new one is complete (a hot -> warm move
@@ -1385,13 +1423,13 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   - KV pages are kernel-only `SharedMemory`: never mapped into Ring 3. The hot window is rw- in
     the GPU's IOMMU domain only (no resource or scanout uses it); cold I/O maps pages into the
     NVMe domain only for the transfer (one IOTLB invalidation each way).
-- **Accelerators (`popcorn-npu` + `kernel/accel.rs`):** a job is admitted only if every queued
+- **Accelerators (`dominion-npu` + `kernel/accel.rs`):** a job is admitted only if every queued
   and running job on its device still meets its deadline (or it is `best_effort`); its cost is
   charged to `AccelMicros` up front. Devices never run under the registry lock (refunds are
   queued and settled after). The executor sets its own `sched::set_urgency` to the earliest
   pending deadline, so device and CPU deadline work share one EDF clock. A finished-late job is
   audited `AccelMissed`. Results belong to the submitting agent only.
-- **Gaming cores (`popcorn-agent::cores` + `sched.rs`):** a reservation is whole cores of one L3
+- **Gaming cores (`ophanim-agent::cores` + `sched.rs`):** a reservation is whole cores of one L3
   domain (V-Cache domains first), never CPU 0. While it is active, only the foreground agents'
   threads (and home contexts) run on reserved CPUs: background threads are never placed or
   stolen there, are moved off when they yield or are preempted, and pinned ones are re-pinned to
@@ -1399,7 +1437,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   unless that CPU has two or more queued (`cores::keeps`). `GamingStats::bg_reserved` must stay 0.
   Kernel threads are cooperative: a background kernel thread must block, not only yield, or it
   starves its CPU's home context.
-- **Measured boot + attestation (`popcorn-attest` + `kernel/attest.rs`):**
+- **Measured boot + attestation (`ophanim-attest` + `kernel/attest.rs`):**
   - PCR 8 = kernel image, 9 = Ring-3 programs (each distinct (path, SHA-256) once, measured by the
     personality's load job *before* the program runs), 10 = security invariants (fixed statement
     order: IOMMU, kernel W^X walk, NX/SMEP/SMAP, framekernel, confidential computing), 11 = AK + key
@@ -1407,14 +1445,14 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     grow it. With a TPM the bank mirrors every extend into the hardware PCRs; without one it is a
     deterministic software bank (flag `SOFT_PCR`). A verifier must be able to replay the log to
     the quoted PCRs (`Quote::check_log`).
-  - Quotes are signed with the ML-DSA-65 AK under context `popcorn-attest/quote/v1` and bind the
+  - Quotes are signed with the ML-DSA-65 AK under context `ophanim-attest/quote/v1` and bind the
     verifier's nonce, the PCRs, the log length/digest and the `SecurityState`. Verification order
     is fixed: wrong key (`-EKEYREJECTED`), bad signature (`-EBADMSG`), wrong nonce (`-ESTALE`),
     then inconsistency. Never sign anything else with the AK; never expose a signing oracle.
   - `attest.*` intents: READ on `Object::Attest` (by handle); refusals audited `AttestDenied`.
     Quotes for bus clients wait in the `Outbox` (a few per agent) and are handed out once.
   - Machine key, AK seed and DRBG seed are never logged, quoted or written anywhere but TPM NV.
-- **Sealed game enclaves (`linux-abi/attest.rs`):** `/dev/popcorn-attest` (misc 10,241) is a
+- **Sealed game enclaves (`linux-abi/attest.rs`):** `/dev/aetherion-attest` (misc 10,241) is a
   `/dev/tpm0`-style command/response file (write a command, read its reply), so safe Ring-3 code
   needs no `ioctl`; every command re-checks the process's `Object::Attest` capability (READ;
   `SEAL` needs EXECUTE) and runs as a job. `SEAL` gives the process a session (its own ML-DSA key,
@@ -1425,19 +1463,19 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   each audited `EnclaveDenied` in the caller's chain *and* the personality's (which outlives
   processes). The ML-KEM secret of a quote goes only to a sealed caller. Hardware backing
   (SEV-SNP / TDX) is detected and flagged (`ENCLAVE_HW`), never assumed.
-- **HID provenance:** input is stamped with the TSC by `attestd` as the source delivers it
+- **HID provenance:** input is stamped with the TSC by `attest-keeper` as the source delivers it
   (monotonic `Stamper`; a queuing source such as USB reports each event's *arrival* TSC through
-  `HidSource::poll_timed`, taken by `usbd` right after it read the event ring) and routed only
+  `HidSource::poll_timed`, taken by `usb-keeper` right after it read the event ring) and routed only
   to the *focused* sealed session (the latest seal); it
   leaves the kernel only in batches signed with that session's key, hash-chained and sequence
   numbered. There is no path to inject input as hardware: `HID_INJECT` (and any forged batch)
   -> `EPERM` / `-EBADMSG`, audited `HidSpoofDenied`. Without a session, input is dropped.
-- **Kernel extensions (`popcorn-ext` + `kernel/ext.rs`):**
+- **Kernel extensions (`power-ext` + `kernel/ext.rs`):**
   - Extensions are WebAssembly, never native code: nothing runs before the whole module is
     verified, and the supported subset is the integer core (no floats, tables, SIMD, threads).
     Interpretation only (no JIT, nothing executable is ever produced).
   - Every invocation has fuel (the extension's load-time limit caps any request); running out
-    traps (`-ETIME`, `ExtTrapped`) deterministically. `extd` runs invocations in `SLICE` fuel
+    traps (`-ETIME`, `ExtTrapped`) deterministically. `ext-keeper` runs invocations in `SLICE` fuel
     slices and **blocks** between slices with `EXT` dropped, so an infinite loop never hangs a
     CPU or starves its home context. A paused invocation owns its extension (`busy`): nothing
     else runs it until it finishes, traps or is abandoned.
@@ -1447,11 +1485,11 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     `Object::ExtHost(classes)` capability with EXECUTE, checked at load *and* on every host call
     (revoking it stops calls at once: the call traps, `ExtDenied` in the loader's chain); an
     `Object::Extension` capability (EXECUTE invoke, WRITE unload) is a child of the runtime
-    capability, so revoking that unloads everything loaded through it (`extd` sweeps). Every
+    capability, so revoking that unloads everything loaded through it (`ext-keeper` sweeps). Every
     outcome is audited in the sender's chain.
   - Hooks run synchronously in the caller's context, each extension bounded by its own fuel:
     `filter` fails closed (a trap or a busy extension drops the event), `observe` fails open.
-- **Checkpoints (`popcorn-snap` + `linux-abi/snap.rs` + `kernel/snap.rs`):**
+- **Checkpoints (`ophanim-snap` + `linux-abi/snap.rs` + `kernel/snap.rs`):**
   - **Freeze** parks every thread of the process at a precise point: at syscall entry (the
     call is rewound, RIP - 2, and re-issued on resume: `Parked::restart`) or at a preemption /
     fault exit (the kernel thread holds in `Step::Wait`). Nothing of a frozen process runs; a
@@ -1471,16 +1509,16 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     keeps the tids, replaces the threads, address space, descriptors and process state; stale
     kernel threads of the old image notice they no longer own their tid and exit. Fork creates
     a new, auto-reaped process from the image without touching the volume.
-  - A scoped checkpoint takes an O(1) PopcornFS snapshot (`snap-<id>`) and a `tree_digest` of
+  - A scoped checkpoint takes an O(1) AetherionFS snapshot (`snap-<id>`) and a `tree_digest` of
     the scope; restore rewinds only that directory (`restore_subtree`, one commit, the directory
     must be the same object in snapshot and live tree) and checks the digest (mismatch ->
     `SnapTampered`, section `fs`). Snapshot needs EXECUTE on the volume capability, rollback
     WRITE | EXECUTE; files outside the scope are never touched.
   - Authority: `snap.create` needs WRITE on `Object::Snap`; a checkpoint is an
     `Object::Checkpoint` (EXECUTE restore/fork, WRITE drop) derived from it, so
-    revocation drops every checkpoint (`snapd` sweeps: frames, holds and the volume snapshot are
+    revocation drops every checkpoint (`snap-keeper` sweeps: frames, holds and the volume snapshot are
     released).
-- **Native Win32 fast paths (`popcorn-win32-rs` + `linux-abi/win32.rs`):**
+- **Native Win32 fast paths (`virtue-win32` + `linux-abi/win32.rs`):**
   - Two syscalls outside the Linux numbering reach the dispatcher directly: `WIN32_IMPORT`
     (0x5732_0001: dll, symbol, signature hint -> slot; names validated strictly) and
     `WIN32_CALL` (0x5732_0002: slot, args array, `argc | VALUES_ONLY`). With `VALUES_ONLY` a
@@ -1492,7 +1530,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   - NT waits are the kernel NT-sync engine's (queued, `Ret::Block`, never spinning). QPC is
     10 MHz from the TSC, monotonic. Virtual memory goes through the process's `Mm`: W^X is
     absolute (RWX allocations and protections -> `STATUS_DYNAMIC_CODE_BLOCKED`). Files are
-    PopcornFS open file descriptions (volume work is a job; `\??\Z:\` is the root). DXGI
+    AetherionFS open file descriptions (volume work is a job; `\??\Z:\` is the root). DXGI
     present / submit go through the process's GPU lanes.
   - An unknown symbol is a structured `MissingSymbol { dll, symbol, signature_hint }`, audited
     `Win32Missing`: without the soft-start service the call returns
@@ -1505,9 +1543,9 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     handles, sync-object states, file offsets; lane handles -> `-EOPNOTSUPP`), never per-process
     shim bindings: a rewind drops the trial shim. `Linux::win32_residue()` must be `(0, 0)`
     once every process is gone.
-- **Soft-start (`popcorn-adapt` + `kernel/adapt.rs`):**
+- **Soft-start (`virtue-adapt` + `kernel/adapt.rs`):**
   - Pipeline per case (one per process, others queued): checkpoint (freeze, capture through
-    `snap` with a PopcornFS snapshot of the working directory, thaw) -> `adapt.missing_symbol`
+    `snap` with an AetherionFS snapshot of the working directory, thaw) -> `adapt.missing_symbol`
     (names, case and attempt only: never a pid, path or memory) -> `adapt.install_shim` ->
     trial in the sandbox -> promote (clean exit, or a quiet `POLICY.window_ns`) or roll back (fault,
     fuel trap, capability refusal, bad exit: the process and its directory are rewound to the
@@ -1517,7 +1555,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     safe-Rust `NativeShim`s, verified against their signature test vectors in a throw-away
     instance before binding; they run in personality jobs, never under `LINUX` or the registry.
   - Authority: install needs WRITE on `Object::Adapt` and mints `Object::Shim(id)` as its
-    child (revoking the service capability retires every shim through it: `adaptd` sweeps);
+    child (revoking the service capability retires every shim through it: `adapt-keeper` sweeps);
     export needs EXECUTE on the shim (the opt-in), and only a promoted shim exports; retire
     needs WRITE. Every outcome is audited (`AdaptShimInstalled`, `AdaptRolledBack`,
     `AdaptPromoted`, `AdaptExported`, `AdaptRetired`, `AdaptDenied`).
@@ -1527,7 +1565,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     a process that hit a case; ASCII and UTF-16) and signs a BLAKE3 digest with a **fresh**
     ML-DSA-65 key per bundle (from a ratcheted secret seed: never the AK, which would identify
     the machine). Bundles wait in the sender's outbox and are handed out once.
-- **Hypervisor (`popcorn-hv` + `kernel/hv.rs`):**
+- **Hypervisor (`seraph-hv` + `kernel/hv.rs`):**
   - Backends: AMD-V (`frame::svm`) when the CPU has SVM with nested paging, else the
     deterministic emulated vCPU (a VM may ask for it). VT-x is **detection and structures only**:
     Intel hosts run the emulated backend. Both backends run the same guest bytes and must agree on
@@ -1546,10 +1584,10 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     order. Candidates are only classes no host driver binds (0x00 non-VGA, 0x12, 0xFF).
   - Authority: `hv.create` needs WRITE on `Object::Hypervisor` (guest RAM charged to
     `MemoryBytes`) and WRITE on the `Object::PciDevice` it assigns; the `Object::Vm` is the
-    hypervisor capability's child (revoking it destroys every VM: `hvd` sweeps); `hv.run`
-    EXECUTE, `hv.destroy` WRITE. A run is bounded by an exit budget (`-EAGAIN`) and `hvd` blocks
+    hypervisor capability's child (revoking it destroys every VM: `hv-keeper` sweeps); `hv.run`
+    EXECUTE, `hv.destroy` WRITE. A run is bounded by an exit budget (`-EAGAIN`) and `hv-keeper` blocks
     on every host interrupt and `YIELD` hypercall.
-- **Streaming mesh (`popcorn-net-mesh` + `kernel/net.rs`):**
+- **Streaming mesh (`power-net-mesh` + `kernel/net.rs`):**
   - NICs attach like the GPU: refused without an enforcing IOMMU (VirtIO-Net also without
     `ACCESS_PLATFORM`), fresh default-deny domain *before* bus mastering, MSI-X (the RTL8125 falls
     back to MSI); shutdown resets the device before its areas are unmapped. The domain only ever
@@ -1573,7 +1611,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   - **Blackhole:** the policy is first-match over direction, remote prefix, ports, protocol and an
     ASCII case-insensitive payload pattern; the five built-in outbound rules (OTLP 4317-4318, StatsD
     8125-8126, Zipkin 9411, `telemetry`, `analytics/collect`) cannot be removed. Then the
-    `popcorn-ext` filter hook runs with `NET` **dropped** and fails closed. Every drop is audited
+    `power-ext` filter hook runs with `NET` **dropped** and fails closed. Every drop is audited
     `NetBlocked` (rule id, `u64::MAX` for the hook) in the stream owner's chain, the `net` agent's
     for packets of no stream.
   - **Sessions:** PCM1 frames carry a stream id, sequence number and a monotonic TSC timestamp
@@ -1584,11 +1622,11 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     (a plaintext frame on a keyed session) are refused, audited `StreamRejected`.
   - Authority: `Object::Net` READ = status, READ|WRITE|EXECUTE = open a stream; policy edits need
     WRITE on the separate `Object::NetPolicy` (Net rights cannot edit it; through
-    `/dev/popcorn-net` only block rules, see above). A stream is an
+    `/dev/aetherion-net` only block rules, see above). A stream is an
     `Object::Stream` derived from Net (READ status, WRITE close) and its lane's `Object::Ring`
-    capability is the stream's child, so revoking Net closes every stream (`netd` sweeps). Lane
+    capability is the stream's child, so revoking Net closes every stream (`net-keeper` sweeps). Lane
     memory is charged to `MemoryBytes`.
-- **USB (`popcorn-usb` + `kernel/usb.rs`):**
+- **USB (`seraph-usb` + `kernel/usb.rs`):**
   - Controllers attach like NVMe (IOMMU first, fresh domain, then bus mastering, then rings); the
     domain holds only the DCBAA, scratchpads, rings, contexts and HID buffers (the self-test checks
     the count against the driver's). Detach is reverse: halt + HCRST (the controller forgets every
@@ -1625,7 +1663,7 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     passes its own TT (and MTT) on; nothing behind a full-speed hub on a root port has one. The
     status-change endpoint keeps one TRB in flight; its bitmap marks the hub and ports dirty and they
     are handled after the event loop (GET_STATUS, change bits cleared, over-current only counted
-    and logged: no bus-power budgeting), synchronously in `usbd`. A disconnect (or a new connection
+    and logged: no bus-power budgeting), synchronously in `usb-keeper`. A disconnect (or a new connection
     over a recorded device) tears the subtree down deepest first: held keys/buttons released (boot
     and Consumer), slots disabled, pages freed. A hub that fails during its scan takes what was
     attached behind it down first. SuperSpeed hubs are listed only (`USB3 hub (listed only)`).
@@ -1633,17 +1671,17 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     apply the hub fields, as Linux relies on), so the self-test reads the driver's given context
     (`given_slot_context`) for them; QEMU's usb-hub is full speed only and its xHCI ignores TT
     fields, so the high-speed / TT paths are covered by host tests only.
-  - Input reaches `HID_QUEUE` (bounded, oldest dropped; `attestd` drains it only while a sealed
+  - Input reaches `HID_QUEUE` (bounded, oldest dropped; `attest-keeper` drains it only while a sealed
     session has the focus), the Linux personality (`usb::to_linux`: evdev events on
     `/dev/input/event0` keyboard / `event1` mouse, each device's run closed by `SYN_REPORT`, and
-    typed text for the terminal, Backspace as DEL; taken by `usbd` with `USB` dropped) and, after
+    typed text for the terminal, Backspace as DEL; taken by `usb-keeper` with `USB` dropped) and, after
     boot, the console echo. Never the personality or the echo while a sealed session has the
     focus: its input goes only to it.
 - Workspace has **zero external dependencies**. Adding one needs justification
   and must be `no_std`, audited, and must not bring `unsafe` into a non-frame crate's
   own source. (`user/linux-test` is not in the workspace: it uses Smithay's `drm` crate so
   its own source stays `forbid(unsafe_code)` while it issues DRM ioctls and mmaps; it also uses
-  popcorn-attest/popcorn-crypto by path.) Crypto is in-tree (`popcorn-crypto`): never add a
+  ophanim-attest/cherub-crypto by path.) Crypto is in-tree (`cherub-crypto`): never add a
   crates.io crypto crate.
 - Toolchain is pinned in `rust-toolchain.toml`; bump it deliberately in its own change.
 

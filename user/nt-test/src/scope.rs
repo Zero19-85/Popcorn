@@ -1,11 +1,11 @@
 //! `nt-test scope`: the Ring-3 side of directory snapshots, capability
-//! scopes and `/dev/popcorn-bus`, written from `docs/abi/popcorn-bus.md`
-//! alone (records encoded by hand, no Popcorn crate).
+//! scopes and `/dev/aetherion-bus`, written from `docs/abi/aetherion-bus.md`
+//! alone (records encoded by hand, no Aetherion crate).
 //!
 //! 1. `/tmp/scope` is snapshotted, then files inside it and outside it are
 //!    changed, created and deleted; the rollback must restore the scope
 //!    exactly (digest equal) and leave the outside as it was changed.
-//! 2. `PR_POPCORN_CAPS`: a child forked under a read-only volume scope cannot
+//! 2. `PR_AETHERION_CAPS`: a child forked under a read-only volume scope cannot
 //!    write; a child that restricts itself cannot write either, and cannot
 //!    widen its capability again.
 //! 3. The bus: `sys.status` and `agent.query` answered by the kernel; an
@@ -317,12 +317,12 @@ fn reply(bus: &mut File) -> Option<(u64, i64, Vec<u8>)> {
 }
 
 fn open_bus() -> Option<File> {
-    OpenOptions::new().read(true).write(true).open("/dev/popcorn-bus").ok()
+    OpenOptions::new().read(true).write(true).open("/dev/aetherion-bus").ok()
 }
 
 fn bus() -> R {
     let bus = open_bus();
-    check!(bus.is_some(), "open /dev/popcorn-bus");
+    check!(bus.is_some(), "open /dev/aetherion-bus");
     let mut bus = bus.unwrap();
     check!(bus.write_all(&call(1, "sys.status", &[])).is_ok(), "CALL sys.status");
     let r = reply(&mut bus);
@@ -374,10 +374,10 @@ fn serve_echo(bus: &mut File) -> Option<u32> {
 
 fn bus_child() -> R {
     let bus = open_bus();
-    check!(bus.is_some(), "open /dev/popcorn-bus");
+    check!(bus.is_some(), "open /dev/aetherion-bus");
     let mut bus = bus.unwrap();
-    check!(bus.write_all(&call(9, "app.nt.echo", &[(0, rec::STR, b"popcorn".to_vec())])).is_ok(), "CALL app.nt.echo");
+    check!(bus.write_all(&call(9, "app.nt.echo", &[(0, rec::STR, b"aetherion".to_vec())])).is_ok(), "CALL app.nt.echo");
     let r = reply(&mut bus);
-    check!(r == Some((9, 7, b"nrocpop".to_vec())), "echo reply: {r:?}");
+    check!(r == Some((9, 9, b"noirehtea".to_vec())), "echo reply: {r:?}");
     Ok(())
 }

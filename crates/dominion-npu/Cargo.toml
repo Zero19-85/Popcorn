@@ -1,0 +1,18 @@
+[package]
+name = "dominion-npu"
+description = "Aetherion accelerators: device-agnostic CPU / GPU / NPU queues under one deadline scheduler, plus a software NPU."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ophanim-agent.workspace = true
+
+[dev-dependencies]
+cherub-cap.workspace = true
+
+[lints]
+workspace = true

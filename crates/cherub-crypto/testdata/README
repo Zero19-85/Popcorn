@@ -1,0 +1,16 @@
+Interop vectors from OpenSSL 3.5.5 (FIPS 203 / FIPS 204 final), used by the
+host tests in src/mlkem.rs and src/mldsa.rs.
+
+ML-KEM-768, seed d||z = 00 01 .. 3f (64 bytes):
+  openssl genpkey -algorithm ML-KEM-768 -pkeyopt hexseed:<seed> -out kem.pem
+  openssl pkey -in kem.pem -pubout -outform DER | tail -c 1184      -> ek
+  openssl pkeyutl -encap -pubin -inkey kem.pub.pem -out mlkem768.ct -secret ss
+  mlkem768.ek.sha3 = SHA3-256(ek), mlkem768.ss = hex(ss)
+
+ML-DSA-65, seed xi = 00 01 .. 1f (32 bytes):
+  openssl genpkey -algorithm ML-DSA-65 -pkeyopt hexseed:<xi> -out dsa.pem
+  openssl pkey -in dsa.pem -pubout -outform DER | tail -c 1952      -> pk
+  `openssl pkey -text` priv (4032 bytes)                             -> sk
+  printf 'aetherion ML-DSA-65 interop vector' > msg
+  openssl pkeyutl -sign -inkey dsa.pem -rawin -pkeyopt deterministic:1 -in msg -out mldsa65.sig
+  mldsa65.{pk,sk}.sha3 = SHA3-256 of the raw keys (empty context string)

@@ -1,4 +1,4 @@
-//! Popcorn's Windows-primitives test program (`/bin/nt-test`), run
+//! Aetherion's Windows-primitives test program (`/bin/nt-test`), run
 //! unmodified by the Linux personality:
 //!
 //! * `nt-test ntsync THREADS ITERS`: `/dev/ntsync` under load: threads take
@@ -23,7 +23,7 @@
 //! * `nt-test adapt DIR`: the native Win32 fast paths (no Linux ABI in
 //!   between): QueryPerformanceCounter/Frequency, NT events (a wait that
 //!   sleeps in the kernel and is woken by another thread), W^X virtual
-//!   memory and NtCreateFile/NtWriteFile/NtReadFile on PopcornFS; then, in
+//!   memory and NtCreateFile/NtWriteFile/NtReadFile on AetherionFS; then, in
 //!   DIR, a "game loop" that calls `XINPUT1_4.dll!XInputGetStateEx`, which
 //!   nothing implements: the call blocks until the kernel's soft-start
 //!   service binds a shim. A faulting shim must be rewound (memory and DIR)
@@ -38,12 +38,12 @@
 //!   ends no one.
 //!
 //! * `nt-test net [ro]`: a user-space TCP/IP stack on a raw lane of
-//!   `/dev/popcorn-net` (`net.rs`): DHCP, ARP, DNS and TCP against QEMU's
+//!   `/dev/aetherion-net` (`net.rs`): DHCP, ARP, DNS and TCP against QEMU's
 //!   user-mode network, then the Ring-0 blackhole and the policy ioctls.
 //!   `ro`: a read-only process is refused the lane and policy edits.
 //! * `nt-test scope`: directory snapshots (`/tmp/scope` rolled back, the
-//!   outside untouched), `PR_POPCORN_CAPS` child scopes and restriction,
-//!   and `/dev/popcorn-bus` (kernel intents, a PUBLIC intent served to a
+//!   outside untouched), `PR_AETHERION_CAPS` child scopes and restriction,
+//!   and `/dev/aetherion-bus` (kernel intents, a PUBLIC intent served to a
 //!   child) (`scope.rs`, safe).
 //! * `nt-test faults [nested]`: synchronous fault signals caught by
 //!   handlers that read si_code, si_addr and REG_TRAPNO/ERR/CR2.
@@ -832,7 +832,7 @@ fn adapt(dir: &str) -> R {
     // The canary: in memory and on disk, never in a bundle.
     let canary = format!("PII-CANARY-{}-{:x}", std::process::id(), sys::qpc().unwrap_or(0));
     std::fs::write("canary", &canary).map_err(|_| ())?;
-    // The save file, through NtCreateFile on PopcornFS (relative to DIR).
+    // The save file, through NtCreateFile on AetherionFS (relative to DIR).
     let rw = 0x8000_0000 | 0x4000_0000;
     let (s, save) = sys::nt_create_file("save.dat", rw, 5).map_err(|_| ())?;
     check!(s == status::SUCCESS, "NtCreateFile: {s:#x}");
@@ -875,7 +875,7 @@ fn adapt(dir: &str) -> R {
 /// What `shared-child` writes into word 3 of the mapping it makes.
 const CHILD_MARK: u64 = 0xc41d_0000_0000_0003;
 
-/// `MAP_SHARED` coherence: two mappings of one PopcornFS file, `read` /
+/// `MAP_SHARED` coherence: two mappings of one AetherionFS file, `read` /
 /// `write` against the mapping, another process mapping the same file, the
 /// pages written back by `fsync` and found again after every mapping and
 /// descriptor is gone; then the same for a memfd handed to a child as its

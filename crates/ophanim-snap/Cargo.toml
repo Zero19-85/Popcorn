@@ -1,0 +1,21 @@
+[package]
+name = "ophanim-snap"
+description = "Aetherion deterministic process checkpoints: a BLAKE3-sealed checkpoint image (thread contexts, memory regions and pages, open handles, AetherionFS snapshot scope), its serialization, and the capability-gated snap.* intents."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cherub-crypto.workspace = true
+ophanim-agent.workspace = true
+dominion-bus.workspace = true
+cherub-cap.workspace = true
+
+[dev-dependencies]
+dominion-ring.workspace = true
+
+[lints]
+workspace = true

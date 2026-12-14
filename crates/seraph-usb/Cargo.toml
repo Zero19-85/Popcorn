@@ -1,0 +1,17 @@
+[package]
+name = "seraph-usb"
+description = "Aetherion USB stack (safe Rust): IOMMU-confined xHCI host controller driver (BIOS handoff, command/event/transfer rings, USB2/3 root-port enumeration) and HID boot-protocol keyboards and mice feeding the TSC-stamped HID provenance pipeline."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+power-iommu.workspace = true
+seraph-hal.workspace = true
+
+[lints]
+workspace = true

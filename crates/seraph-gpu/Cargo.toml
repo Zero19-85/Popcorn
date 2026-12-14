@@ -1,0 +1,17 @@
+[package]
+name = "seraph-gpu"
+description = "Aetherion GPU stack (safe Rust): device-agnostic DRM/KMS core, VirtIO-GPU driver behind an IOMMU domain (MMIO, DMA and MSI-X through seraph-frame)."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+power-iommu.workspace = true
+cherub-cap.workspace = true
+
+[lints]
+workspace = true

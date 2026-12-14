@@ -1,26 +1,26 @@
-# Popcorn
+# Aetherion
 
-**A pure 64-bit, bare-metal Rust framekernel.**
+**A pure 64-bit, bare-metal Rust framekernel for custom operating systems.**
 
 Created by Bobby "Zero" Spicer.
 
 > **License:** the kernel is `GPL-2.0-only` **with the Syscall, User-Space & Firmware Boundary
 > Exception**: apps, games, anti-cheat clients, user-space drivers, device firmware and sandboxed
-> Wasm modules that use Popcorn through its documented interfaces are not derived works.
-> `popcorn-crypto`, `popcorn-attest` and `user/` are `MIT OR Apache-2.0`. GitHub's badge shows
+> Wasm modules that use Aetherion through its documented interfaces are not derived works.
+> `cherub-crypto`, `ophanim-attest` and `user/` are `MIT OR Apache-2.0`. GitHub's badge shows
 > only the GPL-2.0 base; the full terms are in **[LICENSING.md](LICENSING.md)**.
 
-Popcorn is a new kernel written from scratch in Rust for x86-64. It is not Linux, not a Unix
+Aetherion is a new kernel written from scratch in Rust for x86-64. It is not Linux, not a Unix
 derivative and not a microkernel wrapper around either. It is a *framekernel*: one small crate,
-`popcorn-frame`, holds every line of `unsafe` code (page tables, interrupts, DMA, context
+`seraph-frame`, holds every line of `unsafe` code (page tables, interrupts, DMA, context
 switches, VMRUN), and every other crate in the kernel is `#![forbid(unsafe_code)]` safe Rust
 that can only reach hardware through the frame's sound APIs. The build checks this on every
 `cargo xtask build`.
 
-Popcorn aims to be a foundation for sovereign, auditable operating systems and for device
+Aetherion aims to be a foundation for sovereign, auditable operating systems and for device
 builders who want a kernel they can read, verify and extend:
 
-- **Small trusted computing base:** only `popcorn-frame` can break memory safety.
+- **Small trusted computing base:** only `seraph-frame` can break memory safety.
 - **Zero external dependencies:** the kernel workspace uses no crates.io crates. Crypto (BLAKE3,
   SHA-3, ML-KEM-768, ML-DSA-65), the filesystem, the Wasm interpreter and every driver are
   written in-tree.
@@ -44,8 +44,8 @@ pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`) with sessions and controlling termi
 accounting (`/proc/stat`, `getrusage`, `times`, load averages), keyboard grabs that keep typed text
 out of the console, and a console that never draws over a client's scanout. v3.2.0 opens the
 kernel's network and capability model to Ring 3: raw-frame lanes, NIC info and block rules on
-`/dev/popcorn-net` (a user-space DHCP/ARP/DNS/TCP stack runs on them), `/dev/popcorn-bus` for
-calling and serving typed intents, per-process capability scopes (`PR_POPCORN_CAPS`), directory
+`/dev/aetherion-net` (a user-space DHCP/ARP/DNS/TCP stack runs on them), `/dev/aetherion-bus` for
+calling and serving typed intents, per-process capability scopes (`PR_AETHERION_CAPS`), directory
 snapshots with rollback, file modes with the `chmod`/`chown` family, and F13..F24 from USB
 keyboards. The Ring-3 ABIs are specified in `docs/abi/`. v3.2.1 adds real process groups
 (`setpgid`, `kill` to a group or to everyone, `wait4` by group, `^\` as `SIGQUIT`, `SIG_IGN`
@@ -75,9 +75,9 @@ already read. What exists today:
 | Core | UEFI + Limine boot, 4/5-level paging with W^X by construction, x2APIC SMP, per-CPU scheduler with EDF urgency and gaming-core reservations, Ring 3 via SYSCALL/SYSRET |
 | Isolation | Object capabilities with cascading revocation, agents with budgets, IOMMU (Intel VT-d and AMD-Vi) default deny |
 | IPC | Zero-copy SPSC/MPSC rings, a typed intent bus with schemas and audit |
-| Storage | Multi-queue NVMe driver, PopcornFS (copy-on-write BLAKE3 Merkle tree, O(1) snapshots, rollback) |
+| Storage | Multi-queue NVMe driver, AetherionFS (copy-on-write BLAKE3 Merkle tree, O(1) snapshots, rollback) |
 | Graphics and AI | VirtIO-GPU with a DRM/KMS core and `/dev/dri`, a tiered KV-cache pool (VRAM, DDR, NVMe), a deadline accelerator scheduler (simulated NPU + CPU int8) |
-| Compatibility | Linux x86-64 personality (~135 syscalls, pseudo-terminals, file modes, eventfd/timerfd, fault signals, `/sys` inventory), `/dev/popcorn-bus` intents and per-process capability scopes, `/dev/ntsync`, Syscall User Dispatch, native Win32 hot paths, "soft-start" Wasm shims for missing Win32 symbols with checkpoint/rollback |
+| Compatibility | Linux x86-64 personality (~135 syscalls, pseudo-terminals, file modes, eventfd/timerfd, fault signals, `/sys` inventory), `/dev/aetherion-bus` intents and per-process capability scopes, `/dev/ntsync`, Syscall User Dispatch, native Win32 hot paths, "soft-start" Wasm shims for missing Win32 symbols with checkpoint/rollback |
 | Trust | Post-quantum crypto (ML-KEM-768, ML-DSA-65), measured boot, signed quotes, sealed Ring-3 enclaves, signed HID input provenance |
 | Extensibility | Fuel-metered Wasm extensions in Ring 0 (no JIT), live process checkpoints with tamper detection |
 | Virtualization and network | A Type-1 hypervisor (AMD-V with nested paging, plus an emulated vCPU) with IOMMU-confined passthrough; an IOMMU-confined VirtIO-Net driver with a zero-copy streaming mesh, raw-frame lanes for a Ring-3 network stack, and a Ring-0 telemetry blackhole |
@@ -97,7 +97,7 @@ Every change must pass:
 
 ### Current scope and known limits
 
-Popcorn is a research-grade kernel. Please read this list before building on it.
+Aetherion is a research-grade kernel. Please read this list before building on it.
 
 - **Mostly emulation.** Everything is verified in QEMU (q35 + OVMF). Real UEFI hardware bring-up
   has started (an AMD AM5 desktop booted from a USB stick), but it is one machine; other boards
@@ -108,7 +108,7 @@ Popcorn is a research-grade kernel. Please read this list before building on it.
   guests yet.
 - **No TPM in testing:** `swtpm` is not part of the test setup, so self-tests use the software
   PCR bank and a per-boot machine key. The TPM 2.0 driver is tested against a simulated TPM only.
-- **Linux personality:** dynamic programs are tested with Popcorn's own minimal interpreter, not
+- **Linux personality:** dynamic programs are tested with Aetherion's own minimal interpreter, not
   yet with real `ld-musl`. Signal handlers run only for Syscall User Dispatch `SIGSYS` and the
   synchronous fault signals; signals sent with `kill` take their default action (no asynchronous
   handlers, no job control). `/proc/cpuinfo` omits the AVX family and XSAVE: Ring 3 has
@@ -122,7 +122,7 @@ Popcorn is a research-grade kernel. Please read this list before building on it.
   storage yet. QEMU's hub is full speed only, so the high-speed hub paths are host-tested only.
   No interrupt remapping yet (MSIs pass through untranslated).
 - **Network:** a UDP streaming mesh, not a general TCP/IP stack. Mesh lanes serve kernel clients
-  and Ring 3 (`/dev/popcorn-net`), one receiving stream per NIC, and sessions without a
+  and Ring 3 (`/dev/aetherion-net`), one receiving stream per NIC, and sessions without a
   pre-shared key are encrypted but not authenticated (an active man-in-the-middle is possible).
 
 Next on the roadmap: USB mass storage, and drivers for real GPUs.
@@ -164,8 +164,8 @@ cargo xtask selftest mesh hv        # selected self-tests
 cargo xtask check-unsafe            # framekernel unsafe-code guardrails only
 ```
 
-A successful boot prints its version and commit (`popcorn     v3.4.2 (<commit>)`) under the banner
-and ends with `Popcorn Framekernel: Boot complete. Halting BSP.` Other
+A successful boot prints its version and commit (`aetherion   v3.4.2 (<commit>)`) under the banner
+and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
 
@@ -183,15 +183,15 @@ and ends with `Popcorn Framekernel: Boot complete. Halting BSP.` Other
 
 ## License
 
-Copyright (C) 2026 Bobby "Zero" Spicer and The Popcorn Project Developers.
+Copyright (C) 2026 Bobby "Zero" Spicer and The Aetherion Project Developers.
 
-The Popcorn kernel is licensed under **GPL-2.0-only** ([`LICENSE`](LICENSE), the verbatim GPL-2.0
+The Aetherion kernel is licensed under **GPL-2.0-only** ([`LICENSE`](LICENSE), the verbatim GPL-2.0
 text) with the **Syscall, User-Space & Firmware Boundary Exception** set out in
-[LICENSING.md](LICENSING.md): programs, games, user-space drivers and device firmware that use Popcorn
+[LICENSING.md](LICENSING.md): programs, games, user-space drivers and device firmware that use Aetherion
 through its system calls, `/dev` nodes, rings or bus intents, and sandboxed Wasm extensions and
 shims that use only its Wasm host-call ABI, are not derived works and can be licensed however
 their authors choose. User-space SDK material under `user/` and the
-`popcorn-crypto` / `popcorn-attest` libraries (so quote verifiers and anti-cheat clients can link
+`cherub-crypto` / `ophanim-attest` libraries (so quote verifiers and anti-cheat clients can link
 them freely) are **MIT OR Apache-2.0** (`LICENSE-MIT` / `LICENSE-APACHE` in those directories). See
 [LICENSING.md](LICENSING.md) for the exception's full text, the plain-language summary and
 third-party notices.

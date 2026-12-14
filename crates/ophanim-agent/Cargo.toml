@@ -1,0 +1,16 @@
+[package]
+name = "ophanim-agent"
+description = "Aetherion processes, threads and agents: budgets, audit logs, cooperative scheduling."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+cherub-cap.workspace = true
+
+[lints]
+workspace = true

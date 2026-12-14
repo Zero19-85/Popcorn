@@ -1,0 +1,16 @@
+[package]
+name = "cherub-crypto"
+description = "Aetherion cryptography, pure safe Rust and no_std: BLAKE3, SHA-256, SHA-3/SHAKE, ML-KEM-768 (FIPS 203), ML-DSA-65 (FIPS 204) and an entropy pool + DRBG."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+# Permissive so user-space verifiers (anti-cheat clients, apps) can link it
+# freely; see LICENSE-MIT, LICENSE-APACHE and LICENSING.md.
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

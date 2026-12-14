@@ -2,7 +2,7 @@
 # Limine binary release is fetched, not vendored (see `cargo xtask fetch-limine`).
 /limine
 target/
-# Disk images, ISOs and logs are build output (xtask writes them under target/popcorn);
+# Disk images, ISOs and logs are build output (xtask writes them under target/aetherion);
 # never track one written elsewhere by `cargo xtask disk PATH` or a manual QEMU run.
 *.img
 *.iso

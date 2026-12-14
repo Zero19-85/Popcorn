@@ -1,0 +1,21 @@
+[package]
+name = "seraph-hv"
+description = "Aetherion Type-1 hypervisor (safe Rust): W^X guest memory, VM-exit decoding and dispatch, a deterministic emulated vCPU, an AMD-V (SVM) backend and VFIO-style PCIe passthrough behind isolated IOMMU domains (hardware through seraph-frame), and the capability-gated hv.* intents."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+ophanim-agent.workspace = true
+dominion-bus.workspace = true
+cherub-cap.workspace = true
+
+[dev-dependencies]
+dominion-ring.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "power-ext"
+description = "Aetherion sandboxed kernel extensions: a pure-Rust WebAssembly (integer subset) verifier and fuel-metered, resumable interpreter with capability-gated host functions, event hooks and the ext.* intents."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ophanim-agent.workspace = true
+dominion-bus.workspace = true
+cherub-cap.workspace = true
+# BLAKE3 digests of loaded modules (audit + status).
+cherub-crypto.workspace = true
+
+[dev-dependencies]
+dominion-ring.workspace = true
+
+[lints]
+workspace = true

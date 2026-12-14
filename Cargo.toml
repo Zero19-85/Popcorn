@@ -1,103 +1,103 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/popcorn-frame",
-    "crates/popcorn-hal",
-    "crates/popcorn-iommu",
-    "crates/popcorn-mm",
-    "crates/popcorn-cap",
-    "crates/popcorn-agent",
-    "crates/popcorn-ring",
-    "crates/popcorn-bus",
-    "crates/popcorn-nvme",
-    "crates/popcorn-gpu",
-    "crates/popcorn-npu",
-    "crates/popcorn-kv",
-    "crates/popcorn-crypto",
-    "crates/popcorn-attest",
-    "crates/popcorn-ext",
-    "crates/popcorn-snap",
-    "crates/popcorn-win32-rs",
-    "crates/popcorn-adapt",
-    "crates/popcorn-hv",
-    "crates/popcorn-net-mesh",
-    "crates/popcorn-usb",
-    "crates/popcorn-fs",
-    "crates/popcorn-linux-abi",
-    "crates/popcorn-console",
-    "crates/popcorn-kernel",
+    "crates/seraph-frame",
+    "crates/seraph-hal",
+    "crates/power-iommu",
+    "crates/cherub-mm",
+    "crates/cherub-cap",
+    "crates/ophanim-agent",
+    "crates/dominion-ring",
+    "crates/dominion-bus",
+    "crates/seraph-nvme",
+    "crates/seraph-gpu",
+    "crates/dominion-npu",
+    "crates/dominion-kv",
+    "crates/cherub-crypto",
+    "crates/ophanim-attest",
+    "crates/power-ext",
+    "crates/ophanim-snap",
+    "crates/virtue-win32",
+    "crates/virtue-adapt",
+    "crates/seraph-hv",
+    "crates/power-net-mesh",
+    "crates/seraph-usb",
+    "crates/cherub-fs",
+    "crates/virtue-linux",
+    "crates/seraph-console",
+    "crates/aetherion-kernel",
     "xtask",
 ]
 # `cargo build` at the root builds the kernel graph for x86_64-unknown-none.
 # xtask is a host tool and is only built via the `cargo xtask` alias.
 default-members = [
-    "crates/popcorn-frame",
-    "crates/popcorn-hal",
-    "crates/popcorn-iommu",
-    "crates/popcorn-mm",
-    "crates/popcorn-cap",
-    "crates/popcorn-agent",
-    "crates/popcorn-ring",
-    "crates/popcorn-bus",
-    "crates/popcorn-nvme",
-    "crates/popcorn-gpu",
-    "crates/popcorn-npu",
-    "crates/popcorn-kv",
-    "crates/popcorn-crypto",
-    "crates/popcorn-attest",
-    "crates/popcorn-ext",
-    "crates/popcorn-snap",
-    "crates/popcorn-win32-rs",
-    "crates/popcorn-adapt",
-    "crates/popcorn-hv",
-    "crates/popcorn-net-mesh",
-    "crates/popcorn-usb",
-    "crates/popcorn-fs",
-    "crates/popcorn-linux-abi",
-    "crates/popcorn-console",
-    "crates/popcorn-kernel",
+    "crates/seraph-frame",
+    "crates/seraph-hal",
+    "crates/power-iommu",
+    "crates/cherub-mm",
+    "crates/cherub-cap",
+    "crates/ophanim-agent",
+    "crates/dominion-ring",
+    "crates/dominion-bus",
+    "crates/seraph-nvme",
+    "crates/seraph-gpu",
+    "crates/dominion-npu",
+    "crates/dominion-kv",
+    "crates/cherub-crypto",
+    "crates/ophanim-attest",
+    "crates/power-ext",
+    "crates/ophanim-snap",
+    "crates/virtue-win32",
+    "crates/virtue-adapt",
+    "crates/seraph-hv",
+    "crates/power-net-mesh",
+    "crates/seraph-usb",
+    "crates/cherub-fs",
+    "crates/virtue-linux",
+    "crates/seraph-console",
+    "crates/aetherion-kernel",
 ]
 
 [workspace.package]
 version = "3.4.2"
 edition = "2024"
-authors = ["The Popcorn Project Developers"]
-repository = "https://github.com/Zero19-85/Popcorn"
+authors = ["The Aetherion Project Developers"]
+repository = "https://github.com/Zero19-85/Aetherion"
 # Kernel crates: GPL-2.0-only plus the Syscall, User-Space & Firmware Boundary
 # Exception (an additional permission, see LICENSING.md; SPDX has no
-# identifier for it). popcorn-crypto, popcorn-attest and the user/ crates
+# identifier for it). cherub-crypto, ophanim-attest and the user/ crates
 # override this with "MIT OR Apache-2.0".
 license = "GPL-2.0-only"
 publish = false
 
 [workspace.dependencies]
-popcorn-frame = { path = "crates/popcorn-frame" }
-popcorn-hal = { path = "crates/popcorn-hal" }
-popcorn-iommu = { path = "crates/popcorn-iommu" }
-popcorn-mm = { path = "crates/popcorn-mm" }
-popcorn-cap = { path = "crates/popcorn-cap" }
-popcorn-agent = { path = "crates/popcorn-agent" }
-popcorn-ring = { path = "crates/popcorn-ring" }
-popcorn-bus = { path = "crates/popcorn-bus" }
-popcorn-nvme = { path = "crates/popcorn-nvme" }
-popcorn-gpu = { path = "crates/popcorn-gpu" }
-popcorn-npu = { path = "crates/popcorn-npu" }
-popcorn-kv = { path = "crates/popcorn-kv" }
-popcorn-fs = { path = "crates/popcorn-fs" }
-popcorn-crypto = { path = "crates/popcorn-crypto" }
-popcorn-attest = { path = "crates/popcorn-attest" }
-popcorn-ext = { path = "crates/popcorn-ext" }
-popcorn-snap = { path = "crates/popcorn-snap" }
-popcorn-win32-rs = { path = "crates/popcorn-win32-rs" }
-popcorn-adapt = { path = "crates/popcorn-adapt" }
-popcorn-hv = { path = "crates/popcorn-hv" }
-popcorn-net-mesh = { path = "crates/popcorn-net-mesh" }
-popcorn-usb = { path = "crates/popcorn-usb" }
-popcorn-linux-abi = { path = "crates/popcorn-linux-abi" }
-popcorn-console = { path = "crates/popcorn-console" }
+seraph-frame = { path = "crates/seraph-frame" }
+seraph-hal = { path = "crates/seraph-hal" }
+power-iommu = { path = "crates/power-iommu" }
+cherub-mm = { path = "crates/cherub-mm" }
+cherub-cap = { path = "crates/cherub-cap" }
+ophanim-agent = { path = "crates/ophanim-agent" }
+dominion-ring = { path = "crates/dominion-ring" }
+dominion-bus = { path = "crates/dominion-bus" }
+seraph-nvme = { path = "crates/seraph-nvme" }
+seraph-gpu = { path = "crates/seraph-gpu" }
+dominion-npu = { path = "crates/dominion-npu" }
+dominion-kv = { path = "crates/dominion-kv" }
+cherub-fs = { path = "crates/cherub-fs" }
+cherub-crypto = { path = "crates/cherub-crypto" }
+ophanim-attest = { path = "crates/ophanim-attest" }
+power-ext = { path = "crates/power-ext" }
+ophanim-snap = { path = "crates/ophanim-snap" }
+virtue-win32 = { path = "crates/virtue-win32" }
+virtue-adapt = { path = "crates/virtue-adapt" }
+seraph-hv = { path = "crates/seraph-hv" }
+power-net-mesh = { path = "crates/power-net-mesh" }
+seraph-usb = { path = "crates/seraph-usb" }
+virtue-linux = { path = "crates/virtue-linux" }
+seraph-console = { path = "crates/seraph-console" }
 
-# Framekernel rule: every crate except popcorn-frame inherits these lints.
-# popcorn-frame does NOT set `[lints] workspace = true`; it declares its own.
+# Framekernel rule: every crate except seraph-frame inherits these lints.
+# seraph-frame does NOT set `[lints] workspace = true`; it declares its own.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"

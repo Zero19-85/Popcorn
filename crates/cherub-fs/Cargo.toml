@@ -1,0 +1,22 @@
+[package]
+name = "cherub-fs"
+description = "AetherionFS: copy-on-write, BLAKE3 content-addressed filesystem with O(1) snapshots, capability-gated and served on the intent bus."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+cherub-cap.workspace = true
+ophanim-agent.workspace = true
+dominion-bus.workspace = true
+cherub-crypto.workspace = true
+
+[dev-dependencies]
+dominion-ring.workspace = true
+
+[lints]
+workspace = true

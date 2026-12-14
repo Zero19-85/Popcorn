@@ -1,0 +1,29 @@
+[package]
+name = "virtue-linux"
+description = "Linux x86-64 personality for Aetherion: static ELF64 loader, initial stack, and a syscall dispatcher over capabilities, cherub-mm user memory and AetherionFS."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+cherub-cap.workspace = true
+ophanim-agent.workspace = true
+cherub-fs.workspace = true
+seraph-gpu.workspace = true
+dominion-ring.workspace = true
+# Intents from Ring 3 (/dev/aetherion-bus).
+dominion-bus.workspace = true
+# Sealed enclaves, quotes, signed HID batches (/dev/aetherion-attest).
+ophanim-attest = { workspace = true, default-features = false }
+cherub-crypto.workspace = true
+# Checkpoint images (process / thread state encoding, image types).
+ophanim-snap.workspace = true
+# Native Win32 / NT fast paths (WIN32_IMPORT / WIN32_CALL).
+virtue-win32.workspace = true
+
+[lints]
+workspace = true

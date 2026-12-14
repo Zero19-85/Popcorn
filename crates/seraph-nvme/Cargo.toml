@@ -1,0 +1,16 @@
+[package]
+name = "seraph-nvme"
+description = "Aetherion multi-queue NVMe driver (safe Rust; MMIO, DMA and MSI-X through seraph-frame behind an IOMMU domain)."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+power-iommu.workspace = true
+
+[lints]
+workspace = true

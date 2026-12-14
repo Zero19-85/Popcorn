@@ -1,7 +1,7 @@
 //! `lxtest enclave` / `lxtest intruder PID`: a game that seals itself into a
-//! Popcorn game enclave, and a cheat that tries to get at it.
+//! Aetherion game enclave, and a cheat that tries to get at it.
 //!
-//! The enclave talks to `/dev/popcorn-attest`'s command/response protocol
+//! The enclave talks to `/dev/aetherion-attest`'s command/response protocol
 //! (one `write` per command, the reply with `read`) and checks everything
 //! it is given **in Ring 3**, as a remote verifier would: the quote's
 //! ML-DSA-65 signature under the kernel's attestation key, its nonce, the
@@ -23,15 +23,15 @@ use std::io::{self, Read, Write};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use popcorn_attest::hid::HidVerifier;
-use popcorn_attest::pcr::MeasurementLog;
-use popcorn_attest::quote;
-use popcorn_crypto::mldsa::{PK_BYTES, PublicKey};
-use popcorn_crypto::mlkem;
+use cherub_crypto::mldsa::{PK_BYTES, PublicKey};
+use cherub_crypto::mlkem;
+use ophanim_attest::hid::HidVerifier;
+use ophanim_attest::pcr::MeasurementLog;
+use ophanim_attest::quote;
 
-const DEV: &str = "/dev/popcorn-attest";
+const DEV: &str = "/dev/aetherion-attest";
 
-/// Command codes (`popcorn_linux_abi::attest::cmd`).
+/// Command codes (`virtue_linux::attest::cmd`).
 mod cmd {
     pub const INFO: u32 = 1;
     pub const SEAL: u32 = 2;
@@ -138,13 +138,13 @@ pub fn enclave(_args: &[String]) -> i32 {
     check!(claim.pid == u64::from(std::process::id()), "quote names pid {}", claim.pid);
     check!(claim.key == skey.fingerprint(), "quote names another session key");
     let exe = step!("read /proc/self/exe", fs::read("/proc/self/exe"));
-    check!(claim.exe_digest == popcorn_crypto::sha2::sha256(&[&exe]), "quote names another program");
+    check!(claim.exe_digest == cherub_crypto::sha2::sha256(&[&exe]), "quote names another program");
     let (_, ct) = step!("KEM", got.kem.clone().ok_or("no ciphertext"));
     check!(dk.decapsulate(&ct)[..] == kem_secret[..], "KEM secrets differ");
     let log = step!("LOG", command(&mut dev, cmd::LOG, &[]));
     let log = step!("log decode", MeasurementLog::decode(&log).map_err(|e| format!("{e:?}")));
     step!("log replay", got.check_log(&log).map_err(|e| format!("{e:?}")));
-    let programs = log.events().iter().filter(|e| e.pcr == popcorn_attest::pcr::PCR_PROGRAMS).count();
+    let programs = log.events().iter().filter(|e| e.pcr == ophanim_attest::pcr::PCR_PROGRAMS).count();
     println!(
         "lxtest-enclave: sealed session {session}; quote {} bytes + ML-DSA-65 signature verified in Ring 3 (nonce, pid {}, program, session key, ML-KEM-768 secret, {} log events / {} programs replayed); security flags {flags:#x}",
         q.len(),

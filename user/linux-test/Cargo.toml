@@ -2,15 +2,15 @@
 name = "lxtest"
 version = "0.1.0"
 edition = "2024"
-authors = ["The Popcorn Project Developers"]
-repository = "https://github.com/Zero19-85/Popcorn"
+authors = ["The Aetherion Project Developers"]
+repository = "https://github.com/Zero19-85/Aetherion"
 # User-space code: see user/LICENSE-MIT, user/LICENSE-APACHE and LICENSING.md.
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Popcorn Linux-personality test program: a static x86_64-unknown-linux-musl multi-call binary (init, sh, suite, tools)"
+description = "Aetherion Linux-personality test program: a static x86_64-unknown-linux-musl multi-call binary (init, sh, suite, tools)"
 
 # Not part of the kernel workspace: an ordinary Linux program, built by
-# `cargo xtask` for x86_64-unknown-linux-musl and stored on PopcornFS.
+# `cargo xtask` for x86_64-unknown-linux-musl and stored on AetherionFS.
 [workspace]
 
 # Safe DRM/KMS bindings (Smithay's drm-rs): the dumb-buffer test talks to
@@ -18,11 +18,11 @@ description = "Popcorn Linux-personality test program: a static x86_64-unknown-l
 # `unsafe` for ioctl/mmap. Not a kernel dependency.
 [dependencies]
 drm = { version = "0.15", default-features = false }
-# Popcorn's own safe, no_std crates (path dependencies, no crates.io): the
+# Aetherion's own safe, no_std crates (path dependencies, no crates.io): the
 # enclave verifies quotes (ML-DSA-65), KEM secrets (ML-KEM-768) and signed
 # input batches in Ring 3.
-popcorn-attest = { path = "../../crates/popcorn-attest", default-features = false }
-popcorn-crypto = { path = "../../crates/popcorn-crypto" }
+ophanim-attest = { path = "../../crates/ophanim-attest", default-features = false }
+cherub-crypto = { path = "../../crates/cherub-crypto" }
 # Safe wrappers for the desktop test's AF_UNIX ancillary data (SCM_RIGHTS),
 # memfd seals, renameat2, epoll, termios, the terminal's foreground process
 # group (`process`: Pid, getpid, setsid, TIOCSCTTY), reboot, the CPU-time

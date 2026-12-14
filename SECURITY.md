@@ -6,7 +6,7 @@ Please report vulnerabilities **privately**, through **GitHub Private Vulnerabil
 (GitHub Security Advisories). Do not open a public issue, pull request or discussion for them.
 
 Open the repository's **Security** tab and choose **Report a vulnerability**, or go to
-`https://github.com/Zero19-85/Popcorn/security/advisories/new`. Only you and the maintainers can
+`https://github.com/Zero19-85/Aetherion/security/advisories/new`. Only you and the maintainers can
 see the report, and the fix can be prepared in a private fork linked to the advisory.
 
 Please include the affected commit or tag, the component (crate and file if you know them), the
@@ -17,12 +17,12 @@ time to release a fix before disclosing publicly.
 
 ### Supported versions
 
-Popcorn is pre-1.0 research software. Fixes go to the `master` branch and the latest release tag
+Aetherion is pre-1.0 research software. Fixes go to the `master` branch and the latest release tag
 (currently `v3.4.2`). Older tags are not maintained.
 
 ## The trusted computing base
 
-Popcorn is a **framekernel**: `popcorn-frame` is the only crate permitted to contain `unsafe` code,
+Aetherion is a **framekernel**: `seraph-frame` is the only crate permitted to contain `unsafe` code,
 and it is the kernel's trusted computing base (TCB). Every other kernel crate is
 `#![forbid(unsafe_code)]`, which the build enforces (`cargo xtask check-unsafe`). The frame's
 contract is that every API it exports is **safe and sound**: no caller can cause undefined
@@ -57,17 +57,17 @@ What the kernel is designed to enforce, verified by host tests and QEMU self-tes
   running, host calls re-authorized on every call), hypervisor guests (every exit decoded and
   checked; passthrough devices confined to the guest's RAM) and network peers are all treated as
   hostile.
-- **Integrity and post-quantum crypto:** PopcornFS verifies every block against its Merkle
+- **Integrity and post-quantum crypto:** AetherionFS verifies every block against its Merkle
   digest; KV cache pages, checkpoints and HID input batches are sealed with keyed BLAKE3 or signed
   with ML-DSA-65 and verified before use. Quotes are signed with ML-DSA-65 (FIPS 204); network
-  sessions use ML-KEM-768 (FIPS 203). All of the crypto is in-tree (`popcorn-crypto`), with no
+  sessions use ML-KEM-768 (FIPS 203). All of the crypto is in-tree (`cherub-crypto`), with no
   external crates.
 - **Sealed enclaves:** a sealed Ring-3 address space cannot be read, written, traced or inspected by
   any other process, and attempts are audited.
 
 ## Known limits
 
-Please read these before relying on Popcorn for anything that matters:
+Please read these before relying on Aetherion for anything that matters:
 
 - **Not audited.** Neither the kernel nor the in-tree cryptography has had an independent security
   audit. The crypto is tested against OpenSSL 3.5 interoperability vectors, which shows

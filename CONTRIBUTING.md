@@ -1,4 +1,4 @@
-# Contributing to Popcorn
+# Contributing to Aetherion
 
 Thanks for your interest! Bug reports, documentation fixes, tests, drivers and design
 discussions are all welcome, whatever your experience with kernels. If you are unsure whether
@@ -15,9 +15,9 @@ spend time on a change we can't take.
 
 ## The two rules that matter most
 
-### 1. `unsafe` lives only in `popcorn-frame`
+### 1. `unsafe` lives only in `seraph-frame`
 
-Popcorn is a framekernel: `popcorn-frame` is the only crate allowed to contain `unsafe` code
+Aetherion is a framekernel: `seraph-frame` is the only crate allowed to contain `unsafe` code
 (raw pointers, inline assembly, port I/O, MSRs, `UnsafeCell` + `unsafe impl Sync`, and so on).
 Every other crate starts with `#![forbid(unsafe_code)]` and has `[lints] workspace = true` in its
 `Cargo.toml`.
@@ -66,7 +66,7 @@ Run the full checklist. All of it must pass:
 cargo xtask check-unsafe                  # framekernel guardrails
 cargo fmt --all --check                   # formatting
 cargo clippy --workspace --exclude xtask  # no warnings
-cargo clippy -p popcorn-kernel --features "<every selftest-* feature, comma-separated>"
+cargo clippy -p aetherion-kernel --features "<every selftest-* feature, comma-separated>"
 cargo clippy -p xtask --target x86_64-unknown-linux-gnu
 cargo clippy --target x86_64-unknown-linux-gnu -p <each host crate you touched> --tests
 cargo xtask test                          # host unit tests
@@ -82,12 +82,12 @@ you tested it. Keep unrelated changes in separate pull requests; toolchain bumps
 
 ## Signing off your commits (DCO)
 
-Popcorn uses the [Developer Certificate of Origin 1.1](DCO) instead of a contributor license
+Aetherion uses the [Developer Certificate of Origin 1.1](DCO) instead of a contributor license
 agreement. By adding a `Signed-off-by` line to each commit, you certify that you wrote the change
 or otherwise have the right to submit it under the project's licenses. Git adds it for you:
 
 ```sh
-git commit -s -m "popcorn-fs: add a test for snapshot rollback"
+git commit -s -m "cherub-fs: add a test for snapshot rollback"
 ```
 
 This appends `Signed-off-by: Your Name <you@example.com>` using your `user.name` and
@@ -100,7 +100,7 @@ Contributions are accepted under the license of the files they touch:
 
 - kernel crates (`crates/`, `xtask/`): **GPL-2.0-only** with the Syscall, User-Space & Firmware
   Boundary Exception;
-- `crates/popcorn-crypto`, `crates/popcorn-attest`, and user-space programs and SDK material
+- `crates/cherub-crypto`, `crates/ophanim-attest`, and user-space programs and SDK material
   (`user/`): **MIT OR Apache-2.0**.
 
 See [LICENSING.md](LICENSING.md) for what that means.

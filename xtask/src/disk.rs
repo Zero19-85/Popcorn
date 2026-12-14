@@ -1,21 +1,21 @@
-//! PopcornFS disk images for the Linux personality, made on the host with
-//! the kernel's own `popcorn-fs` crate (format, then write files through
+//! AetherionFS disk images for the Linux personality, made on the host with
+//! the kernel's own `cherub-fs` crate (format, then write files through
 //! the same copy-on-write tree the kernel mounts).
 //!
 //! The image holds the static musl binary `user/linux-test` under three
-//! names (`/bin/lxtest`, `/sbin/init`, `/bin/sh`; PopcornFS deduplicates
+//! names (`/bin/lxtest`, `/sbin/init`, `/bin/sh`; AetherionFS deduplicates
 //! their extents), `user/nt-test` as `/bin/nt-test` (the Windows-primitives
 //! test) and, built with its `big` feature, as `/bin/ntbig` (a 128 MiB
 //! program for demand-paged loading; its blob dedups to a few extents), the
 //! hand-assembled dynamic pair `/bin/pie` + its interpreter
-//! `/lib/ld-popcorn-x86_64.so.1` (`dynelf.rs`), plus `/etc/rc`, `/etc/motd`
+//! `/lib/ld-aetherion-x86_64.so.1` (`dynelf.rs`), plus `/etc/rc`, `/etc/motd`
 //! and empty `/tmp`, `/var`.
 
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use popcorn_fs::{BLOCK_SIZE, BlockDevice, IoError, PopcornFs};
+use cherub_fs::{AetherionFs, BLOCK_SIZE, BlockDevice, IoError};
 
 use crate::{Result, cargo, root, status};
 
@@ -29,16 +29,16 @@ pub const NT_CRATE: &str = "user/nt-test";
 /// The script `/sbin/init` runs.
 pub const RC: &str = "\
 # /etc/rc: run by /sbin/init with /bin/sh (one pipeline per line; stops at the first failure)
-echo rc: hello from /bin/sh, a static musl binary on PopcornFS
+echo rc: hello from /bin/sh, a static musl binary on AetherionFS
 cat /etc/motd
 suite
-echo the popcorn linux personality | upper | wc
+echo the aetherion linux personality | upper | wc
 ps
 ";
 
-const MOTD: &str = "Welcome to Popcorn: unmodified Linux binaries on a framekernel.\n";
+const MOTD: &str = "Welcome to Aetherion: unmodified Linux binaries on a framekernel.\n";
 
-/// A raw image file as a PopcornFS block device.
+/// A raw image file as an AetherionFS block device.
 struct FileDisk {
     file: File,
     blocks: u64,
@@ -91,9 +91,9 @@ fn build_program(krate: &str, bin: &str) -> Result<PathBuf> {
 /// Size of `/bin/ntbig`'s read-only blob.
 pub const NTBIG_BLOB: usize = 128 << 20;
 /// The blob's last bytes (`user/nt-test/src/big.rs` checks them).
-const NTBIG_MARK: &[u8] = b"popcorn ntbig: the last page of a 128 MiB program";
+const NTBIG_MARK: &[u8] = b"aetherion ntbig: the last page of a 128 MiB program";
 
-/// The blob's byte at `i`: periodic per 64 KiB (PopcornFS's extent size, so
+/// The blob's byte at `i`: periodic per 64 KiB (AetherionFS's extent size, so
 /// the 128 MiB dedup to a few extents wherever the linker puts them), then
 /// the marker. `big.rs` has the same function.
 fn ntbig_byte(i: usize) -> u8 {
@@ -170,11 +170,11 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
         .map_err(|e| format!("{}: {e}", img.display()))?;
     file.set_len(mib << 20).map_err(|e| e.to_string())?;
     let mut disk = FileDisk { file, blocks: (mib << 20) / BLOCK_SIZE as u64 };
-    let uuid: [u8; 16] = *popcorn_fs::blake3::hash(img.to_string_lossy().as_bytes()).as_bytes().first_chunk().unwrap();
-    PopcornFs::format(&mut disk, uuid).map_err(|e| format!("format: {e:?}"))?;
+    let uuid: [u8; 16] = *cherub_fs::blake3::hash(img.to_string_lossy().as_bytes()).as_bytes().first_chunk().unwrap();
+    AetherionFs::format(&mut disk, uuid).map_err(|e| format!("format: {e:?}"))?;
     // The MAC key only authenticates extended attributes; none are written here.
-    let mut fs = PopcornFs::mount(disk, [0; 32]).map_err(|e| format!("mount: {e:?}"))?;
-    let fail = |what: &str, e: popcorn_fs::FsError| format!("{what}: {e:?}");
+    let mut fs = AetherionFs::mount(disk, [0; 32]).map_err(|e| format!("mount: {e:?}"))?;
+    let fail = |what: &str, e: cherub_fs::FsError| format!("{what}: {e:?}");
     for d in ["/bin", "/sbin", "/etc", "/lib", "/tmp", "/var"] {
         fs.mkdir(d).map_err(|e| fail(d, e))?;
     }
@@ -193,7 +193,7 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     let info = fs.info();
     fs.unmount().map_err(|e| fail("unmount", e))?;
     println!(
-        "xtask: disk   {} ({} MiB PopcornFS, {} of {} blocks used; /bin/lxtest = /sbin/init = /bin/sh, {} KiB; /bin/nt-test {} KiB; /bin/ntbig {} MiB)",
+        "xtask: disk   {} ({} MiB AetherionFS, {} of {} blocks used; /bin/lxtest = /sbin/init = /bin/sh, {} KiB; /bin/nt-test {} KiB; /bin/ntbig {} MiB)",
         img.display(),
         mib,
         info.used_blocks,

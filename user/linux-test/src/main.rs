@@ -1,8 +1,8 @@
-//! Popcorn's Linux-personality test program.
+//! Aetherion's Linux-personality test program.
 //!
 //! An ordinary Rust std program, statically linked against musl for
-//! `x86_64-unknown-linux-musl` and run *unmodified* by Popcorn's Linux
-//! personality from PopcornFS. One multi-call binary (dispatched on the
+//! `x86_64-unknown-linux-musl` and run *unmodified* by Aetherion's Linux
+//! personality from AetherionFS. One multi-call binary (dispatched on the
 //! base name of `argv[0]`, or on its first argument when called as
 //! `lxtest`):
 //!
@@ -26,8 +26,8 @@
 //!   picture for `HOLD_MS` (the self-test screenshots it), then tears
 //!   everything down.
 //! * `game MS`: a foreground game (DRM master, render + logic threads).
-//! * `enclave`: a game that seals itself into a Popcorn game enclave
-//!   (`/dev/popcorn-attest`), verifies its nonce-bound quote and signed
+//! * `enclave`: a game that seals itself into an Aetherion game enclave
+//!   (`/dev/aetherion-attest`), verifies its nonce-bound quote and signed
 //!   input in Ring 3 and sets `intruder` on itself; `intruder PID`: a cheat
 //!   whose every attempt on the enclave must be refused.
 //! * `snap DIR CTL`: the subject of the live-checkpoint self-test (memory,
@@ -155,10 +155,10 @@ fn status_code(s: ExitStatus) -> i32 {
 
 fn init() -> i32 {
     let cpus = thread::available_parallelism().map_or(1, |n| n.get());
-    println!("init: Popcorn Linux personality up: pid {}, {} CPUs", process::id(), cpus);
+    println!("init: Aetherion Linux personality up: pid {}, {} CPUs", process::id(), cpus);
     let runs = fs::read_to_string("/var/boot-count").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0) + 1;
     match fs::write("/var/boot-count", format!("{runs}\n")) {
-        Ok(()) => println!("init: run {runs} (counter persisted in /var/boot-count on PopcornFS)"),
+        Ok(()) => println!("init: run {runs} (counter persisted in /var/boot-count on AetherionFS)"),
         Err(e) => println!("init: cannot update /var/boot-count: {e}"),
     }
     if !Path::new("/etc/rc").exists() {
@@ -650,7 +650,7 @@ fn t_files() -> Outcome {
     Ok(format!("100000-byte file round trip, append, readdir, unlink, rmdir in {dir}"))
 }
 
-/// Permission bits on PopcornFS (stored per inode, reported by `stat`) and
+/// Permission bits on AetherionFS (stored per inode, reported by `stat`) and
 /// what depends on them: `std::fs::copy` (it `fchmod`s the copy),
 /// `set_permissions`, `DirBuilder::mode` / `OpenOptions::mode` under the
 /// umask, and single-user `chown`.
@@ -790,8 +790,8 @@ fn t_preemption() -> Outcome {
 fn t_spawn() -> Outcome {
     let st = io("spawn exit 7", Command::new(SELF).arg0("exit").arg("7").status())?;
     check!(st.code() == Some(7), "exit status {st}");
-    let out = io("echo", Command::new(SELF).arg0("echo").args(["hello", "popcorn"]).output())?;
-    check!(out.status.success() && out.stdout == b"hello popcorn\n" && out.stderr.is_empty(), "echo output {out:?}");
+    let out = io("echo", Command::new(SELF).arg0("echo").args(["hello", "aetherion"]).output())?;
+    check!(out.status.success() && out.stdout == b"hello aetherion\n" && out.stderr.is_empty(), "echo output {out:?}");
     let via_proc = io("/proc/self/exe", Command::new("/proc/self/exe").arg0("true").status())?;
     check!(via_proc.success(), "/proc/self/exe true: {via_proc}");
     let missing = Command::new("/bin/does-not-exist").status();
@@ -805,7 +805,7 @@ fn t_pipes() -> Outcome {
     let mut child =
         io("spawn upper", Command::new(SELF).arg0("upper").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn())?;
     let mut input = child.stdin.take().ok_or("no stdin")?;
-    let text = "the popcorn kernel runs linux binaries\n".repeat(2000);
+    let text = "the aetherion kernel runs linux binaries\n".repeat(2000);
     let writer = {
         let text = text.clone();
         thread::spawn(move || input.write_all(text.as_bytes()))

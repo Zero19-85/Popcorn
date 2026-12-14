@@ -1,7 +1,7 @@
-//! `cargo xtask <command>`: Popcorn's host-side build runner.
+//! `cargo xtask <command>`: Aetherion's host-side build runner.
 //!
 //! No crates.io dependencies in the build path: std, plus the workspace's own
-//! `popcorn-fs` to write PopcornFS disk images.
+//! `cherub-fs` to write AetherionFS disk images.
 
 #![forbid(unsafe_code)]
 
@@ -18,29 +18,29 @@ mod screen;
 mod usb;
 
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
-const KERNEL_BIN: &str = "popcorn-kernel";
+const KERNEL_BIN: &str = "aetherion-kernel";
 const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
 const LIMINE_BRANCH: &str = "v8.x-binary";
 /// The only crate allowed to contain `unsafe` code.
-const FRAME_CRATE: &str = "popcorn-frame";
+const FRAME_CRATE: &str = "seraph-frame";
 
 const USAGE: &str = "\
 usage: cargo xtask <command> [options]
 
 commands:
   build          check guardrails, build the kernel ELF
-  iso            build + package a UEFI-only Limine ISO (target/popcorn/popcorn.iso)
+  iso            build + package a UEFI-only Limine ISO (target/aetherion/aetherion.iso)
   run            iso + boot it in qemu-system-x86_64 with OVMF
   test           run host unit tests (descriptor encodings, ring buffer, memory map)
   selftest [N..] boot each self-test in QEMU and check dump + exit code
                  (default: all; `cargo xtask selftest --list` shows cases)
   disk [PATH]    build user/linux-test (x86_64-unknown-linux-musl) and write a
-                 PopcornFS image with /sbin/init, /bin/sh, /etc/rc (default
-                 target/popcorn/linux.img)
+                 AetherionFS image with /sbin/init, /bin/sh, /etc/rc (default
+                 target/aetherion/linux.img)
   usb-image [PATH]
                  build + write a raw GPT disk image with a FAT32 EFI System
                  Partition (Limine BOOTX64.EFI, limine.conf, the kernel) for
-                 real UEFI machines (default target/popcorn/popcorn-usb.img;
+                 real UEFI machines (default target/aetherion/aetherion-usb.img;
                  flash with `dd` or Rufus in DD mode, Secure Boot off)
   check-unsafe   verify framekernel unsafe-code guardrails
   fetch-limine   clone the Limine binary release into ./limine
@@ -62,10 +62,10 @@ options:
                  controller) instead of the ISO
   --rootfs       (iso/usb-image/run) build the Linux userland image (as
                  `disk`) and ship it as the Limine module /boot/rootfs.img:
-                 without an NVMe PopcornFS volume the kernel mounts it in RAM
+                 without an NVMe AetherionFS volume the kernel mounts it in RAM
                  (writable, volatile: nothing is written back)
   --rootfs-image IMG
-                 (iso/usb-image/run) like --rootfs, with an existing PopcornFS
+                 (iso/usb-image/run) like --rootfs, with an existing AetherionFS
                  image
   -- <args>      (run) extra arguments passed straight to QEMU
 
@@ -89,7 +89,7 @@ struct Opts {
     usb: bool,
     /// Ship the Linux userland image as the root module.
     rootfs: bool,
-    /// Ship this PopcornFS image as the root module.
+    /// Ship this AetherionFS image as the root module.
     rootfs_image: Option<PathBuf>,
     positional: Vec<String>,
     qemu_extra: Vec<OsString>,
@@ -116,7 +116,7 @@ fn main() -> ExitCode {
             Some("--rootfs-image") => match args.next() {
                 Some(p) => opts.rootfs_image = Some(PathBuf::from(p)),
                 None => {
-                    eprintln!("--rootfs-image needs a PopcornFS image path\n\n{USAGE}");
+                    eprintln!("--rootfs-image needs an AetherionFS image path\n\n{USAGE}");
                     return ExitCode::FAILURE;
                 }
             },
@@ -192,7 +192,7 @@ fn root() -> PathBuf {
 }
 
 fn out_dir() -> PathBuf {
-    root().join("target").join("popcorn")
+    root().join("target").join("aetherion")
 }
 
 fn cargo() -> Command {
@@ -236,7 +236,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Enforce the framekernel rule: only popcorn-frame may contain unsafe code.
+/// Enforce the framekernel rule: only seraph-frame may contain unsafe code.
 fn check_unsafe() -> Result {
     let mut problems = Vec::new();
     for dir in workspace_members()? {
@@ -398,7 +398,7 @@ fn build(opts: &Opts) -> Result<PathBuf> {
     check_unsafe()?;
     let mut cmd = cargo();
     cmd.current_dir(root()).args(["build", "--package", KERNEL_BIN, "--target", KERNEL_TARGET]);
-    cmd.env("POPCORN_COMMIT", git_commit());
+    cmd.env("AETHERION_COMMIT", git_commit());
     if opts.release {
         cmd.arg("--release");
     }
@@ -523,7 +523,7 @@ fn iso(opts: &Opts) -> Result<PathBuf> {
     copy(&limine.join("limine-uefi-cd.bin"), &iso_root.join("boot/limine/limine-uefi-cd.bin"))?;
     copy(&limine.join("BOOTX64.EFI"), &iso_root.join("EFI/BOOT/BOOTX64.EFI"))?;
 
-    let iso = out.join("popcorn.iso");
+    let iso = out.join("aetherion.iso");
     let output = Command::new("xorriso")
         .args(["-as", "mkisofs", "-R", "-r", "-J"])
         .args(["--efi-boot", "boot/limine/limine-uefi-cd.bin", "-efi-boot-part", "--efi-boot-image"])
@@ -540,15 +540,15 @@ fn iso(opts: &Opts) -> Result<PathBuf> {
     Ok(iso)
 }
 
-/// Default file name of the USB image in `target/popcorn`.
-const USB_IMAGE: &str = "popcorn-usb.img";
+/// Default file name of the USB image in `target/aetherion`.
+const USB_IMAGE: &str = "aetherion-usb.img";
 /// Smallest USB image (grown if the kernel needs more room).
 const USB_IMAGE_MIB: u64 = 64;
 
 /// Build the kernel and write a raw GPT + FAT32 ESP disk image to `img`
 /// with the same layout as the ISO: `/EFI/BOOT/BOOTX64.EFI` (Limine, the
 /// UEFI removable-media path), `/boot/limine/limine.conf` and
-/// `/boot/popcorn-kernel`. UEFI-only: no BIOS stage is installed.
+/// `/boot/aetherion-kernel`. UEFI-only: no BIOS stage is installed.
 fn usb_image(opts: &Opts, img: &Path) -> Result {
     let elf = build(opts)?;
     let limine = limine_dir().join("BOOTX64.EFI");
@@ -560,7 +560,7 @@ fn usb_image(opts: &Opts, img: &Path) -> Result {
     let mut files = vec![
         ("EFI/BOOT/BOOTX64.EFI", read(&limine)?),
         ("boot/limine/limine.conf", limine_conf(rootfs.is_some())?),
-        ("boot/popcorn-kernel", read(&elf)?),
+        ("boot/aetherion-kernel", read(&elf)?),
     ];
     if let Some(img) = &rootfs {
         files.push((ROOTFS_MODULE, read(img)?));
@@ -729,7 +729,7 @@ fn run(opts: &Opts) -> Result {
 // Boot self-tests
 // --------------------------------------------------------------------------
 
-/// Kernel `Outcome` codes (popcorn-kernel/src/main.rs) as QEMU exit statuses.
+/// Kernel `Outcome` codes (aetherion-kernel/src/main.rs) as QEMU exit statuses.
 const EXIT_FINISHED: i32 = (0x10 << 1) | 1;
 const EXIT_TRAP_DUMPED: i32 = (0x11 << 1) | 1;
 const EXIT_PANICKED: i32 = (0x12 << 1) | 1;
@@ -903,7 +903,7 @@ const RING_EXPECT: &[&str] = &[
 ];
 
 const BUS_EXPECT: &[&str] = &[
-    "ipc         popcorn-ring (lock-free SPSC/MPSC, capability-gated); intent bus: namespaces file, window, agent, sys, app",
+    "ipc         dominion-ring (lock-free SPSC/MPSC, capability-gated); intent bus: namespaces file, window, agent, sys, app",
     "file.open",
     "selftest: bus 5000 file.open intents app@cpu1 -> fs@cpu2",
     "messages read in place, every reply checked",
@@ -954,12 +954,12 @@ const fn smp_case(
 }
 
 const NVME_EXPECT: &[&str] = &[
-    "ns1 holds no PopcornFS volume (not formatting)",
+    "ns1 holds no AetherionFS volume (not formatting)",
     "confined to IOMMU domain",
     "blocked by the IOMMU, page unchanged",
     "selftest: multi-queue I/O: 4 CPUs",
     "MSI-X landed on each queue's CPU",
-    "selftest: PopcornFS formatted on ns1",
+    "selftest: AetherionFS formatted on ns1",
     "selftest: wrote /selftest/marker and /selftest/data.bin",
     "open(WRITE) -13, snapshot 'pre-agent' #1, rollback -13, forged handle -13; 3 refusals audited",
     "read -> Corrupt (BLAKE3 mismatch), scrub found it",
@@ -970,8 +970,8 @@ const NVME_EXPECT: &[&str] = &[
 ];
 
 const NVME_REBOOT_EXPECT: &[&str] = &[
-    "popcornfs   mounted ns1",
-    "served by agent 'popcorn-fs'",
+    "aetherionfs mounted ns1",
+    "served by agent 'cherub-fs'",
     "selftest: persistence across reboot",
     // No TPM under QEMU: the machine key (and so the volume key) is per boot.
     "refused as Tampered, re-attested under this boot's key",
@@ -983,13 +983,13 @@ const NVME_REBOOT_EXPECT: &[&str] = &[
 const LINUX_DISK_MIB: u64 = 64;
 
 const LINUX_EXPECT: &[&str] = &[
-    "popcornfs   mounted ns1",
+    "aetherionfs mounted ns1",
     "linux       personality agent",
     "selftest: linux refused: /etc/motd -> ENOEXEC (-8), W+X segment -> EACCES (-13), /bin/none -> ENOENT (-2), no volume rights -> EACCES (-13)",
-    "init: Popcorn Linux personality up",
-    "init: run 1 (counter persisted in /var/boot-count on PopcornFS)",
-    "rc: hello from /bin/sh, a static musl binary on PopcornFS",
-    "Welcome to Popcorn: unmodified Linux binaries on a framekernel.",
+    "init: Aetherion Linux personality up",
+    "init: run 1 (counter persisted in /var/boot-count on AetherionFS)",
+    "rc: hello from /bin/sh, a static musl binary on AetherionFS",
+    "Welcome to Aetherion: unmodified Linux binaries on a framekernel.",
     "suite: proc           ok",
     "suite: futex-threads  ok",
     "suite: preemption     ok",
@@ -1003,7 +1003,7 @@ const LINUX_EXPECT: &[&str] = &[
     "EPOLLET 1,0,1,0; idle ET wait ",
     "suite: stack-overflow ok   a thread's stack overflow is reported by Rust's SIGSEGV handler on its alternate stack, then SIGABRT",
     "suite: all 17 tests passed",
-    "1 4 30",
+    "1 4 32",
     "init: /etc/rc finished: exit status: 0",
     "selftest: linux run 1: /sbin/init exit code 0",
     "read-only program pages prefilled at exec, ",
@@ -1043,7 +1043,7 @@ const LINUX_REBOOT_EXPECT: &[&str] = &[
 ];
 
 /// The Linux userland on NVMe behind the IOMMU `qemu` adds, booted twice
-/// (the boot counter on PopcornFS must survive).
+/// (the boot counter on AetherionFS must survive).
 /// Every boot of a `ramroot` case starts from the same untouched module:
 /// the boot counter is at 1 again and the `/tmp` marker is gone.
 const RAMROOT_EXPECT: &[&str] = &[
@@ -1053,7 +1053,7 @@ const RAMROOT_EXPECT: &[&str] = &[
     "linux       personality agent",
     "selftest: ramroot root = module ",
     "/tmp/ramroot-marker absent at boot",
-    "init: run 1 (counter persisted in /var/boot-count on PopcornFS)",
+    "init: run 1 (counter persisted in /var/boot-count on AetherionFS)",
     "suite: file-modes     ok   std::fs::copy of 20000 bytes kept mode 0640",
     "suite: all 17 tests passed",
     "lxtest-ramroot: run 1: /tmp/ramroot-marker absent at start; written and read back",
@@ -1070,7 +1070,7 @@ const RAMROOT_EXPECT: &[&str] = &[
     "selftest: scope third run left every count as the second: zero leaks",
     "unchanged after writes and a commit",
     "selftest: ramroot OK",
-    "  root        PopcornFS on module ",
+    "  root        AetherionFS on module ",
     BOOT_COMPLETE,
 ];
 
@@ -1115,7 +1115,7 @@ const ATTEST_EXPECT: &[&str] = &[
     "attest      PCRs: software bank (no TPM); machine key: per boot",
     "security: iommu ",
     "serves attest.quote/attest.verify/attest.hid_batch",
-    "attest cap -> /dev/popcorn-attest",
+    "attest cap -> /dev/aetherion-attest",
     "verified independently: nonce, AK, PCR 8",
     "attest.verify: genuine 0, tampered -74 (EBADMSG), wrong nonce -116 (ESTALE); rogue without capability -13",
     "selftest: attest input:",
@@ -1180,7 +1180,7 @@ const EXT_EXPECT: &[&str] = &[
 const HV_EXPECT: &[&str] = &[
     "serves hv.create/hv.run/hv.destroy",
     "selftest: hv hardware: SVM",
-    "selftest: hv guest on Emulated: \"Hello from a Popcorn guest\" printed, CPUID signature checked, VMCALL/VMMCALL hypercalls, exit 5050",
+    "selftest: hv guest on Emulated: \"Hello from an Aetherion guest\" printed, CPUID signature checked, VMCALL/VMMCALL hypercalls, exit 5050",
     "selftest: hv rogue guest ReadOutside on",
     "selftest: hv rogue guest WriteCode on",
     "selftest: hv rogue guest ExecData on",
@@ -1257,7 +1257,7 @@ const DESKTOP_EXPECT: &[&str] = &[
     "gpu         GOP framebuffer ",
     "as simpledrm (/dev/dri/card0, one fixed mode, CPU blits)",
     "selftest: desktop: /dev/dri/card0 = GOP simpledrm, /dev/input from qemu-xhci, terminal on the USB keyboard",
-    "desktop: pie     ok   ld-popcorn: auxv ok (AT_BASE, AT_ENTRY, AT_PHDR, AT_PHENT, AT_PAGESZ, AT_RANDOM); entering the program -> pie: hello from a dynamic PIE",
+    "desktop: pie     ok   ld-aetherion: auxv ok (AT_BASE, AT_ENTRY, AT_PHDR, AT_PHENT, AT_PAGESZ, AT_RANDOM); entering the program -> pie: hello from a dynamic PIE",
     "desktop: unix    ok   socketpair + SCM_RIGHTS (sealed memfd, pipe) to a child, named stream + datagram, epoll",
     "desktop: rename  ok",
     "desktop: drm     ok   simpledrm ",
@@ -1415,13 +1415,13 @@ const fn mesh_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
 const NETRAW_EXPECT: &[&str] = &[
     "virtio-net 52:54:00:12:34:56 = 10.77.0.1: IOMMU domain",
     "serves net.status/net.policy/net.stream: 1 NIC(s), 5 telemetry blackhole rules",
-    "linux       mesh cap -> /dev/popcorn-net (Ring-3 stream + raw lanes), policy cap -> blackhole rules (block only)",
+    "linux       mesh cap -> /dev/aetherion-net (Ring-3 stream + raw lanes), policy cap -> blackhole rules (block only)",
     "selftest: netraw NIC 0: virtio-net 52:54:00:12:34:56",
     "nt-test: net nic 0: virtio-net 52:54:00:12:34:56, link up, mtu 1500",
     "nt-test: net dhcp: lease 10.0.2.15 router 10.0.2.2 dns 10.0.2.3 from 10.0.2.2",
     "nt-test: net arp: 10.0.2.2 is at 52:55:0a:00:02:02",
     "nt-test: net dns: localhost -> 127.0.0.1 via 10.0.2.3",
-    "nt-test: net tcp: 10.0.2.100:7 echoed 38 bytes, closed both ways",
+    "nt-test: net tcp: 10.0.2.100:7 echoed 40 bytes, closed both ways",
     "nt-test: net blackhole: SYN to :4317 -> EPERM before DMA; user rule ",
     " blocked DNS -> EPERM, removed; built-in rule 1 stays (EPERM)",
     "nt-test: net OK",
@@ -2155,14 +2155,14 @@ const SELFTESTS: &[SelfTest] = &[
 fn nvme_args(img: &Path, lane: Option<&Path>, kv: Option<&Path>) -> Vec<OsString> {
     let drive = |p: &Path, id: &str| format!("file={},if=none,id={id},format=raw", p.display());
     let mut args: Vec<String> = match lane {
-        None => vec!["-drive".into(), drive(img, "nvm"), "-device".into(), "nvme,serial=popcorn0,drive=nvm".into()],
+        None => vec!["-drive".into(), drive(img, "nvm"), "-device".into(), "nvme,serial=aetherion0,drive=nvm".into()],
         Some(lane) => vec![
             "-drive".into(),
             drive(img, "nvm"),
             "-drive".into(),
             drive(lane, "nvmlane"),
             "-device".into(),
-            "nvme,serial=popcorn0,id=nvme0".into(),
+            "nvme,serial=aetherion0,id=nvme0".into(),
             "-device".into(),
             "nvme-ns,drive=nvm,bus=nvme0,nsid=1".into(),
             "-device".into(),
@@ -2182,19 +2182,19 @@ fn nvme_args(img: &Path, lane: Option<&Path>, kv: Option<&Path>) -> Vec<OsString
 
 /// Never acceptable in any self-test log.
 const FORBIDDEN: &[&str] =
-    &["nested CPU exception", "DOUBLE PANIC", "popcorn-frame: unhandled", "handler returned from"];
+    &["nested CPU exception", "DOUBLE PANIC", "seraph-frame: unhandled", "handler returned from"];
 /// The kernel's `BANNER`, matched verbatim. Version-free: the version has
 /// its own line ([`version_line`]).
-const BANNER: &str = "Popcorn Framekernel: Ring 0 Online";
+const BANNER: &str = "Aetherion Framekernel: Ring 0 Online";
 /// What the kernel prints when it finished booting (and any self-test) and
 /// halts: the kernel's `BOOT_COMPLETE`, matched verbatim. Version- and
 /// phase-free, so it never needs to change with a release.
-const BOOT_COMPLETE: &str = "Popcorn Framekernel: Boot complete";
+const BOOT_COMPLETE: &str = "Aetherion Framekernel: Boot complete";
 
 /// The start of the kernel's version line: the workspace version this xtask
 /// was built with (the kernel's is the same), then the commit.
 fn version_line() -> String {
-    format!("  popcorn     v{} (", env!("CARGO_PKG_VERSION"))
+    format!("  aetherion   v{} (", env!("CARGO_PKG_VERSION"))
 }
 
 /// The commit being built, for the kernel's version line: the short hash,
@@ -2471,7 +2471,7 @@ fn hex(bytes: &[u8]) -> String {
 fn check_ramroot(img: &Path, logs: &[&str]) -> std::result::Result<String, String> {
     let bytes = fs::read(img).map_err(|e| format!("{}: {e}", img.display()))?;
     let want =
-        format!("BLAKE3 {} unchanged after writes and a commit", hex(popcorn_fs::blake3::hash(&bytes).as_bytes()));
+        format!("BLAKE3 {} unchanged after writes and a commit", hex(cherub_fs::blake3::hash(&bytes).as_bytes()));
     for (i, log) in logs.iter().enumerate() {
         if !log.contains(&want) {
             return Err(format!("boot {}: the module digest is not the image file's ({want:?})", i + 1));
@@ -2599,7 +2599,7 @@ fn selftest(opts: &Opts) -> Result {
             let path = match m {
                 Media::Iso(p) | Media::Usb(p) => p,
             };
-            fs::read(path).map(|b| hex(popcorn_fs::blake3::hash(&b).as_bytes())).map_err(|e| e.to_string())
+            fs::read(path).map(|b| hex(cherub_fs::blake3::hash(&b).as_bytes())).map_err(|e| e.to_string())
         };
         let medium_before = if case.ramroot { Some(medium_digest(&media)?) } else { None };
         let started = Instant::now();
@@ -2687,53 +2687,53 @@ fn test() -> Result {
         "--target",
         &host,
         "-p",
-        "popcorn-frame",
+        "seraph-frame",
         "-p",
-        "popcorn-console",
+        "seraph-console",
         "-p",
-        "popcorn-mm",
+        "cherub-mm",
         "-p",
-        "popcorn-cap",
+        "cherub-cap",
         "-p",
-        "popcorn-agent",
+        "ophanim-agent",
         "-p",
-        "popcorn-hal",
+        "seraph-hal",
         "-p",
-        "popcorn-iommu",
+        "power-iommu",
         "-p",
-        "popcorn-ring",
+        "dominion-ring",
         "-p",
-        "popcorn-bus",
+        "dominion-bus",
         "-p",
-        "popcorn-nvme",
+        "seraph-nvme",
         "-p",
-        "popcorn-gpu",
+        "seraph-gpu",
         "-p",
-        "popcorn-fs",
+        "cherub-fs",
         "-p",
-        "popcorn-linux-abi",
+        "virtue-linux",
         "-p",
-        "popcorn-npu",
+        "dominion-npu",
         "-p",
-        "popcorn-kv",
+        "dominion-kv",
         "-p",
-        "popcorn-crypto",
+        "cherub-crypto",
         "-p",
-        "popcorn-attest",
+        "ophanim-attest",
         "-p",
-        "popcorn-ext",
+        "power-ext",
         "-p",
-        "popcorn-snap",
+        "ophanim-snap",
         "-p",
-        "popcorn-win32-rs",
+        "virtue-win32",
         "-p",
-        "popcorn-adapt",
+        "virtue-adapt",
         "-p",
-        "popcorn-hv",
+        "seraph-hv",
         "-p",
-        "popcorn-net-mesh",
+        "power-net-mesh",
         "-p",
-        "popcorn-usb",
+        "seraph-usb",
         "-p",
         "xtask",
     ]))
@@ -2769,9 +2769,10 @@ mod rootfs_tests {
 
     #[test]
     fn limine_conf_gains_the_module_after_the_kernel() {
-        let conf = "timeout: 0\n\n/Popcorn Framekernel\n    protocol: limine\n    path: boot():/boot/popcorn-kernel\n";
+        let conf =
+            "timeout: 0\n\n/Aetherion Framekernel\n    protocol: limine\n    path: boot():/boot/aetherion-kernel\n";
         let out = with_module(conf).expect("kernel line");
-        assert!(out.ends_with("    path: boot():/boot/popcorn-kernel\n    module_path: boot():/boot/rootfs.img\n"));
+        assert!(out.ends_with("    path: boot():/boot/aetherion-kernel\n    module_path: boot():/boot/rootfs.img\n"));
         assert!(with_module("timeout: 0\n").is_err(), "no kernel entry");
         // The real file: exactly one module line.
         let real = String::from_utf8(limine_conf(true).expect("conf")).expect("utf-8");
@@ -2781,13 +2782,13 @@ mod rootfs_tests {
 
     #[test]
     fn ramroot_digest_must_match_the_image() {
-        let dir = std::env::temp_dir().join(format!("popcorn-xtask-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aetherion-xtask-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("dir");
         let img = dir.join("rootfs.img");
         fs::write(&img, b"not really a volume").expect("write");
         let good = format!(
             "BLAKE3 {} unchanged after writes and a commit",
-            hex(popcorn_fs::blake3::hash(b"not really a volume").as_bytes())
+            hex(cherub_fs::blake3::hash(b"not really a volume").as_bytes())
         );
         assert!(check_ramroot(&img, &[&good, &good]).is_ok());
         assert!(check_ramroot(&img, &[&good, "BLAKE3 00 unchanged after writes and a commit"]).is_err());

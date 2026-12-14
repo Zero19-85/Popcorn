@@ -1,0 +1,18 @@
+[package]
+name = "dominion-bus"
+description = "Aetherion typed semantic intent bus: capability-scoped schemas, zero-copy messages, audited dispatch."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+cherub-cap.workspace = true
+ophanim-agent.workspace = true
+dominion-ring.workspace = true
+
+[lints]
+workspace = true

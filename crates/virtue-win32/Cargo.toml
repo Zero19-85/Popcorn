@@ -1,0 +1,18 @@
+[package]
+name = "virtue-win32"
+description = "Aetherion native Win32/NT hot paths: a clean-room symbol registry, a capability-backed handle table and an NT/Win32 dispatcher (sync, QPC, virtual memory with W^X, files, DXGI lane fast path) over ophanim-agent services, with structured MissingSymbol traps."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ophanim-agent.workspace = true
+cherub-cap.workspace = true
+# BLAKE3 digests of symbol names (audit records).
+cherub-crypto.workspace = true
+
+[lints]
+workspace = true

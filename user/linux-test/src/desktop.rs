@@ -3,7 +3,7 @@
 //! `drm` bindings, so this file stays `forbid(unsafe_code)`):
 //!
 //! * `pie`: a dynamic PIE whose `PT_INTERP` names a separate interpreter
-//!   (`/bin/pie` + `/lib/ld-popcorn-x86_64.so.1`, hand-assembled by xtask).
+//!   (`/bin/pie` + `/lib/ld-aetherion-x86_64.so.1`, hand-assembled by xtask).
 //! * `unix`: an `AF_UNIX` socketpair to a child process, `SCM_RIGHTS` passing a
 //!   sealed memfd and a pipe's write end; named stream and datagram sockets;
 //!   epoll readiness on them.
@@ -126,10 +126,10 @@ fn t_pie() -> Outcome {
     let out = io("spawn /bin/pie", Command::new("/bin/pie").arg("from-lxtest").output())?;
     let text = String::from_utf8_lossy(&out.stdout);
     check!(out.status.code() == Some(0), "/bin/pie exit {:?}: {text}", out.status);
-    check!(text.contains("ld-popcorn: auxv ok"), "the interpreter did not run first: {text:?}");
+    check!(text.contains("ld-aetherion: auxv ok"), "the interpreter did not run first: {text:?}");
     check!(text.contains("pie: hello from a dynamic PIE"), "the program did not run: {text:?}");
     let first = text.lines().next().unwrap_or("");
-    check!(first.starts_with("ld-popcorn:"), "the program ran before its interpreter: {text:?}");
+    check!(first.starts_with("ld-aetherion:"), "the program ran before its interpreter: {text:?}");
     Ok(format!("{first} -> {}", text.lines().nth(1).unwrap_or("")))
 }
 
@@ -251,7 +251,7 @@ fn t_unix() -> Outcome {
     let status = io("wait unix-peer", child.wait())?;
     check!(status.code() == Some(0), "unix-peer exit {status:?}");
 
-    // Named sockets: a listener and a datagram socket on PopcornFS paths.
+    // Named sockets: a listener and a datagram socket on AetherionFS paths.
     let path = "/tmp/desktop.sock";
     let dpath = format!("{path}.dgram");
     let _ = fs::remove_file(path);

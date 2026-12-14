@@ -1,0 +1,1244 @@
+//! File descriptors and file I/O.
+//!
+//! Path operations are authorised against the *calling process's* volume
+//! capability (its agent's table); the resulting open file description is
+//! an AetherionFS file capability in the personality's table, shared by `dup`
+//! and `fork` like a Linux open file description, and deleted when its
+//! last descriptor closes. Writes are committed (an AetherionFS transaction)
+//! when a written file is closed or synced, and after directory changes.
+//!
+//! Every volume operation is a [`FsJob`](crate::jobs::FsJob) run without the
+//! personality lock (see [`crate::jobs`]); handlers commit their changes to
+//! descriptors and offsets only after their last job.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use cherub_cap::Rights;
+
+use crate::errno::*;
+use crate::jobs::{FsJob, FsVal, WriteAt};
+use crate::linux::{Fd, Host, Id, Linux, Obj, OpenFile, PIPE_BUF_BYTES, Pipe, kind_of};
+use crate::mm::UserSpace;
+use crate::procfs;
+use crate::tty::Ctty;
+use crate::vfs::{self, DEVICES, Dev, Dirent, Kind, Route, StatBuf};
+use crate::waitq::Edge;
+
+/// `open` flags (the full Linux table, some only for reference).
+#[allow(missing_docs, dead_code)]
+pub mod o {
+    pub const ACCMODE: u32 = 3;
+    pub const RDONLY: u32 = 0;
+    pub const WRONLY: u32 = 1;
+    pub const RDWR: u32 = 2;
+    pub const CREAT: u32 = 0o100;
+    pub const EXCL: u32 = 0o200;
+    pub const NOCTTY: u32 = 0o400;
+    pub const TRUNC: u32 = 0o1000;
+    pub const APPEND: u32 = 0o2000;
+    pub const NONBLOCK: u32 = 0o4000;
+    pub const DIRECTORY: u32 = 0o200000;
+    pub const NOFOLLOW: u32 = 0o400000;
+    pub const CLOEXEC: u32 = 0o2000000;
+    pub const PATH: u32 = 0o10000000;
+    pub const TMPFILE: u32 = 0o20000000;
+}
+
+/// Readiness bits (poll and epoll share them).
+#[allow(missing_docs, dead_code)]
+pub mod ev {
+    pub const IN: u32 = 0x1;
+    pub const PRI: u32 = 0x2;
+    pub const OUT: u32 = 0x4;
+    pub const ERR: u32 = 0x8;
+    pub const HUP: u32 = 0x10;
+    pub const NVAL: u32 = 0x20;
+    pub const RDHUP: u32 = 0x2000;
+    pub const ONESHOT: u32 = 1 << 30;
+    pub const ET: u32 = 1 << 31;
+}
+
+/// Descriptors per process.
+pub const MAX_FDS: i32 = 1024;
+/// `AT_FDCWD`.
+pub const AT_FDCWD: i32 = -100;
+/// Most bytes moved by one read/write call.
+const MAX_IO: usize = 1 << 20;
+/// Device number of AetherionFS / the virtual trees in `stat`.
+const DEV_VOLUME: u64 = 0x0801;
+const DEV_PROC: u64 = 0x0004;
+
+impl<S: UserSpace> Linux<S> {
+    pub(crate) fn fd(&self, pid: Id, fd: i32) -> Result<u64, Errno> {
+        self.procs.get(&pid).and_then(|p| p.fds.get(&fd)).map(|f| f.file).ok_or(EBADF)
+    }
+
+    pub(crate) fn file(&self, pid: Id, fd: i32) -> Result<&OpenFile, Errno> {
+        self.files.get(&self.fd(pid, fd)?).ok_or(EBADF)
+    }
+
+    pub(crate) fn file_mut(&mut self, pid: Id, fd: i32) -> Result<&mut OpenFile, Errno> {
+        let id = self.fd(pid, fd)?;
+        self.files.get_mut(&id).ok_or(EBADF)
+    }
+
+    /// Install `file` (one reference, already counted) at the lowest free
+    /// descriptor `>= min`.
+    pub(crate) fn install(&mut self, pid: Id, file: u64, cloexec: bool, min: i32) -> Result<i32, Errno> {
+        let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+        let mut fd = min.max(0);
+        while p.fds.contains_key(&fd) {
+            fd += 1;
+        }
+        if fd >= MAX_FDS {
+            return Err(EMFILE);
+        }
+        p.fds.insert(fd, Fd { file, cloexec });
+        Ok(fd)
+    }
+
+    /// Install a freshly created description, releasing it on failure.
+    pub(crate) fn install_new<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        file: u64,
+        cloexec: bool,
+    ) -> Result<i32, Errno> {
+        self.install(pid, file, cloexec, 0).inspect_err(|_| self.put_file(host, file))
+    }
+
+    pub(crate) fn close_fd<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id, fd: i32) -> Result<(), Errno> {
+        let f = self.procs.get_mut(&pid).and_then(|p| p.fds.remove(&fd)).ok_or(EBADF)?;
+        self.put_file(host, f.file);
+        Ok(())
+    }
+
+    /// Drop one reference to an open file description.
+    pub(crate) fn put_file<H: Host<Space = S>>(&mut self, host: &mut H, id: u64) {
+        let last = self.files.get_mut(&id).is_some_and(|f| {
+            f.refs -= 1;
+            f.refs == 0
+        });
+        if !last {
+            return;
+        }
+        let mut f = self.files.remove(&id).expect("present");
+        self.epoll_closed(id, &mut f.obj);
+        match f.obj {
+            Obj::Vol { cap, written, obj, .. } => {
+                if self.file_cache(obj).is_some() {
+                    self.shm_note();
+                }
+                self.close_vol(cap, written)
+            }
+            Obj::Unix(sock) => self.close_sock(host, sock),
+            Obj::Memfd(_) => self.shm_note(),
+            Obj::Input(_) => self.input_closed(id),
+            Obj::Ptm(n) => self.pty_closed(n, true),
+            Obj::Pts(n) => self.pty_closed(n, false),
+            Obj::NetLane(lane) => self.close_netlane(lane),
+            Obj::BusNode(desc) => self.close_bus_node(desc),
+            Obj::Drm { client, .. } => self.deferred.close.push(crate::jobs::Close::Gpu { client }),
+            Obj::NtObject { obj, .. } => {
+                self.ntsync.put(obj);
+            }
+            Obj::Lane { lane } => self.drop_lane(host, lane),
+            Obj::PipeR(p) | Obj::PipeW(p) => {
+                let reader = matches!(f.obj, Obj::PipeR(_));
+                let mut waiters = Vec::new();
+                let gone = match self.pipes.get_mut(&p) {
+                    Some(pipe) => {
+                        if reader {
+                            pipe.readers -= 1;
+                        } else {
+                            pipe.writers -= 1;
+                        }
+                        // The other end sees a hang-up (readers) or an error (writers).
+                        waiters.extend(pipe.wq.wake(Edge::Both));
+                        pipe.readers == 0 && pipe.writers == 0
+                    }
+                    None => false,
+                };
+                if gone {
+                    self.pipes.remove(&p);
+                }
+                self.wake_all(waiters);
+            }
+            // Threads still waiting through another reference: let them
+            // see the descriptor gone.
+            Obj::EventFd(crate::eventfd::Counter { wq, .. }) | Obj::TimerFd(crate::eventfd::Timer { wq, .. }) => {
+                self.wake_all(wq.into_waiters())
+            }
+            _ => {}
+        }
+    }
+
+    /// Base directory for a path relative to `dirfd`.
+    pub(crate) fn base_dir(&self, pid: Id, dirfd: i32) -> Result<String, Errno> {
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        if dirfd == AT_FDCWD {
+            return Ok(p.cwd.clone());
+        }
+        match &self.file(pid, dirfd)?.obj {
+            Obj::Vol { dir: true, path, .. } | Obj::SynthDir { path, .. } => Ok(path.clone()),
+            _ => Err(ENOTDIR),
+        }
+    }
+
+    pub(crate) fn abs_path(&self, pid: Id, dirfd: i32, path: &str) -> Result<String, Errno> {
+        let base = if path.starts_with('/') { String::from("/") } else { self.base_dir(pid, dirfd)? };
+        vfs::resolve(&base, path)
+    }
+
+    /// Metadata of a normalised path, as process `pid` sees it.
+    pub(crate) fn stat_path<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        path: &str,
+    ) -> Result<StatBuf, Errno> {
+        match vfs::route(path)? {
+            Route::Volume => {
+                // A bound AF_UNIX name (the personality's namespace).
+                if let Some(&sock) = self.unix.names.get(path.as_bytes()) {
+                    return Ok(StatBuf::new(DEV_PROC + 7, sock, Kind::Sock, 0));
+                }
+                let p = self.procs.get(&pid).ok_or(ESRCH)?;
+                let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+                let FsVal::Stat(st) = self.fs(FsJob::Stat { agent, vol, path: path.into() })? else { return Err(EIO) };
+                let size = self.file_cache(st.obj).map_or(st.size, |c| self.shm_size(c));
+                Ok(StatBuf::new(DEV_VOLUME, st.obj, kind_of(st.kind), size).with_perm(st.mode))
+            }
+            Route::Proc(rest) => {
+                let node = procfs::lookup(self, host, pid, &rest)?;
+                Ok(StatBuf::new(DEV_PROC, node.ino, node.kind, node.size))
+            }
+            Route::Sys(rest) => {
+                let node = self.sys_lookup(host, &rest)?;
+                Ok(StatBuf::new(DEV_PROC + 1, node.ino, node.kind, node.size).with_perm(sys_perm(node.kind)))
+            }
+            Route::DevDir => Ok(StatBuf::new(DEV_PROC + 2, 1, Kind::Dir, 0)),
+            Route::DriDir => Ok(StatBuf::new(DEV_PROC + 2, 2, Kind::Dir, 0)),
+            Route::InputDir => Ok(StatBuf::new(DEV_PROC + 2, 3, Kind::Dir, 0)),
+            Route::PtsDir => Ok(StatBuf::new(DEV_PROC + 2, 4, Kind::Dir, 0)),
+            Route::Pts(n) if !self.pts_exists(n) => Err(ENOENT),
+            Route::Pts(n) => {
+                let rdev = vfs::makedev(136, n);
+                let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+                st.rdev = rdev;
+                Ok(st)
+            }
+            Route::Dev(_, rdev) | Route::Dri(_, rdev) => {
+                let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+                st.rdev = rdev;
+                Ok(st)
+            }
+        }
+    }
+
+    /// `openat`.
+    pub(crate) fn open_path<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        dirfd: i32,
+        path: &str,
+        flags: u32,
+        mode: u32,
+    ) -> Result<i32, Errno> {
+        if flags & o::TMPFILE == o::TMPFILE {
+            return Err(EOPNOTSUPP);
+        }
+        let path = self.abs_path(pid, dirfd, path)?;
+        let acc = flags & o::ACCMODE;
+        let wants_write = acc != o::RDONLY || flags & (o::CREAT | o::TRUNC) != 0;
+        let status = flags & (o::ACCMODE | o::APPEND | o::NONBLOCK);
+        let cloexec = flags & o::CLOEXEC != 0;
+        let obj = match vfs::route(&path)? {
+            Route::Volume if self.unix.names.contains_key(path.as_bytes()) => return Err(ENXIO),
+            Route::Volume => return self.open_volume(host, pid, path, flags, mode),
+            Route::Proc(rest) => {
+                // A sealed enclave's memory, layout and environment are not
+                // for other processes to see (or to write: `/proc/<pid>/mem`
+                // opened for writing is a tampering attempt).
+                if let Some((target, file)) = procfs::pid_path(self, pid, &rest)
+                    && matches!(file.as_str(), "mem" | "maps" | "environ")
+                    && self.sealed_against(pid, target)
+                {
+                    use crate::attest::EnclaveOp;
+                    let op = if wants_write && file == "mem" { EnclaveOp::WriteMemory } else { EnclaveOp::Introspect };
+                    self.enclave_denied(host, pid, target, op);
+                    return Err(EACCES);
+                }
+                if wants_write {
+                    return Err(EACCES);
+                }
+                match procfs::open(self, host, pid, &rest)? {
+                    procfs::Opened::File(data) => Obj::Synth { data, path },
+                    procfs::Opened::Dir(entries) => Obj::SynthDir { path, entries },
+                    // `/proc/<pid>/exe`: open the executable itself.
+                    procfs::Opened::Follow(target) => return self.open_volume(host, pid, target, flags, 0),
+                }
+            }
+            Route::Sys(rest) => {
+                if wants_write {
+                    return Err(EACCES);
+                }
+                match self.sys_open(host, pid, &rest)? {
+                    procfs::Opened::Dir(entries) => Obj::SynthDir { path, entries },
+                    procfs::Opened::File(data) => Obj::Synth { data, path },
+                    procfs::Opened::Follow(_) => return Err(ENOENT),
+                }
+            }
+            Route::DevDir => {
+                if wants_write {
+                    return Err(EISDIR);
+                }
+                let mut entries: Vec<Dirent> = DEVICES
+                    .iter()
+                    .map(|d| Dirent { ino: vfs::makedev(d.2, d.3), kind: Kind::Char, name: d.0.into() })
+                    .collect();
+                entries.push(Dirent { ino: 2, kind: Kind::Dir, name: "dri".into() });
+                entries.push(Dirent { ino: 3, kind: Kind::Dir, name: "input".into() });
+                entries.push(Dirent { ino: 4, kind: Kind::Dir, name: "pts".into() });
+                Obj::SynthDir { path, entries }
+            }
+            Route::PtsDir => {
+                if wants_write {
+                    return Err(EISDIR);
+                }
+                let entries = self
+                    .pts_list()
+                    .into_iter()
+                    .map(|n| Dirent { ino: vfs::makedev(136, n), kind: Kind::Char, name: alloc::format!("{n}") })
+                    .collect();
+                Obj::SynthDir { path, entries }
+            }
+            Route::Pts(n) => {
+                if flags & o::DIRECTORY != 0 {
+                    return Err(ENOTDIR);
+                }
+                self.open_pts(pid, n, flags & o::NOCTTY != 0)?
+            }
+            Route::InputDir => {
+                if wants_write {
+                    return Err(EISDIR);
+                }
+                let entries = vfs::INPUT_NODES
+                    .iter()
+                    .map(|d| Dirent { ino: vfs::makedev(d.2, d.3), kind: Kind::Char, name: d.0.into() })
+                    .collect();
+                Obj::SynthDir { path, entries }
+            }
+            Route::DriDir => {
+                if wants_write {
+                    return Err(EISDIR);
+                }
+                let entries = vfs::DRI_NODES
+                    .iter()
+                    .map(|d| Dirent { ino: vfs::makedev(d.2, d.3), kind: Kind::Char, name: d.0.into() })
+                    .collect();
+                Obj::SynthDir { path, entries }
+            }
+            Route::Dri(node, rdev) => {
+                if flags & o::DIRECTORY != 0 {
+                    return Err(ENOTDIR);
+                }
+                // The process's GPU capability decides: READ to open at all;
+                // the client gets exactly the rights the capability carries.
+                let rights = self.authorize_gpu(host, pid, Rights::READ)?;
+                let owner = self.procs.get(&pid).map_or(0, |p| p.agent.get());
+                let crate::jobs::GpuVal::Client(client) =
+                    self.gpu(crate::jobs::GpuJob::Open { node, rights, owner })?
+                else {
+                    return Err(EIO);
+                };
+                Obj::Drm { client, node, rdev, events: Default::default() }
+            }
+            Route::Dev(d, rdev) => {
+                if flags & o::DIRECTORY != 0 {
+                    return Err(ENOTDIR);
+                }
+                if d == Dev::NtSync {
+                    self.open_ntsync(host, pid)?
+                } else if d == Dev::NvmeLane {
+                    self.open_blk_lanes(host, pid)?
+                } else if d == Dev::Attest {
+                    self.open_attest(host, pid)?
+                } else if d == Dev::Net {
+                    self.open_netdev(host, pid)?
+                } else if d == Dev::Bus {
+                    self.open_bus_node()?
+                } else if let Dev::Input(dev) = d {
+                    self.open_input(host, pid, dev)?
+                } else if d == Dev::Ptmx {
+                    self.open_ptmx()?
+                } else if d == Dev::Tty {
+                    // The opener's controlling terminal.
+                    match self.procs.get(&pid).map(|p| p.ctty) {
+                        Some(Ctty::Console) => Obj::Dev(Dev::Console, rdev),
+                        Some(Ctty::Pty(n)) => self.open_pts(pid, n, true)?,
+                        _ => return Err(ENXIO),
+                    }
+                } else {
+                    Obj::Dev(d, rdev)
+                }
+            }
+        };
+        if flags & o::DIRECTORY != 0 && !matches!(obj, Obj::SynthDir { .. }) {
+            return Err(ENOTDIR);
+        }
+        let id = self.new_file(obj, status);
+        self.install_new(host, pid, id, cloexec)
+    }
+
+    fn open_volume<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        path: String,
+        flags: u32,
+        mode: u32,
+    ) -> Result<i32, Errno> {
+        let acc = flags & o::ACCMODE;
+        let mut needed = Rights::READ;
+        if acc != o::RDONLY || flags & (o::CREAT | o::TRUNC) != 0 {
+            needed = needed | Rights::WRITE;
+        }
+        if acc == o::WRONLY && flags & o::CREAT == 0 {
+            needed = Rights::WRITE;
+        }
+        self.authorize(host, pid, needed)?;
+        // O_CREAT: the new file's mode is `mode & ~umask`.
+        let umask = self.procs.get(&pid).ok_or(ESRCH)?.umask;
+        let mode = (flags & o::CREAT != 0).then_some(mode & !umask & 0o7777);
+        let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
+        let FsVal::Opened { cap, stat, dir, changed } =
+            self.fs(FsJob::Open { agent, vol, path: path.clone(), flags, mode, busy: self.mapped_objects(true) })?
+        else {
+            return Err(EIO);
+        };
+        // O_TRUNC of a file whose shared cache lives: the cache is the file.
+        if flags & o::TRUNC != 0
+            && acc != o::RDONLY
+            && let Some(c) = self.file_cache(stat.obj)
+        {
+            self.shm_truncate(host, c, 0)?;
+        }
+        let obj = Obj::Vol { cap, obj: stat.obj, dir, path, written: changed };
+        let id = self.new_file(obj, flags & (o::ACCMODE | o::APPEND | o::NONBLOCK));
+        self.install_new(host, pid, id, flags & o::CLOEXEC != 0)
+    }
+
+    /// Commit AetherionFS (after directory changes and on `sync`).
+    pub(crate) fn commit(&mut self) -> Result<(), Errno> {
+        let (agent, Some(vol)) = (self.cfg.agent, self.cfg.vol) else { return Ok(()) };
+        self.fs(FsJob::Sync { agent, vol }).map(|_| ())
+    }
+
+    /// Read from `fd` into the user buffers `iov` (`(address, length)`
+    /// pairs, filled in order; `at`: pread offset). `Ok(None)`: would block
+    /// (waiter registered). Data is copied out before anything is consumed,
+    /// so a bad buffer loses nothing.
+    pub(crate) fn read_fd<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        fd: i32,
+        iov: &[(u64, usize)],
+        at: Option<u64>,
+    ) -> Result<Option<usize>, Errno> {
+        let pid = self.pid_of(tid)?;
+        let len = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1)).min(MAX_IO);
+        let id = self.fd(pid, fd)?;
+        let f = self.files.get(&id).ok_or(EBADF)?;
+        if f.flags & o::ACCMODE == o::WRONLY {
+            return Err(EBADF);
+        }
+        let off = at.unwrap_or(f.off);
+        let nonblock = f.flags & o::NONBLOCK != 0;
+        // Shared objects: a memfd, or a volume file with a shared cache.
+        let shared = match &f.obj {
+            Obj::Memfd(m) => Some(*m),
+            Obj::Vol { obj, dir: false, .. } => self.file_cache(*obj),
+            _ => None,
+        };
+        if let Some(m) = shared {
+            let n = self.shm_read(tid, m, off, iov)?;
+            if at.is_none()
+                && let Some(f) = self.files.get_mut(&id)
+            {
+                f.off = off + n as u64;
+            }
+            return Ok(Some(n));
+        }
+        let data: Vec<u8> = match &f.obj {
+            Obj::Vol { dir: true, .. } | Obj::SynthDir { .. } => return Err(EISDIR),
+            Obj::Drm { .. } => return if at.is_some() { Err(ESPIPE) } else { self.drm_read(tid, id, iov) },
+            Obj::Unix(_) => return if at.is_some() { Err(ESPIPE) } else { self.sock_read(host, tid, fd, iov) },
+            Obj::Input(_) => return if at.is_some() { Err(ESPIPE) } else { self.input_read(tid, id, iov) },
+            Obj::Dev(Dev::Console, _) => return self.tty_read(tid, iov, nonblock),
+            Obj::Ptm(n) => {
+                return if at.is_some() { Err(ESPIPE) } else { self.pty_read(tid, (*n, true), iov, nonblock) };
+            }
+            Obj::Pts(n) => {
+                return if at.is_some() { Err(ESPIPE) } else { self.pty_read(tid, (*n, false), iov, nonblock) };
+            }
+            Obj::NetDev | Obj::NetLane(_) | Obj::Dev(Dev::Net | Dev::Bus | Dev::Input(_), _) => return Err(EINVAL),
+            Obj::BusNode(_) => return if at.is_some() { Err(ESPIPE) } else { self.bus_node_read(tid, id, iov) },
+            Obj::EventFd(_) | Obj::TimerFd(_) => {
+                let total = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1));
+                return if at.is_some() { Err(ESPIPE) } else { self.counter_read(tid, id, iov, total, nonblock) };
+            }
+            Obj::Memfd(_) => return Err(EBADF),
+            Obj::NtSyncDev { .. } | Obj::NtObject { .. } | Obj::Dev(Dev::NtSync, _) => return Err(EINVAL),
+            Obj::BlkLanes | Obj::Lane { .. } | Obj::Dev(Dev::NvmeLane, _) => return Err(EINVAL),
+            Obj::Dev(Dev::Attest, _) => return Err(EINVAL),
+            // Resolved at open: never a description's object.
+            Obj::Dev(Dev::Tty | Dev::Ptmx, _) => return Err(EINVAL),
+            Obj::AttestDev { .. } => self.attest_reply(id, len),
+            Obj::Vol { cap, .. } => {
+                let (agent, cap) = (self.cfg.agent, *cap);
+                let FsVal::Data(b) = self.fs(FsJob::Read { agent, cap, off, len })? else { return Err(EIO) };
+                b
+            }
+            Obj::Synth { data, .. } => {
+                let s = (off as usize).min(data.len());
+                data[s..(s + len).min(data.len())].to_vec()
+            }
+            Obj::Dev(Dev::Null, _) => Vec::new(),
+            Obj::Dev(Dev::Zero | Dev::Full, _) => alloc::vec![0u8; len],
+            Obj::Dev(Dev::Random, _) => {
+                let mut b = alloc::vec![0u8; len];
+                host.random(&mut b);
+                b
+            }
+            Obj::PipeR(p) => {
+                if at.is_some() {
+                    return Err(ESPIPE);
+                }
+                let nonblock = f.flags & o::NONBLOCK != 0;
+                let p = *p;
+                let pipe = self.pipes.get_mut(&p).ok_or(EBADF)?;
+                if pipe.buf.is_empty() {
+                    if pipe.writers == 0 || len == 0 {
+                        return Ok(Some(0));
+                    }
+                    if nonblock {
+                        return Err(EAGAIN);
+                    }
+                    pipe.wq.wait(tid);
+                    return Ok(None);
+                }
+                let n = len.min(pipe.buf.len());
+                let data: Vec<u8> = pipe.buf.iter().take(n).copied().collect();
+                let n = self.scatter(tid, iov, &data)?;
+                let pipe = self.pipes.get_mut(&p).expect("present");
+                pipe.buf.drain(..n);
+                let waiters = pipe.wq.wake(Edge::Write);
+                self.wake_all(waiters);
+                return Ok(Some(n));
+            }
+            Obj::PipeW(_) | Obj::Epoll { .. } => return Err(EBADF),
+        };
+        let n = self.scatter(tid, iov, &data)?;
+        if at.is_none()
+            && let Some(f) = self.files.get_mut(&id)
+            && !matches!(f.obj, Obj::Dev(..))
+        {
+            f.off = off + n as u64;
+        }
+        Ok(Some(n))
+    }
+
+    /// Copy `data` into the user buffers `iov` in order; returns the bytes
+    /// copied (`EFAULT` only if the very first byte cannot be written).
+    pub(crate) fn scatter(&mut self, tid: Id, iov: &[(u64, usize)], data: &[u8]) -> Result<usize, Errno> {
+        let mut done = 0;
+        for &(addr, len) in iov {
+            if done == data.len() {
+                break;
+            }
+            let k = len.min(data.len() - done);
+            if let Err(e) = self.mm(tid)?.copy_out(addr, &data[done..done + k]) {
+                return if done == 0 { Err(e) } else { Ok(done) };
+            }
+            done += k;
+        }
+        Ok(done)
+    }
+
+    /// Copy up to `max` bytes out of the user buffers `iov`, in order
+    /// (`EFAULT` only if the very first byte cannot be read).
+    pub(crate) fn gather(&mut self, tid: Id, iov: &[(u64, usize)], max: usize) -> Result<Vec<u8>, Errno> {
+        let mut out = Vec::new();
+        for &(addr, len) in iov {
+            let k = len.min(max - out.len());
+            if k == 0 {
+                break;
+            }
+            let mut b = alloc::vec![0u8; k];
+            if let Err(e) = self.mm(tid)?.copy_in(addr, &mut b) {
+                // A page still to be filled is not a short write: the call
+                // runs again once it is (nothing was written yet).
+                if out.is_empty() || e == crate::mm::EFILL {
+                    return Err(e);
+                }
+                break;
+            }
+            out.extend_from_slice(&b);
+        }
+        Ok(out)
+    }
+
+    /// Write the user buffers `iov` (in order) to `fd`.
+    pub(crate) fn write_fd<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        fd: i32,
+        iov: &[(u64, usize)],
+        at: Option<u64>,
+    ) -> Result<Option<usize>, Errno> {
+        let pid = self.pid_of(tid)?;
+        let len = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1)).min(MAX_IO);
+        let id = self.fd(pid, fd)?;
+        let f = self.files.get(&id).ok_or(EBADF)?;
+        if f.flags & o::ACCMODE == o::RDONLY && !matches!(f.obj, Obj::Dev(..) | Obj::PipeW(_)) {
+            return Err(EBADF);
+        }
+        if let Obj::PipeW(p) = f.obj {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            let nonblock = f.flags & o::NONBLOCK != 0;
+            let pipe = self.pipes.get(&p).ok_or(EBADF)?;
+            if pipe.readers == 0 {
+                return Err(EPIPE);
+            }
+            let room = PIPE_BUF_BYTES - pipe.buf.len();
+            if room == 0 && len > 0 {
+                if nonblock {
+                    return Err(EAGAIN);
+                }
+                self.pipes.get_mut(&p).expect("present").wq.wait(tid);
+                return Ok(None);
+            }
+            let data = self.gather(tid, iov, len.min(room))?;
+            let pipe = self.pipes.get_mut(&p).expect("present");
+            pipe.buf.extend(&data);
+            let waiters = pipe.wq.wake(Edge::Read);
+            self.wake_all(waiters);
+            return Ok(Some(data.len()));
+        }
+        if matches!(f.obj, Obj::EventFd(_) | Obj::TimerFd(_)) {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            let nonblock = f.flags & o::NONBLOCK != 0;
+            return self.counter_write(tid, id, iov, nonblock);
+        }
+        if matches!(f.obj, Obj::Unix(_)) {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            return self.sock_send(tid, pid, fd, iov, 0, None, Vec::new());
+        }
+        if let Some(end) = f.obj.pty() {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            let nonblock = f.flags & o::NONBLOCK != 0;
+            return self.pty_write(host, tid, end, iov, len, nonblock);
+        }
+        let shared = match &f.obj {
+            Obj::Memfd(m) => Some(*m),
+            Obj::Vol { obj, dir: false, .. } => self.file_cache(*obj),
+            _ => None,
+        };
+        if let Some(m) = shared {
+            let pos = match (at, f.flags & o::APPEND != 0) {
+                (Some(o), _) => Some(o),
+                (None, true) => None,
+                (None, false) => Some(f.off),
+            };
+            let (n, wrote_at) = self.shm_write(host, tid, m, pos, iov)?;
+            if let Some(f) = self.files.get_mut(&id) {
+                if at.is_none() {
+                    f.off = wrote_at + n as u64;
+                }
+                if let Obj::Vol { written, .. } = &mut f.obj {
+                    *written = true;
+                }
+            }
+            return Ok(Some(n));
+        }
+        if matches!(f.obj, Obj::Input(_) | Obj::NetDev | Obj::NetLane(_) | Obj::Drm { .. }) {
+            return Err(EINVAL);
+        }
+        let data = self.gather(tid, iov, len)?;
+        let f = self.files.get(&id).ok_or(EBADF)?;
+        if matches!(f.obj, Obj::AttestDev { .. }) {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            return self.attest_command(host, pid, id, &data).map(Some);
+        }
+        if let Obj::BusNode(desc) = f.obj {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            // One record per write: a partial record is refused whole.
+            if len < data.len() || iov.iter().fold(0usize, |a, v| a.saturating_add(v.1)) != data.len() {
+                return Err(EINVAL);
+            }
+            return self.bus_node_write(host, pid, desc, &data).map(Some);
+        }
+        let append = f.flags & o::APPEND != 0;
+        let n = match &f.obj {
+            Obj::Vol { dir: true, .. } => return Err(EISDIR),
+            Obj::Vol { cap, .. } => {
+                let (agent, cap) = (self.cfg.agent, *cap);
+                let pos = match (at, append) {
+                    (Some(o), _) => WriteAt::At(o),
+                    (None, true) => WriteAt::End,
+                    (None, false) => WriteAt::At(f.off),
+                };
+                let FsVal::Wrote { n, at: wrote_at } = self.fs(FsJob::Write { agent, cap, at: pos, data })? else {
+                    return Err(EIO);
+                };
+                if let Some(f) = self.files.get_mut(&id)
+                    && let Obj::Vol { written, .. } = &mut f.obj
+                {
+                    *written = true;
+                    if at.is_none() {
+                        f.off = wrote_at + n as u64;
+                    }
+                }
+                n
+            }
+            Obj::Dev(Dev::Console, _) => {
+                host.console(&data);
+                data.len()
+            }
+            Obj::Dev(Dev::Null | Dev::Zero | Dev::Random, _) => data.len(),
+            Obj::Dev(Dev::Full, _) => return Err(ENOSPC),
+            _ => return Err(EBADF),
+        };
+        Ok(Some(n))
+    }
+
+    /// `fstat` of an open description.
+    pub(crate) fn fstat_file<H: Host<Space = S>>(&mut self, _host: &mut H, pid: Id, fd: i32) -> Result<StatBuf, Errno> {
+        let file_ino = self.fd(pid, fd)?;
+        let f = self.file(pid, fd)?;
+        let chardev = |rdev: u64| {
+            let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+            st.rdev = rdev;
+            st
+        };
+        Ok(match &f.obj {
+            Obj::Vol { cap, dir, obj, .. } => {
+                let (agent, cap, dir, obj) = (self.cfg.agent, *cap, *dir, *obj);
+                let FsVal::Stat(st) = self.fs(FsJob::Fstat { agent, cap })? else { return Err(EIO) };
+                // A shared cache is the file: its size wins.
+                let size = self.file_cache(obj).map_or(st.size, |c| self.shm_size(c));
+                StatBuf::new(DEV_VOLUME, st.obj, if dir { Kind::Dir } else { Kind::File }, size).with_perm(st.mode)
+            }
+            Obj::Unix(s) => StatBuf::new(DEV_PROC + 7, *s, Kind::Sock, 0),
+            Obj::Memfd(m) => StatBuf::new(DEV_PROC + 8, *m, Kind::File, self.shm_size(*m)),
+            Obj::Input(r) => chardev(vfs::makedev(13, 64 + u32::from(r.dev))),
+            Obj::Ptm(_) => chardev(vfs::makedev(5, 2)),
+            Obj::Pts(n) => chardev(vfs::makedev(136, *n)),
+            Obj::NetDev => chardev(vfs::makedev(10, 242)),
+            Obj::BusNode(_) => chardev(vfs::makedev(10, 243)),
+            Obj::EventFd(_) | Obj::TimerFd(_) => StatBuf::new(DEV_PROC + 10, file_ino, Kind::File, 0),
+            Obj::NetLane(l) => StatBuf::new(DEV_PROC + 9, *l, Kind::File, 0),
+            // `/sys` files report a sysfs attribute's size, as `stat` does.
+            Obj::Synth { path, .. } if path.starts_with("/sys/") => {
+                StatBuf::new(DEV_PROC + 1, procfs::ino(path), Kind::File, crate::sysfs::ATTR_SIZE)
+                    .with_perm(sys_perm(Kind::File))
+            }
+            Obj::SynthDir { path, .. } if path == "/sys" || path.starts_with("/sys/") => {
+                StatBuf::new(DEV_PROC + 1, procfs::ino(path), Kind::Dir, 0).with_perm(sys_perm(Kind::Dir))
+            }
+            Obj::Synth { data, path } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::File, data.len() as u64),
+            Obj::SynthDir { path, .. } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::Dir, 0),
+            Obj::Dev(_, rdev) | Obj::Drm { rdev, .. } => {
+                let mut st = StatBuf::new(DEV_PROC + 2, *rdev, Kind::Char, 0);
+                st.rdev = *rdev;
+                st
+            }
+            Obj::PipeR(p) | Obj::PipeW(p) => StatBuf::new(DEV_PROC + 3, *p, Kind::Fifo, 0),
+            Obj::Epoll { .. } => StatBuf::new(DEV_PROC + 4, 0, Kind::File, 0),
+            Obj::NtSyncDev { .. } => {
+                let rdev = vfs::makedev(10, 125);
+                let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+                st.rdev = rdev;
+                st
+            }
+            Obj::NtObject { obj, .. } => StatBuf::new(DEV_PROC + 5, *obj, Kind::File, 0),
+            Obj::BlkLanes => {
+                let rdev = vfs::makedev(10, 240);
+                let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+                st.rdev = rdev;
+                st
+            }
+            Obj::Lane { lane } => StatBuf::new(DEV_PROC + 6, *lane, Kind::File, 0),
+            Obj::AttestDev { .. } => {
+                let rdev = vfs::makedev(10, 241);
+                let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
+                st.rdev = rdev;
+                st
+            }
+        })
+    }
+
+    /// `lseek`.
+    pub(crate) fn seek<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        fd: i32,
+        off: i64,
+        whence: u32,
+    ) -> Result<i64, Errno> {
+        let size = match &self.file(pid, fd)?.obj {
+            Obj::Vol { dir: false, .. } => self.fstat_file(host, pid, fd)?.size as i64,
+            Obj::Vol { dir: true, .. } | Obj::SynthDir { .. } => 0,
+            Obj::Synth { data, .. } => data.len() as i64,
+            Obj::Memfd(m) => self.shm_size(*m) as i64,
+            Obj::Dev(..) | Obj::Drm { .. } => return Ok(0),
+            _ => return Err(ESPIPE),
+        };
+        let f = self.file_mut(pid, fd)?;
+        let base = match whence {
+            0 => 0,
+            1 => f.off as i64,
+            2 => size,
+            _ => return Err(EINVAL),
+        };
+        let new = base.checked_add(off).filter(|&n| n >= 0).ok_or(EINVAL)?;
+        f.off = new as u64;
+        if new == 0 {
+            f.listing = None; // rewinddir
+        }
+        Ok(new)
+    }
+
+    /// `getdents64`: entries of a directory into user memory.
+    pub(crate) fn getdents<H: Host<Space = S>>(
+        &mut self,
+        _host: &mut H,
+        tid: Id,
+        fd: i32,
+        buf: u64,
+        len: usize,
+    ) -> Result<i64, Errno> {
+        let pid = self.pid_of(tid)?;
+        let id = self.fd(pid, fd)?;
+        enum Src {
+            Cached(Vec<Dirent>),
+            Vol(String, u64),
+            Synth(Vec<Dirent>, String),
+        }
+        let f = self.files.get(&id).ok_or(EBADF)?;
+        let start = f.off as usize;
+        let src = match (f.listing.clone(), &f.obj) {
+            (Some(l), _) => Src::Cached(l),
+            (None, Obj::Vol { dir: true, path, obj, .. }) => Src::Vol(path.clone(), *obj),
+            (None, Obj::SynthDir { entries, path }) => Src::Synth(entries.clone(), path.clone()),
+            _ => return Err(ENOTDIR),
+        };
+        let listing = match src {
+            Src::Cached(l) => l,
+            Src::Vol(path, obj) => {
+                let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(EBADF)?);
+                let FsVal::Entries(entries) = self.fs(FsJob::Readdir { agent, vol, path: path.clone() })? else {
+                    return Err(EIO);
+                };
+                let mut l = alloc::vec![
+                    Dirent { ino: obj, kind: Kind::Dir, name: ".".into() },
+                    Dirent { ino: obj, kind: Kind::Dir, name: "..".into() },
+                ];
+                l.extend(entries.into_iter().map(|e| Dirent { ino: e.obj, kind: kind_of(e.kind), name: e.name }));
+                if path == "/" {
+                    for (n, ino) in [("dev", 2), ("proc", 3), ("sys", 4)] {
+                        if !l.iter().any(|e| e.name == n) {
+                            l.push(Dirent { ino: 0x7000_0000 + ino, kind: Kind::Dir, name: n.into() });
+                        }
+                    }
+                }
+                l
+            }
+            Src::Synth(entries, path) => {
+                let me = procfs::ino(&path);
+                let mut l = alloc::vec![
+                    Dirent { ino: me, kind: Kind::Dir, name: ".".into() },
+                    Dirent { ino: me, kind: Kind::Dir, name: "..".into() },
+                ];
+                l.extend(entries);
+                l
+            }
+        };
+        let mut out = Vec::new();
+        let mut next = start;
+        for e in listing.iter().skip(start) {
+            if !vfs::put_dirent64(&mut out, len, e, next as u64 + 1) {
+                break;
+            }
+            next += 1;
+        }
+        if out.is_empty() && next < listing.len() {
+            return Err(EINVAL); // buffer too small for one entry
+        }
+        self.mm(tid)?.copy_out(buf, &out)?;
+        let f = self.files.get_mut(&id).expect("present");
+        f.off = next as u64;
+        f.listing = Some(listing);
+        Ok(out.len() as i64)
+    }
+
+    /// `pipe2`.
+    pub(crate) fn pipe<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id, flags: u32) -> Result<[i32; 2], Errno> {
+        if flags & !(o::CLOEXEC | o::NONBLOCK) != 0 {
+            return Err(EINVAL);
+        }
+        let p = self.alloc_obj();
+        self.pipes.insert(p, Pipe { readers: 1, writers: 1, ..Pipe::default() });
+        let nb = flags & o::NONBLOCK;
+        let r = self.new_file(Obj::PipeR(p), o::RDONLY | nb);
+        let w = self.new_file(Obj::PipeW(p), o::WRONLY | nb);
+        let cloexec = flags & o::CLOEXEC != 0;
+        let rfd = match self.install(pid, r, cloexec, 0) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.put_file(host, r);
+                self.put_file(host, w);
+                return Err(e);
+            }
+        };
+        let wfd = match self.install(pid, w, cloexec, 0) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = self.close_fd(host, pid, rfd);
+                self.put_file(host, w);
+                return Err(e);
+            }
+        };
+        Ok([rfd, wfd])
+    }
+
+    /// `dup` / `dup2` / `dup3` / `F_DUPFD`: `to` exact (closing what is
+    /// there) or the lowest free `>= min`.
+    pub(crate) fn dup<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        fd: i32,
+        to: Option<i32>,
+        min: i32,
+        cloexec: bool,
+    ) -> Result<i32, Errno> {
+        let file = self.fd(pid, fd)?;
+        if let Some(t) = to {
+            if !(0..MAX_FDS).contains(&t) {
+                return Err(EBADF);
+            }
+            if t == fd {
+                return Ok(t);
+            }
+            if self.procs[&pid].fds.contains_key(&t) {
+                self.close_fd(host, pid, t)?;
+            }
+            self.files.get_mut(&file).expect("open").refs += 1;
+            self.procs.get_mut(&pid).ok_or(ESRCH)?.fds.insert(t, Fd { file, cloexec });
+            return Ok(t);
+        }
+        if !(0..MAX_FDS).contains(&min) {
+            return Err(EINVAL);
+        }
+        self.files.get_mut(&file).expect("open").refs += 1;
+        self.install(pid, file, cloexec, min).inspect_err(|_| {
+            if let Some(f) = self.files.get_mut(&file) {
+                f.refs -= 1;
+            }
+        })
+    }
+
+    /// Readiness of an open description (poll/epoll bits).
+    pub(crate) fn readiness(&self, file: u64) -> u32 {
+        let Some(f) = self.files.get(&file) else { return ev::NVAL };
+        match &f.obj {
+            Obj::PipeR(p) => self.pipes.get(p).map_or(ev::HUP, |pipe| {
+                (if pipe.buf.is_empty() { 0 } else { ev::IN }) | (if pipe.writers == 0 { ev::HUP } else { 0 })
+            }),
+            Obj::PipeW(p) => self.pipes.get(p).map_or(ev::ERR, |pipe| {
+                (if pipe.buf.len() < PIPE_BUF_BYTES { ev::OUT } else { 0 })
+                    | (if pipe.readers == 0 { ev::ERR } else { 0 })
+            }),
+            Obj::Dev(Dev::Console, _) => self.tty_readiness(),
+            Obj::Ptm(n) => self.pty_readiness((*n, true)),
+            Obj::Pts(n) => self.pty_readiness((*n, false)),
+            Obj::Epoll { .. } | Obj::NetDev => 0,
+            Obj::Unix(s) => self.sock_readiness(*s),
+            Obj::Input(_) => self.input_readiness(file),
+            Obj::NetLane(l) => self.netlane_readiness(*l),
+            Obj::BusNode(d) => self.bus_node_readiness(*d),
+            Obj::EventFd(c) => c.readiness(),
+            Obj::TimerFd(t) => t.readiness(self.now),
+            Obj::Drm { events, .. } => {
+                if events.ready(self.now) {
+                    ev::IN
+                } else {
+                    0
+                }
+            }
+            _ => ev::IN | ev::OUT,
+        }
+    }
+
+    /// Register `tid` as a waiter on everything behind `files` that wakes
+    /// its waiters (pipes, sockets, evdev, the terminal, mesh lanes).
+    pub(crate) fn wait_on(&mut self, tid: Id, files: &[u64]) {
+        for &f in files {
+            match self.files.get(&f).map(|f| &f.obj) {
+                Some(Obj::PipeR(p) | Obj::PipeW(p)) => {
+                    let p = *p;
+                    if let Some(pipe) = self.pipes.get_mut(&p) {
+                        pipe.wq.wait(tid);
+                    }
+                }
+                Some(Obj::Unix(s)) => {
+                    let s = *s;
+                    self.sock_wait(tid, s);
+                }
+                Some(Obj::Input(_)) => self.input_wait(tid, f),
+                Some(Obj::Dev(Dev::Console, _)) => self.tty_wait(tid),
+                Some(Obj::Ptm(n)) => {
+                    let n = *n;
+                    self.pty_wait(tid, (n, true));
+                }
+                Some(Obj::Pts(n)) => {
+                    let n = *n;
+                    self.pty_wait(tid, (n, false));
+                }
+                Some(Obj::BusNode(d)) => {
+                    let d = *d;
+                    self.bus_node_wait(tid, d);
+                }
+                Some(Obj::NetLane(l)) => {
+                    let l = *l;
+                    self.netlane_wait(tid, l);
+                }
+                Some(_) => match self.files.get_mut(&f).map(|f| &mut f.obj) {
+                    Some(Obj::EventFd(crate::eventfd::Counter { wq, .. }))
+                    | Some(Obj::TimerFd(crate::eventfd::Timer { wq, .. })) => wq.wait(tid),
+                    Some(Obj::Epoll { set }) => set.wait(tid),
+                    _ => {}
+                },
+                None => {}
+            }
+        }
+    }
+
+    /// The earliest time after now that a timed event behind `files`
+    /// becomes ready (DRM page-flip / vblank completions, timer expiries):
+    /// a poller's deadline. One that is due already is not a deadline: a
+    /// level-triggered poller reports it at once, and an edge-triggered
+    /// entry that reported it must not wake again until the next one.
+    pub(crate) fn timed_deadline(&self, files: &[u64]) -> Option<u64> {
+        let now = self.now;
+        files
+            .iter()
+            .filter_map(|f| match self.files.get(f).map(|f| &f.obj) {
+                Some(Obj::Drm { events, .. }) => events.next_after(now),
+                Some(Obj::TimerFd(t)) => t.next_after(now),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// `readlink`: only `/proc` has links.
+    pub(crate) fn readlink_path<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        path: &str,
+    ) -> Result<String, Errno> {
+        match vfs::route(path)? {
+            Route::Proc(rest) => procfs::readlink(self, pid, &rest),
+            Route::Sys(rest) => self.sys_readlink(host, &rest),
+            _ => {
+                self.stat_path(host, pid, path)?;
+                Err(EINVAL)
+            }
+        }
+    }
+
+    /// `mkdir` / `unlink` / `rmdir` (authorised by the process's volume capability).
+    pub(crate) fn dir_op<H: Host<Space = S>>(
+        &mut self,
+        _host: &mut H,
+        pid: Id,
+        path: &str,
+        op: DirOp,
+        mode: u32,
+    ) -> Result<(), Errno> {
+        if vfs::route(path)? != Route::Volume {
+            return Err(if op == DirOp::Mkdir { EEXIST } else { EACCES });
+        }
+        // A bound socket name lives in the personality, not on the volume.
+        if self.unix.names.contains_key(path.as_bytes()) {
+            return match op {
+                DirOp::Mkdir => Err(EEXIST),
+                DirOp::Rmdir => Err(ENOTDIR),
+                DirOp::Unlink => {
+                    self.authorize(_host, pid, Rights::WRITE)?;
+                    self.unbind_path(path);
+                    Ok(())
+                }
+            };
+        }
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+        let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+        let mode = (op == DirOp::Mkdir).then_some(mode & !p.umask & 0o7777);
+        // An unlinked file keeps what processes mapped of it.
+        let doomed = if op == DirOp::Unlink { self.before_removal(agent, vol, path)? } else { None };
+        self.fs(FsJob::Dir { agent, vol, path: path.into(), op, mode, commit })?;
+        self.after_removal(doomed);
+        Ok(())
+    }
+
+    /// `chmod` / `fchmodat` of a normalised path. Volume files and
+    /// directories keep their permission bits in AetherionFS (WRITE on the
+    /// process's volume capability; committed at once). The bits are
+    /// reported by `stat` but not enforced: Aetherion is single-user (uid 0),
+    /// and capabilities, not modes, decide who may read or write. `/proc`
+    /// and `/sys` refuse (`EPERM`); device nodes and bound socket names
+    /// have fixed modes, and changing them succeeds without effect.
+    pub(crate) fn chmod_path<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        path: &str,
+        mode: u32,
+    ) -> Result<(), Errno> {
+        match vfs::route(path)? {
+            Route::Volume if self.unix.names.contains_key(path.as_bytes()) => self.authorize(host, pid, Rights::WRITE),
+            Route::Volume => {
+                let p = self.procs.get(&pid).ok_or(ESRCH)?;
+                let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+                let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+                let target = crate::jobs::ChmodTarget::Path(path.into());
+                self.fs(FsJob::Chmod { agent, vol, target, mode, commit }).map(|_| ())
+            }
+            Route::Proc(_) | Route::Sys(_) => {
+                self.stat_path(host, pid, path)?;
+                Err(EPERM)
+            }
+            _ => self.stat_path(host, pid, path).map(|_| ()),
+        }
+    }
+
+    /// `fchmod`: a volume file or directory as [`chmod_path`](Self::chmod_path)
+    /// (WRITE on the process's volume capability, even through a read-only
+    /// descriptor, as on Linux); `/proc` and `/sys` descriptors `EPERM`;
+    /// pipes, sockets, terminals, memfds and devices succeed without effect.
+    pub(crate) fn chmod_fd<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        fd: i32,
+        mode: u32,
+    ) -> Result<(), Errno> {
+        match &self.file(pid, fd)?.obj {
+            Obj::Vol { cap, .. } => {
+                let cap = *cap;
+                self.authorize(host, pid, Rights::WRITE)?;
+                let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+                let target = crate::jobs::ChmodTarget::File(cap);
+                self.fs(FsJob::Chmod { agent, vol, target, mode, commit: (agent, vol) }).map(|_| ())
+            }
+            Obj::Synth { .. } | Obj::SynthDir { .. } => Err(EPERM),
+            _ => Ok(()),
+        }
+    }
+
+    /// `ftruncate`.
+    pub(crate) fn truncate_fd<H: Host<Space = S>>(
+        &mut self,
+        _host: &mut H,
+        pid: Id,
+        fd: i32,
+        size: u64,
+    ) -> Result<(), Errno> {
+        let f = self.file(pid, fd)?;
+        if f.flags & o::ACCMODE == o::RDONLY {
+            return Err(EINVAL);
+        }
+        let shared = match f.obj {
+            Obj::Memfd(m) => Some(m),
+            Obj::Vol { obj, dir: false, .. } => self.file_cache(obj),
+            _ => None,
+        };
+        if let Some(m) = shared {
+            self.shm_truncate(_host, m, size)?;
+            if let Ok(f) = self.file_mut(pid, fd)
+                && let Obj::Vol { written, .. } = &mut f.obj
+            {
+                *written = true;
+            }
+            return Ok(());
+        }
+        let Obj::Vol { cap, dir: false, .. } = f.obj else { return Err(EINVAL) };
+        let agent = self.cfg.agent;
+        self.fs(FsJob::Truncate { agent, cap, size })?;
+        if let Ok(f) = self.file_mut(pid, fd)
+            && let Obj::Vol { written, .. } = &mut f.obj
+        {
+            *written = true;
+        }
+        Ok(())
+    }
+
+    /// `truncate` of a path (the process needs WRITE on the volume).
+    pub(crate) fn truncate_path<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        path: &str,
+        size: u64,
+    ) -> Result<(), Errno> {
+        match vfs::route(path)? {
+            Route::Volume => {}
+            Route::Proc(_) | Route::Sys(_) => return Err(EACCES),
+            Route::DevDir | Route::DriDir | Route::InputDir | Route::PtsDir => return Err(EISDIR),
+            Route::Dev(..) | Route::Dri(..) | Route::Pts(_) => return Err(EINVAL),
+        }
+        self.authorize(host, pid, Rights::WRITE)?;
+        let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
+        let busy = self.mapped_objects(true);
+        self.fs(FsJob::TruncatePath { agent, vol, path: path.into(), size, busy }).map(|_| ())
+    }
+}
+
+/// Directory-changing operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirOp {
+    Mkdir,
+    Unlink,
+    Rmdir,
+}
+
+/// Permission bits of a `/sys` node: read-only files and directories.
+fn sys_perm(kind: Kind) -> Option<u16> {
+    match kind {
+        Kind::File => Some(0o444),
+        Kind::Dir => Some(0o555),
+        _ => None,
+    }
+}

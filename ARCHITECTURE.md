@@ -1,4 +1,4 @@
-# Popcorn architecture
+# Aetherion architecture
 
 This is a map of the kernel: its layers, every crate, how the big subsystems fit together, and
 the invariants that keep it sound. [`CLAUDE.md`](CLAUDE.md) is the complete, binding rulebook;
@@ -7,28 +7,28 @@ this document summarizes it. Where they differ, `CLAUDE.md` wins.
 ## The framekernel idea
 
 A monolithic kernel runs everything in one address space for speed; a microkernel splits it into
-processes for isolation. Popcorn keeps the single address space and gets its isolation from the
+processes for isolation. Aetherion keeps the single address space and gets its isolation from the
 **language** instead:
 
 ```
  Ring 3   ┌──────────────────────────────────────────────────────────────────────┐
           │ Linux binaries (static musl) · Windows programs on the personality   │
           │ games, anti-cheat clients, tools · sealed enclaves                   │
-          └───────── syscalls · /dev nodes · popcorn-ring lanes · bus intents ───┘
+          └───────── syscalls · /dev nodes · dominion-ring lanes · bus intents ───┘
  Ring 0   ┌──────────────────────────────────────────────────────────────────────┐
-          │ popcorn-kernel: boot, services (agents + threads), selftests         │
+          │ aetherion-kernel: boot, services (agents + threads), selftests         │
           ├──────────────────────────────────────────────────────────────────────┤
           │ Safe crates, all #![forbid(unsafe_code)]                             │
           │  personalities · services · drivers · filesystems · crypto · policy  │
           ├──────────────────────────────────────────────────────────────────────┤
-          │ popcorn-frame: the ONLY unsafe code (the trusted computing base)     │
+          │ seraph-frame: the ONLY unsafe code (the trusted computing base)     │
           │  paging · heap arena · traps/IRQs · SMP · Ring-3 entry · IOMMU · PCI │
           │  MMIO · DMA · shared memory · context switch · SVM · VirtIO windows  │
           └──────────────────────────────────────────────────────────────────────┘
  Hardware   x86-64-v3 CPU · x2APIC · VT-d / AMD-Vi · PCIe (NVMe, VirtIO) · TPM 2.0
 ```
 
-- **`popcorn-frame` is the only crate allowed to contain `unsafe`.** It exports only safe and
+- **`seraph-frame` is the only crate allowed to contain `unsafe`.** It exports only safe and
   sound APIs: no caller can cause undefined behaviour, whatever arguments it passes. It provides
   mechanism (map this owned frame, attach this device to this domain); policy lives in the safe
   crates.
@@ -48,53 +48,53 @@ processes for isolation. Popcorn keeps the single address space and gets its iso
 
 | Crate | Role |
 |-------|------|
-| `popcorn-frame` | Limine entry, GDT/TSS/IST, IDT and trap dispatch, x2APIC, SMP and TLB shootdowns, ACPI table copies, MMIO claims, PCI ECAM and MSI/MSI-X, the IOMMU engines (VT-d, AMD-Vi), frame ownership, 4/5-level paging, heap arena + `GlobalAlloc`, context switch, Ring-3 entry/exit, signal frames + Syscall User Dispatch, shared memory, user address spaces, VirtIO PCI windows, AMD-V (`svm`) and VT-x structures (`vmx`), TPM window and measurement reads |
+| `seraph-frame` | Limine entry, GDT/TSS/IST, IDT and trap dispatch, x2APIC, SMP and TLB shootdowns, ACPI table copies, MMIO claims, PCI ECAM and MSI/MSI-X, the IOMMU engines (VT-d, AMD-Vi), frame ownership, 4/5-level paging, heap arena + `GlobalAlloc`, context switch, Ring-3 entry/exit, signal frames + Syscall User Dispatch, shared memory, user address spaces, VirtIO PCI windows, AMD-V (`svm`) and VT-x structures (`vmx`), TPM window and measurement reads |
 
 ### Foundations (Phases 1–3)
 
 | Crate | Role |
 |-------|------|
-| `popcorn-hal` | Framebuffer console + font, ACPI parsers, CPUID topology and cache domains, timer calibration, PCI enumeration, the monotonic TSC `Stamper` and simulated HID |
-| `popcorn-mm` | Memory-map validation, lock-free bitmap frame allocator (4K/2M/1G), heap policy (slabs + page runs) |
-| `popcorn-iommu` | DMA firewall policy: IOVA allocator, `DmaSpace`, fault decoding |
-| `popcorn-cap` | Generation-tagged capabilities, attenuating derivation, cascading revocation |
-| `popcorn-agent` | Agents, processes, threads, budgets, hash-chained audit log, the registry, the scheduler (per-CPU queues, EDF urgency, gaming-core reservations), sleeping mutex, NT sync objects |
-| `popcorn-ring` | Zero-copy SPSC/MPSC rings over shared memory and io_uring-style `IoRing`s as capability objects |
-| `popcorn-bus` | Typed intent bus: dotted schemas, namespaces, validated wire format, audit |
-| `popcorn-console` | Lock-free crash ring buffer and drain pipe |
-| `popcorn-nvme` | NVMe driver: admin + per-CPU I/O queues, PRP lists, zero-copy direct regions |
-| `popcorn-fs` | PopcornFS: copy-on-write BLAKE3 Merkle B+tree, dedup, A/B superblocks, O(1) snapshots and rollback, MAC'd xattrs |
-| `popcorn-linux-abi` | The Linux x86-64 personality: ELF loader, VMAs, processes, threads, fds, pipes, epoll, futexes, `/proc`, `/sys`, `/dev`, ~130 syscalls |
+| `seraph-hal` | Framebuffer console + font, ACPI parsers, CPUID topology and cache domains, timer calibration, PCI enumeration, the monotonic TSC `Stamper` and simulated HID |
+| `cherub-mm` | Memory-map validation, lock-free bitmap frame allocator (4K/2M/1G), heap policy (slabs + page runs) |
+| `power-iommu` | DMA firewall policy: IOVA allocator, `DmaSpace`, fault decoding |
+| `cherub-cap` | Generation-tagged capabilities, attenuating derivation, cascading revocation |
+| `ophanim-agent` | Agents, processes, threads, budgets, hash-chained audit log, the registry, the scheduler (per-CPU queues, EDF urgency, gaming-core reservations), sleeping mutex, NT sync objects |
+| `dominion-ring` | Zero-copy SPSC/MPSC rings over shared memory and io_uring-style `IoRing`s as capability objects |
+| `dominion-bus` | Typed intent bus: dotted schemas, namespaces, validated wire format, audit |
+| `seraph-console` | Lock-free crash ring buffer and drain pipe |
+| `seraph-nvme` | NVMe driver: admin + per-CPU I/O queues, PRP lists, zero-copy direct regions |
+| `cherub-fs` | AetherionFS: copy-on-write BLAKE3 Merkle B+tree, dedup, A/B superblocks, O(1) snapshots and rollback, MAC'd xattrs |
+| `virtue-linux` | The Linux x86-64 personality: ELF loader, VMAs, processes, threads, fds, pipes, epoll, futexes, `/proc`, `/sys`, `/dev`, ~130 syscalls |
 
 ### Phase 4: graphics, AI, Windows primitives, trust
 
 | Crate | Role |
 |-------|------|
-| `popcorn-gpu` | VirtIO-GPU driver and the device-agnostic DRM/KMS core behind `/dev/dri` |
-| `popcorn-npu` | Unified accelerator scheduler: exact EDF admission per device, cheapest feasible placement, simulated NPU + CPU int8 engine |
-| `popcorn-kv` | KV-cache page pool over hot (GPU window), warm (DDR) and cold (NVMe) tiers, keyed BLAKE3 per cold page |
-| `popcorn-crypto` | BLAKE3, SHA-3/SHAKE, SHA-256, ML-KEM-768 (FIPS 203), ML-DSA-65 (FIPS 204), entropy pool and DRBG, constant-time helpers |
-| `popcorn-attest` | Software PCR bank + measurement log, ML-DSA-signed quotes, signed HID input batches, TPM 2.0 driver, sealed sessions |
+| `seraph-gpu` | VirtIO-GPU driver and the device-agnostic DRM/KMS core behind `/dev/dri` |
+| `dominion-npu` | Unified accelerator scheduler: exact EDF admission per device, cheapest feasible placement, simulated NPU + CPU int8 engine |
+| `dominion-kv` | KV-cache page pool over hot (GPU window), warm (DDR) and cold (NVMe) tiers, keyed BLAKE3 per cold page |
+| `cherub-crypto` | BLAKE3, SHA-3/SHAKE, SHA-256, ML-KEM-768 (FIPS 203), ML-DSA-65 (FIPS 204), entropy pool and DRBG, constant-time helpers |
+| `ophanim-attest` | Software PCR bank + measurement log, ML-DSA-signed quotes, signed HID input batches, TPM 2.0 driver, sealed sessions |
 
 The Phase 4.2 Windows primitives (`/dev/ntsync`, Syscall User Dispatch, fast FS/GS, NVMe and
-GPU bypass lanes) live in `popcorn-agent`, `popcorn-frame` and `popcorn-linux-abi`.
+GPU bypass lanes) live in `ophanim-agent`, `seraph-frame` and `virtue-linux`.
 
 ### Phase 5: extensions, checkpoints, Win32, virtualization, network
 
 | Crate | Role |
 |-------|------|
-| `popcorn-ext` | Wasm extensions in Ring 0: verifier, fuel-metered interpreter (no JIT), host imports re-authorized per call, filter/observe hooks |
-| `popcorn-snap` | Process checkpoints: context images, private pages, handles, a PopcornFS scope; keyed BLAKE3 seal and verify |
-| `popcorn-win32-rs` | Clean-room Win32/NT hot paths: handles as capabilities, NT sync, QPC, W^X virtual memory, files, DXGI over GPU lanes, structured missing symbols |
-| `popcorn-adapt` | "Soft-start": checkpoint, trial a Wasm shim for a missing symbol in a sandbox, promote or roll back; anonymous signed bundles |
-| `popcorn-hv` | Type-1 hypervisor: guest memory (never rwx), an x86 subset interpreter used as both emulated vCPU and exit decoder, VM lifecycle, VFIO-style passthrough |
-| `popcorn-net-mesh` | IOMMU-confined VirtIO-Net driver, UDP framing, telemetry blackhole policy, ML-KEM stream sessions, zero-copy lanes |
+| `power-ext` | Wasm extensions in Ring 0: verifier, fuel-metered interpreter (no JIT), host imports re-authorized per call, filter/observe hooks |
+| `ophanim-snap` | Process checkpoints: context images, private pages, handles, an AetherionFS scope; keyed BLAKE3 seal and verify |
+| `virtue-win32` | Clean-room Win32/NT hot paths: handles as capabilities, NT sync, QPC, W^X virtual memory, files, DXGI over GPU lanes, structured missing symbols |
+| `virtue-adapt` | "Soft-start": checkpoint, trial a Wasm shim for a missing symbol in a sandbox, promote or roll back; anonymous signed bundles |
+| `seraph-hv` | Type-1 hypervisor: guest memory (never rwx), an x86 subset interpreter used as both emulated vCPU and exit decoder, VM lifecycle, VFIO-style passthrough |
+| `power-net-mesh` | IOMMU-confined VirtIO-Net driver, UDP framing, telemetry blackhole policy, ML-KEM stream sessions, zero-copy lanes |
 
 ### The kernel and tools
 
 | Crate | Role |
 |-------|------|
-| `popcorn-kernel` | `kmain`, platform bring-up, and one module per service (`storage`, `gpu`, `kv`, `accel`, `linux`, `attest`, `ext`, `snap`, `adapt`, `hv`, `net`), each owning its lock, agent, intents and thread; the boot self-tests |
+| `aetherion-kernel` | `kmain`, platform bring-up, and one module per service (`storage`, `gpu`, `kv`, `accel`, `linux`, `attest`, `ext`, `snap`, `adapt`, `hv`, `net`), each owning its lock, agent, intents and thread; the boot self-tests |
 | `xtask` | Host build runner: guardrails, ELF checks, ISO, QEMU, disk images, self-tests |
 | `user/linux-test`, `user/nt-test` | Ring-3 test programs (not workspace members), built for `x86_64-unknown-linux-musl` |
 
@@ -105,12 +105,12 @@ stacks before anything can fault. `kmain` then brings up, in order: memory (mm, 
 tables, heap), the `init` agent, the platform (ACPI, IOMMU default deny, PCI with bus mastering
 off, x2APIC, timers, application processors), Ring 3 on every CPU, IPC (rings, the intent bus,
 root namespaces), attestation (TPM probe, entropy, machine key, measurements), storage (NVMe,
-PopcornFS), the GPU, the KV and accelerator services, the Linux personality, extensions,
+AetherionFS), the GPU, the KV and accelerator services, the Linux personality, extensions,
 checkpoints, soft-start, the hypervisor and the network mesh. Each service is an **agent** (a
 child of `init`) that serves typed intents in its own bus namespace from its own kernel thread;
 `init` holds the original capability for each service object and delegates attenuated copies.
-Boot prints `Popcorn Framekernel: Ring 0 Online`, then the version line `popcorn     v<version>
-(<commit>)`, and ends with `Popcorn Framekernel: Boot complete. Halting BSP.`
+Boot prints `Aetherion Framekernel: Ring 0 Online`, then the version line `aetherion   v<version>
+(<commit>)`, and ends with `Aetherion Framekernel: Boot complete. Halting BSP.`
 
 ## How the subsystems fit together
 
@@ -119,47 +119,47 @@ Boot prints `Popcorn Framekernel: Ring 0 Online`, then the version line `popcorn
                  │ syscalls       │ /dev/dri, /dev/ntsync,          │ WIN32_IMPORT / WIN32_CALL
                  │                │ /dev/nvme-lane, attest          │
                  ▼                ▼                                 ▼
-          popcorn-linux-abi ─────────────────────────────▶ popcorn-win32-rs
-          (processes, VM, fds,     lanes (popcorn-ring)      (handles = capabilities,
+          virtue-linux ──────────────────────────────────▶ virtue-win32
+          (processes, VM, fds,     lanes (dominion-ring)     (handles = capabilities,
            jobs, signals, snap)    ─▶ NVMe / GPU             NT sync, files, DXGI)
                  │                                                  │ missing symbol
                  │                                                  ▼
-                 │                                           popcorn-adapt ──▶ popcorn-snap
+                 │                                           virtue-adapt ──▶ ophanim-snap
                  │                                           (Wasm shim trial)  (checkpoint,
                  │                                                  │            rewind)
                  ▼                                                  ▼
-   popcorn-fs ◀─ storage (NVMe)     popcorn-gpu (KMS) ◀── popcorn-kv ◀── popcorn-npu
+   cherub-fs ◀─ storage (NVMe)      seraph-gpu (KMS) ◀── dominion-kv ◀── dominion-npu
                                                  (VRAM ▸ DDR ▸ NVMe tiers)  (EDF jobs)
 
-   popcorn-attest: measured boot, quotes, sealed enclaves, signed HID ◀── popcorn-crypto
-   popcorn-hv:   VMs over SVM or the emulated vCPU, devices passed through in their own domain
-   popcorn-net-mesh: NIC ─▶ RX area ─▶ lane (zero-copy) · lane ─▶ policy + Wasm hook ─▶ TX DMA
-   popcorn-ext:  Wasm filter/observe hooks used by the mesh and others
+   ophanim-attest: measured boot, quotes, sealed enclaves, signed HID ◀── cherub-crypto
+   seraph-hv:  VMs over SVM or the emulated vCPU, devices passed through in their own domain
+   power-net-mesh: NIC ─▶ RX area ─▶ lane (zero-copy) · lane ─▶ policy + Wasm hook ─▶ TX DMA
+   power-ext:  Wasm filter/observe hooks used by the mesh and others
 
-   Everything above: capabilities (popcorn-cap) · agents, budgets, audit (popcorn-agent)
-                     intents (popcorn-bus) · hardware only through popcorn-frame
+   Everything above: capabilities (cherub-cap) · agents, budgets, audit (ophanim-agent)
+                     intents (dominion-bus) · hardware only through seraph-frame
 ```
 
-- **`popcorn-linux-abi`** is the Linux personality. It keeps bookkeeping under one spinlock
+- **`virtue-linux`** is the Linux personality. It keeps bookkeeping under one spinlock
   (`LINUX`) and turns slow work into **jobs** that run after the lock drops, then replays the
-  syscall. It hosts `/dev/dri`, `/dev/ntsync`, bypass lanes, `/dev/popcorn-attest` and the
+  syscall. It hosts `/dev/dri`, `/dev/ntsync`, bypass lanes, `/dev/aetherion-attest` and the
   checkpoint hooks.
-- **`popcorn-win32-rs`** gives Windows programs native fast paths through two extra syscalls.
+- **`virtue-win32`** gives Windows programs native fast paths through two extra syscalls.
   Every handle is a capability derived from the process's NT-sync, volume or GPU capability, so
   revoking the parent disables all of them. An unknown symbol becomes a structured event.
-- **`popcorn-adapt`** turns that event into a soft-start case: checkpoint the process (through
-  `popcorn-snap`, including a PopcornFS snapshot of its working directory), trial a fuel-metered
+- **`virtue-adapt`** turns that event into a soft-start case: checkpoint the process (through
+  `ophanim-snap`, including an AetherionFS snapshot of its working directory), trial a fuel-metered
   Wasm shim in a sandbox, then promote it or rewind the process and its files.
-- **`popcorn-kv`** keeps AI KV caches in GPU memory while nothing else needs it, and moves them to
+- **`dominion-kv`** keeps AI KV caches in GPU memory while nothing else needs it, and moves them to
   DDR or NVMe (verified on the way back) when a game becomes DRM master; the scheduler reserves
   whole cores of one L3 domain for that foreground game.
-- **`popcorn-attest`** measures the boot into PCRs, signs quotes with an ML-DSA-65 key, seals
+- **`ophanim-attest`** measures the boot into PCRs, signs quotes with an ML-DSA-65 key, seals
   Ring-3 enclaves that no other address space can inspect, and signs HID input batches so input
   provenance can be verified.
-- **`popcorn-hv`** runs guests on AMD-V with nested paging or on the emulated vCPU. Every exit is
+- **`seraph-hv`** runs guests on AMD-V with nested paging or on the emulated vCPU. Every exit is
   decoded and checked against what the hardware reported; passthrough devices get their own
   IOMMU domain that maps only the guest's RAM.
-- **`popcorn-net-mesh`** attaches each VirtIO-Net NIC behind its own IOMMU domain. Received frames
+- **`power-net-mesh`** attaches each VirtIO-Net NIC behind its own IOMMU domain. Received frames
   stay where the device wrote them and are handed to the stream's lane; transmitted frames are
   copied once and judged by the blackhole policy and the Wasm filter hook before any DMA.
 
@@ -180,7 +180,7 @@ Boot prints `Popcorn Framekernel: Ring 0 Online`, then the version line `popcorn
   capabilities can never gain rights; revoking a parent revokes every descendant and the owning
   service sweeps the objects behind them. Refusals and decisions are audited in the caller's
   hash-chained log.
-- **Integrity:** PopcornFS verifies every block against its parent's digest; KV cold pages,
+- **Integrity:** AetherionFS verifies every block against its parent's digest; KV cold pages,
   checkpoints and HID batches carry keyed BLAKE3 or ML-DSA signatures and are verified before
   use. A mismatch is an error, never silently accepted data.
 
@@ -190,9 +190,9 @@ Boot prints `Popcorn Framekernel: Ring 0 Online`, then the version line `popcorn
   `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`. They are never taken under a spinlock or from interrupt
   context, never held with `LINUX`, and never held two at a time, with one exception: `KV` may
   take `GPU` *or* `STORAGE` (never both) for one device call.
-- Services that must call another service drop their own mutex first: `extd` between fuel
-  slices, `adaptd` before calling the personality or `snap`, `hvd` on every guest yield, and
-  `netd` around the Wasm filter hook (`EXT`).
+- Services that must call another service drop their own mutex first: `ext-keeper` between fuel
+  slices, `adapt-keeper` before calling the personality or `snap`, `hv-keeper` on every guest yield, and
+  `net-keeper` around the Wasm filter hook (`EXT`).
 - **Spinlocks** (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`; `STORAGE`
   before `RINGS` / `BUS` before the registry. `SCHED` is a leaf. Every sleeping mutex comes before
   the registry, `BUS`, `RINGS` and `SCHED`.

@@ -102,7 +102,7 @@ const STRUCT_IOCTLS: &[u32] = &[
     ioc(2, b'N', 0x8b, 8),
     ioc(2, b'N', 0x8c, 8),
     ioc(2, b'N', 0x8d, 8),
-    // /dev/popcorn-net: STATUS, OPEN, lane INFO, lane ENTER (no argument),
+    // /dev/aetherion-net: STATUS, OPEN, lane INFO, lane ENTER (no argument),
     // NIC_INFO, POLICY_ADD, POLICY_DEL, lane SET_IPV4 (POLICY_LIST embeds an
     // output pointer: not here)
     ioc(2, b'N', 0x01, 24),
@@ -507,7 +507,7 @@ pub fn bases() -> (u64, u64) {
     (gs, fs)
 }
 
-// ---- native Win32 fast paths (popcorn-win32-rs) ------------------------------
+// ---- native Win32 fast paths (virtue-win32) ------------------------------
 //
 // Two system calls outside the Linux numbering: `WIN32_IMPORT` resolves a
 // (dll, symbol, signature hint) to a slot, `WIN32_CALL` calls a slot with an
@@ -741,7 +741,7 @@ pub fn snap_list(fd: &impl AsRawFd, out: &mut [u8]) -> Result<usize, Errno> {
     Ok(u32::from_le_bytes(arg[12..16].try_into().expect("4 bytes")) as usize)
 }
 
-/// `prctl(PR_POPCORN_CAPS, LIST, out, capacity)`: entries of 16 bytes
+/// `prctl(PR_AETHERION_CAPS, LIST, out, capacity)`: entries of 16 bytes
 /// (`u32 kind; u32 rights; u64 handle`); returns how many the process holds.
 pub fn caps_list(out: &mut [u8]) -> Result<usize, Errno> {
     let cap = (out.len() / 16) as u64;
@@ -749,7 +749,7 @@ pub fn caps_list(out: &mut [u8]) -> Result<usize, Errno> {
     ret(raw(nr::PRCTL, [0x5043_0001, 1, out.as_mut_ptr() as u64, cap, 0, 0])).map(|n| n as usize)
 }
 
-/// `prctl(PR_POPCORN_CAPS, op, a, b)` for the operations without a buffer
+/// `prctl(PR_AETHERION_CAPS, op, a, b)` for the operations without a buffer
 /// (RESTRICT 2, SET_CHILD_SCOPE 3, GET_CHILD_SCOPE 4).
 pub fn caps_op(op: u64, a: u64, b: u64) -> Result<u64, Errno> {
     if !(2..=4).contains(&op) {

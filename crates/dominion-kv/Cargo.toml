@@ -1,0 +1,22 @@
+[package]
+name = "dominion-kv"
+description = "Aetherion KV-cache page pool: capability-gated LLM weight / KV-cache memory over hot (GPU window), warm (RAM) and cold (NVMe, BLAKE3-verified) tiers, with the gaming pressure policy."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ophanim-agent.workspace = true
+cherub-cap.workspace = true
+dominion-bus.workspace = true
+# BLAKE3 (pure Rust, no_std) for cold-tier integrity.
+cherub-fs.workspace = true
+
+[dev-dependencies]
+dominion-ring.workspace = true
+
+[lints]
+workspace = true

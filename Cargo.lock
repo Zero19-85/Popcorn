@@ -3,258 +3,258 @@
 version = 4
 
 [[package]]
-name = "popcorn-adapt"
+name = "aetherion-kernel"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-bus",
- "popcorn-cap",
- "popcorn-crypto",
- "popcorn-ext",
- "popcorn-ring",
- "popcorn-snap",
- "popcorn-win32-rs",
+ "cherub-cap",
+ "cherub-crypto",
+ "cherub-fs",
+ "cherub-mm",
+ "dominion-bus",
+ "dominion-kv",
+ "dominion-npu",
+ "dominion-ring",
+ "ophanim-agent",
+ "ophanim-attest",
+ "ophanim-snap",
+ "power-ext",
+ "power-iommu",
+ "power-net-mesh",
+ "seraph-console",
+ "seraph-frame",
+ "seraph-gpu",
+ "seraph-hal",
+ "seraph-hv",
+ "seraph-nvme",
+ "seraph-usb",
+ "virtue-adapt",
+ "virtue-linux",
+ "virtue-win32",
 ]
 
 [[package]]
-name = "popcorn-agent"
+name = "cherub-cap"
+version = "3.4.2"
+
+[[package]]
+name = "cherub-crypto"
+version = "3.4.2"
+
+[[package]]
+name = "cherub-fs"
 version = "3.4.2"
 dependencies = [
- "popcorn-cap",
- "popcorn-frame",
+ "cherub-cap",
+ "cherub-crypto",
+ "dominion-bus",
+ "dominion-ring",
+ "ophanim-agent",
+ "seraph-frame",
 ]
 
 [[package]]
-name = "popcorn-attest"
+name = "cherub-mm"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-bus",
- "popcorn-cap",
- "popcorn-crypto",
- "popcorn-ring",
+ "seraph-frame",
 ]
 
 [[package]]
-name = "popcorn-bus"
+name = "dominion-bus"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-cap",
- "popcorn-frame",
- "popcorn-ring",
+ "cherub-cap",
+ "dominion-ring",
+ "ophanim-agent",
+ "seraph-frame",
 ]
 
 [[package]]
-name = "popcorn-cap"
-version = "3.4.2"
-
-[[package]]
-name = "popcorn-console"
-version = "3.4.2"
-
-[[package]]
-name = "popcorn-crypto"
-version = "3.4.2"
-
-[[package]]
-name = "popcorn-ext"
+name = "dominion-kv"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-bus",
- "popcorn-cap",
- "popcorn-crypto",
- "popcorn-ring",
+ "cherub-cap",
+ "cherub-fs",
+ "dominion-bus",
+ "dominion-ring",
+ "ophanim-agent",
 ]
 
 [[package]]
-name = "popcorn-frame"
-version = "3.4.2"
-
-[[package]]
-name = "popcorn-fs"
+name = "dominion-npu"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-bus",
- "popcorn-cap",
- "popcorn-crypto",
- "popcorn-frame",
- "popcorn-ring",
+ "cherub-cap",
+ "ophanim-agent",
 ]
 
 [[package]]
-name = "popcorn-gpu"
+name = "dominion-ring"
 version = "3.4.2"
 dependencies = [
- "popcorn-cap",
- "popcorn-frame",
- "popcorn-iommu",
+ "cherub-cap",
+ "ophanim-agent",
+ "seraph-frame",
 ]
 
 [[package]]
-name = "popcorn-hal"
+name = "ophanim-agent"
 version = "3.4.2"
 dependencies = [
- "popcorn-attest",
- "popcorn-frame",
+ "cherub-cap",
+ "seraph-frame",
 ]
 
 [[package]]
-name = "popcorn-hv"
+name = "ophanim-attest"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-bus",
- "popcorn-cap",
- "popcorn-frame",
- "popcorn-ring",
+ "cherub-cap",
+ "cherub-crypto",
+ "dominion-bus",
+ "dominion-ring",
+ "ophanim-agent",
 ]
 
 [[package]]
-name = "popcorn-iommu"
+name = "ophanim-snap"
 version = "3.4.2"
 dependencies = [
- "popcorn-frame",
+ "cherub-cap",
+ "cherub-crypto",
+ "dominion-bus",
+ "dominion-ring",
+ "ophanim-agent",
 ]
 
 [[package]]
-name = "popcorn-kernel"
+name = "power-ext"
 version = "3.4.2"
 dependencies = [
- "popcorn-adapt",
- "popcorn-agent",
- "popcorn-attest",
- "popcorn-bus",
- "popcorn-cap",
- "popcorn-console",
- "popcorn-crypto",
- "popcorn-ext",
- "popcorn-frame",
- "popcorn-fs",
- "popcorn-gpu",
- "popcorn-hal",
- "popcorn-hv",
- "popcorn-iommu",
- "popcorn-kv",
- "popcorn-linux-abi",
- "popcorn-mm",
- "popcorn-net-mesh",
- "popcorn-npu",
- "popcorn-nvme",
- "popcorn-ring",
- "popcorn-snap",
- "popcorn-usb",
- "popcorn-win32-rs",
+ "cherub-cap",
+ "cherub-crypto",
+ "dominion-bus",
+ "dominion-ring",
+ "ophanim-agent",
 ]
 
 [[package]]
-name = "popcorn-kv"
+name = "power-iommu"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-bus",
- "popcorn-cap",
- "popcorn-fs",
- "popcorn-ring",
+ "seraph-frame",
 ]
 
 [[package]]
-name = "popcorn-linux-abi"
+name = "power-net-mesh"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-attest",
- "popcorn-bus",
- "popcorn-cap",
- "popcorn-crypto",
- "popcorn-frame",
- "popcorn-fs",
- "popcorn-gpu",
- "popcorn-ring",
- "popcorn-snap",
- "popcorn-win32-rs",
+ "cherub-cap",
+ "cherub-crypto",
+ "dominion-bus",
+ "dominion-ring",
+ "ophanim-agent",
+ "power-iommu",
+ "seraph-frame",
+ "seraph-hal",
 ]
 
 [[package]]
-name = "popcorn-mm"
+name = "seraph-console"
+version = "3.4.2"
+
+[[package]]
+name = "seraph-frame"
+version = "3.4.2"
+
+[[package]]
+name = "seraph-gpu"
 version = "3.4.2"
 dependencies = [
- "popcorn-frame",
+ "cherub-cap",
+ "power-iommu",
+ "seraph-frame",
 ]
 
 [[package]]
-name = "popcorn-net-mesh"
+name = "seraph-hal"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-bus",
- "popcorn-cap",
- "popcorn-crypto",
- "popcorn-frame",
- "popcorn-hal",
- "popcorn-iommu",
- "popcorn-ring",
+ "ophanim-attest",
+ "seraph-frame",
 ]
 
 [[package]]
-name = "popcorn-npu"
+name = "seraph-hv"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-cap",
+ "cherub-cap",
+ "dominion-bus",
+ "dominion-ring",
+ "ophanim-agent",
+ "seraph-frame",
 ]
 
 [[package]]
-name = "popcorn-nvme"
+name = "seraph-nvme"
 version = "3.4.2"
 dependencies = [
- "popcorn-frame",
- "popcorn-iommu",
+ "power-iommu",
+ "seraph-frame",
 ]
 
 [[package]]
-name = "popcorn-ring"
+name = "seraph-usb"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-cap",
- "popcorn-frame",
+ "power-iommu",
+ "seraph-frame",
+ "seraph-hal",
 ]
 
 [[package]]
-name = "popcorn-snap"
+name = "virtue-adapt"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-bus",
- "popcorn-cap",
- "popcorn-crypto",
- "popcorn-ring",
+ "cherub-cap",
+ "cherub-crypto",
+ "dominion-bus",
+ "dominion-ring",
+ "ophanim-agent",
+ "ophanim-snap",
+ "power-ext",
+ "virtue-win32",
 ]
 
 [[package]]
-name = "popcorn-usb"
+name = "virtue-linux"
 version = "3.4.2"
 dependencies = [
- "popcorn-frame",
- "popcorn-hal",
- "popcorn-iommu",
+ "cherub-cap",
+ "cherub-crypto",
+ "cherub-fs",
+ "dominion-bus",
+ "dominion-ring",
+ "ophanim-agent",
+ "ophanim-attest",
+ "ophanim-snap",
+ "seraph-frame",
+ "seraph-gpu",
+ "virtue-win32",
 ]
 
 [[package]]
-name = "popcorn-win32-rs"
+name = "virtue-win32"
 version = "3.4.2"
 dependencies = [
- "popcorn-agent",
- "popcorn-cap",
- "popcorn-crypto",
+ "cherub-cap",
+ "cherub-crypto",
+ "ophanim-agent",
 ]
 
 [[package]]
 name = "xtask"
 version = "3.4.2"
 dependencies = [
- "popcorn-fs",
+ "cherub-fs",
 ]

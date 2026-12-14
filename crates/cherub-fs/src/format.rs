@@ -1,0 +1,637 @@
+//! On-disk formats: block pointers, keys, the superblock, B-tree nodes and
+//! the records stored in them. Everything is little-endian and fixed by
+//! this module alone.
+//!
+//! ```text
+//! block 0, 1   superblock slots A/B (generation g lives in slot g % 2)
+//! block 2..    tree nodes and data extents, allocated copy-on-write
+//! ```
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::FsError;
+use crate::blake3::{self, Digest};
+use crate::block::BLOCK_SIZE;
+
+/// Superblock magic.
+pub const MAGIC: [u8; 8] = *b"AETHERFS";
+/// Format version.
+pub const VERSION: u32 = 1;
+/// Blocks reserved at the start of the device (two superblock slots).
+pub const RESERVED_BLOCKS: u64 = 2;
+/// Logical size covered by one extent key; an extent stores 1..=16 blocks.
+pub const EXTENT_SIZE: u64 = 64 * 1024;
+/// Object number of the root directory.
+pub const ROOT_OBJECT: u64 = 1;
+/// Longest name.
+pub const MAX_NAME: usize = 255;
+/// Longest extended attribute value.
+pub const MAX_XATTR_VALUE: usize = 1024;
+/// Largest leaf value (so a leaf always holds at least two entries).
+pub const MAX_VALUE: usize = 1800;
+
+const NODE_MAGIC: [u8; 4] = *b"PBT1";
+const NODE_HEADER: usize = 8;
+const KEY_LEN: usize = 17;
+const PTR_LEN: usize = 48;
+/// Most children of an internal node.
+pub const MAX_CHILDREN: usize = (BLOCK_SIZE - NODE_HEADER) / (KEY_LEN + PTR_LEN);
+
+/// A pointer to a node or extent: where it lives, how long it is, and the
+/// BLAKE3 digest of its contents (verified on every read).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Ptr {
+    /// First block.
+    pub block: u64,
+    /// Content length in bytes (4096 for nodes).
+    pub len: u32,
+    /// Node level (0 = leaf) or 0 for extents.
+    pub level: u8,
+    /// BLAKE3 of the content.
+    pub hash: Digest,
+}
+
+impl Ptr {
+    /// Blocks occupied on disk.
+    pub fn blocks(&self) -> u64 {
+        (self.len as u64).div_ceil(BLOCK_SIZE as u64).max(1)
+    }
+
+    /// Whether this is the null pointer (empty tree).
+    pub fn is_null(&self) -> bool {
+        self.block == 0
+    }
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.block.to_le_bytes());
+        out.extend_from_slice(&self.len.to_le_bytes());
+        out.push(self.level);
+        out.extend_from_slice(&[0; 3]);
+        out.extend_from_slice(&self.hash.0);
+    }
+
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, FsError> {
+        let block = r.u64()?;
+        let len = r.u32()?;
+        let level = r.u8()?;
+        r.skip(3)?;
+        Ok(Self { block, len, level, hash: Digest(r.array()?) })
+    }
+}
+
+/// Bounds-checked little-endian reader; any overrun is `Corrupt`.
+pub(crate) struct Reader<'a> {
+    b: &'a [u8],
+    pos: usize,
+    block: u64,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(b: &'a [u8], block: u64) -> Self {
+        Self { b, pos: 0, block }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], FsError> {
+        let s = self.b.get(self.pos..self.pos + n).ok_or(FsError::Corrupt { block: self.block })?;
+        self.pos += n;
+        Ok(s)
+    }
+    pub fn skip(&mut self, n: usize) -> Result<(), FsError> {
+        self.take(n).map(|_| ())
+    }
+    pub fn u8(&mut self) -> Result<u8, FsError> {
+        Ok(self.take(1)?[0])
+    }
+    pub fn u16(&mut self) -> Result<u16, FsError> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+    pub fn u32(&mut self) -> Result<u32, FsError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+    pub fn u64(&mut self) -> Result<u64, FsError> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N], FsError> {
+        Ok(self.take(N)?.try_into().expect("length checked"))
+    }
+    pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], FsError> {
+        self.take(n)
+    }
+    pub fn done(&self) -> bool {
+        self.pos == self.b.len()
+    }
+    pub fn corrupt(&self) -> FsError {
+        FsError::Corrupt { block: self.block }
+    }
+}
+
+/// Record kinds, the middle component of a key.
+pub mod kind {
+    /// Inode of an object.
+    pub const INODE: u8 = 1;
+    /// Directory entries with one name hash.
+    pub const DIRENT: u8 = 2;
+    /// One extended attribute.
+    pub const XATTR: u8 = 3;
+    /// One data extent.
+    pub const EXTENT: u8 = 4;
+    /// A snapshot (snapshot tree only).
+    pub const SNAPSHOT: u8 = 10;
+}
+
+/// B-tree key: (object, kind, offset), ordered lexicographically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Key {
+    /// Object number.
+    pub obj: u64,
+    /// Record kind.
+    pub kind: u8,
+    /// Kind-specific offset (extent index, name hash, snapshot id).
+    pub off: u64,
+}
+
+impl Key {
+    /// Construct.
+    pub const fn new(obj: u64, kind: u8, off: u64) -> Self {
+        Self { obj, kind, off }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.obj.to_le_bytes());
+        out.push(self.kind);
+        out.extend_from_slice(&self.off.to_le_bytes());
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, FsError> {
+        Ok(Self { obj: r.u64()?, kind: r.u8()?, off: r.u64()? })
+    }
+}
+
+/// Hash of a name (directory entry / attribute key offset).
+pub fn name_hash(name: &[u8]) -> u64 {
+    blake3::hash(name).prefix64()
+}
+
+/// A B-tree node: leaves hold values, internal nodes hold child pointers
+/// keyed by a lower bound of the child's keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Node<C> {
+    /// Level 0.
+    Leaf(Vec<(Key, Vec<u8>)>),
+    /// Level >= 1.
+    Inner {
+        /// Level.
+        level: u8,
+        /// (lower bound, child) in key order.
+        children: Vec<(Key, C)>,
+    },
+}
+
+impl<C> Node<C> {
+    /// Level (0 = leaf).
+    pub fn level(&self) -> u8 {
+        match self {
+            Self::Leaf(_) => 0,
+            Self::Inner { level, .. } => *level,
+        }
+    }
+
+    /// Entries or children.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Leaf(e) => e.len(),
+            Self::Inner { children, .. } => children.len(),
+        }
+    }
+
+    /// No entries.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Smallest key bound.
+    pub fn first_key(&self) -> Option<Key> {
+        match self {
+            Self::Leaf(e) => e.first().map(|x| x.0),
+            Self::Inner { children, .. } => children.first().map(|x| x.0),
+        }
+    }
+}
+
+/// Serialized size of a leaf with these entries.
+pub fn leaf_size(entries: &[(Key, Vec<u8>)]) -> usize {
+    NODE_HEADER + entries.iter().map(|(_, v)| KEY_LEN + 2 + v.len()).sum::<usize>()
+}
+
+/// Serialize a node whose children are all on disk.
+pub fn encode_node(node: &Node<Ptr>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BLOCK_SIZE);
+    out.extend_from_slice(&NODE_MAGIC);
+    out.push(node.level());
+    out.push(0);
+    out.extend_from_slice(&(node.len() as u16).to_le_bytes());
+    match node {
+        Node::Leaf(entries) => {
+            for (k, v) in entries {
+                k.encode(&mut out);
+                out.extend_from_slice(&(v.len() as u16).to_le_bytes());
+                out.extend_from_slice(v);
+            }
+        }
+        Node::Inner { children, .. } => {
+            for (k, p) in children {
+                k.encode(&mut out);
+                p.encode(&mut out);
+            }
+        }
+    }
+    assert!(out.len() <= BLOCK_SIZE, "node overflow: {} bytes", out.len());
+    out.resize(BLOCK_SIZE, 0);
+    out
+}
+
+/// Parse a node block (already hash-verified). Also checks structure:
+/// keys strictly increasing, sizes in bounds, expected level.
+pub fn decode_node(b: &[u8], block: u64, level: u8) -> Result<Node<Ptr>, FsError> {
+    let mut r = Reader::new(b, block);
+    if r.array::<4>()? != NODE_MAGIC || r.u8()? != level {
+        return Err(r.corrupt());
+    }
+    r.skip(1)?;
+    let count = usize::from(r.u16()?);
+    let node = if level == 0 {
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let k = Key::decode(&mut r)?;
+            let n = usize::from(r.u16()?);
+            entries.push((k, r.bytes(n)?.to_vec()));
+        }
+        Node::Leaf(entries)
+    } else {
+        let mut children = Vec::with_capacity(count);
+        for _ in 0..count {
+            let k = Key::decode(&mut r)?;
+            let p = Ptr::decode(&mut r)?;
+            if p.level + 1 != level || p.len as usize != BLOCK_SIZE {
+                return Err(r.corrupt());
+            }
+            children.push((k, p));
+        }
+        if children.is_empty() {
+            return Err(r.corrupt());
+        }
+        Node::Inner { level, children }
+    };
+    let sorted = match &node {
+        Node::Leaf(e) => e.windows(2).all(|w| w[0].0 < w[1].0),
+        Node::Inner { children, .. } => children.windows(2).all(|w| w[0].0 < w[1].0),
+    };
+    if !sorted {
+        return Err(r.corrupt());
+    }
+    Ok(node)
+}
+
+/// The superblock: the root of everything. Written last in every commit,
+/// alternating between two slots, and checksummed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Superblock {
+    /// Commit generation (strictly increasing).
+    pub generation: u64,
+    /// Device size in blocks.
+    pub total_blocks: u64,
+    /// Next object number.
+    pub next_object: u64,
+    /// Next snapshot id.
+    pub next_snapshot: u64,
+    /// Root of the filesystem tree.
+    pub fs_root: Ptr,
+    /// Root of the snapshot tree.
+    pub snap_root: Ptr,
+    /// Volume identity.
+    pub uuid: [u8; 16],
+}
+
+const SB_CHECKSUM_AT: usize = BLOCK_SIZE - 32;
+const SB_CONTEXT: &str = "aetherion-fs 2026-12 superblock checksum";
+
+impl Superblock {
+    /// Slot of this generation.
+    pub fn slot(&self) -> u64 {
+        self.generation % 2
+    }
+
+    /// Serialize (with checksum).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(BLOCK_SIZE);
+        out.extend_from_slice(&MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.total_blocks.to_le_bytes());
+        out.extend_from_slice(&self.next_object.to_le_bytes());
+        out.extend_from_slice(&self.next_snapshot.to_le_bytes());
+        self.fs_root.encode(&mut out);
+        self.snap_root.encode(&mut out);
+        out.extend_from_slice(&self.uuid);
+        out.resize(SB_CHECKSUM_AT, 0);
+        let sum = blake3::derive_key(SB_CONTEXT, &out);
+        out.extend_from_slice(&sum);
+        out
+    }
+
+    /// Parse and verify; `None` if the slot holds no valid superblock.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != BLOCK_SIZE || blake3::derive_key(SB_CONTEXT, &b[..SB_CHECKSUM_AT]) != b[SB_CHECKSUM_AT..] {
+            return None;
+        }
+        let mut r = Reader::new(b, 0);
+        if r.array::<8>().ok()? != MAGIC || r.u32().ok()? != VERSION || r.u32().ok()? as usize != BLOCK_SIZE {
+            return None;
+        }
+        Some(Self {
+            generation: r.u64().ok()?,
+            total_blocks: r.u64().ok()?,
+            next_object: r.u64().ok()?,
+            next_snapshot: r.u64().ok()?,
+            fs_root: Ptr::decode(&mut r).ok()?,
+            snap_root: Ptr::decode(&mut r).ok()?,
+            uuid: r.array().ok()?,
+        })
+    }
+}
+
+/// Object type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    /// Regular file.
+    File,
+    /// Directory.
+    Dir,
+}
+
+/// Bit of [`Inode::mode`] marking the permission bits as set (an inode
+/// written before modes existed has 0 there: "unset").
+pub const MODE_SET: u16 = 0x8000;
+/// Permission bits a mode can hold (`0o7777`: rwx for user, group, other,
+/// plus setuid, setgid and sticky).
+pub const MODE_BITS: u16 = 0o7777;
+
+/// Inode record.
+///
+/// Encoding (little-endian): `u8 kind` (1 file, 2 dir), `u16 mode`
+/// ([`MODE_SET`] | permission bits, or 0 when unset), `u8 0`, `u64 size`,
+/// `u64 created`, `u64 modified`, `[u8; 32] digest`. The mode sits in what
+/// were zero padding bytes before v3.2.0, so older images read as "unset"
+/// and older readers skip it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inode {
+    /// Type.
+    pub kind: ObjectKind,
+    /// Permission bits with [`MODE_SET`], or 0 when never set.
+    pub mode: u16,
+    /// Size in bytes (files).
+    pub size: u64,
+    /// Generation that created it.
+    pub created: u64,
+    /// Generation of the last change.
+    pub modified: u64,
+    /// Content digest (files: over size and extent digests; dirs: over entries).
+    pub digest: Digest,
+}
+
+impl Inode {
+    /// Serialize.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        out.push(match self.kind {
+            ObjectKind::File => 1,
+            ObjectKind::Dir => 2,
+        });
+        out.extend_from_slice(&self.mode.to_le_bytes());
+        out.push(0);
+        out.extend_from_slice(&self.size.to_le_bytes());
+        out.extend_from_slice(&self.created.to_le_bytes());
+        out.extend_from_slice(&self.modified.to_le_bytes());
+        out.extend_from_slice(&self.digest.0);
+        out
+    }
+
+    /// Parse.
+    pub fn decode(b: &[u8]) -> Result<Self, FsError> {
+        let mut r = Reader::new(b, 0);
+        let kind = match r.u8()? {
+            1 => ObjectKind::File,
+            2 => ObjectKind::Dir,
+            _ => return Err(r.corrupt()),
+        };
+        let mode = r.u16()?;
+        if mode != 0 && (mode & MODE_SET == 0 || mode & !(MODE_SET | MODE_BITS) != 0) {
+            return Err(r.corrupt());
+        }
+        r.skip(1)?;
+        let inode =
+            Self { kind, mode, size: r.u64()?, created: r.u64()?, modified: r.u64()?, digest: Digest(r.array()?) };
+        if !r.done() {
+            return Err(r.corrupt());
+        }
+        Ok(inode)
+    }
+}
+
+/// One directory entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    /// Name.
+    pub name: String,
+    /// Object number.
+    pub obj: u64,
+    /// Type.
+    pub kind: ObjectKind,
+}
+
+/// Serialize the entries sharing one name hash.
+pub fn encode_dirents(entries: &[DirEntry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for e in entries {
+        out.extend_from_slice(&e.obj.to_le_bytes());
+        out.push(if e.kind == ObjectKind::Dir { 2 } else { 1 });
+        out.push(e.name.len() as u8);
+        out.extend_from_slice(e.name.as_bytes());
+    }
+    out
+}
+
+/// Parse directory entries.
+pub fn decode_dirents(b: &[u8]) -> Result<Vec<DirEntry>, FsError> {
+    let mut r = Reader::new(b, 0);
+    let n = r.u16()?;
+    let mut out = Vec::with_capacity(usize::from(n));
+    for _ in 0..n {
+        let obj = r.u64()?;
+        let kind = if r.u8()? == 2 { ObjectKind::Dir } else { ObjectKind::File };
+        let len = usize::from(r.u8()?);
+        let name = core::str::from_utf8(r.bytes(len)?).map_err(|_| r.corrupt())?;
+        out.push(DirEntry { name: name.into(), obj, kind });
+    }
+    Ok(out)
+}
+
+/// A stored extended attribute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XattrRecord {
+    /// Name.
+    pub name: String,
+    /// Value.
+    pub value: Vec<u8>,
+    /// Digest of the object's content the attribute was bound to.
+    pub bound: Digest,
+    /// Keyed BLAKE3 MAC over (object, bound digest, name, value).
+    pub mac: Digest,
+}
+
+impl XattrRecord {
+    /// Serialize.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(self.name.len() as u8);
+        out.extend_from_slice(self.name.as_bytes());
+        out.extend_from_slice(&(self.value.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.value);
+        out.extend_from_slice(&self.bound.0);
+        out.extend_from_slice(&self.mac.0);
+        out
+    }
+
+    /// Parse.
+    pub fn decode(b: &[u8]) -> Result<Self, FsError> {
+        let mut r = Reader::new(b, 0);
+        let n = usize::from(r.u8()?);
+        let name = core::str::from_utf8(r.bytes(n)?).map_err(|_| r.corrupt())?.into();
+        let v = usize::from(r.u16()?);
+        let value = r.bytes(v)?.to_vec();
+        Ok(Self { name, value, bound: Digest(r.array()?), mac: Digest(r.array()?) })
+    }
+}
+
+/// A snapshot record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotRecord {
+    /// Id.
+    pub id: u64,
+    /// Name.
+    pub name: String,
+    /// Generation it captured.
+    pub generation: u64,
+    /// The filesystem tree root it captured.
+    pub root: Ptr,
+}
+
+impl SnapshotRecord {
+    /// Serialize.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.id.to_le_bytes());
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        self.root.encode(&mut out);
+        out.push(self.name.len() as u8);
+        out.extend_from_slice(self.name.as_bytes());
+        out
+    }
+
+    /// Parse.
+    pub fn decode(b: &[u8]) -> Result<Self, FsError> {
+        let mut r = Reader::new(b, 0);
+        let id = r.u64()?;
+        let generation = r.u64()?;
+        let root = Ptr::decode(&mut r)?;
+        let n = usize::from(r.u8()?);
+        let name = core::str::from_utf8(r.bytes(n)?).map_err(|_| r.corrupt())?.into();
+        Ok(Self { id, name, generation, root })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ptr(block: u64, level: u8) -> Ptr {
+        Ptr { block, len: BLOCK_SIZE as u32, level, hash: blake3::hash(&block.to_le_bytes()) }
+    }
+
+    #[test]
+    fn nodes_round_trip_and_reject_damage() {
+        let leaf: Node<Ptr> =
+            Node::Leaf(alloc::vec![(Key::new(1, 1, 0), alloc::vec![1, 2, 3]), (Key::new(1, 4, 9), alloc::vec![])]);
+        let b = encode_node(&leaf);
+        assert_eq!(b.len(), BLOCK_SIZE);
+        assert_eq!(decode_node(&b, 7, 0), Ok(leaf));
+        assert_eq!(decode_node(&b, 7, 1), Err(FsError::Corrupt { block: 7 }), "wrong level");
+        let inner: Node<Ptr> = Node::Inner {
+            level: 1,
+            children: alloc::vec![(Key::new(0, 0, 0), ptr(5, 0)), (Key::new(9, 1, 0), ptr(6, 0))],
+        };
+        assert_eq!(decode_node(&encode_node(&inner), 3, 1), Ok(inner));
+        let unsorted: Node<Ptr> =
+            Node::Leaf(alloc::vec![(Key::new(2, 1, 0), alloc::vec![]), (Key::new(1, 1, 0), alloc::vec![])]);
+        assert!(decode_node(&encode_node(&unsorted), 1, 0).is_err());
+        let mut truncated = encode_node(&Node::<Ptr>::Leaf(alloc::vec![(Key::new(1, 1, 0), alloc::vec![7; 10])]));
+        truncated[6] = 200; // claims 200 entries
+        assert!(decode_node(&truncated, 1, 0).is_err());
+        assert_eq!(MAX_CHILDREN, 62);
+    }
+
+    #[test]
+    fn superblock_checksum_and_slots() {
+        let sb = Superblock {
+            generation: 7,
+            total_blocks: 1000,
+            next_object: 42,
+            next_snapshot: 3,
+            fs_root: ptr(10, 2),
+            snap_root: Ptr::default(),
+            uuid: [9; 16],
+        };
+        let mut b = sb.encode();
+        assert_eq!(Superblock::decode(&b), Some(sb));
+        assert_eq!(sb.slot(), 1);
+        b[100] ^= 1;
+        assert_eq!(Superblock::decode(&b), None, "checksum catches a flipped bit");
+        assert_eq!(Superblock::decode(&[0; BLOCK_SIZE]), None);
+    }
+
+    #[test]
+    fn records_round_trip() {
+        let i = Inode { kind: ObjectKind::File, mode: 0, size: 5, created: 1, modified: 2, digest: blake3::hash(b"x") };
+        assert_eq!(Inode::decode(&i.encode()), Ok(i));
+        // Pre-v3.2.0 encoding: three zero padding bytes after the kind.
+        let old = i.encode();
+        assert_eq!(&old[1..4], &[0, 0, 0]);
+        let set = Inode { mode: MODE_SET | 0o640, ..i };
+        let b = set.encode();
+        assert_eq!(&b[1..4], &[0xa0, 0x81, 0]);
+        assert_eq!(Inode::decode(&b), Ok(set));
+        let mut bad = b.clone();
+        bad[2] = 0x01; // permission bits without MODE_SET
+        assert!(Inode::decode(&bad).is_err());
+        let mut bad = b;
+        bad[2] |= 0x70; // bits above 0o7777
+        assert!(Inode::decode(&bad).is_err());
+        let d = alloc::vec![
+            DirEntry { name: "a".into(), obj: 4, kind: ObjectKind::Dir },
+            DirEntry { name: "é".into(), obj: 5, kind: ObjectKind::File }
+        ];
+        assert_eq!(decode_dirents(&encode_dirents(&d)), Ok(d));
+        let x = XattrRecord {
+            name: "agent.trust".into(),
+            value: b"high".to_vec(),
+            bound: blake3::hash(b"c"),
+            mac: blake3::hash(b"m"),
+        };
+        assert_eq!(XattrRecord::decode(&x.encode()), Ok(x));
+        let s = SnapshotRecord { id: 2, name: "pristine".into(), generation: 9, root: ptr(44, 1) };
+        assert_eq!(SnapshotRecord::decode(&s.encode()), Ok(s));
+        assert!(Inode::decode(&[3, 0, 0]).is_err());
+    }
+}

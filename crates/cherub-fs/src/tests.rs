@@ -1,0 +1,843 @@
+//! Host tests: B-tree splits, copy-on-write, crash consistency, snapshots,
+//! corruption detection, deduplication/GC, content-bound attributes.
+
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::format::{Key, ROOT_OBJECT};
+use crate::{AetherionFs, BlockDevice, FsError, MemDisk, ObjectKind};
+
+const KEY: [u8; 32] = [0x42; 32];
+
+/// Deterministic pseudo-random bytes.
+fn data(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+fn fresh(blocks: u64) -> AetherionFs<MemDisk> {
+    let mut disk = MemDisk::new(blocks);
+    AetherionFs::format(&mut disk, [9; 16]).unwrap();
+    AetherionFs::mount(disk, KEY).unwrap()
+}
+
+fn remount(fs: AetherionFs<MemDisk>) -> AetherionFs<MemDisk> {
+    AetherionFs::mount(fs.unmount().unwrap(), KEY).unwrap()
+}
+
+/// Every path under `/` with its content (`None` for directories), sorted.
+fn tree_state<D: BlockDevice>(fs: &mut AetherionFs<D>) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    let mut dirs = alloc::vec![String::new()];
+    while let Some(d) = dirs.pop() {
+        let path = if d.is_empty() { String::from("/") } else { d.clone() };
+        for e in fs.readdir(&path).unwrap() {
+            let p = format!("{d}/{}", e.name);
+            match e.kind {
+                ObjectKind::Dir => {
+                    out.push((p.clone(), None));
+                    dirs.push(p);
+                }
+                ObjectKind::File => out.push((p.clone(), Some(fs.read_file(&p).unwrap()))),
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The blocks the allocator considers in use.
+fn used_blocks(fs: &AetherionFs<MemDisk>) -> BTreeSet<u64> {
+    (0..fs.info().total_blocks).filter(|b| fs.alloc.is_used(*b)).collect()
+}
+
+// ----------------------------------------------------------------------
+// Files, directories, persistence
+// ----------------------------------------------------------------------
+
+#[test]
+fn files_and_directories_persist_across_remount() {
+    let mut fs = fresh(4096);
+    assert_eq!(fs.info().generation, 1);
+    fs.mkdir("/docs").unwrap();
+    fs.mkdir("/docs/deep").unwrap();
+    fs.write_file("/docs/readme.txt", b"aetherion").unwrap();
+    let big = data(1, 300_000);
+    fs.write_file("/docs/deep/blob.bin", &big).unwrap();
+    fs.create("/empty").unwrap();
+    assert!(fs.info().dirty);
+    let g = fs.commit().unwrap();
+    assert_eq!(g, 2);
+    let before = tree_state(&mut fs);
+    let digest = fs.stat("/docs/deep/blob.bin").unwrap().digest;
+
+    let mut fs = remount(fs);
+    assert_eq!(fs.info().generation, 2, "nothing dirty: unmount does not commit again");
+    assert_eq!(tree_state(&mut fs), before);
+    let st = fs.stat("/docs/deep/blob.bin").unwrap();
+    assert_eq!((st.kind, st.size, st.digest), (ObjectKind::File, 300_000, digest));
+    let names: Vec<String> = fs.readdir("/docs").unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["deep", "readme.txt"]);
+    let mut buf = [0u8; 10];
+    let obj = fs.lookup("/docs/deep/blob.bin").unwrap();
+    assert_eq!(fs.read(obj, 299_995, &mut buf).unwrap(), 5);
+    assert_eq!(&buf[..5], &big[299_995..]);
+    assert_eq!(fs.read(obj, 400_000, &mut buf).unwrap(), 0);
+    assert!(fs.stats().verified_reads > 0);
+    assert_eq!(fs.scrub().unwrap().corrupt, Vec::<u64>::new());
+}
+
+#[test]
+fn rename_moves_replaces_exchanges_and_refuses() {
+    let mut fs = fresh(4096);
+    fs.mkdir("/a").unwrap();
+    fs.mkdir("/a/sub").unwrap();
+    fs.mkdir("/b").unwrap();
+    fs.write_file("/a/f", b"first").unwrap();
+    fs.write_file("/a/sub/deep", b"deep").unwrap();
+    fs.write_file("/b/g", b"second").unwrap();
+    fs.commit().unwrap();
+    let f_obj = fs.lookup("/a/f").unwrap();
+
+    // A plain move across directories keeps the object (open handles stay valid).
+    fs.rename("/a/f", "/b/f2", false, false).unwrap();
+    assert_eq!(fs.stat("/a/f"), Err(FsError::NotFound));
+    assert_eq!(fs.lookup("/b/f2").unwrap(), f_obj);
+    assert_eq!(fs.read_file("/b/f2").unwrap(), b"first");
+    // Onto itself: nothing changes.
+    fs.rename("/b/f2", "/b/f2", false, false).unwrap();
+    // Replacing a file: the old object is gone, its data unreachable.
+    let g_obj = fs.lookup("/b/g").unwrap();
+    fs.rename("/b/f2", "/b/g", false, false).unwrap();
+    assert_eq!(fs.lookup("/b/g").unwrap(), f_obj);
+    assert_eq!(fs.read_file("/b/g").unwrap(), b"first");
+    assert_eq!(fs.stat_obj(g_obj), Err(FsError::NotFound), "the replaced object is deleted");
+    assert_eq!(fs.readdir("/b").unwrap().len(), 1);
+    // NOREPLACE, kind mismatches, non-empty target directory.
+    fs.write_file("/b/h", b"h").unwrap();
+    assert_eq!(fs.rename("/b/g", "/b/h", true, false), Err(FsError::Exists));
+    assert_eq!(fs.rename("/a/sub", "/b/h", false, false), Err(FsError::NotDir));
+    assert_eq!(fs.rename("/b/h", "/a/sub", false, false), Err(FsError::IsDir));
+    fs.mkdir("/b/full").unwrap();
+    fs.write_file("/b/full/x", b"x").unwrap();
+    assert_eq!(fs.rename("/a/sub", "/b/full", false, false), Err(FsError::NotEmpty));
+    // A directory may not move below itself.
+    assert_eq!(fs.rename("/a", "/a/sub/a2", false, false), Err(FsError::InvalidMove));
+    assert_eq!(FsError::InvalidMove.errno(), -22);
+    assert_eq!(fs.rename("/none", "/b/z", false, false), Err(FsError::NotFound));
+    assert_eq!(fs.rename("/b/g", "/none/z", false, false), Err(FsError::NotFound));
+    // Directories move with their contents; an empty target dir is replaced.
+    fs.mkdir("/b/empty").unwrap();
+    fs.rename("/a/sub", "/b/empty", false, false).unwrap();
+    assert_eq!(fs.read_file("/b/empty/deep").unwrap(), b"deep");
+    // EXCHANGE swaps two entries (needs both).
+    fs.rename("/b/g", "/b/h", false, true).unwrap();
+    assert_eq!((fs.read_file("/b/g").unwrap(), fs.read_file("/b/h").unwrap()), (b"h".to_vec(), b"first".to_vec()));
+    assert_eq!(fs.rename("/b/g", "/b/nope", false, true), Err(FsError::NotFound));
+    assert_eq!(fs.rename("/b/empty", "/b/empty/deep", false, true), Err(FsError::InvalidMove));
+    assert_eq!(fs.rename("/b/g", "/b/h", true, true), Err(FsError::InvalidMove));
+    // Everything persists, and nothing is left for GC to find wrong.
+    fs.commit().unwrap();
+    let before = tree_state(&mut fs);
+    let mut fs = remount(fs);
+    assert_eq!(tree_state(&mut fs), before);
+    fs.gc().unwrap();
+    assert_eq!(fs.scrub().unwrap().corrupt, Vec::<u64>::new());
+}
+
+#[test]
+fn holes_truncation_and_extent_boundaries() {
+    let mut fs = fresh(2048);
+    let f = fs.create("/sparse").unwrap();
+    fs.write(f, 200_000, b"end").unwrap();
+    assert_eq!(fs.stat_obj(f).unwrap().size, 200_003);
+    assert_eq!(fs.locate(f, 0).unwrap(), None, "a hole has no extent");
+    let all = fs.read_file("/sparse").unwrap();
+    assert!(all[..200_000].iter().all(|b| *b == 0));
+    assert_eq!(&all[200_000..], b"end");
+    // A write straddling an extent boundary.
+    fs.write(f, 65_530, b"0123456789").unwrap();
+    let mut buf = [0u8; 10];
+    fs.read(f, 65_530, &mut buf).unwrap();
+    assert_eq!(&buf, b"0123456789");
+    // Shrink then grow: the old bytes never come back.
+    fs.truncate(f, 65_533).unwrap();
+    fs.truncate(f, 300_000).unwrap();
+    let all = fs.read_file("/sparse").unwrap();
+    assert_eq!(all.len(), 300_000);
+    assert_eq!(&all[65_530..65_533], b"012");
+    assert!(all[65_533..].iter().all(|b| *b == 0));
+    fs.truncate(f, 0).unwrap();
+    assert_eq!(fs.read_file("/sparse").unwrap(), b"");
+    let fs2 = remount(fs);
+    let mut fs = fs2;
+    assert_eq!(fs.stat("/sparse").unwrap().size, 0);
+}
+
+#[test]
+fn name_and_structure_errors() {
+    let mut fs = fresh(512);
+    fs.mkdir("/d").unwrap();
+    fs.write_file("/d/f", b"x").unwrap();
+    assert_eq!(fs.mkdir("/d"), Err(FsError::Exists));
+    assert_eq!(fs.create("/missing/f"), Err(FsError::NotFound));
+    assert_eq!(fs.create("/d/f/x"), Err(FsError::NotDir));
+    assert_eq!(fs.read_file("/d"), Err(FsError::IsDir));
+    assert_eq!(fs.readdir("/d/f"), Err(FsError::NotDir));
+    assert_eq!(fs.unlink("/d"), Err(FsError::NotEmpty));
+    assert_eq!(fs.unlink("/"), Err(FsError::BadName));
+    assert_eq!(fs.create("/a/../b"), Err(FsError::BadName));
+    assert_eq!(fs.create("/./b"), Err(FsError::BadName));
+    assert_eq!(fs.create(&format!("/{}", "n".repeat(256))), Err(FsError::NameTooLong));
+    fs.create(&format!("/{}", "n".repeat(255))).unwrap();
+    assert_eq!(fs.lookup("//d///f").unwrap(), fs.lookup("/d/f").unwrap(), "empty components are ignored");
+    fs.unlink("/d/f").unwrap();
+    fs.unlink("/d").unwrap();
+    assert_eq!(fs.stat("/d"), Err(FsError::NotFound));
+    assert_eq!(fs.snapshot(&"s".repeat(65)), Err(FsError::NameTooLong));
+    assert_eq!(fs.rollback("nope"), Err(FsError::NoSuchSnapshot));
+    fs.snapshot("s").unwrap();
+    assert_eq!(fs.snapshot("s"), Err(FsError::SnapshotExists));
+    // Object numbers are never reused.
+    let a = fs.create("/a").unwrap();
+    fs.unlink("/a").unwrap();
+    assert!(fs.create("/a").unwrap() > a);
+}
+
+#[test]
+fn abort_discards_the_open_transaction() {
+    let mut fs = fresh(512);
+    fs.write_file("/keep", b"committed").unwrap();
+    fs.commit().unwrap();
+    fs.write_file("/keep", b"scratch").unwrap();
+    fs.create("/tmp").unwrap();
+    fs.abort();
+    assert_eq!(fs.read_file("/keep").unwrap(), b"committed");
+    assert_eq!(fs.stat("/tmp"), Err(FsError::NotFound));
+    assert!(!fs.info().dirty);
+}
+
+#[test]
+fn content_digests_are_deterministic() {
+    let run = || {
+        let mut fs = fresh(1024);
+        fs.mkdir("/m").unwrap();
+        fs.write_file("/m/w", &data(5, 90_000)).unwrap();
+        fs.write_file("/m/v", b"v").unwrap();
+        fs.commit().unwrap();
+        fs
+    };
+    let (mut a, mut b) = (run(), run());
+    assert_eq!(a.info().root_digest, b.info().root_digest, "same operations, same Merkle root");
+    assert_eq!(a.stat("/m").unwrap().digest, b.stat("/m").unwrap().digest);
+    // Equal content gives equal file digests; different content does not.
+    a.write_file("/copy", &data(5, 90_000)).unwrap();
+    assert_eq!(a.stat("/copy").unwrap().digest, a.stat("/m/w").unwrap().digest);
+    let before = a.stat("/m/w").unwrap().digest;
+    let w = a.lookup("/m/w").unwrap();
+    a.write(w, 89_999, b"!").unwrap();
+    assert_ne!(a.stat("/m/w").unwrap().digest, before);
+    // Directory digests follow their entries.
+    let d = b.stat("/m").unwrap().digest;
+    b.create("/m/new").unwrap();
+    assert_ne!(b.stat("/m").unwrap().digest, d);
+    b.unlink("/m/new").unwrap();
+    assert_eq!(b.stat("/m").unwrap().digest, d);
+}
+
+// ----------------------------------------------------------------------
+// B-tree
+// ----------------------------------------------------------------------
+
+fn raw_key(i: u64) -> Key {
+    Key::new(1 << 40, 50, i)
+}
+
+#[test]
+fn btree_splits_leaves_and_inner_nodes_and_survives_remount() {
+    let mut fs = fresh(8192);
+    let n = 20_000u64;
+    // Insert in a scrambled (but deterministic) order.
+    let order: Vec<u64> = (0..n).map(|i| (i * 7919) % n).collect();
+    for &i in &order {
+        assert_eq!(fs.raw_insert(raw_key(i), data(i, 40)).unwrap(), None);
+    }
+    let shape = fs.tree_shape().unwrap();
+    assert!(shape.depth >= 3, "leaf and inner splits: {shape:?}");
+    assert!(shape.inner >= 3);
+    assert_eq!(shape.entries, n + 1, "plus the root directory inode");
+    fs.commit().unwrap();
+    let mut fs = remount(fs);
+    for i in (0..n).step_by(97) {
+        assert_eq!(fs.raw_get(raw_key(i)).unwrap().unwrap(), data(i, 40));
+    }
+    let r = fs.raw_range(raw_key(1000), raw_key(1500)).unwrap();
+    assert_eq!(r.len(), 500);
+    assert!(r.windows(2).all(|w| w[0].0 < w[1].0));
+    assert_eq!(r[0].0, raw_key(1000));
+    // Replace returns the old value.
+    assert_eq!(fs.raw_insert(raw_key(7), b"seven".to_vec()).unwrap(), Some(data(7, 40)));
+    // Delete every other key, then the rest.
+    for i in (0..n).step_by(2) {
+        assert!(fs.raw_remove(raw_key(i)).unwrap().is_some());
+    }
+    assert_eq!(fs.raw_remove(raw_key(0)).unwrap(), None);
+    fs.commit().unwrap();
+    let mut fs = remount(fs);
+    assert_eq!(fs.raw_get(raw_key(7)).unwrap().unwrap(), b"seven");
+    assert_eq!(fs.raw_get(raw_key(8)).unwrap(), None);
+    assert_eq!(fs.raw_range(raw_key(0), raw_key(n)).unwrap().len(), (n / 2) as usize);
+    for i in (1..n).step_by(2) {
+        fs.raw_remove(raw_key(i)).unwrap();
+    }
+    let shape = fs.tree_shape().unwrap();
+    assert_eq!((shape.depth, shape.entries), (1, 1), "collapsed back to one leaf: {shape:?}");
+    assert_eq!(fs.stat("/").unwrap().kind, ObjectKind::Dir);
+    fs.commit().unwrap();
+    // Once the previous generation no longer holds the big tree, its
+    // blocks are reclaimed.
+    fs.write_file("/x", b"x").unwrap();
+    fs.commit().unwrap();
+    let report = fs.gc().unwrap();
+    assert!(report.live < 10, "{report:?}");
+}
+
+#[test]
+fn byte_splits_keep_large_values_within_a_block() {
+    let mut fs = fresh(2048);
+    // Mixed sizes up to the maximum value: every split must leave both
+    // halves encodable (encode_node asserts).
+    for i in 0..600u64 {
+        let len = match i % 5 {
+            0 => crate::format::MAX_VALUE,
+            1 => 3,
+            2 => 900,
+            3 => 1500,
+            _ => (i as usize * 37) % crate::format::MAX_VALUE,
+        };
+        fs.raw_insert(raw_key(i * 13 % 600), data(i, len)).unwrap();
+    }
+    assert_eq!(fs.raw_insert(raw_key(1), alloc::vec![0; crate::format::MAX_VALUE + 1]), Err(FsError::ValueTooLarge));
+    fs.commit().unwrap();
+    let mut fs = remount(fs);
+    assert_eq!(fs.raw_range(raw_key(0), raw_key(600)).unwrap().len(), 600);
+    assert!(fs.tree_shape().unwrap().leaves > 50);
+}
+
+#[test]
+fn modifying_one_key_rewrites_exactly_one_path() {
+    let mut fs = fresh(8192);
+    for i in 0..10_000 {
+        fs.raw_insert(raw_key(i), data(i, 40)).unwrap();
+    }
+    fs.commit().unwrap();
+    let depth = fs.tree_shape().unwrap().depth as u64;
+    let before = fs.stats().nodes_written;
+    fs.raw_insert(raw_key(5_000), b"x".to_vec()).unwrap();
+    fs.raw_insert(raw_key(5_001), b"y".to_vec()).unwrap(); // same leaf: copied once
+    fs.commit().unwrap();
+    assert_eq!(fs.stats().nodes_written - before, depth);
+}
+
+// ----------------------------------------------------------------------
+// Copy-on-write and crash consistency
+// ----------------------------------------------------------------------
+
+#[test]
+fn commits_never_overwrite_blocks_a_surviving_root_references() {
+    let mut fs = fresh(4096);
+    for round in 0..12u64 {
+        fs.gc().unwrap();
+        let protected = used_blocks(&fs);
+        let logged = fs.device().log.len();
+        fs.write_file(&format!("/f{}", round % 4), &data(round, 70_000 + round as usize * 1000)).unwrap();
+        if round % 3 == 0 {
+            let _ = fs.unlink(&format!("/f{}", (round + 1) % 4));
+        }
+        fs.commit().unwrap();
+        for &b in &fs.device().log[logged..] {
+            assert!(b < 2 || !protected.contains(&b), "round {round}: block {b} was live and got overwritten");
+        }
+    }
+}
+
+/// Apply the "B" changes to a volume holding state "A".
+fn change_a_to_b<D: BlockDevice>(fs: &mut AetherionFs<D>) -> Result<u64, FsError> {
+    fs.write_file("/a.txt", b"alpha, revised")?;
+    fs.unlink("/d/b.bin")?;
+    fs.write_file("/d/c.bin", &data(3, 70_000))?;
+    fs.mkdir("/e")?;
+    fs.commit()
+}
+
+#[test]
+fn power_loss_at_any_write_leaves_the_old_or_the_new_state() {
+    let mut disk = MemDisk::new(1024).with_write_cache();
+    AetherionFs::format(&mut disk, [1; 16]).unwrap();
+    let mut fs = AetherionFs::mount(disk, KEY).unwrap();
+    fs.write_file("/a.txt", b"alpha").unwrap();
+    fs.mkdir("/d").unwrap();
+    fs.write_file("/d/b.bin", &data(2, 100_000)).unwrap();
+    fs.commit().unwrap();
+    let state_a = tree_state(&mut fs);
+    let base = fs.unmount().unwrap();
+    assert_eq!(base.pending_writes(), 0);
+
+    // How many block writes does the change take?
+    let mut probe = AetherionFs::mount(base.clone(), KEY).unwrap();
+    let w0 = probe.device().stats.blocks_written;
+    change_a_to_b(&mut probe).unwrap();
+    let total = probe.device().stats.blocks_written - w0;
+    let state_b = tree_state(&mut probe);
+    assert_ne!(state_a, state_b);
+    assert!(total > 20);
+
+    let keeps: [&dyn Fn(usize) -> bool; 5] = [&|_| true, &|_| false, &|i| i % 2 == 0, &|i| i % 2 == 1, &|i| i < 3];
+    let (mut saw_a, mut saw_b) = (0, 0);
+    for budget in 0..=total + 1 {
+        let mut d = base.clone();
+        d.cut_power_after(budget);
+        let mut fs = AetherionFs::mount(d, KEY).unwrap();
+        let ok = change_a_to_b(&mut fs).is_ok();
+        assert_eq!(ok, budget >= total, "budget {budget}");
+        if !ok {
+            // Nothing more is accepted after a failed commit.
+            assert!(matches!(fs.commit(), Ok(_) | Err(FsError::Poisoned)));
+        }
+        let crashed = fs.device().clone();
+        for keep in keeps {
+            let mut fs = AetherionFs::mount(crashed.power_loss(keep), KEY).unwrap();
+            let s = tree_state(&mut fs);
+            if s == state_a {
+                assert!(!ok, "budget {budget}: a completed commit was lost");
+                saw_a += 1;
+            } else {
+                assert_eq!(s, state_b, "budget {budget}: neither old nor new state");
+                saw_b += 1;
+            }
+            assert!(fs.scrub().unwrap().corrupt.is_empty(), "budget {budget}");
+            // And the recovered volume keeps working.
+            fs.write_file("/after", b"ok").unwrap();
+            fs.commit().unwrap();
+        }
+    }
+    assert!(saw_a > 0 && saw_b > 0, "both outcomes exercised ({saw_a} old, {saw_b} new)");
+}
+
+#[test]
+fn torn_superblock_falls_back_to_the_previous_commit() {
+    let mut fs = fresh(512);
+    fs.write_file("/x", b"one").unwrap();
+    let g1 = fs.commit().unwrap();
+    fs.write_file("/x", b"two").unwrap();
+    let g2 = fs.commit().unwrap();
+    let newest = fs.superblock().slot();
+    let mut disk = fs.unmount().unwrap();
+    disk.corrupt(newest, 100, 0x10);
+    let mut fs = AetherionFs::mount(disk, KEY).unwrap();
+    assert_eq!(fs.info().generation, g1);
+    assert_eq!(fs.read_file("/x").unwrap(), b"one");
+    // Writing again moves on from g1 (the torn slot is simply reused).
+    fs.write_file("/x", b"three").unwrap();
+    assert_eq!(fs.commit().unwrap(), g1 + 1);
+    let _ = g2;
+    let mut disk = fs.unmount().unwrap();
+    disk.corrupt(0, 7, 1);
+    disk.corrupt(1, 7, 1);
+    assert_eq!(AetherionFs::mount(disk, KEY).err(), Some(FsError::NotFormatted));
+}
+
+#[test]
+fn io_errors_poison_the_volume_but_not_the_disk() {
+    let mut fs = fresh(512);
+    fs.write_file("/x", b"safe").unwrap();
+    fs.commit().unwrap();
+    fs.write_file("/x", b"lost").unwrap();
+    fs.device_mut().cut_power_after(0);
+    assert_eq!(fs.commit(), Err(FsError::Io(crate::IoError::PowerLoss)));
+    assert_eq!(fs.commit(), Err(FsError::Poisoned));
+    assert_eq!(fs.create("/y"), Err(FsError::Poisoned));
+    let disk = fs.device().power_loss(|_| true);
+    let mut fs = AetherionFs::mount(disk, KEY).unwrap();
+    assert_eq!(fs.read_file("/x").unwrap(), b"safe");
+}
+
+// ----------------------------------------------------------------------
+// Snapshots
+// ----------------------------------------------------------------------
+
+#[test]
+fn snapshots_are_constant_time_and_rollback_restores_everything() {
+    let mut fs = fresh(8192);
+    fs.write_file("/seed", b"0").unwrap();
+    fs.commit().unwrap();
+    let cost = |fs: &mut AetherionFs<MemDisk>, name: &str| {
+        let w = fs.device().stats.blocks_written;
+        fs.snapshot(name).unwrap();
+        fs.device().stats.blocks_written - w
+    };
+    let small = cost(&mut fs, "tiny");
+    for i in 0..300 {
+        fs.write_file(&format!("/f{i:03}"), &data(i, 5_000)).unwrap();
+    }
+    fs.mkdir("/dir").unwrap();
+    fs.commit().unwrap();
+    let big = cost(&mut fs, "big");
+    assert_eq!(small, big, "snapshot cost does not depend on filesystem size");
+    assert!(big <= 3, "a snapshot record and a superblock: {big}");
+    let state_big = tree_state(&mut fs);
+    let root_big = fs.info().root_digest;
+
+    // Mutate everything: delete, overwrite, create, plus uncommitted work.
+    for i in 0..150 {
+        fs.unlink(&format!("/f{i:03}")).unwrap();
+    }
+    fs.write_file("/f200", b"clobbered").unwrap();
+    fs.write_file("/dir/new", b"new").unwrap();
+    fs.commit().unwrap();
+    fs.write_file("/uncommitted", b"u").unwrap();
+    assert_eq!(fs.read_snapshot_file("big", "/f000").unwrap(), data(0, 5_000));
+    assert_eq!(fs.readdir_snapshot("big", "/dir").unwrap(), Vec::new());
+
+    let w = fs.device().stats.blocks_written;
+    fs.rollback("big").unwrap();
+    assert_eq!(fs.device().stats.blocks_written - w, 1, "rollback writes only a superblock");
+    assert_eq!(tree_state(&mut fs), state_big);
+    assert_eq!(fs.info().root_digest, root_big);
+
+    // Roll further back, then forward again: snapshots are not consumed.
+    fs.rollback("tiny").unwrap();
+    assert_eq!(fs.readdir("/").unwrap().len(), 1);
+    let mut fs = remount(fs);
+    assert_eq!(fs.read_file("/seed").unwrap(), b"0");
+    let snaps = fs.snapshots().unwrap();
+    assert_eq!(snaps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["tiny", "big"]);
+    assert_eq!(snaps[1].root, root_big);
+    assert!(snaps[0].generation < snaps[1].generation);
+    fs.rollback("big").unwrap();
+    assert_eq!(tree_state(&mut fs), state_big);
+    assert!(fs.scrub().unwrap().corrupt.is_empty());
+}
+
+#[test]
+fn a_subtree_restore_rewinds_one_directory_only() {
+    let mut fs = fresh(8192);
+    fs.mkdir("/save").unwrap();
+    fs.mkdir("/save/slots").unwrap();
+    fs.mkdir("/other").unwrap();
+    let keep = fs.write_file("/save/slots/one", &data(1, 9_000)).unwrap();
+    fs.write_file("/save/gone-later", b"bye").unwrap();
+    fs.write_file("/other/log", b"before").unwrap();
+    fs.set_xattr(keep, "user.sig", b"v1").unwrap();
+    let before = fs.tree_digest(None, "/save").unwrap();
+    let other_before = fs.tree_digest(None, "/other").unwrap();
+    fs.snapshot("ck").unwrap();
+    assert_eq!(fs.tree_digest(Some("ck"), "/save").unwrap(), before);
+    // Mutate inside and outside the scope (some of it uncommitted).
+    fs.write_file("/save/slots/one", b"overwritten").unwrap();
+    fs.write_file("/save/slots/new", b"new").unwrap();
+    fs.mkdir("/save/newdir").unwrap();
+    fs.write_file("/save/newdir/deep", &data(3, 20_000)).unwrap();
+    fs.unlink("/save/gone-later").unwrap();
+    fs.commit().unwrap();
+    fs.write_file("/other/log", b"after").unwrap();
+    fs.write_file("/save/slots/uncommitted", b"u").unwrap();
+    let after = fs.tree_digest(None, "/save").unwrap();
+    assert_ne!(after, before);
+    let created = fs.lookup("/save/newdir/deep").unwrap();
+
+    fs.restore_subtree("ck", "/save").unwrap();
+    assert_eq!(fs.tree_digest(None, "/save").unwrap(), before);
+    assert_eq!(fs.read_file("/save/slots/one").unwrap(), data(1, 9_000));
+    assert_eq!(fs.read_file("/save/gone-later").unwrap(), b"bye");
+    assert_eq!(fs.lookup("/save/slots/one").unwrap(), keep, "same object");
+    assert_eq!(fs.get_xattr(keep, "user.sig").unwrap().value, b"v1", "attribute still verifies");
+    assert_eq!(fs.lookup("/save/newdir"), Err(FsError::NotFound));
+    assert_eq!(fs.stat_obj(created), Err(FsError::NotFound), "objects created since are gone");
+    // Outside the scope, nothing went back (the uncommitted write included).
+    assert_eq!(fs.read_file("/other/log").unwrap(), b"after");
+    assert_ne!(fs.tree_digest(None, "/other").unwrap(), other_before);
+    // Durable, consistent, and the freed data is collectable.
+    let mut fs = remount(fs);
+    assert_eq!(fs.tree_digest(None, "/save").unwrap(), before);
+    assert_eq!(fs.stat("/save/slots/one").unwrap().digest, fs.tree_digest(None, "/save/slots/one").unwrap());
+    assert!(fs.scrub().unwrap().corrupt.is_empty());
+    fs.delete_snapshot("ck").unwrap();
+    fs.gc().unwrap();
+    assert_eq!(fs.read_file("/save/slots/one").unwrap(), data(1, 9_000));
+    assert!(fs.scrub().unwrap().corrupt.is_empty());
+
+    // Refusals: no snapshot, not a directory, recreated directory, missing.
+    fs.snapshot("ck2").unwrap();
+    assert_eq!(fs.restore_subtree("nope", "/save"), Err(FsError::NoSuchSnapshot));
+    assert_eq!(fs.restore_subtree("ck2", "/save/slots/one"), Err(FsError::NotDir));
+    fs.unlink("/other/log").unwrap();
+    fs.unlink("/other").unwrap();
+    fs.mkdir("/other").unwrap();
+    assert_eq!(fs.restore_subtree("ck2", "/other"), Err(FsError::NotFound), "another object now");
+    assert_eq!(fs.restore_subtree("ck2", "/missing"), Err(FsError::NotFound));
+    // Digests ignore object numbers: an identical tree elsewhere matches.
+    fs.mkdir("/a").unwrap();
+    fs.mkdir("/b").unwrap();
+    for d in ["/a", "/b"] {
+        fs.write_file(&format!("{d}/x"), b"same").unwrap();
+    }
+    assert_eq!(fs.tree_digest(None, "/a").unwrap(), fs.tree_digest(None, "/b").unwrap());
+    fs.write_file("/b/x", b"diff").unwrap();
+    assert_ne!(fs.tree_digest(None, "/a").unwrap(), fs.tree_digest(None, "/b").unwrap());
+}
+
+#[test]
+fn tree_digests_refuse_absurd_nesting() {
+    let mut fs = fresh(8192);
+    let mut path = String::new();
+    for _ in 0..crate::MAX_TREE_DEPTH {
+        path.push_str("/d");
+        fs.mkdir(&path).unwrap();
+    }
+    assert!(fs.tree_digest(None, "/d").is_ok());
+    assert_eq!(fs.tree_digest(None, "/"), Err(FsError::TooLarge));
+}
+
+#[test]
+fn snapshots_keep_their_blocks_until_deleted() {
+    let mut fs = fresh(2048);
+    fs.write_file("/big", &data(4, 1 << 20)).unwrap();
+    fs.snapshot("keep").unwrap();
+    fs.unlink("/big").unwrap();
+    fs.commit().unwrap();
+    fs.write_file("/other", b"o").unwrap();
+    fs.commit().unwrap();
+    let r = fs.gc().unwrap();
+    assert!(r.live >= 256, "the snapshot still holds the 1 MiB file: {r:?}");
+    assert_eq!(fs.read_snapshot_file("keep", "/big").unwrap(), data(4, 1 << 20));
+    fs.delete_snapshot("keep").unwrap();
+    fs.write_file("/other", b"o2").unwrap();
+    fs.commit().unwrap();
+    let r = fs.gc().unwrap();
+    assert!(r.freed >= 256 && r.live < 20, "{r:?}");
+    assert_eq!(fs.snapshots().unwrap(), Vec::new());
+}
+
+// ----------------------------------------------------------------------
+// Corruption detection
+// ----------------------------------------------------------------------
+
+#[test]
+fn a_corrupt_extent_is_detected_on_read_and_by_scrub() {
+    let mut fs = fresh(1024);
+    let victim = fs.write_file("/victim", &data(6, 100_000)).unwrap();
+    fs.write_file("/bystander", b"fine").unwrap();
+    fs.commit().unwrap();
+    let (block, blocks) = fs.locate(victim, 70_000).unwrap().unwrap();
+    assert_eq!(blocks, 9, "second extent: 100000 - 65536 bytes");
+    fs.device_mut().corrupt(block + 3, 11, 0x80);
+    assert_eq!(fs.read_file("/victim"), Err(FsError::Corrupt { block }));
+    let mut buf = [0u8; 100];
+    assert_eq!(fs.read(victim, 0, &mut buf).unwrap(), 100, "the intact extent still reads");
+    assert_eq!(fs.read(victim, 65_536, &mut buf), Err(FsError::Corrupt { block }));
+    // Partial writes into the damaged extent refuse (no silent propagation).
+    assert_eq!(fs.write(victim, 70_000, b"patch"), Err(FsError::Corrupt { block }));
+    assert_eq!(fs.read_file("/bystander").unwrap(), b"fine");
+    assert_eq!(fs.scrub().unwrap().corrupt, [block]);
+    assert!(fs.stats().corrupt_detected >= 4);
+    // Rewriting the file replaces the extent.
+    fs.write_file("/victim", b"restored").unwrap();
+    fs.commit().unwrap();
+    assert_eq!(fs.read_file("/victim").unwrap(), b"restored");
+}
+
+#[test]
+fn a_corrupt_node_is_detected_and_its_blocks_are_not_reused() {
+    let mut fs = fresh(1024);
+    for i in 0..400 {
+        fs.write_file(&format!("/n{i}"), &data(i, 100)).unwrap();
+    }
+    fs.snapshot("good").unwrap();
+    fs.write_file("/later", b"later").unwrap();
+    fs.commit().unwrap();
+    let root = fs.superblock().fs_root;
+    assert!(root.level > 0);
+    let mut disk = fs.unmount().unwrap();
+    disk.corrupt(root.block, 2000, 0x04);
+    let mut fs = AetherionFs::mount(disk, KEY).unwrap();
+    assert_eq!(fs.info().used_blocks, fs.info().total_blocks, "nothing freed while metadata is unreadable");
+    assert_eq!(fs.lookup("/n1"), Err(FsError::Corrupt { block: root.block }));
+    assert!(fs.scrub().unwrap().corrupt.contains(&root.block));
+    // The snapshot is intact: roll back past the damage.
+    fs.rollback("good").unwrap();
+    assert_eq!(fs.read_file("/n7").unwrap(), data(7, 100));
+    assert_eq!(fs.stat("/later"), Err(FsError::NotFound));
+    // Once no live root reaches the bad node, collection resumes.
+    fs.rollback("good").unwrap();
+    let r = fs.gc().unwrap();
+    assert_eq!(r.unreadable, 0);
+    assert!(r.freed > 0);
+    fs.write_file("/later", b"again").unwrap();
+    fs.commit().unwrap();
+    let mut fs = remount(fs);
+    assert!(fs.scrub().unwrap().corrupt.is_empty());
+}
+
+#[test]
+fn a_corrupt_snapshot_extent_is_reported() {
+    let mut fs = fresh(1024);
+    let f = fs.write_file("/f", &data(8, 5000)).unwrap();
+    fs.snapshot("s").unwrap();
+    let (block, _) = fs.locate(f, 0).unwrap().unwrap();
+    fs.write_file("/f", b"new").unwrap();
+    fs.commit().unwrap();
+    fs.device_mut().corrupt(block, 0, 0xFF);
+    assert_eq!(fs.read_file("/f").unwrap(), b"new");
+    assert_eq!(fs.read_snapshot_file("s", "/f"), Err(FsError::Corrupt { block }));
+    assert_eq!(fs.scrub().unwrap().corrupt, [block]);
+}
+
+// ----------------------------------------------------------------------
+// Deduplication and space
+// ----------------------------------------------------------------------
+
+#[test]
+fn identical_extents_are_stored_once() {
+    let mut fs = fresh(2048);
+    let content = data(10, 256 * 1024);
+    fs.write_file("/one", &content).unwrap();
+    let s = fs.stats();
+    fs.write_file("/two", &content).unwrap();
+    let t = fs.stats();
+    assert_eq!(t.extents_written, s.extents_written, "no new extents");
+    assert_eq!(t.dedup_hits - s.dedup_hits, 4);
+    let (a, b) = (fs.lookup("/one").unwrap(), fs.lookup("/two").unwrap());
+    assert_eq!(fs.locate(a, 0).unwrap(), fs.locate(b, 0).unwrap());
+    fs.commit().unwrap();
+    // Dedup survives remount (the index is rebuilt by the mount-time GC).
+    let mut fs = remount(fs);
+    let s = fs.stats();
+    fs.write_file("/three", &content).unwrap();
+    assert_eq!(fs.stats().extents_written, s.extents_written);
+    // Overwriting one copy leaves the other intact.
+    let b = fs.lookup("/two").unwrap();
+    fs.write(b, 0, b"X").unwrap();
+    assert_eq!(fs.read_file("/one").unwrap(), content);
+}
+
+#[test]
+fn garbage_is_collected_when_the_disk_fills() {
+    // Room for three copies of the file (the committed one, the previous
+    // generation's, the one being written) but not for sixty.
+    let mut fs = fresh(300);
+    for round in 0..60u64 {
+        fs.write_file("/churn", &data(round, 300_000)).unwrap();
+        fs.commit().unwrap();
+    }
+    assert!(fs.stats().gc_runs > 2);
+    assert_eq!(fs.read_file("/churn").unwrap(), data(59, 300_000));
+    // A file bigger than the disk fails cleanly and leaves the volume usable.
+    assert_eq!(fs.write_file("/huge", &data(1, 1 << 20)), Err(FsError::NoSpace));
+    assert_eq!(fs.stat("/huge"), Err(FsError::NotFound), "the failed change was discarded");
+    assert_eq!(fs.read_file("/churn").unwrap(), data(59, 300_000));
+    fs.write_file("/small", b"s").unwrap();
+    fs.commit().unwrap();
+}
+
+// ----------------------------------------------------------------------
+// Content-bound attributes
+// ----------------------------------------------------------------------
+
+#[test]
+fn xattrs_are_bound_to_content_and_authenticated() {
+    let mut fs = fresh(1024);
+    let model = fs.write_file("/model.bin", &data(11, 80_000)).unwrap();
+    let bound = fs.set_xattr(model, "ai.provenance", b"trainer=virtue-adapt").unwrap();
+    fs.set_xattr(model, "ai.license", b"internal").unwrap();
+    assert_eq!(bound, fs.stat_obj(model).unwrap().digest);
+    let x = fs.get_xattr(model, "ai.provenance").unwrap();
+    assert!(x.current);
+    assert_eq!((x.value.as_slice(), x.bound), (&b"trainer=virtue-adapt"[..], bound));
+
+    // Changing the content makes the attribute stale, not wrong.
+    fs.write(model, 100, b"tamper").unwrap();
+    let x = fs.get_xattr(model, "ai.provenance").unwrap();
+    assert!(!x.current);
+    assert_eq!(x.bound, bound);
+    // Restoring the exact content makes it current again.
+    fs.write_file("/model.bin", &data(11, 80_000)).unwrap();
+    assert!(fs.get_xattr(model, "ai.provenance").unwrap().current);
+
+    // Deterministic order, and it survives a remount.
+    let names: Vec<String> = fs.list_xattrs(model).unwrap().into_iter().map(|x| x.name).collect();
+    assert_eq!(names.len(), 2);
+    let mut fs = remount(fs);
+    let again: Vec<String> = fs.list_xattrs(model).unwrap().into_iter().map(|x| x.name).collect();
+    assert_eq!(names, again);
+
+    // Directories carry attributes too.
+    fs.set_xattr(ROOT_OBJECT, "sys.role", b"root").unwrap();
+    assert!(fs.get_xattr(ROOT_OBJECT, "sys.role").unwrap().current);
+
+    // A value changed behind the MAC is detected; it can still be removed.
+    fs.forge_xattr(model, "ai.license", b"public");
+    assert_eq!(fs.get_xattr(model, "ai.license"), Err(FsError::Tampered));
+    assert_eq!(fs.list_xattrs(model), Err(FsError::Tampered));
+    fs.remove_xattr(model, "ai.license").unwrap();
+    assert_eq!(fs.get_xattr(model, "ai.license"), Err(FsError::NotFound));
+    assert_eq!(fs.set_xattr(model, "big", &[0; 1025]), Err(FsError::ValueTooLarge));
+    assert_eq!(fs.set_xattr(model, "", b""), Err(FsError::BadName));
+
+    // Under another volume key nothing verifies.
+    let disk = fs.unmount().unwrap();
+    let mut other = AetherionFs::mount(disk, [0x43; 32]).unwrap();
+    assert_eq!(other.get_xattr(model, "ai.provenance"), Err(FsError::Tampered));
+    // Removing the file removes its attributes.
+    let mut fs = AetherionFs::mount(other.unmount().unwrap(), KEY).unwrap();
+    fs.unlink("/model.bin").unwrap();
+    assert_eq!(fs.get_xattr(model, "ai.provenance"), Err(FsError::NotFound));
+}
+
+#[test]
+fn not_formatted_and_too_small() {
+    let disk = MemDisk::new(64);
+    assert_eq!(AetherionFs::mount(disk, KEY).err(), Some(FsError::NotFormatted));
+    let mut tiny = MemDisk::new(8);
+    assert_eq!(AetherionFs::format(&mut tiny, [0; 16]).err(), Some(FsError::TooSmall));
+}
+
+#[test]
+fn modes_persist_survive_snapshots_and_leave_digests_alone() {
+    let mut fs = fresh(512);
+    fs.mkdir("/scope").unwrap();
+    let f = fs.write_file("/scope/a", b"hello").unwrap();
+    let d = fs.lookup("/scope").unwrap();
+    // Never set: `None` (the personality then reports its defaults).
+    assert_eq!(fs.stat("/scope/a").unwrap().mode, None);
+    assert_eq!(fs.stat("/").unwrap().mode, None);
+    let before = fs.tree_digest(None, "/scope").unwrap();
+    fs.snapshot("before").unwrap();
+    // Only the permission bits are kept (chmod(2) ignores the rest).
+    fs.set_mode(f, 0o170_640).unwrap();
+    fs.set_mode(d, 0o1777).unwrap();
+    assert_eq!(fs.stat("/scope/a").unwrap().mode, Some(0o640));
+    assert_eq!(fs.stat("/scope").unwrap().mode, Some(0o1777));
+    // Metadata, not content: the tree digest does not move.
+    assert_eq!(fs.tree_digest(None, "/scope").unwrap(), before);
+    // Durable across a commit and a remount.
+    fs.commit().unwrap();
+    let mut fs = remount(fs);
+    assert_eq!(fs.stat("/scope/a").unwrap().mode, Some(0o640));
+    assert_eq!(fs.stat("/scope").unwrap().mode, Some(0o1777));
+    // A subtree restore brings the snapshot's (unset) modes back.
+    fs.restore_subtree("before", "/scope").unwrap();
+    assert_eq!(fs.stat("/scope/a").unwrap().mode, None);
+    assert_eq!(fs.stat("/scope").unwrap().mode, None);
+    assert_eq!(fs.set_mode(9999, 0o600), Err(FsError::NotFound));
+    fs.scrub().unwrap();
+}

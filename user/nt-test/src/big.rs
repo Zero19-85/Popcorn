@@ -2,7 +2,7 @@
 //! far larger than the old 64 MiB load limit runs, paged in on demand.
 //!
 //! The binary carries a 128 MiB read-only blob (`NT_BIG_BLOB`, written by
-//! xtask): periodic per 64 KiB (PopcornFS stores it as a handful of
+//! xtask): periodic per 64 KiB (AetherionFS stores it as a handful of
 //! extents) and ending in [`MARK`]. The test reads the blob's last page and
 //! samples across it with ordinary loads (Ring-3 faults), writes a page it
 //! never touched to a file with `write(2)` (a kernel copy that must fill
@@ -21,10 +21,10 @@ static BLOB: &[u8] = include_bytes!(env!("NT_BIG_BLOB"));
 
 /// The blob's size.
 pub const LEN: usize = 128 << 20;
-/// Its period (PopcornFS's extent size).
+/// Its period (AetherionFS's extent size).
 const PERIOD: usize = 64 << 10;
 /// Its last bytes.
-pub const MARK: &[u8] = b"popcorn ntbig: the last page of a 128 MiB program";
+pub const MARK: &[u8] = b"aetherion ntbig: the last page of a 128 MiB program";
 
 /// The blob's byte at `i` (xtask writes the same function).
 fn expected(i: usize) -> u8 {

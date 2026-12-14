@@ -1,0 +1,30 @@
+[package]
+name = "ophanim-attest"
+description = "Aetherion attestation: TPM 2.0 PCR banks (hardware CRB/FIFO or deterministic software), measurement log, ML-DSA-signed quotes, sealed game enclaves and signed HID input provenance."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+# Permissive so user-space verifiers (anti-cheat clients, apps) can link it
+# freely; see LICENSE-MIT, LICENSE-APACHE and LICENSING.md.
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+
+[features]
+default = ["service"]
+# The attest.* intents (pulls in the agent registry and the bus). Ring-3
+# verifiers (user/linux-test) build without it: those three crates are
+# GPL-2.0-only, so without `service` the crate links only MIT/Apache code.
+service = ["dep:ophanim-agent", "dep:dominion-bus", "dep:cherub-cap"]
+
+[dependencies]
+cherub-crypto.workspace = true
+ophanim-agent = { workspace = true, optional = true }
+dominion-bus = { workspace = true, optional = true }
+cherub-cap = { workspace = true, optional = true }
+
+[dev-dependencies]
+dominion-ring.workspace = true
+
+[lints]
+workspace = true
