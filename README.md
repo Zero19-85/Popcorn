@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v3.2.1
+## Status: v3.3.0
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -51,7 +51,10 @@ keyboards. The Ring-3 ABIs are specified in `docs/abi/`. v3.2.1 adds real proces
 (`setpgid`, `kill` to a group or to everyone, `wait4` by group, `^\` as `SIGQUIT`, `SIG_IGN`
 honoured), reads media keys and the Copilot/assistant key (`KEY_ASSISTANT`) from USB keyboards'
 Consumer-page report interfaces, and removes the last intermittent one-heap-block differences
-from the zero-leak self-tests. What exists today:
+from the zero-leak self-tests. v3.3.0 reads keyboards and mice behind USB 2.0 hubs (a desktop's
+internal hub, a monitor's or a dock's): route strings up to five hub tiers, transaction
+translators for low- and full-speed devices behind high-speed hubs (Single- and Multi-TT), and
+hot plug on hub ports. What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -69,9 +72,9 @@ from the zero-leak self-tests. What exists today:
 
 Every change must pass:
 
-- **515 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **526 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA.
-- **58/58 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
+- **60/60 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
   workload (most of them three times) and require **zero leaks** between runs: frames, page tables, heap blocks,
   capabilities, threads, rings, IOMMU mappings and budgets must all return to the same counts.
@@ -96,13 +99,16 @@ Popcorn is a research-grade kernel. Please read this list before building on it.
   (other signals take their default action).
 - **Win32:** native fast paths for a set of NT primitives, not a complete Windows environment.
 - **Devices:** VirtIO-GPU and VirtIO-Net only (no drivers for real GPUs or NICs yet), NVMe only for
-  storage, the NPU is simulated. No interrupt remapping yet (MSIs pass through untranslated). No
-  RTC driver (the wall clock starts at 2026-01-01).
+  storage, the NPU is simulated. USB reads HID keyboards and mice on root ports and behind USB 2.0
+  hubs; USB3 hubs are listed only (devices on their USB2 half work), and there is no USB mass
+  storage yet. QEMU's hub is full speed only, so the high-speed hub paths are host-tested only.
+  No interrupt remapping yet (MSIs pass through untranslated). No RTC driver (the wall clock
+  starts at 2026-01-01).
 - **Network:** a UDP streaming mesh, not a general TCP/IP stack. Mesh lanes serve kernel clients
   and Ring 3 (`/dev/popcorn-net`), one receiving stream per NIC, and sessions without a
   pre-shared key are encrypted but not authenticated (an active man-in-the-middle is possible).
 
-Next on the roadmap: USB hubs and mass storage, and drivers for real GPUs.
+Next on the roadmap: USB mass storage, and drivers for real GPUs.
 
 ## Quickstart
 
@@ -141,7 +147,7 @@ cargo xtask selftest mesh hv        # selected self-tests
 cargo xtask check-unsafe            # framekernel unsafe-code guardrails only
 ```
 
-A successful boot prints its version and commit (`popcorn     v3.2.1 (<commit>)`) under the banner
+A successful boot prints its version and commit (`popcorn     v3.3.0 (<commit>)`) under the banner
 and ends with `Popcorn Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.

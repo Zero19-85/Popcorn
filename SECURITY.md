@@ -18,7 +18,7 @@ time to release a fix before disclosing publicly.
 ### Supported versions
 
 Popcorn is pre-1.0 research software. Fixes go to the `master` branch and the latest release tag
-(currently `v3.2.1`). Older tags are not maintained.
+(currently `v3.3.0`). Older tags are not maintained.
 
 ## The trusted computing base
 
