@@ -606,7 +606,7 @@ impl<S: UserSpace> Linux<S> {
                 {
                     return Err(EINVAL);
                 }
-                let id = self.new_file(Obj::Epoll { interest: Default::default() }, o::RDWR);
+                let id = self.new_file(Obj::Epoll { set: Default::default() }, o::RDWR);
                 let cloexec = n == nr::EPOLL_CREATE1 && a[0] as u32 & o::CLOEXEC != 0;
                 v(i64::from(self.install_new(host, pid, id, cloexec)?))
             }
@@ -1692,7 +1692,7 @@ impl<S: UserSpace> Linux<S> {
     /// A blocked poller's wake-up time: its own deadline, or earlier if a
     /// timed event it watches becomes ready first. The pending deadline is
     /// kept as the caller's (a timed event re-checks on wake-up).
-    fn wake_at(&self, deadline: Option<u64>, files: &[u64]) -> Option<u64> {
+    pub(crate) fn wake_at(&self, deadline: Option<u64>, files: &[u64]) -> Option<u64> {
         match (deadline, self.timed_deadline(files)) {
             (Some(d), Some(t)) => Some(d.min(t)),
             (d, t) => d.or(t),
@@ -1772,90 +1772,6 @@ impl<S: UserSpace> Linux<S> {
             }
         }
         Ok(())
-    }
-
-    fn epoll_ctl(&mut self, tid: Id, pid: Id, epfd: i32, op: u32, fd: i32, event: u64) -> SysResult {
-        const ADD: u32 = 1;
-        const DEL: u32 = 2;
-        const MOD: u32 = 3;
-        self.fd(pid, fd)?;
-        if fd == epfd {
-            return Err(EINVAL);
-        }
-        let ev = if op == DEL {
-            None
-        } else {
-            let mut b = [0u8; 12];
-            self.mm(tid)?.copy_in(event, &mut b)?;
-            Some((u32::from_le_bytes(b[..4].try_into().expect("4")), u64::from_le_bytes(b[4..].try_into().expect("8"))))
-        };
-        let f = self.file_mut(pid, epfd)?;
-        let Obj::Epoll { interest } = &mut f.obj else { return Err(EINVAL) };
-        match (op, ev) {
-            (ADD, Some(e)) => {
-                if interest.contains_key(&fd) {
-                    return Err(EEXIST);
-                }
-                interest.insert(fd, e);
-            }
-            (MOD, Some(e)) => *interest.get_mut(&fd).ok_or(ENOENT)? = e,
-            (DEL, None) => {
-                interest.remove(&fd).ok_or(ENOENT)?;
-            }
-            _ => return Err(EINVAL),
-        }
-        Ok(Ret::Val(0))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn epoll_wait<H: Host<Space = S>>(
-        &mut self,
-        host: &mut H,
-        tid: Id,
-        n: u64,
-        epfd: i32,
-        events: u64,
-        max: i32,
-        timeout: Option<u64>,
-        pending: Option<Pending>,
-    ) -> SysResult {
-        if max <= 0 || max > 4096 {
-            return Err(EINVAL);
-        }
-        let pid = self.pid_of(tid)?;
-        let Obj::Epoll { interest } = &self.file(pid, epfd)?.obj else { return Err(EINVAL) };
-        let interest: Vec<(i32, (u32, u64))> = interest.iter().map(|(&k, &v)| (k, v)).collect();
-        let mut out = Vec::new();
-        let mut files = Vec::new();
-        let mut fired = Vec::new();
-        for (fd, (want, data)) in interest {
-            let Ok(file) = self.fd(pid, fd) else { continue };
-            files.push(file);
-            let r = self.readiness(file) & (want | ev::ERR | ev::HUP);
-            if r != 0 && out.len() < max as usize * 12 {
-                out.extend_from_slice(&r.to_le_bytes());
-                out.extend_from_slice(&data.to_le_bytes());
-                if want & ev::ONESHOT != 0 {
-                    fired.push(fd);
-                }
-            }
-        }
-        let deadline = pending.and_then(|p| p.deadline).or_else(|| timeout.map(|t| host.now_ns().saturating_add(t)));
-        if !out.is_empty() || timeout == Some(0) || deadline.is_some_and(|d| host.now_ns() >= d) {
-            self.mm(tid)?.copy_out(events, &out)?;
-            if let Ok(f) = self.file_mut(pid, epfd)
-                && let Obj::Epoll { interest } = &mut f.obj
-            {
-                for fd in fired {
-                    if let Some(e) = interest.get_mut(&fd) {
-                        e.0 = 0;
-                    }
-                }
-            }
-            return Ok(Ret::Val((out.len() / 12) as i64));
-        }
-        self.wait_on(tid, &files);
-        Ok(Ret::Block(Pending { nr: n, deadline: self.wake_at(deadline, &files), wait: Wait::Other }))
     }
 }
 

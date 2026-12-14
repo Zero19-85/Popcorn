@@ -23,6 +23,7 @@ use crate::mm::UserSpace;
 use crate::procfs;
 use crate::tty::Ctty;
 use crate::vfs::{self, DEVICES, Dev, Dirent, Kind, Route, StatBuf};
+use crate::waitq::Edge;
 
 /// `open` flags (the full Linux table, some only for reference).
 #[allow(missing_docs, dead_code)]
@@ -123,7 +124,8 @@ impl<S: UserSpace> Linux<S> {
         if !last {
             return;
         }
-        let f = self.files.remove(&id).expect("present");
+        let mut f = self.files.remove(&id).expect("present");
+        self.epoll_closed(id, &mut f.obj);
         match f.obj {
             Obj::Vol { cap, written, obj, .. } => {
                 if self.file_cache(obj).is_some() {
@@ -153,7 +155,8 @@ impl<S: UserSpace> Linux<S> {
                         } else {
                             pipe.writers -= 1;
                         }
-                        waiters.extend(core::mem::take(&mut pipe.waiters));
+                        // The other end sees a hang-up (readers) or an error (writers).
+                        waiters.extend(pipe.wq.wake(Edge::Both));
                         pipe.readers == 0 && pipe.writers == 0
                     }
                     None => false,
@@ -165,8 +168,9 @@ impl<S: UserSpace> Linux<S> {
             }
             // Threads still waiting through another reference: let them
             // see the descriptor gone.
-            Obj::EventFd(crate::eventfd::Counter { waiters, .. })
-            | Obj::TimerFd(crate::eventfd::Timer { waiters, .. }) => self.wake_all(waiters),
+            Obj::EventFd(crate::eventfd::Counter { wq, .. }) | Obj::TimerFd(crate::eventfd::Timer { wq, .. }) => {
+                self.wake_all(wq.into_waiters())
+            }
             _ => {}
         }
     }
@@ -525,7 +529,7 @@ impl<S: UserSpace> Linux<S> {
                     if nonblock {
                         return Err(EAGAIN);
                     }
-                    pipe.waiters.insert(tid);
+                    pipe.wq.wait(tid);
                     return Ok(None);
                 }
                 let n = len.min(pipe.buf.len());
@@ -533,7 +537,7 @@ impl<S: UserSpace> Linux<S> {
                 let n = self.scatter(tid, iov, &data)?;
                 let pipe = self.pipes.get_mut(&p).expect("present");
                 pipe.buf.drain(..n);
-                let waiters: Vec<Id> = core::mem::take(&mut pipe.waiters).into_iter().collect();
+                let waiters = pipe.wq.wake(Edge::Write);
                 self.wake_all(waiters);
                 return Ok(Some(n));
             }
@@ -619,13 +623,13 @@ impl<S: UserSpace> Linux<S> {
                 if nonblock {
                     return Err(EAGAIN);
                 }
-                self.pipes.get_mut(&p).expect("present").waiters.insert(tid);
+                self.pipes.get_mut(&p).expect("present").wq.wait(tid);
                 return Ok(None);
             }
             let data = self.gather(tid, iov, len.min(room))?;
             let pipe = self.pipes.get_mut(&p).expect("present");
             pipe.buf.extend(&data);
-            let waiters: Vec<Id> = core::mem::take(&mut pipe.waiters).into_iter().collect();
+            let waiters = pipe.wq.wake(Edge::Read);
             self.wake_all(waiters);
             return Ok(Some(data.len()));
         }
@@ -1004,7 +1008,7 @@ impl<S: UserSpace> Linux<S> {
                 Some(Obj::PipeR(p) | Obj::PipeW(p)) => {
                     let p = *p;
                     if let Some(pipe) = self.pipes.get_mut(&p) {
-                        pipe.waiters.insert(tid);
+                        pipe.wq.wait(tid);
                     }
                 }
                 Some(Obj::Unix(s)) => {
@@ -1029,27 +1033,29 @@ impl<S: UserSpace> Linux<S> {
                     let l = *l;
                     self.netlane_wait(tid, l);
                 }
-                Some(_) => {
-                    if let Some(OpenFile { obj: Obj::EventFd(crate::eventfd::Counter { waiters, .. }), .. })
-                    | Some(OpenFile { obj: Obj::TimerFd(crate::eventfd::Timer { waiters, .. }), .. }) =
-                        self.files.get_mut(&f)
-                    {
-                        waiters.insert(tid);
-                    }
-                }
+                Some(_) => match self.files.get_mut(&f).map(|f| &mut f.obj) {
+                    Some(Obj::EventFd(crate::eventfd::Counter { wq, .. }))
+                    | Some(Obj::TimerFd(crate::eventfd::Timer { wq, .. })) => wq.wait(tid),
+                    Some(Obj::Epoll { set }) => set.wait(tid),
+                    _ => {}
+                },
                 None => {}
             }
         }
     }
 
-    /// The earliest time a timed event behind `files` becomes ready (DRM
-    /// page-flip / vblank completions): a poller's deadline.
+    /// The earliest time after now that a timed event behind `files`
+    /// becomes ready (DRM page-flip / vblank completions, timer expiries):
+    /// a poller's deadline. One that is due already is not a deadline: a
+    /// level-triggered poller reports it at once, and an edge-triggered
+    /// entry that reported it must not wake again until the next one.
     pub(crate) fn timed_deadline(&self, files: &[u64]) -> Option<u64> {
+        let now = self.now;
         files
             .iter()
             .filter_map(|f| match self.files.get(f).map(|f| &f.obj) {
-                Some(Obj::Drm { events, .. }) => events.next_due(),
-                Some(Obj::TimerFd(t)) => t.next,
+                Some(Obj::Drm { events, .. }) => events.next_after(now),
+                Some(Obj::TimerFd(t)) => t.next_after(now),
                 _ => None,
             })
             .min()

@@ -23,7 +23,7 @@
 //! `fcntl`, shown as `anon_inode:[eventfd]` / `anon_inode:[timerfd]` in
 //! `/proc/<pid>/fd`. A checkpoint refuses them (`EOPNOTSUPP`).
 
-use alloc::collections::BTreeSet;
+use crate::waitq::{Edge, Waitq};
 
 use crate::errno::*;
 use crate::files::ev;
@@ -49,8 +49,9 @@ const CLOCK_BOOTTIME: u32 = 7;
 pub(crate) struct Counter {
     pub count: u64,
     pub semaphore: bool,
-    /// Threads blocked reading or writing (and pollers).
-    pub waiters: BTreeSet<Id>,
+    /// Threads blocked reading or writing (and pollers); a write is a read
+    /// edge, a read a write edge.
+    pub wq: Waitq,
 }
 
 impl Counter {
@@ -68,7 +69,10 @@ pub(crate) struct Timer {
     /// The period (0: one-shot).
     pub interval: u64,
     /// Threads blocked reading (and pollers): woken when the timer is set.
-    pub waiters: BTreeSet<Id>,
+    pub wq: Waitq,
+    /// Expirations read since the timer was created (with the ones due
+    /// now, its read edges: an expiry needs no wake-up to be an edge).
+    pub fired: u64,
 }
 
 impl Timer {
@@ -84,6 +88,7 @@ impl Timer {
     /// Read them: the count, and the timer moves past `now`.
     fn consume(&mut self, now: u64) -> u64 {
         let k = self.due(now);
+        self.fired = self.fired.wrapping_add(k);
         if k > 0 {
             self.next = match self.next {
                 Some(n) if self.interval > 0 => n.checked_add(k.saturating_mul(self.interval)),
@@ -111,6 +116,25 @@ impl Timer {
     pub(crate) fn readiness(&self, now: u64) -> u32 {
         if self.due(now) > 0 { ev::IN } else { 0 }
     }
+
+    /// Read and write edges at `now`: every expiry is a read edge.
+    pub(crate) fn edges(&self, now: u64) -> (u64, u64) {
+        let (r, w) = self.wq.seq();
+        (r.wrapping_add(self.fired).wrapping_add(self.due(now)), w)
+    }
+
+    /// The next expiry after `now` (a poller's deadline: an expiry that is
+    /// due already is reported, or was, by an edge-triggered entry).
+    pub(crate) fn next_after(&self, now: u64) -> Option<u64> {
+        let n = self.next?;
+        if n > now {
+            return Some(n);
+        }
+        if self.interval == 0 {
+            return None;
+        }
+        n.checked_add(self.due(now).saturating_mul(self.interval))
+    }
 }
 
 fn itimerspec(interval: u64, value: u64) -> [u8; 32] {
@@ -126,7 +150,7 @@ impl<S: UserSpace> Linux<S> {
         if flags & !(o::CLOEXEC | o::NONBLOCK | EFD_SEMAPHORE) != 0 {
             return Err(EINVAL);
         }
-        let c = Counter { count: u64::from(init), semaphore: flags & EFD_SEMAPHORE != 0, waiters: BTreeSet::new() };
+        let c = Counter { count: u64::from(init), semaphore: flags & EFD_SEMAPHORE != 0, wq: Waitq::default() };
         let file = self.new_file(Obj::EventFd(c), o::RDWR | (flags & o::NONBLOCK));
         let fd = self.install_new(host, pid, file, flags & o::CLOEXEC != 0)?;
         Ok(Ret::Val(i64::from(fd)))
@@ -208,9 +232,13 @@ impl<S: UserSpace> Linux<S> {
             Some(now.saturating_add(value))
         };
         let t = self.timer_mut(id)?;
+        // Expirations the new setting drops still count as edges: the
+        // counter `edges` reports must never go back.
+        t.fired = t.fired.wrapping_add(t.due(now));
         t.next = next;
         t.interval = if next.is_some() { interval } else { 0 };
-        let waiters: alloc::vec::Vec<Id> = core::mem::take(&mut t.waiters).into_iter().collect();
+        // Setting (or disarming) the timer is a change readers re-check.
+        let waiters = t.wq.wake(Edge::Read);
         self.wake_all(waiters);
         Ok(Ret::Val(0))
     }
@@ -244,7 +272,7 @@ impl<S: UserSpace> Linux<S> {
                     if nonblock {
                         return Err(EAGAIN);
                     }
-                    c.waiters.insert(tid);
+                    c.wq.wait(tid);
                     return Ok(None);
                 }
                 if c.semaphore { 1 } else { c.count }
@@ -255,7 +283,7 @@ impl<S: UserSpace> Linux<S> {
                     if nonblock {
                         return Err(EAGAIN);
                     }
-                    t.waiters.insert(tid);
+                    t.wq.wait(tid);
                     self.block_until = t.next;
                     return Ok(None);
                 }
@@ -270,7 +298,7 @@ impl<S: UserSpace> Linux<S> {
         match self.files.get_mut(&id).map(|f| &mut f.obj) {
             Some(Obj::EventFd(c)) => {
                 c.count -= val;
-                let waiters: alloc::vec::Vec<Id> = core::mem::take(&mut c.waiters).into_iter().collect();
+                let waiters = c.wq.wake(Edge::Write);
                 self.wake_all(waiters);
             }
             Some(Obj::TimerFd(t)) => {
@@ -306,11 +334,11 @@ impl<S: UserSpace> Linux<S> {
             if nonblock {
                 return Err(EAGAIN);
             }
-            c.waiters.insert(tid);
+            c.wq.wait(tid);
             return Ok(None);
         }
         c.count += add;
-        let waiters: alloc::vec::Vec<Id> = core::mem::take(&mut c.waiters).into_iter().collect();
+        let waiters = c.wq.wake(Edge::Read);
         self.wake_all(waiters);
         Ok(Some(8))
     }

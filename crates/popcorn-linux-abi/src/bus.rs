@@ -25,7 +25,7 @@
 //! dropped); a kernel intent's answer is computed with no lock held.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU64;
@@ -39,6 +39,7 @@ use crate::files::{ev, o};
 use crate::jobs::{HostJob, HostVal};
 use crate::linux::{Host, Id, Linux, Obj};
 use crate::mm::UserSpace;
+use crate::waitq::{Edge, Waitq};
 
 /// Record opcodes.
 pub mod op {
@@ -772,7 +773,8 @@ fn call<B: BusHost>(
 #[derive(Debug)]
 struct Desc {
     events: VecDeque<Vec<u8>>,
-    waiters: BTreeSet<Id>,
+    /// Read edges: events queued.
+    wq: Waitq,
     /// Calls it made that are not answered yet.
     calls: usize,
 }
@@ -812,7 +814,7 @@ impl BusState {
         match self.descs.get_mut(&desc) {
             Some(d) => {
                 d.events.push_back(ev);
-                core::mem::take(&mut d.waiters).into_iter().collect()
+                d.wq.wake(Edge::Read)
             }
             None => Vec::new(),
         }
@@ -837,7 +839,7 @@ impl<S: UserSpace> Linux<S> {
     /// `open("/dev/popcorn-bus")`: any process (each command is checked).
     pub(crate) fn open_busdev(&mut self) -> Result<Obj, Errno> {
         let id = self.alloc_obj();
-        self.ibus.descs.insert(id, Desc { events: VecDeque::new(), waiters: BTreeSet::new(), calls: 0 });
+        self.ibus.descs.insert(id, Desc { events: VecDeque::new(), wq: Waitq::default(), calls: 0 });
         Ok(Obj::BusDev(id))
     }
 
@@ -978,7 +980,7 @@ impl<S: UserSpace> Linux<S> {
             if nonblock {
                 return Err(EAGAIN);
             }
-            d.waiters.insert(tid);
+            d.wq.wait(tid);
             return Ok(None);
         };
         if room < ev.len() {
@@ -1005,9 +1007,13 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
+    pub(crate) fn busdev_edges(&self, desc: u64) -> (u64, u64) {
+        self.ibus.descs.get(&desc).map_or((0, 0), |d| d.wq.seq())
+    }
+
     pub(crate) fn busdev_wait(&mut self, tid: Id, desc: u64) {
         if let Some(d) = self.ibus.descs.get_mut(&desc) {
-            d.waiters.insert(tid);
+            d.wq.wait(tid);
         }
     }
 
@@ -1015,7 +1021,7 @@ impl<S: UserSpace> Linux<S> {
     /// answer its callers `-ECONNRESET`, forget its own calls.
     pub(crate) fn close_busdev(&mut self, desc: u64) {
         let Some(d) = self.ibus.descs.remove(&desc) else { return };
-        let mut wake: Vec<Id> = d.waiters.into_iter().collect();
+        let mut wake: Vec<Id> = d.wq.into_waiters();
         let names: Vec<String> =
             self.ibus.served.iter().filter(|(_, s)| s.desc == desc).map(|(n, _)| n.clone()).collect();
         for n in names {

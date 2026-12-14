@@ -20,7 +20,7 @@
 //!   was opened), master reads fail with `EIO` and `poll` reports `HUP`. The
 //!   pair is freed when both sides are closed.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use crate::errno::*;
@@ -28,6 +28,7 @@ use crate::files::ev;
 use crate::linux::{Host, Id, Linux, Obj};
 use crate::mm::UserSpace;
 use crate::tty::{TTY_BUF, Term, Tty, Winsize};
+use crate::waitq::{Edge, Waitq};
 
 /// Pairs that can exist at once.
 pub const MAX_PTYS: u32 = 64;
@@ -41,7 +42,9 @@ pub(crate) struct Pair {
     /// Slave output and echo, for the master to read.
     out: VecDeque<u8>,
     /// Master readers, and master writers waiting for room.
-    master_waiters: BTreeSet<Id>,
+    /// Read edges: slave output (and echo); write edges: room in the
+    /// slave's input.
+    master_wq: Waitq,
     locked: bool,
     /// The master description is open.
     master: bool,
@@ -89,7 +92,7 @@ impl<S: UserSpace> Linux<S> {
         let pair = Pair {
             tty,
             out: VecDeque::new(),
-            master_waiters: BTreeSet::new(),
+            master_wq: Waitq::default(),
             locked: true,
             master: true,
             slaves: 0,
@@ -122,11 +125,11 @@ impl<S: UserSpace> Linux<S> {
             // Hang-up: slave readers see end of file, writers EIO.
             p.master = false;
             p.tty.attached = false;
-            woken.extend(core::mem::take(&mut p.tty.waiters));
+            woken.extend(p.tty.wq.wake(Edge::Both));
         } else {
             p.slaves -= 1;
             if p.slaves == 0 {
-                woken.extend(core::mem::take(&mut p.master_waiters));
+                woken.extend(p.master_wq.wake(Edge::Both));
             }
         }
         let free = !p.master && p.slaves == 0;
@@ -139,19 +142,25 @@ impl<S: UserSpace> Linux<S> {
         self.wake_all(woken);
     }
 
-    /// Wake whoever waits on pair `n`'s master side.
-    pub(crate) fn pty_wake_master(&mut self, n: u32) {
+    /// Wake whoever waits on pair `n`'s master side (`edge`: what changed
+    /// for it).
+    pub(crate) fn pty_wake_master(&mut self, n: u32, edge: Edge) {
         if let Some(p) = self.ptys.pairs.get_mut(&n) {
-            let w: Vec<Id> = core::mem::take(&mut p.master_waiters).into_iter().collect();
+            let w = p.master_wq.wake(edge);
             self.wake_all(w);
         }
     }
 
-    fn pty_wake_slave(&mut self, n: u32) {
+    fn pty_wake_slave(&mut self, n: u32, edge: Edge) {
         if let Some(p) = self.ptys.pairs.get_mut(&n) {
-            let w: Vec<Id> = core::mem::take(&mut p.tty.waiters).into_iter().collect();
+            let w = p.tty.wq.wake(edge);
             self.wake_all(w);
         }
+    }
+
+    /// Read and write edges of a master or slave description (`EPOLLET`).
+    pub(crate) fn pty_edges(&self, (n, master): (u32, bool)) -> (u64, u64) {
+        self.ptys.pairs.get(&n).map_or((0, 0), |p| if master { p.master_wq.seq() } else { p.tty.wq.seq() })
     }
 
     /// Read from a master (slave output and echo) or a slave (its input).
@@ -178,7 +187,7 @@ impl<S: UserSpace> Linux<S> {
             if nonblock {
                 return Err(EAGAIN);
             }
-            p.master_waiters.insert(tid);
+            p.master_wq.wait(tid);
             return Ok(None);
         }
         let data: Vec<u8> = p.out.iter().take(room).copied().collect();
@@ -187,7 +196,7 @@ impl<S: UserSpace> Linux<S> {
             p.out.drain(..k);
         }
         // Room for the slave's writers.
-        self.pty_wake_slave(n);
+        self.pty_wake_slave(n, Edge::Write);
         Ok(Some(k))
     }
 
@@ -214,7 +223,7 @@ impl<S: UserSpace> Linux<S> {
                 if nonblock {
                     return Err(EAGAIN);
                 }
-                p.master_waiters.insert(tid);
+                p.master_wq.wait(tid);
                 return Ok(None);
             }
             let data = self.gather(tid, iov, len)?;
@@ -233,10 +242,11 @@ impl<S: UserSpace> Linux<S> {
             }
             let (input, output, fg) = (!p.tty.ready.is_empty(), !p.out.is_empty(), p.tty.fg);
             if input {
-                self.pty_wake_slave(n);
+                self.pty_wake_slave(n, Edge::Read);
             }
             if output {
-                self.pty_wake_master(n);
+                // Echo for the master to read.
+                self.pty_wake_master(n, Edge::Read);
             }
             for signo in fed.signals() {
                 self.signal_group(host, fg, signo);
@@ -251,7 +261,7 @@ impl<S: UserSpace> Linux<S> {
             if nonblock {
                 return Err(EAGAIN);
             }
-            p.tty.waiters.insert(tid);
+            p.tty.wq.wait(tid);
             return Ok(None);
         }
         let data = self.gather(tid, iov, len.min(room))?;
@@ -274,10 +284,10 @@ impl<S: UserSpace> Linux<S> {
             if nonblock {
                 return Err(EAGAIN);
             }
-            p.tty.waiters.insert(tid);
+            p.tty.wq.wait(tid);
             return Ok(None);
         }
-        self.pty_wake_master(n);
+        self.pty_wake_master(n, Edge::Read);
         Ok(Some(used))
     }
 
@@ -303,9 +313,9 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn pty_wait(&mut self, tid: Id, (n, master): (u32, bool)) {
         if let Some(p) = self.ptys.pairs.get_mut(&n) {
             if master {
-                p.master_waiters.insert(tid);
+                p.master_wq.wait(tid);
             } else {
-                p.tty.waiters.insert(tid);
+                p.tty.wq.wait(tid);
             }
         }
     }

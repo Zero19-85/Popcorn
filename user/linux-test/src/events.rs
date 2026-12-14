@@ -1,10 +1,12 @@
 //! `eventfd` and `timerfd` from Ring 3 (suite tests `eventfd`, `timerfd`):
 //! the waker an event loop such as mio/tokio builds on an eventfd, and a
-//! periodic timer joined to an epoll set. Also `stack-overflow`: Rust's own
+//! periodic timer joined to an epoll set. `epoll`: wake-ups on
+//! `EPOLL_CTL_ADD` from another thread, `EPOLLET` edges, interest dropped
+//! with the description's close (issue #22). Also `stack-overflow`: Rust's own
 //! SIGSEGV handler reports a thread that overflowed its stack (a fault
 //! signal delivered on the alternate stack).
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -140,6 +142,90 @@ pub fn t_timerfd() -> Outcome {
     Ok(format!(
         "periodic 10 ms: {total} expirations in {} ms over {wakes} epoll wake-ups; one-shot fired once",
         elapsed.as_millis()
+    ))
+}
+
+/// `epoll_wait(ep, 8 events, ms)`: the user data reported.
+fn wait_ms(ep: &OwnedFd, ms: i64) -> Result<Vec<u64>, String> {
+    let mut events = Vec::with_capacity(8);
+    let t = Timespec { tv_sec: ms / 1000, tv_nsec: (ms % 1000) * 1_000_000 };
+    io("epoll_wait", epoll::wait(ep, rustix::buffer::spare_capacity(&mut events), Some(&t)))?;
+    Ok(events.iter().map(|e| e.data.u64()).collect())
+}
+
+fn thread_cpu() -> Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+/// Issue #22 from Ring 3: a thread blocked in `epoll_wait` is woken by
+/// another thread's `EPOLL_CTL_ADD` of a descriptor that is readable
+/// already, and by a later write to one that was not; `EPOLLET` reports a
+/// waker 1, 0, 1 and an idle event loop with an undrained ET waker sleeps
+/// instead of spinning; a closed descriptor's number can be added again.
+pub fn t_epoll() -> Outcome {
+    let ep = io("epoll_create1", epoll::create(epoll::CreateFlags::CLOEXEC))?;
+    // ADD from another thread while this one is blocked.
+    let ready = io("eventfd", eventfd(1, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK))?;
+    let (rd, wr) = io("pipe", rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC))?;
+    let (add_lat, write_lat) = thread::scope(|sc| -> Result<(Duration, Duration), String> {
+        let other = sc.spawn(|| -> Result<(Instant, Instant), String> {
+            thread::sleep(Duration::from_millis(30));
+            let added = Instant::now();
+            // ONESHOT: reported once, so the next wait blocks again.
+            let once = epoll::EventFlags::IN | epoll::EventFlags::ONESHOT;
+            io("epoll_ctl", epoll::add(&ep, &ready, epoll::EventData::new_u64(1), once))?;
+            thread::sleep(Duration::from_millis(30));
+            io("epoll_ctl", epoll::delete(&ep, &ready))?;
+            io("epoll_ctl", epoll::add(&ep, &rd, epoll::EventData::new_u64(2), epoll::EventFlags::IN))?;
+            thread::sleep(Duration::from_millis(30));
+            let written = Instant::now();
+            io("write", rustix::io::write(&wr, b"x"))?;
+            Ok((added, written))
+        });
+        check!(wait_one(&ep)? == 1, "the ADDed readable eventfd was not reported");
+        let woke_add = Instant::now();
+        check!(wait_one(&ep)? == 2, "the pipe ADDed while blocked was not reported");
+        let woke_write = Instant::now();
+        let (added, written) = io("join", other.join().map_err(|_| "the ctl thread panicked"))??;
+        Ok((woke_add.saturating_duration_since(added), woke_write.saturating_duration_since(written)))
+    })?;
+    check!(add_lat < 2 * TICK, "the ADD woke the waiter after {add_lat:?}");
+    check!(write_lat < 2 * TICK, "the write woke the waiter after {write_lat:?}");
+    io("epoll_ctl", epoll::delete(&ep, &rd))?;
+    // EPOLLET: 1, 0, 1 on an eventfd that is never drained.
+    let waker = io("eventfd", eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK))?;
+    let et = epoll::EventFlags::IN | epoll::EventFlags::ET;
+    io("epoll_ctl", epoll::add(&ep, &waker, epoll::EventData::new_u64(3), et))?;
+    let mut seq = Vec::new();
+    for _ in 0..2 {
+        io("write", write_u64(&waker, 1))?;
+        seq.push(wait_ms(&ep, 0)?.len());
+        seq.push(wait_ms(&ep, 0)?.len());
+    }
+    check!(seq == [1, 0, 1, 0], "EPOLLET reported {seq:?}, not [1, 0, 1, 0]");
+    // An idle loop with the undrained ET waker sleeps out its timeout.
+    let (cpu, start) = (thread_cpu(), Instant::now());
+    let got = wait_ms(&ep, 300)?;
+    let (cpu, idle) = (thread_cpu().saturating_sub(cpu), start.elapsed());
+    check!(got.is_empty(), "an idle ET wait reported {got:?}");
+    check!(idle >= Duration::from_millis(290), "an idle ET wait returned after {idle:?}");
+    check!(cpu < Duration::from_millis(30), "an idle 300 ms ET wait used {cpu:?} of CPU");
+    // close() without DEL: the number comes back for a new description.
+    let number = rd.as_raw_fd();
+    drop(rd);
+    let reused = io("eventfd", eventfd(1, EventfdFlags::CLOEXEC))?;
+    check!(reused.as_raw_fd() == number, "fd {} instead of the closed {number}", reused.as_raw_fd());
+    io("epoll_ctl", epoll::add(&ep, &reused, epoll::EventData::new_u64(4), epoll::EventFlags::IN))
+        .map_err(|e| format!("re-adding a closed descriptor's number: {e}"))?;
+    let got = wait_ms(&ep, 0)?;
+    check!(got == [4], "after reuse epoll reported {got:?}");
+    Ok(format!(
+        "ADD woke a blocked waiter in {} us, a later write in {} us; EPOLLET 1,0,1,0; idle ET wait {} ms on {} us of CPU; closed fd re-added",
+        add_lat.as_micros(),
+        write_lat.as_micros(),
+        idle.as_millis(),
+        cpu.as_micros()
     ))
 }
 

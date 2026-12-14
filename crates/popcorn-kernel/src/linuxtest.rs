@@ -335,9 +335,13 @@ pub fn run() {
     run_init(2);
     let second = usage();
     let snap = linux::snapshot().expect("personality");
-    assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: personality residue");
+    assert_eq!(
+        (snap.processes, snap.threads, snap.residue, snap.epolls),
+        (0, 0, (0, 0, 0), 0),
+        "selftest: personality residue"
+    );
     kprintln!(
-        "selftest: linux teardown: 0 processes, 0 threads, 0 open files, 0 pipes, 0 address spaces; frames owned {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, personality caps {} -> {}, kernel threads {} -> {}",
+        "selftest: linux teardown: 0 processes, 0 threads, 0 open files, 0 pipes, 0 address spaces, 0 epoll watches; frames owned {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, personality caps {} -> {}, kernel threads {} -> {}",
         first.owned_frames,
         second.owned_frames,
         first.page_tables,
@@ -410,7 +414,11 @@ pub fn ramroot() {
     ramroot_run(3);
     let third = usage();
     let snap = linux::snapshot().expect("personality");
-    assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: personality residue");
+    assert_eq!(
+        (snap.processes, snap.threads, snap.residue, snap.epolls),
+        (0, 0, (0, 0, 0), 0),
+        "selftest: personality residue"
+    );
     kprintln!(
         "selftest: ramroot counts: frames {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, caps {} -> {}, threads {} -> {}",
         second.owned_frames,

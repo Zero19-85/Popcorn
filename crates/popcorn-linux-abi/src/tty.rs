@@ -8,12 +8,13 @@
 //! `getsid`, `setpgid`, `getpgid`, `TIOCSCTTY`, `/dev/tty`) and signals sent
 //! to processes and groups (`kill`).
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::errno::*;
 use crate::linux::{Host, Id, Linux, Ret, SysResult};
 use crate::mm::UserSpace;
+use crate::waitq::Edge;
 
 /// Bytes a terminal holds (typed but unread).
 pub const TTY_BUF: usize = 4096;
@@ -109,8 +110,8 @@ pub(crate) struct Tty {
     /// an end-of-file mark (`^D` on an empty line).
     pub(crate) ready: VecDeque<Vec<u8>>,
     /// Threads waiting for this terminal (to read; on a pty slave also for
-    /// room to write).
-    pub(crate) waiters: BTreeSet<Id>,
+    /// room to write). Read edges: input; write edges (a pty slave): room.
+    pub(crate) wq: crate::waitq::Waitq,
     /// Foreground process group (0: none set; then `^C` reaches nobody).
     pub(crate) fg: Id,
     /// `struct winsize`: rows, columns, width and height in pixels.
@@ -335,7 +336,7 @@ impl<S: UserSpace> Linux<S> {
             if nonblock {
                 return Err(EAGAIN);
             }
-            tty.waiters.insert(tid);
+            tty.wq.wait(tid);
             return Ok(None);
         };
         if front.is_empty() {
@@ -355,7 +356,7 @@ impl<S: UserSpace> Linux<S> {
         }
         if let Term::Pty(n) = t {
             // Room for the master's writer.
-            self.pty_wake_master(n);
+            self.pty_wake_master(n, Edge::Write);
         }
         Ok(Some(n))
     }

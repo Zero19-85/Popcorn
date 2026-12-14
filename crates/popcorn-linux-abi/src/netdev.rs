@@ -49,7 +49,7 @@
 //!
 //! The complete Ring-3 ABI is `docs/abi/popcorn-net.md`.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use popcorn_gpu::Memory;
@@ -59,6 +59,7 @@ use crate::files::{ev, o};
 use crate::jobs::{HostJob, HostVal};
 use crate::linux::{Host, Id, Linux, Obj, Ret, SysResult};
 use crate::mm::{Prot, UserSpace};
+use crate::waitq::{Edge, Waitq};
 
 /// `mmap` offset of the ring.
 pub const RING_OFFSET: u64 = 0;
@@ -346,7 +347,8 @@ pub(crate) struct Lane<M> {
     agent: popcorn_agent::AgentId,
     owner: Id,
     lane: NetLane<M>,
-    waiters: BTreeSet<Id>,
+    /// Both edges on every mesh round that touched lanes.
+    wq: Waitq,
 }
 
 /// Ring-3 lanes by id.
@@ -445,7 +447,7 @@ impl<S: UserSpace> Linux<S> {
                 // After the last job: commit.
                 let id = self.alloc_obj();
                 let stream = lane.stream;
-                self.net.lanes.insert(id, Lane { agent, owner: pid, lane, waiters: BTreeSet::new() });
+                self.net.lanes.insert(id, Lane { agent, owner: pid, lane, wq: Waitq::default() });
                 let f = self.new_file(Obj::NetLane(id), o::RDWR);
                 match self.install(pid, f, true, 0) {
                     Ok(fd) => Ok(Ret::Val(i64::from(fd))),
@@ -617,7 +619,7 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn close_netlane(&mut self, id: u64) {
         if let Some(l) = self.net.lanes.remove(&id) {
             self.deferred.close.push(crate::jobs::Close::Net { agent: l.agent, stream: l.lane.stream });
-            let w: Vec<Id> = l.waiters.into_iter().collect();
+            let w = l.wq.into_waiters();
             self.wake_all(w);
         }
     }
@@ -628,9 +630,13 @@ impl<S: UserSpace> Linux<S> {
         (if cq > 0 { ev::IN } else { 0 }) | (if sq > 0 { ev::OUT } else { 0 })
     }
 
+    pub(crate) fn netlane_edges(&self, id: u64) -> (u64, u64) {
+        self.net.lanes.get(&id).map_or((0, 0), |l| l.wq.seq())
+    }
+
     pub(crate) fn netlane_wait(&mut self, tid: Id, id: u64) {
         if let Some(l) = self.net.lanes.get_mut(&id) {
-            l.waiters.insert(tid);
+            l.wq.wait(tid);
         }
     }
 
@@ -640,7 +646,7 @@ impl<S: UserSpace> Linux<S> {
     pub fn net_wake(&mut self) {
         let mut w = Vec::new();
         for l in self.net.lanes.values_mut() {
-            w.extend(core::mem::take(&mut l.waiters));
+            w.extend(l.wq.wake(Edge::Both));
         }
         self.wake_all(w);
     }

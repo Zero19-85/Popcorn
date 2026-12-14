@@ -423,9 +423,9 @@ pub(crate) enum Obj {
         path: String,
         entries: Vec<Dirent>,
     },
-    /// An epoll instance: fd -> (events, data).
+    /// An epoll instance (`epoll.rs`).
     Epoll {
-        interest: BTreeMap<i32, (u32, u64)>,
+        set: crate::epoll::EpollSet,
     },
     /// An open `/dev/nvme-lane` (creates block lanes).
     BlkLanes,
@@ -501,8 +501,9 @@ pub(crate) struct Pipe {
     pub buf: VecDeque<u8>,
     pub readers: usize,
     pub writers: usize,
-    /// Threads waiting for any change.
-    pub waiters: BTreeSet<Id>,
+    /// Threads waiting for any change, and its edges (data written: read
+    /// edge; data read: write edge).
+    pub wq: crate::waitq::Waitq,
 }
 
 /// What a blocked call waits for.
@@ -671,6 +672,9 @@ pub struct Linux<S: UserSpace> {
     pub(crate) mms: BTreeMap<u64, MmSlot<S>>,
     pub(crate) files: BTreeMap<u64, OpenFile>,
     pub(crate) pipes: BTreeMap<u64, Pipe>,
+    /// Watched open file description -> the epoll descriptions watching it
+    /// (their interest goes with the description's last close).
+    pub(crate) epolls: BTreeMap<u64, BTreeSet<u64>>,
     pub(crate) futexes: BTreeMap<(u64, u64), VecDeque<(Id, u32)>>,
     pub(crate) next_id: Id,
     pub(crate) next_obj: u64,
@@ -749,6 +753,7 @@ impl<S: UserSpace> Linux<S> {
             mms: BTreeMap::new(),
             files: BTreeMap::new(),
             pipes: BTreeMap::new(),
+            epolls: BTreeMap::new(),
             futexes: BTreeMap::new(),
             next_id: 1,
             next_obj: 1,

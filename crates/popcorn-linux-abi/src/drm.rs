@@ -92,6 +92,8 @@ pub(crate) struct DrmEvents {
     queue: VecDeque<(u64, [u8; EVENT_BYTES])>,
     /// Per pipe: a flip completes at this time (later flips are `EBUSY`).
     flip_due: [u64; 4],
+    /// Events read so far (for [`edges`](Self::edges)).
+    read: u64,
 }
 
 impl DrmEvents {
@@ -103,6 +105,17 @@ impl DrmEvents {
     /// When the next queued event becomes readable.
     pub(crate) fn next_due(&self) -> Option<u64> {
         self.queue.front().map(|e| e.0)
+    }
+
+    /// When the next queued event after `now` becomes readable.
+    pub(crate) fn next_after(&self, now: u64) -> Option<u64> {
+        self.queue.iter().map(|e| e.0).find(|&due| due > now)
+    }
+
+    /// Read edges at `now` (`EPOLLET`): one per event that has become
+    /// readable, read or not.
+    pub(crate) fn edges(&self, now: u64) -> u64 {
+        self.read.wrapping_add(self.queue.iter().take_while(|e| e.0 <= now).count() as u64)
     }
 
     fn push(&mut self, due: u64, e: [u8; EVENT_BYTES]) -> Result<(), Errno> {
@@ -363,6 +376,7 @@ impl<S: UserSpace> Linux<S> {
         let n = self.scatter(tid, iov, &data)? / EVENT_BYTES;
         if let Some(Obj::Drm { events, .. }) = self.files.get_mut(&file).map(|f| &mut f.obj) {
             events.queue.drain(..n);
+            events.read = events.read.wrapping_add(n as u64);
         }
         Ok(Some(n * EVENT_BYTES))
     }

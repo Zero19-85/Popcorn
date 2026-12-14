@@ -602,7 +602,9 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         with irq/softirq/steal 0, /proc/<pid>/stat 14-17, /proc/loadavg; a reaped
                         child's time moves to the parent's children total at wait4),
                         ~135 syscalls; eventfd.rs (eventfd + timerfd: a counter, timers counted on
-                        demand from the personality's clock); signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
+                        demand from the personality's clock); waitq.rs (Waitq: a readiness source's
+                        blocked threads + read/write edge counters); epoll.rs (interest keyed by
+                        (fd, description), wake-ups on ctl, EPOLLET edges, ONESHOT, EXCLUSIVE); signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
                         prctl, CPU exceptions -> Linux fault signals + si_code), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
                         popcorn-ring), snap.rs (freeze/park threads, capture, restore, fork from a
                         checkpoint), win32.rs (native Win32 fast paths: WIN32_IMPORT / WIN32_CALL syscalls
@@ -827,7 +829,8 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
                                # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
-                               # tty, eventfd + timerfd, fault signals (every vector, si_code, nesting,
+                               # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
+                               # ONESHOT/EXCLUSIVE, interest per open file description), fault signals (every vector, si_code, nesting,
                                # altstack, the kill paths), /sys inventory + /proc/cpuinfo (CPUID decoding,
                                # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link), /dev/popcorn-net lanes, /dev/popcorn-bus +
                                # PR_POPCORN_CAPS + directory snapshots, reboot, ntsync, signals/SUD, lanes, gaming
@@ -874,7 +877,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # refusals, zero-leak accounting, `lxtest cputime`:
                                # a 2 s spin's own ticks vs wall clock and CLOCK_PROCESS_CPUTIME_ID,
                                # /proc/stat sums, per-CPU elapsed, idle other CPUs; the suite's eventfd/
-                               # timerfd wake-ups and a thread stack overflow caught by Rust's SIGSEGV
+                               # timerfd wake-ups, epoll (a cross-thread ADD wakes a blocked waiter, EPOLLET
+                               # 1,0,1,0, an idle ET wait sleeps 300 ms on almost no CPU, a closed fd's
+                               # number re-added; no epoll watch left) and a thread stack overflow caught by Rust's SIGSEGV
                                # handler on its altstack; `nt-test scope` 3 runs with zero leaks, no Ring-3
                                # snapshot or bus state left; `nt-test faults` 3 runs (9 fault signals
                                # handled each, the third leaving every count as the second); `ntbig big`
@@ -1175,6 +1180,24 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   counted on demand from `Linux::now`, and a blocked read, `poll` or `epoll_wait` sleeps until the
   next expiry as its deadline (tick-granular wake-ups, exact counts). A realtime absolute time is
   converted to a monotonic deadline when the timer is set.
+- **epoll** (`linux-abi/epoll.rs`, `waitq.rs`): every readiness source (pipes, AF_UNIX, eventfd,
+  timerfd, the console and pty terminals, evdev readers, mesh lanes, bus descriptions, DRM events)
+  keeps its blocked threads in a `Waitq`, and each wake-up names its edge (`Edge::Read`: data, a
+  connection, a hang-up; `Edge::Write`: room; `Both`), counted per direction (timerfd and DRM
+  edges are counted from the clock: expirations / due events). Interest is keyed by (descriptor,
+  open file description) as Linux keys it by (fd, `struct file`): a `dup` or a fork's copy keeps
+  an entry reporting after its number is closed, the entry goes with the description's **last**
+  close (`Linux::epolls`, the reverse index `put_file` follows), and a reused number adds again
+  without `EEXIST`. A blocked `epoll_wait` waits on every enabled entry's object *and* on the
+  instance, so `EPOLL_CTL_ADD` / `MOD` from another thread wakes it (an object that is ready
+  already makes no wake-up of its own). `EPOLLET` reports an entry again only when the edge counter
+  of a ready direction it watches moved since it last reported (`ADD`/`MOD` re-arm); `ERR | HUP`
+  are always watched; `ONESHOT` keeps only the flag bits after firing until `MOD`; `EXCLUSIVE` is
+  accepted on `ADD` with Linux's checks (every waiter is still woken) and `EINVAL` on `MOD` (also
+  of an exclusive entry); `EPOLLWAKEUP` is dropped. A timed source's deadline is its next *future*
+  expiry (`timed_deadline`), so an ET entry that reported a due event sleeps. A nested epoll is
+  never reported (readiness 0). `Linux::epoll_residue()` must be 0 once every process is gone (the
+  kernel snapshot's `epolls`, checked by the linux, ramroot and desktop self-tests).
 - **`/sys` and `/proc/cpuinfo`** (`linux-abi/sysfs.rs`): a read-only, Linux-compatible view of
   the kernel's `Inventory` (a snapshot handed over at boot, formatted under `LINUX` without any
   kernel mutex; only a NIC's live link state is a job).

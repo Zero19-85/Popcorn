@@ -39,7 +39,7 @@
 //! never while a sealed enclave session holds the input focus (the
 //! attestation service's rule: sealed input reaches only the enclave).
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use popcorn_agent::Object;
@@ -51,6 +51,7 @@ use crate::linux::{Host, Id, Linux, Obj, Ret, SysResult};
 use crate::mm::UserSpace;
 pub use crate::tty::TTY_BUF;
 use crate::tty::{Term, Tty, Winsize};
+use crate::waitq::{Edge, Waitq};
 
 /// Events one description queues.
 pub const QUEUE: usize = 1024;
@@ -88,14 +89,15 @@ pub mod code {
 pub(crate) struct Reader {
     pub(crate) dev: u8,
     queue: VecDeque<[u8; EVENT]>,
-    waiters: BTreeSet<Id>,
+    /// Read edges: events queued.
+    pub(crate) wq: Waitq,
     /// `EVIOCSCLOCKID`: monotonic timestamps instead of realtime.
     monotonic: bool,
 }
 
 impl Reader {
     fn new(dev: u8) -> Self {
-        Self { dev, queue: VecDeque::new(), waiters: BTreeSet::new(), monotonic: false }
+        Self { dev, queue: VecDeque::new(), wq: Waitq::default(), monotonic: false }
     }
 }
 
@@ -215,7 +217,7 @@ impl<S: UserSpace> Linux<S> {
             } else {
                 r.queue.push_back(encode(if r.monotonic { mono } else { real }, ty, code, value));
             }
-            woken.extend(core::mem::take(&mut r.waiters));
+            woken.extend(r.wq.wake(Edge::Read));
         }
         self.wake_all(woken);
     }
@@ -236,7 +238,7 @@ impl<S: UserSpace> Linux<S> {
         // Readers wake once there is something to read (a whole line in
         // canonical mode).
         if !self.input.tty.ready.is_empty() {
-            let w: Vec<Id> = core::mem::take(&mut self.input.tty.waiters).into_iter().collect();
+            let w = self.input.tty.wq.wake(Edge::Read);
             self.wake_all(w);
         }
         let fg = self.input.tty.fg;
@@ -270,7 +272,7 @@ impl<S: UserSpace> Linux<S> {
             if nonblock {
                 return Err(EAGAIN);
             }
-            r.waiters.insert(tid);
+            r.wq.wait(tid);
             return Ok(None);
         }
         let n = (room / EVENT).min(r.queue.len());
@@ -292,7 +294,7 @@ impl<S: UserSpace> Linux<S> {
 
     pub(crate) fn input_wait(&mut self, tid: Id, file: u64) {
         if let Some(Obj::Input(r)) = self.files.get_mut(&file).map(|f| &mut f.obj) {
-            r.waiters.insert(tid);
+            r.wq.wait(tid);
         }
     }
 
@@ -395,7 +397,7 @@ impl<S: UserSpace> Linux<S> {
     }
 
     pub(crate) fn tty_wait(&mut self, tid: Id) {
-        self.input.tty.waiters.insert(tid);
+        self.input.tty.wq.wait(tid);
     }
 
     /// Bytes ready to read (`FIONREAD`).

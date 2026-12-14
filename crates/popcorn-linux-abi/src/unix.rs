@@ -40,7 +40,7 @@
 //! `SO_PEERCRED` reports the peer process (uid/gid 0); other socket options
 //! are accepted and ignored or answered with their fixed values.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use popcorn_cap::Rights;
@@ -51,6 +51,7 @@ use crate::jobs::{FsJob, FsVal};
 use crate::linux::{Host, Id, Linux, Obj, Pending, Ret, SysResult, Wait};
 use crate::mm::UserSpace;
 use crate::vfs::{self, Route};
+use crate::waitq::{Edge, Waitq};
 
 /// `AF_UNIX`.
 pub const AF_UNIX: u64 = 1;
@@ -141,8 +142,10 @@ pub(crate) struct Sock {
     rx: VecDeque<Msg>,
     rx_bytes: usize,
     /// Threads waiting for any change of this socket (readers, writers
-    /// blocked on this queue, pollers, acceptors).
-    waiters: BTreeSet<Id>,
+    /// blocked on this queue, pollers, acceptors). Read edges: data, a
+    /// connection or a hang-up for this socket; write edges: room in its
+    /// queue (for whoever writes into it).
+    wq: Waitq,
     /// Process that created it, and its peer's (`SO_PEERCRED`).
     owner: Id,
     peer_pid: Id,
@@ -168,7 +171,7 @@ impl Sock {
             shut_wr: false,
             rx: VecDeque::new(),
             rx_bytes: 0,
-            waiters: BTreeSet::new(),
+            wq: Waitq::default(),
             owner,
             peer_pid: 0,
             dgram_peer: None,
@@ -265,9 +268,9 @@ impl<S: UserSpace> Linux<S> {
         self.unix.socks.get_mut(&id).ok_or(EBADF)
     }
 
-    fn wake_sock(&mut self, id: u64) {
+    fn wake_sock(&mut self, id: u64, edge: Edge) {
         if let Some(s) = self.unix.socks.get_mut(&id) {
-            let w: Vec<Id> = core::mem::take(&mut s.waiters).into_iter().collect();
+            let w = s.wq.wake(edge);
             self.wake_all(w);
         }
     }
@@ -514,7 +517,7 @@ impl<S: UserSpace> Linux<S> {
         if let Some(Sock { state: State::Listening { queue, .. }, .. }) = self.unix.socks.get_mut(&target) {
             queue.push_back(server);
         }
-        self.wake_sock(target);
+        self.wake_sock(target, Edge::Read);
         Ok(Ret::Val(0))
     }
 
@@ -538,7 +541,7 @@ impl<S: UserSpace> Linux<S> {
             if nonblock {
                 return Err(EAGAIN);
             }
-            self.sock_mut(id)?.waiters.insert(tid);
+            self.sock_mut(id)?.wq.wait(tid);
             return Ok(Ret::Block(Pending { nr: n, deadline: None, wait: Wait::Other }));
         };
         let peer_name = match self.sock(server)?.state {
@@ -591,8 +594,8 @@ impl<S: UserSpace> Linux<S> {
                 p.peer_shut_wr = true;
             }
         }
-        self.wake_sock(id);
-        self.wake_sock(peer);
+        self.wake_sock(id, Edge::Both);
+        self.wake_sock(peer, Edge::Both);
         Ok(Ret::Val(0))
     }
 
@@ -823,7 +826,7 @@ impl<S: UserSpace> Linux<S> {
                 if nonblock {
                     return Err(EAGAIN);
                 }
-                self.sock_mut(peer)?.waiters.insert(tid);
+                self.sock_mut(peer)?.wq.wait(tid);
                 return Ok(None);
             }
             (peer, take)
@@ -849,7 +852,7 @@ impl<S: UserSpace> Linux<S> {
                 if nonblock {
                     return Err(EAGAIN);
                 }
-                self.sock_mut(target)?.waiters.insert(tid);
+                self.sock_mut(target)?.wq.wait(tid);
                 return Ok(None);
             }
             (target, len)
@@ -865,7 +868,7 @@ impl<S: UserSpace> Linux<S> {
         let t = self.sock_mut(target)?;
         t.rx_bytes += n;
         t.rx.push_back(Msg { data, fds, from });
-        self.wake_sock(target);
+        self.wake_sock(target, Edge::Read);
         Ok(Some(n))
     }
 
@@ -898,7 +901,7 @@ impl<S: UserSpace> Linux<S> {
             if nonblock {
                 return Err(EAGAIN);
             }
-            self.sock_mut(id)?.waiters.insert(tid);
+            self.sock_mut(id)?.wq.wait(tid);
             return Ok(None);
         }
         let mut out = Vec::new();
@@ -960,7 +963,7 @@ impl<S: UserSpace> Linux<S> {
             fds.append(&mut m.fds);
         }
         // Writers blocked on this queue may go on.
-        self.wake_sock(id);
+        self.wake_sock(id, Edge::Write);
         Ok(Some(Received { n, full: if stream { n } else { consumed_bytes }, flags: out_flags, from, fds }))
     }
 
@@ -1064,7 +1067,7 @@ impl<S: UserSpace> Linux<S> {
                     p.peer_gone = true;
                     p.peer_shut_wr = true;
                 }
-                self.wake_sock(peer);
+                self.wake_sock(peer, Edge::Both);
             }
             State::Idle => {}
         }
@@ -1074,7 +1077,7 @@ impl<S: UserSpace> Linux<S> {
                 self.put_file(host, f);
             }
         }
-        let w: Vec<Id> = s.waiters.into_iter().collect();
+        let w = s.wq.into_waiters();
         self.wake_all(w);
         // Connections never accepted: their clients see the peer gone.
         for q in doomed {
@@ -1119,12 +1122,21 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
+    /// Read and write edges of socket `id` (`EPOLLET`): its own, plus the
+    /// write edges of the queue it writes into (its peer's).
+    pub(crate) fn sock_edges(&self, id: u64) -> (u64, u64) {
+        let Some(s) = self.unix.socks.get(&id) else { return (0, 0) };
+        let (r, w) = s.wq.seq();
+        let peer = s.peer().or(s.dgram_peer).and_then(|p| self.unix.socks.get(&p)).map_or(0, |p| p.wq.seq().1);
+        (r, w.wrapping_add(peer))
+    }
+
     /// Register `tid` on socket `id` (and its peer, whose queue it writes).
     pub(crate) fn sock_wait(&mut self, tid: Id, id: u64) {
         let peer = self.unix.socks.get(&id).and_then(|s| s.peer().or(s.dgram_peer));
         for x in [Some(id), peer].into_iter().flatten() {
             if let Some(s) = self.unix.socks.get_mut(&x) {
-                s.waiters.insert(tid);
+                s.wq.wait(tid);
             }
         }
     }

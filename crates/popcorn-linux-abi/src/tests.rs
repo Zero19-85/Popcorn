@@ -665,6 +665,7 @@ impl World {
         assert_eq!(self.l.shm_residue(), (0, 0), "shared objects, pages");
         assert_eq!(self.l.net_residue(), 0, "Ring-3 mesh lanes");
         assert_eq!(self.l.pty_residue(), 0, "pseudo-terminal pairs");
+        assert_eq!(self.l.epoll_residue(), 0, "epoll interest in closed descriptions");
         assert_eq!(self.l.bus_residue(), (0, 0, 0), "bus descriptors, served intents, calls");
         assert_eq!(self.h.bus.schema_count(), 1, "only the kernel's sys.status is registered");
         assert!(self.h.net.is_empty(), "mesh streams left open");
@@ -3583,6 +3584,9 @@ mod scope;
 
 #[path = "tests_eventfd.rs"]
 mod eventfd;
+
+#[path = "tests_epoll.rs"]
+mod epoll;
 
 #[path = "tests_faults.rs"]
 mod faults;

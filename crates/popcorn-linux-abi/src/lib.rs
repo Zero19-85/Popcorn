@@ -51,6 +51,7 @@ pub mod caps;
 pub mod dirsnap;
 pub mod drm;
 pub mod elf;
+mod epoll;
 pub mod errno;
 mod eventfd;
 mod files;
@@ -74,6 +75,7 @@ pub mod sysfs;
 pub mod tty;
 pub mod unix;
 pub mod vfs;
+mod waitq;
 pub mod win32;
 
 #[cfg(test)]

@@ -556,6 +556,8 @@ pub struct Snapshot {
     pub net_lanes: usize,
     /// Pseudo-terminal pairs.
     pub ptys: usize,
+    /// epoll interest left in closed descriptions ((watched, epoll) pairs).
+    pub epolls: usize,
     /// File backings still held (program images, file mappings).
     pub backings: usize,
     /// `/dev/popcorn-bus` (descriptors, served intents, calls).
@@ -579,6 +581,7 @@ pub fn snapshot() -> Option<Snapshot> {
         shm: l.shm_residue(),
         net_lanes: l.net_residue(),
         ptys: l.pty_residue(),
+        epolls: l.epoll_residue(),
         backings: l.backing_residue(),
         bus: l.bus_residue(),
     })

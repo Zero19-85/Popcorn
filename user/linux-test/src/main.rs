@@ -418,6 +418,7 @@ fn suite() -> i32 {
         ("time", t_time),
         ("eventfd", events::t_eventfd),
         ("timerfd", events::t_timerfd),
+        ("epoll", events::t_epoll),
         ("stack-overflow", events::t_overflow),
     ];
     println!("suite: pid {}, {} tests", process::id(), tests.len());
