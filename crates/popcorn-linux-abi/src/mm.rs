@@ -750,43 +750,51 @@ impl<S: UserSpace> Mm<S> {
     }
 
     /// Fill the read-only pages of `[start, end)` that `backing` holds the
-    /// bytes of now, from `chunk(c)` (the file's [`CHUNK`] `c`, as `execve`
-    /// just read and measured it: no job, no second read of the volume).
-    /// They become clean pages like those of a demand fill, with their
-    /// area's permissions. Best effort: a page that cannot be installed (no
-    /// memory, [`MAX_CLEAN`]) or a chunk `chunk` does not have ends it, and
-    /// what is left is filled on demand (never marked failed). Returns the
-    /// pages installed.
-    pub fn prefill<'a>(
+    /// bytes of now, `read(off, out)` copying the file's bytes at `off` (as
+    /// `execve` just read and measured them: no job, no second read of the
+    /// volume). They become clean pages like those of a demand fill, with
+    /// their area's permissions. Each page is composed in one reused 4 KiB
+    /// buffer: no large temporary allocation (a freed heap run of 64 KiB or
+    /// more is unmapped at once, a TLB shootdown on every CPU). Best effort:
+    /// a page that cannot be installed (no memory, [`MAX_CLEAN`]) or whose
+    /// bytes `read` does not have ends it, and what is left is filled on
+    /// demand (never marked failed). Returns the pages installed.
+    pub fn prefill(
         &mut self,
         start: u64,
         end: u64,
         backing: &Arc<Backing>,
-        chunk: impl Fn(u64) -> Option<&'a [u8]>,
+        read: impl Fn(u64, &mut [u8]) -> bool,
     ) -> usize {
         let mut installed = 0;
-        let mut from = page_down(start);
-        while let Some(req) = self.unfilled_in(from, end, Some(backing.obj)) {
-            if req.handle != backing.handle {
-                break;
-            }
-            let Ok(data) = req.compose(|c| chunk(c).map(<[u8]>::to_vec).ok_or(EIO)) else { break };
-            for (i, (va, _)) in req.pages.iter().enumerate() {
-                let prot = match self.vma(*va) {
-                    Some((_, v)) => v.prot,
-                    None => return installed,
-                };
-                // Writable pages hold their bytes already; PROT_NONE ones
-                // are left to a later fill.
-                if prot.readable() && !prot.contains(Prot::WRITE) {
-                    if self.populate_clean(*va, prot, &data[i * PAGE as usize..][..PAGE as usize]).is_err() {
+        let mut buf = alloc::vec![0u8; PAGE as usize];
+        let mut page = page_down(start);
+        while page < end {
+            let unfilled =
+                !self.mapped.contains_key(&page) && !self.parked.contains_key(&page) && !self.failed.contains(&page);
+            // Writable pages hold their bytes already; PROT_NONE ones are
+            // left to a later fill.
+            let prot = self.vma(page).map(|(_, v)| v.prot).filter(|p| p.readable() && !p.contains(Prot::WRITE));
+            if unfilled
+                && let Some(prot) = prot
+                && let Some((b, parts)) = self.parts(page)
+                && Arc::ptr_eq(&b, backing)
+            {
+                // The rest of the page (past a segment's file bytes) is zero.
+                buf.fill(0);
+                for (dst, off, len) in parts {
+                    let to = usize::from(dst);
+                    if !read(off, &mut buf[to..to + usize::from(len)]) {
                         return installed;
                     }
-                    installed += 1;
-                    self.prefilled += 1;
                 }
+                if self.populate_clean(page, prot, &buf).is_err() {
+                    return installed;
+                }
+                installed += 1;
+                self.prefilled += 1;
             }
-            from = req.pages.last().map_or(end, |(va, _)| va + PAGE);
+            page += PAGE;
         }
         installed
     }

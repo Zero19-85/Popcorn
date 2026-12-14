@@ -925,7 +925,6 @@ const STREAM: usize = 1 << 20;
 /// them on demand: a small program is read once, not twice. Larger ones
 /// stay demand-paged (their pages are only filled where they are touched).
 pub const PREFILL_MAX: u64 = 2 << 20;
-const _: () = assert!((STREAM as u64).is_multiple_of(CHUNK), "a chunk never spans two stream reads");
 
 /// A program read for loading: its backing, its SHA-256 and, for a program
 /// of at most [`PREFILL_MAX`] bytes, the bytes read (one buffer per
@@ -937,13 +936,23 @@ struct Streamed {
 }
 
 impl Streamed {
-    /// The file's [`CHUNK`] `c`, if the bytes were kept.
-    fn chunk(&self, c: u64) -> Option<&[u8]> {
-        let bytes = self.bytes.as_ref()?;
-        let at = c.checked_mul(CHUNK)?;
-        let buf = bytes.get((at / STREAM as u64) as usize)?;
-        let lo = (at % STREAM as u64) as usize;
-        buf.get(lo..(lo + CHUNK as usize).min(buf.len()))
+    /// Copy the file's bytes at `off` into `out` (across stream buffers),
+    /// if they were kept and the file has them all.
+    fn read_at(&self, mut off: u64, out: &mut [u8]) -> bool {
+        let Some(bytes) = self.bytes.as_ref() else { return false };
+        let mut done = 0;
+        while done < out.len() {
+            let Some(buf) = bytes.get((off / STREAM as u64) as usize) else { return false };
+            let lo = (off % STREAM as u64) as usize;
+            let n = buf.len().saturating_sub(lo).min(out.len() - done);
+            if n == 0 {
+                return false;
+            }
+            out[done..done + n].copy_from_slice(&buf[lo..lo + n]);
+            done += n;
+            off += n as u64;
+        }
+        true
     }
 
     /// Back `img`'s segments with this program and, if its bytes were kept,
@@ -952,7 +961,7 @@ impl Streamed {
         mm.back_segments(img, &self.backing);
         if self.bytes.is_some() {
             let start = img.segments.iter().map(|s| s.vaddr).min().unwrap_or(0);
-            mm.prefill(start, img.end(), &self.backing, |c| self.chunk(c));
+            mm.prefill(start, img.end(), &self.backing, |off, out| self.read_at(off, out));
         }
     }
 }
@@ -1536,5 +1545,29 @@ impl<S: UserSpace> Linux<S> {
     /// Teardown queued since the last call (run it with the lock dropped).
     pub fn take_deferred(&mut self) -> Deferred<S> {
         core::mem::take(&mut self.deferred)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_program_bytes_read_across_stream_buffers() {
+        let file: Vec<u8> = (0..STREAM as u64 + 5000).map(|i| (i % 253) as u8).collect();
+        let bytes: Vec<Vec<u8>> = file.chunks(STREAM).map(<[u8]>::to_vec).collect();
+        let s = Streamed { backing: Arc::new(crate::mm::test_backing(&file)), digest: [0; 32], bytes: Some(bytes) };
+        // A read that straddles the first and second 1 MiB buffer.
+        let mut out = alloc::vec![0u8; 300];
+        let at = STREAM as u64 - 100;
+        assert!(s.read_at(at, &mut out));
+        assert_eq!(out, file[at as usize..at as usize + 300]);
+        // Up to the last byte; past it the bytes are not there.
+        let mut end = alloc::vec![0u8; 8];
+        assert!(s.read_at(file.len() as u64 - 8, &mut end));
+        assert!(!s.read_at(file.len() as u64 - 4, &mut end), "past the end of the file");
+        // Bytes that were not kept (a large program) are never read.
+        let none = Streamed { bytes: None, ..s };
+        assert!(!none.read_at(0, &mut out));
     }
 }

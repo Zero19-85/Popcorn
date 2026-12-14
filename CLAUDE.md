@@ -1113,7 +1113,9 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     **pinned**) and are filled on demand. A program (or interpreter) of at most `PREFILL_MAX` =
     2 MiB keeps its stream buffers (never one larger than 1 MiB) and installs those pages at exec
     instead (`Mm::prefill`: the bytes just measured, clean pages with their area's permissions, no
-    fill job), so a small program is read once; best effort: a page it cannot install (no memory,
+    fill job, each page copied through one reused 4 KiB buffer: a freed heap run of 16+ pages is
+    unmapped at once with a TLB shootdown on every CPU, so no 64 KiB temporaries on this path), so
+    a small program is read once; best effort: a page it cannot install (no memory,
     `MAX_CLEAN`) is left to demand paging, never marked failed. `fork` children still fill the
     clean pages they touch.
   - Fills are jobs (the volume needs `STORAGE`, never under `LINUX`): a Ring-3 fault returns
