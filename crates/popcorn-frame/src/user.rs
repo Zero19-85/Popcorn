@@ -294,6 +294,12 @@ impl UserContext {
         u32::from_le_bytes([self.fpu.0[24], self.fpu.0[25], self.fpu.0[26], self.fpu.0[27]])
     }
 
+    /// x87 control and status words of the saved state (`FCW`, `FSW`):
+    /// what a `#MF` reports (read-only).
+    pub fn x87_status(&self) -> (u16, u16) {
+        (u16::from_le_bytes([self.fpu.0[0], self.fpu.0[1]]), u16::from_le_bytes([self.fpu.0[2], self.fpu.0[3]]))
+    }
+
     /// Reset the x87/SSE state to its initial value (e.g. on exec).
     pub fn reset_fpu(&mut self) {
         self.fpu = FpuState::default();

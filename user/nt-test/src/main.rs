@@ -90,10 +90,12 @@ fn main() -> ExitCode {
         Some("net") if args.get(2).is_some_and(|a| a == "ro") => net::read_only(),
         Some("net") => net::run(),
         Some("scope") => scope::run(),
+        Some("faults") if args.get(2).is_some_and(|a| a == "nested") => faults_nested(),
+        Some("faults") => faults(),
         Some("scope-child") => scope::child_main(args.get(2).map_or("-", String::as_str)),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | scope"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | scope | faults"
             );
             Err(())
         }
@@ -998,4 +1000,89 @@ fn grab() -> R {
         "nt-test: grab: keys [35, 23, 42, 2, 28] and Ctrl+C, Ctrl+D read from the grabbed evdev node only; the terminal read nothing and ^C ended no one"
     );
     Ok(())
+}
+
+// ---- fault signals ----------------------------------------------------------------
+
+const SIGILL: u64 = 4;
+const SIGTRAP: u64 = 5;
+const SIGSEGV: u64 = 11;
+const SEGV_MAPERR: i64 = 1;
+const SEGV_ACCERR: i64 = 2;
+const ILL_ILLOPN: i64 = 2;
+const SI_KERNEL: i64 = 0x80;
+
+/// One caught fault: `probe` must make the handler run exactly once.
+fn caught(what: &str, probe: impl FnOnce()) -> Result<sys::Fault, ()> {
+    let (before, _) = sys::last_fault();
+    probe();
+    let (after, f) = sys::last_fault();
+    check!(after == before + 1, "{what}: the handler ran {} times", after - before);
+    Ok(f)
+}
+
+/// Synchronous fault signals delivered to a handler (issue #19): a read of a
+/// PROT_NONE page (SEGV_ACCERR, si_addr = the address, REG_TRAPNO 14, CR2),
+/// an unmapped address (SEGV_MAPERR), a store to a read-only page
+/// (SEGV_ACCERR, write in REG_ERR), `ud2` (SIGILL ILL_ILLOPN at the
+/// instruction) and `int3` (SIGTRAP SI_KERNEL); the handler moves RIP past
+/// each and the program carries on. Then a child whose handler faults again
+/// is killed by SIGSEGV.
+fn faults() -> R {
+    check!(sys::install_fault_handlers().is_ok(), "rt_sigaction");
+    let [read, write, ud2, int3] = sys::probe_sites();
+    let none = sys::AnonPage::new(0).map_err(|e| println!("nt-test: FAIL mmap PROT_NONE: {e}"))?;
+    let f = caught("PROT_NONE read", || {
+        sys::probe_read(none.addr() + 8);
+    })?;
+    check!(
+        (f.signo, f.code, f.addr, f.trapno, f.cr2, f.rip)
+            == (SIGSEGV, SEGV_ACCERR, none.addr() + 8, 14, none.addr() + 8, read.0),
+        "PROT_NONE read: {f:?}"
+    );
+    check!(f.err & 0x6 == 0x4, "PROT_NONE read: a user read in REG_ERR, got {:#x}", f.err);
+    let gone = sys::AnonPage::new(3).map_err(|e| println!("nt-test: FAIL mmap: {e}"))?.unmap();
+    let f = caught("unmapped read", || {
+        sys::probe_read(gone + 16);
+    })?;
+    check!((f.signo, f.code, f.addr) == (SIGSEGV, SEGV_MAPERR, gone + 16), "unmapped read: {f:?}");
+    let ro = sys::AnonPage::new(1).map_err(|e| println!("nt-test: FAIL mmap: {e}"))?;
+    check!(sys::probe_read(ro.addr()) == 0, "a read-only page reads zero");
+    let f = caught("read-only store", || ro.probe_write(24, 0xfeed))?;
+    check!((f.signo, f.code, f.addr, f.rip) == (SIGSEGV, SEGV_ACCERR, ro.addr() + 24, write.0), "store: {f:?}");
+    check!(f.err & 0x2 != 0, "store: the write bit in REG_ERR, got {:#x}", f.err);
+    check!(sys::probe_read(ro.addr() + 24) == 0, "the refused store changed the page");
+    let f = caught("ud2", sys::probe_ud2)?;
+    check!((f.signo, f.code, f.addr, f.trapno, f.rip) == (SIGILL, ILL_ILLOPN, ud2.0, 6, ud2.0), "ud2: {f:?}");
+    let f = caught("int3", sys::probe_int3)?;
+    check!((f.signo, f.code, f.addr, f.trapno, f.rip) == (SIGTRAP, SI_KERNEL, 0, 3, int3.1), "int3: {f:?}");
+    // Each again: the handlers stay installed and the masks were restored.
+    for _ in 0..3 {
+        caught("PROT_NONE read again", || {
+            sys::probe_read(none.addr());
+        })?;
+    }
+    drop((none, ro));
+    // A second fault inside the handler: the kernel kills the child.
+    let me = std::env::current_exe().map_err(|e| println!("nt-test: FAIL current_exe: {e}"))?;
+    let st = std::process::Command::new(me)
+        .args(["faults", "nested"])
+        .status()
+        .map_err(|e| println!("nt-test: FAIL spawn: {e}"))?;
+    use std::os::unix::process::ExitStatusExt;
+    check!(st.signal() == Some(SIGSEGV as i32), "the nested fault ended the child with {st}");
+    println!(
+        "nt-test: faults: PROT_NONE read -> SIGSEGV SEGV_ACCERR at the address (REG_TRAPNO 14, CR2), resumed past it; unmapped -> SEGV_MAPERR; read-only store -> SEGV_ACCERR (write in REG_ERR); ud2 -> SIGILL ILL_ILLOPN; int3 -> SIGTRAP SI_KERNEL; a fault inside the handler -> killed by SIGSEGV"
+    );
+    Ok(())
+}
+
+/// The child of [`faults`]: its handler faults again; it must never return.
+fn faults_nested() -> R {
+    check!(sys::install_fault_handlers().is_ok(), "rt_sigaction");
+    sys::fault_inside_handler();
+    let page = sys::AnonPage::new(0).map_err(|e| println!("nt-test: FAIL mmap: {e}"))?;
+    sys::probe_read(page.addr());
+    println!("nt-test: FAIL the nested fault did not end the process");
+    Err(())
 }

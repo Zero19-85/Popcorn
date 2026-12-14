@@ -3335,6 +3335,18 @@ mod win32 {
         assert_eq!(w.l.resume_parked(&mut w.h, pid), None, "stays parked");
         w.l.win32_leave(pid);
         assert_eq!(w.l.resume_parked(&mut w.h, pid), Some(Step::Resume));
+        // A fault the program handles itself goes to its handler, on trial
+        // too: nothing is contained (JavaScript engines, Wine fault on
+        // purpose).
+        w.l.win32_bind(pid, &xinput(), ShimRef { id: 3, args: 2 }).unwrap();
+        assert!(w.l.sandboxed(pid));
+        assert_eq!(w.sigaction(pid, 11, HANDLER, SA_SIGINFO_RESTORER, 0), 0);
+        let mut c = w.ctx[&pid].clone();
+        assert_eq!(w.l.fault(&mut w.h, pid, &mut c, 14, 4, 0xdead_0000), Step::Resume);
+        assert_eq!(c.regs.rip, HANDLER);
+        assert!(w.l.take_adapt_events().is_empty(), "not contained");
+        assert_eq!(w.sigaction(pid, 11, 0, 0, 0), 0);
+        w.l.win32_leave(pid);
         // A trapping shim on trial blocks the caller for the rewind; outside
         // the sandbox it is only an error status.
         w.l.win32_bind(pid, &xinput(), ShimRef { id: 99, args: 2 }).unwrap();
@@ -3527,3 +3539,6 @@ mod scope;
 
 #[path = "tests_eventfd.rs"]
 mod eventfd;
+
+#[path = "tests_faults.rs"]
+mod faults;

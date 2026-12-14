@@ -18,7 +18,14 @@
 //! [`deliver`] saves the interrupted registers, segment bases are left as
 //! they are, the x87/SSE state and the caller-supplied mask into that frame
 //! (on the alternate stack if asked), then points RIP at the handler with
-//! `(signo, &info, &uc)` in RDI/RSI/RDX and a reset FPU. [`sigreturn`] (what
+//! `(signo, &info, &uc)` in RDI/RSI/RDX and a reset FPU. [`deliver_fault`]
+//! does the same for a CPU exception Ring 3 raised ([`crate::user::Exit::Fault`]):
+//! the context is the one saved at the faulting instruction, and the
+//! exception's vector, error code and CR2 go into `uc_mcontext`'s
+//! `REG_TRAPNO` / `REG_ERR` / `REG_CR2` ([`Trap`]); `si_addr` is the caller's
+//! ([`SigInfo::fault`]). Neither lets the caller choose RIP: it becomes the
+//! handler's address, and only the frame (what [`sigreturn`] restores) can
+//! name another. [`sigreturn`] (what
 //! the restorer's `rt_sigreturn` asks for) validates and restores it: the
 //! general registers and RIP/RSP/RFLAGS are whatever the frame says (`user::run`
 //! refuses kernel-half RIP/RSP and sanitises RFLAGS on the next entry), CS/SS
@@ -288,6 +295,19 @@ impl SigInfo {
         s
     }
 
+    /// A synchronous fault (`_sigfault = { si_addr }`): `SIGSEGV`,
+    /// `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP` with their `si_code`.
+    pub fn fault(signo: u32, code: i32, addr: u64) -> Self {
+        let mut s = Self::new(signo, 0, code);
+        s.0[16..24].copy_from_slice(&addr.to_le_bytes());
+        s
+    }
+
+    /// `si_addr` of a fault (bytes 16..24).
+    pub fn addr(&self) -> u64 {
+        u64::from_le_bytes(self.0[16..24].try_into().expect("8 bytes"))
+    }
+
     /// A signal sent by a process (`SI_USER`, `_kill = { pid, uid }`).
     pub fn user(signo: u32, pid: i32, uid: u32) -> Self {
         let mut s = Self::new(signo, 0, 0);
@@ -365,6 +385,18 @@ impl AltStack {
     }
 }
 
+/// The CPU exception a fault signal reports (`uc_mcontext`'s `REG_TRAPNO`,
+/// `REG_ERR`, `REG_CR2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trap {
+    /// Exception vector.
+    pub vector: u8,
+    /// Error code (0 if the vector has none).
+    pub error_code: u64,
+    /// CR2 (the page-fault address; 0 for other vectors).
+    pub cr2: u64,
+}
+
 /// Where a frame went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delivered {
@@ -434,6 +466,38 @@ pub fn deliver(
     blocked: u64,
     alt: AltStack,
 ) -> Result<Delivered, DeliverError> {
+    build(ctx, mem, signo, info, act, blocked, alt, Trap::default())
+}
+
+/// Deliver the fault signal of the exception `trap` that `ctx` (saved at
+/// the faulting instruction by [`crate::user::run`]) just raised: as
+/// [`deliver`], with `trap` in `REG_TRAPNO` / `REG_ERR` / `REG_CR2`. On
+/// error nothing in `ctx` changed.
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_fault(
+    ctx: &mut UserContext,
+    mem: &mut dyn UserMemory,
+    signo: u32,
+    info: &SigInfo,
+    act: &SigAction,
+    blocked: u64,
+    alt: AltStack,
+    trap: Trap,
+) -> Result<Delivered, DeliverError> {
+    build(ctx, mem, signo, info, act, blocked, alt, trap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build(
+    ctx: &mut UserContext,
+    mem: &mut dyn UserMemory,
+    signo: u32,
+    info: &SigInfo,
+    act: &SigAction,
+    blocked: u64,
+    alt: AltStack,
+    trap: Trap,
+) -> Result<Delivered, DeliverError> {
     if act.flags & sa::RESTORER == 0 || act.restorer == 0 {
         return Err(DeliverError::NoRestorer);
     }
@@ -465,10 +529,10 @@ pub fn deliver(
     // cs, gs, fs, ss (16 bits each).
     let csgsfs = u64::from(selector::USER_CODE) | (u64::from(selector::USER_DATA) << 48);
     put(&mut f, mc + at::CSGSFS, csgsfs);
-    put(&mut f, mc + at::ERR, 0);
-    put(&mut f, mc + at::TRAPNO, 0);
+    put(&mut f, mc + at::ERR, trap.error_code);
+    put(&mut f, mc + at::TRAPNO, u64::from(trap.vector));
     put(&mut f, mc + at::OLDMASK, blocked);
-    put(&mut f, mc + at::CR2, 0);
+    put(&mut f, mc + at::CR2, trap.cr2);
     put(&mut f, mc + at::FPSTATE, fpstate);
     put(&mut f, uc + at::SIGMASK, blocked);
     f[at::INFO..at::INFO + SIGINFO_BYTES].copy_from_slice(info.bytes());
@@ -700,6 +764,55 @@ mod tests {
         want.rip = new_rip;
         assert_eq!(c.regs, want, "every register restored (RCX/R11 too)");
         assert_eq!(c.mxcsr(), before.mxcsr());
+    }
+
+    #[test]
+    fn fault_frames_carry_the_exception_and_resume_where_the_handler_says() {
+        let mut mem = Flat::new(0x7ffe_0000, 0x2_0000);
+        let mut c = ctx();
+        c.regs.rip = 0x40_6000; // the faulting instruction
+        let before = c.clone();
+        // A page fault (read, user, present) at 0x50_0123: SEGV_ACCERR.
+        let trap = Trap { vector: 14, error_code: 0x5, cr2: 0x50_0123 };
+        let info = SigInfo::fault(11, 2, 0x50_0123);
+        assert_eq!((info.signo(), info.code(), info.addr()), (11, 2, 0x50_0123));
+        let a = act();
+        let d = deliver_fault(&mut c, &mut mem, 11, &info, &a, 0x40, AltStack::default(), trap).unwrap();
+        assert_eq!((c.regs.rip, c.regs.rdi, c.regs.rsp), (0x40_1000, 11, d.frame));
+        let si = mem.range(c.regs.rsi, SIGINFO_BYTES).unwrap();
+        assert_eq!(&mem.bytes[si..si + SIGINFO_BYTES], info.bytes(), "siginfo as given");
+        let uc = c.regs.rdx;
+        let greg = |i: u64| mem.u64_at(uc + 40 + i * 8);
+        assert_eq!((greg(19), greg(20), greg(22)), (0x5, 14, 0x50_0123), "REG_ERR, REG_TRAPNO, REG_CR2");
+        assert_eq!((greg(16), greg(15), greg(13)), (0x40_6000, 0x7fff_f000, 0x55), "RIP/RSP/RAX at the fault");
+        assert_eq!(greg(21), 0x40, "oldmask");
+        // The handler skips the faulting instruction (here 3 bytes) and returns.
+        let o = mem.range(uc + 40 + 16 * 8, 8).unwrap();
+        mem.bytes[o..o + 8].copy_from_slice(&0x40_6003u64.to_le_bytes());
+        c.regs.rsp = d.frame + 8;
+        let back = sigreturn(&mut c, &mut mem).unwrap();
+        assert_eq!(back.mask, 0x40);
+        let mut want = before.regs;
+        want.rip = 0x40_6003;
+        assert_eq!(c.regs, want, "resumed past the fault, every other register as it was");
+        // Other vectors: no CR2.
+        let mut c2 = before.clone();
+        let t = Trap { vector: 6, error_code: 0, cr2: 0 };
+        deliver_fault(&mut c2, &mut mem, 4, &SigInfo::fault(4, 2, 0x40_6000), &a, 0, AltStack::default(), t).unwrap();
+        let uc2 = c2.regs.rdx;
+        assert_eq!((mem.u64_at(uc2 + 40 + 20 * 8), mem.u64_at(uc2 + 40 + 22 * 8)), (6, 0));
+        // A stack that cannot hold the frame: nothing changes.
+        mem.writable = false;
+        let mut c3 = before.clone();
+        let r = deliver_fault(&mut c3, &mut mem, 11, &info, &a, 0, AltStack::default(), trap);
+        assert!(matches!(r, Err(DeliverError::Fault(_))));
+        assert_eq!(c3.regs, before.regs);
+    }
+
+    #[test]
+    fn x87_status_is_read_from_the_saved_state() {
+        let c = ctx();
+        assert_eq!(c.x87_status(), (0x037f, 0), "FNINIT's control word, clear status");
     }
 
     #[test]

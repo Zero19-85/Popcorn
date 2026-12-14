@@ -1,10 +1,23 @@
 //! Signal handlers, masks and alternate stacks, and Syscall User Dispatch.
 //!
-//! Handlers are delivered for one source only: a `SIGSYS` raised by
-//! Syscall User Dispatch (`prctl(PR_SET_SYSCALL_USER_DISPATCH)`, the
-//! mechanism Wine/Proton uses to catch Windows system calls made by PE
-//! code). Every other signal still takes its default action (`kill` of a
-//! process that installed a handler terminates it), as before.
+//! Handlers are delivered for two sources:
+//!
+//! * a `SIGSYS` raised by Syscall User Dispatch
+//!   (`prctl(PR_SET_SYSCALL_USER_DISPATCH)`, the mechanism Wine/Proton uses
+//!   to catch Windows system calls made by PE code);
+//! * a **synchronous fault** of the thread itself: an exception Ring 3
+//!   raised that demand paging could not serve ([`Linux::fault_to_handler`]):
+//!   `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE` or `SIGTRAP`, with Linux's
+//!   `si_code` / `si_addr` ([`classify`]) and the vector, error code and CR2
+//!   in the `ucontext` (`REG_TRAPNO` / `REG_ERR` / `REG_CR2`). JavaScript
+//!   engines and Rust's stack-overflow report rely on it. As in Linux the
+//!   process is killed instead when the signal is blocked (a second fault
+//!   inside its own handler without `SA_NODEFER`), ignored or at its
+//!   default action, and killed with `SIGSEGV` when the frame cannot be
+//!   written (no usable stack or alternate stack).
+//!
+//! Every other signal still takes its default action (`kill` of a process
+//! that installed a handler terminates it), as before.
 //!
 //! * `rt_sigaction` keeps per-process actions (`CLONE_SIGHAND` threads share
 //!   them; `fork` copies; `execve` resets handled signals to `SIG_DFL`).
@@ -25,7 +38,8 @@
 //!   threads and forks start without it (as in Linux), and `execve` clears it.
 
 use popcorn_frame::signal::{
-    self as fsig, AltStack, DeliverError, DispatchError, Filter, SigAction, SyscallDispatch, UserMemory, sa, ss,
+    self as fsig, AltStack, DeliverError, Delivered, DispatchError, Filter, SigAction, SyscallDispatch, Trap,
+    UserMemory, sa, ss,
 };
 use popcorn_frame::user::UserContext;
 
@@ -39,6 +53,83 @@ const UNBLOCKABLE: u64 = (1 << (sig::KILL - 1)) | (1 << (19 - 1));
 pub(crate) const SIGSYS: i32 = 31;
 /// Size of the kernel `sigset_t`.
 const SIGSET_BYTES: u64 = 8;
+
+/// `si_code` values of synchronous faults (Linux's).
+pub(crate) mod code {
+    pub const SEGV_MAPERR: i32 = 1;
+    pub const SEGV_ACCERR: i32 = 2;
+    pub const BUS_ADRALN: i32 = 1;
+    pub const ILL_ILLOPN: i32 = 2;
+    pub const FPE_INTDIV: i32 = 1;
+    pub const FPE_FLTDIV: i32 = 3;
+    pub const FPE_FLTOVF: i32 = 4;
+    pub const FPE_FLTUND: i32 = 5;
+    pub const FPE_FLTRES: i32 = 6;
+    pub const FPE_FLTINV: i32 = 7;
+    pub const TRAP_BRKPT: i32 = 1;
+    /// Sent by the kernel with no address (`#GP`, `int3`, segment faults).
+    pub const SI_KERNEL: i32 = 0x80;
+}
+
+/// What a CPU exception in Ring 3 is, as a signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FaultSignal {
+    pub signo: i32,
+    pub code: i32,
+    /// `si_addr`.
+    pub addr: u64,
+}
+
+/// The x87 / SSE exception code of a `#MF` / `#XM` (Linux's
+/// `fpu__exception_code`): from the unmasked exception flags.
+fn fpe_code(err: u32) -> i32 {
+    if err & 0x001 != 0 {
+        code::FPE_FLTINV
+    } else if err & 0x004 != 0 {
+        code::FPE_FLTDIV
+    } else if err & 0x008 != 0 {
+        code::FPE_FLTOVF
+    } else if err & 0x012 != 0 {
+        code::FPE_FLTUND
+    } else if err & 0x020 != 0 {
+        code::FPE_FLTRES
+    } else {
+        // No unmasked flag (spurious): reported, not retried.
+        code::FPE_FLTINV
+    }
+}
+
+/// The signal Linux sends for exception `vector` raised at `rip`
+/// (`mapped`: a page fault's address lies in a mapping, so the access was
+/// refused rather than unmapped; `x87` = (FCW, FSW); `mxcsr`).
+pub(crate) fn classify(vector: u8, cr2: u64, rip: u64, mapped: bool, x87: (u16, u16), mxcsr: u32) -> FaultSignal {
+    let f = |signo, code, addr| FaultSignal { signo, code, addr };
+    match vector {
+        0 => f(sig::FPE, code::FPE_INTDIV, rip),
+        1 => f(sig::TRAP, code::TRAP_BRKPT, rip),
+        // `int3`: Linux's do_trap -> force_sig, i.e. SI_KERNEL, no address.
+        3 => f(sig::TRAP, code::SI_KERNEL, 0),
+        6 => f(sig::ILL, code::ILL_ILLOPN, rip),
+        11 | 12 => f(sig::BUS, code::SI_KERNEL, 0),
+        14 => f(sig::SEGV, if mapped { code::SEGV_ACCERR } else { code::SEGV_MAPERR }, cr2),
+        16 => f(sig::FPE, fpe_code(u32::from(x87.1 & !x87.0)), rip),
+        17 => f(sig::BUS, code::BUS_ADRALN, 0),
+        19 => f(sig::FPE, fpe_code(!(mxcsr >> 7) & mxcsr), rip),
+        _ => f(sig::SEGV, code::SI_KERNEL, 0),
+    }
+}
+
+/// How a fault signal went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FaultDelivery {
+    /// The thread resumes in its handler.
+    Delivered,
+    /// No handler can take it (blocked, ignored, default): Linux kills.
+    Unhandled,
+    /// The frame could not be written at this address (no restorer: 0):
+    /// Linux kills with `SIGSEGV`.
+    NoFrame(u64),
+}
 
 /// Per-thread signal state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -265,20 +356,7 @@ impl<S: UserSpace> Linux<S> {
                 let r = fsig::redirect_syscall(ctx, &mut UMem(self.mm(tid).ok()?), &act, st.mask, st.alt);
                 match r {
                     Ok(d) => {
-                        let t = self.threads.get_mut(&tid)?;
-                        let mut mask = st.mask | act.mask;
-                        if act.flags & sa::NODEFER == 0 {
-                            mask |= bit(SIGSYS);
-                        }
-                        t.sig.mask = mask & !UNBLOCKABLE;
-                        if d.on_altstack && st.alt.flags & ss::AUTODISARM != 0 {
-                            t.sig.alt = AltStack::default();
-                        }
-                        if act.flags & sa::RESETHAND != 0
-                            && let Some(p) = self.procs.get_mut(&pid)
-                        {
-                            p.actions.set(SIGSYS, SigAction::default());
-                        }
+                        self.entered_handler(tid, pid, SIGSYS, &act, st, d);
                         self.stats.dispatched += 1;
                         return Some(Ok(Ret::Exec));
                     }
@@ -293,6 +371,57 @@ impl<S: UserSpace> Linux<S> {
         self.stats.kills += 1;
         self.exit_group(host, pid, ExitStatus::Signal(signo), Some(tid));
         Some(Ok(Ret::Exit))
+    }
+
+    /// A handler for `signo` was entered with frame `d`: block `sa_mask`
+    /// and the signal itself (unless `SA_NODEFER`), disarm an
+    /// `SS_AUTODISARM` alternate stack the frame went on, reset the action
+    /// under `SA_RESETHAND`.
+    fn entered_handler(&mut self, tid: Id, pid: Id, signo: i32, act: &SigAction, st: ThreadSignals, d: Delivered) {
+        if let Some(t) = self.threads.get_mut(&tid) {
+            let mut mask = st.mask | act.mask;
+            if act.flags & sa::NODEFER == 0 {
+                mask |= bit(signo);
+            }
+            t.sig.mask = mask & !UNBLOCKABLE;
+            if d.on_altstack && st.alt.flags & ss::AUTODISARM != 0 {
+                t.sig.alt = AltStack::default();
+            }
+        }
+        if act.flags & sa::RESETHAND != 0
+            && let Some(p) = self.procs.get_mut(&pid)
+        {
+            p.actions.set(signo, SigAction::default());
+        }
+    }
+
+    /// Deliver fault signal `f` (exception `trap`, `ctx` saved at the
+    /// faulting instruction) to the thread's handler, if one can take it.
+    pub(crate) fn fault_to_handler(
+        &mut self,
+        tid: Id,
+        ctx: &mut UserContext,
+        f: FaultSignal,
+        trap: Trap,
+    ) -> FaultDelivery {
+        let (Ok(pid), Some(st)) = (self.pid_of(tid), self.threads.get(&tid).map(|t| t.sig)) else {
+            return FaultDelivery::Unhandled;
+        };
+        let act = self.procs.get(&pid).map(|p| p.actions.get(f.signo)).unwrap_or_default();
+        if act.handler <= 1 || st.mask & bit(f.signo) != 0 {
+            return FaultDelivery::Unhandled;
+        }
+        let Ok(mm) = self.mm(tid) else { return FaultDelivery::Unhandled };
+        let info = fsig::SigInfo::fault(f.signo as u32, f.code, f.addr);
+        match fsig::deliver_fault(ctx, &mut UMem(mm), f.signo as u32, &info, &act, st.mask, st.alt, trap) {
+            Ok(d) => {
+                self.entered_handler(tid, pid, f.signo, &act, st, d);
+                self.stats.fault_signals += 1;
+                FaultDelivery::Delivered
+            }
+            Err(DeliverError::Fault(at)) => FaultDelivery::NoFrame(at),
+            Err(DeliverError::NoRestorer) => FaultDelivery::NoFrame(0),
+        }
     }
 
     fn put_bytes(&mut self, tid: Id, addr: u64, data: &[u8]) -> Result<(), Errno> {

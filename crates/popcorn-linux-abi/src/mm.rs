@@ -614,6 +614,14 @@ impl<S: UserSpace> Mm<S> {
         Ok(())
     }
 
+    /// Whether `addr` lies in a mapping (populated, parked `PROT_NONE` or
+    /// an area): a fault there was refused (`SEGV_ACCERR`), not unmapped
+    /// (`SEGV_MAPERR`).
+    pub fn covers(&self, addr: u64) -> bool {
+        let page = page_down(addr);
+        self.mapped.contains_key(&page) || self.parked.contains_key(&page) || self.vma(addr).is_some()
+    }
+
     /// Populate `page` (inside an area, not yet populated) with `init`,
     /// with the area's permissions (file mappings).
     pub fn fill(&mut self, page: u64, init: &[u8]) -> Result<(), Errno> {

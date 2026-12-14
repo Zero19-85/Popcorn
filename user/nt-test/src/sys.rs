@@ -5,7 +5,10 @@
 //! an address of our choosing (outside / inside the Syscall User Dispatch
 //! exclusion range), an `rt_sigreturn` restorer, a SIGSYS handler that edits
 //! the interrupted context, GS-relative loads and shared ring mappings (and,
-//! for the `shared` test, `MAP_SHARED` mappings of files and memfds).
+//! for the `shared` test, `MAP_SHARED` mappings of files and memfds), and
+//! for the `faults` test, loads, stores, `ud2` and `int3` that fault on
+//! purpose with a SIGSEGV/SIGBUS/SIGILL/SIGTRAP/SIGFPE handler that moves
+//! the interrupted RIP past them.
 //! `cargo xtask check-unsafe` checks that no other file of this crate uses
 //! `unsafe`, `asm!`/`global_asm!` or `allow(unsafe_code)`, and that every
 //! line here naming `unsafe` follows a `// SAFETY:` comment.
@@ -36,6 +39,7 @@ mod nr {
     pub const MPROTECT: u64 = 10;
     pub const MUNMAP: u64 = 11;
     pub const RT_SIGACTION: u64 = 13;
+    pub const EXIT_GROUP: u64 = 231;
     pub const GETPID: u64 = 39;
     pub const PRCTL: u64 = 157;
     pub const ARCH_PRCTL: u64 = 158;
@@ -748,4 +752,210 @@ pub fn caps_op(op: u64, a: u64, b: u64) -> Result<u64, Errno> {
         return Err(EINVAL);
     }
     ret(raw(nr::PRCTL, [0x5043_0001, op, a, b, 0, 0]))
+}
+
+// ---- Fault signals ----------------------------------------------------------------
+
+// Instructions that fault on purpose; each `_end` label is where the
+// handler resumes (an `int3` traps with RIP already past it).
+global_asm!(
+    ".text",
+    ".p2align 4",
+    "nt_fault_read:",
+    "    mov rax, qword ptr [rdi]",
+    "nt_fault_read_end:",
+    "    ret",
+    "nt_fault_write:",
+    "    mov qword ptr [rdi], rsi",
+    "nt_fault_write_end:",
+    "    ret",
+    "nt_fault_ud2:",
+    "    ud2",
+    "nt_fault_ud2_end:",
+    "    ret",
+    "nt_fault_int3:",
+    "    int3",
+    "nt_fault_int3_end:",
+    "    ret",
+);
+
+// SAFETY: these name the labels above. The four stubs are called with the
+// C ABI they implement (an argument in rdi/rsi, a result in rax, `ret`);
+// the `_end` labels are used for their addresses only.
+unsafe extern "C" {
+    fn nt_fault_read(addr: u64) -> u64;
+    fn nt_fault_read_end();
+    fn nt_fault_write(addr: u64, v: u64);
+    fn nt_fault_write_end();
+    fn nt_fault_ud2();
+    fn nt_fault_ud2_end();
+    fn nt_fault_int3();
+    fn nt_fault_int3_end();
+}
+
+/// Where each probe faults and where the handler resumes it:
+/// (read, write, ud2, int3) x (start, end).
+pub fn probe_sites() -> [(u64, u64); 4] {
+    [
+        (nt_fault_read as *const () as usize as u64, nt_fault_read_end as *const () as usize as u64),
+        (nt_fault_write as *const () as usize as u64, nt_fault_write_end as *const () as usize as u64),
+        (nt_fault_ud2 as *const () as usize as u64, nt_fault_ud2_end as *const () as usize as u64),
+        (nt_fault_int3 as *const () as usize as u64, nt_fault_int3_end as *const () as usize as u64),
+    ]
+}
+
+/// What the fault handler saw last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fault {
+    pub signo: u64,
+    /// `si_code`.
+    pub code: i64,
+    /// `si_addr`.
+    pub addr: u64,
+    /// `uc_mcontext.gregs[REG_TRAPNO]`, `[REG_ERR]`, `[REG_CR2]`, `[REG_RIP]`.
+    pub trapno: u64,
+    pub err: u64,
+    pub cr2: u64,
+    pub rip: u64,
+}
+
+/// [count, signo, code, addr, trapno, err, cr2, rip]
+static FAULT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static FAULT_INSTALLED: AtomicU8 = AtomicU8::new(0);
+/// Fault again inside the handler (the kernel must kill the process).
+static FAULT_NESTED: AtomicU8 = AtomicU8::new(0);
+
+/// Faults handled so far, and the last one.
+pub fn last_fault() -> (u64, Fault) {
+    let g = |i: usize| FAULT[i].load(Ordering::Acquire);
+    let f = Fault { signo: g(1), code: g(2) as i64, addr: g(3), trapno: g(4), err: g(5), cr2: g(6), rip: g(7) };
+    (g(0), f)
+}
+
+/// The handler: records siginfo and the ucontext's exception fields, then
+/// resumes after the probe that faulted (an unknown RIP ends the process
+/// with status 99 rather than fault forever). Async-signal-safe: atomics
+/// and at most one raw `exit_group`.
+extern "C" fn fault_handler(sig: i32, info: *const u8, uc: *mut u8) {
+    // SAFETY: the kernel passes this delivery's siginfo (128 bytes) and
+    // ucontext (uc_mcontext.gregs at byte 40, 23 u64s) on our stack; they
+    // live until we return. Unaligned accessors are used throughout.
+    unsafe {
+        let code = info.add(8).cast::<i32>().read_unaligned();
+        let addr = info.add(16).cast::<u64>().read_unaligned();
+        let gregs = uc.add(40).cast::<u64>();
+        let (err, trapno, cr2, rip) = (
+            gregs.add(19).read_unaligned(),
+            gregs.add(20).read_unaligned(),
+            gregs.add(22).read_unaligned(),
+            gregs.add(16).read_unaligned(),
+        );
+        for (i, v) in [sig as u64, code as i64 as u64, addr, trapno, err, cr2, rip].into_iter().enumerate() {
+            FAULT[i + 1].store(v, Ordering::Relaxed);
+        }
+        let sites = probe_sites();
+        match sites.iter().find(|s| s.0 == rip) {
+            Some(&(_, end)) => gregs.add(16).write_unaligned(end),
+            None if rip == sites[3].1 => {}
+            None => {
+                raw(nr::EXIT_GROUP, [99, 0, 0, 0, 0, 0]);
+            }
+        }
+    }
+    FAULT[0].fetch_add(1, Ordering::Release);
+    if FAULT_NESTED.load(Ordering::Acquire) != 0 {
+        // A second SIGSEGV while this one's handler runs (it is blocked):
+        // the kernel ends the process.
+        probe_read(8);
+    }
+}
+
+/// Install [`fault_handler`] for SIGILL, SIGTRAP, SIGBUS, SIGFPE and SIGSEGV
+/// (SA_SIGINFO | SA_RESTORER, nothing else blocked).
+pub fn install_fault_handlers() -> Result<(), Errno> {
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    let handler: extern "C" fn(i32, *const u8, *mut u8) = fault_handler;
+    let act =
+        [handler as *const () as usize as u64, SA_SIGINFO | SA_RESTORER, nt_restore_rt as *const () as usize as u64, 0];
+    for signo in [4u64, 5, 7, 8, 11] {
+        ret(raw(nr::RT_SIGACTION, [signo, act.as_ptr() as u64, 0, 8, 0, 0]))?;
+    }
+    FAULT_INSTALLED.store(1, Ordering::Release);
+    Ok(())
+}
+
+/// Make the handler fault again on its next run.
+pub fn fault_inside_handler() {
+    FAULT_NESTED.store(1, Ordering::Release);
+}
+
+fn installed() {
+    assert!(FAULT_INSTALLED.load(Ordering::Acquire) != 0, "install_fault_handlers first");
+}
+
+/// Load 8 bytes at `addr` with an instruction of our own: a fault there is
+/// caught (see [`last_fault`]) and the load then returns whatever RAX held.
+pub fn probe_read(addr: u64) -> u64 {
+    installed();
+    // SAFETY: the load is an asm instruction, not a Rust access, so it
+    // asserts nothing about `addr`; if it faults, the handler installed
+    // above resumes at `nt_fault_read_end`, which returns per the C ABI.
+    unsafe { nt_fault_read(addr) }
+}
+
+/// `ud2`, caught as SIGILL and skipped.
+pub fn probe_ud2() {
+    installed();
+    // SAFETY: the handler resumes after the `ud2` at `nt_fault_ud2_end`.
+    unsafe { nt_fault_ud2() }
+}
+
+/// `int3`, caught as SIGTRAP (RIP already past it).
+pub fn probe_int3() {
+    installed();
+    // SAFETY: `int3` traps after the instruction; the handler returns there.
+    unsafe { nt_fault_int3() }
+}
+
+/// An anonymous private page this module maps and never hands out as Rust
+/// memory: stores into it go through [`AnonPage::probe_write`] only.
+pub struct AnonPage {
+    addr: u64,
+}
+
+impl AnonPage {
+    /// `mmap(NULL, 4096, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)`.
+    pub fn new(prot: u64) -> Result<Self, Errno> {
+        let addr = ret(raw(nr::MMAP, [0, 4096, prot, 0x22, u64::MAX, 0]))?;
+        Ok(Self { addr })
+    }
+
+    pub fn addr(&self) -> u64 {
+        self.addr
+    }
+
+    /// Store `v` at byte `off` (< 4096, 8-aligned) with an instruction of
+    /// our own: a fault is caught and the store skipped.
+    pub fn probe_write(&self, off: u64, v: u64) {
+        installed();
+        assert!(off < 4096 && off % 8 == 0, "probe_write: offset {off}");
+        // SAFETY: the page is ours and no Rust reference ever points into
+        // it, so a store there aliases nothing; a fault is skipped by the
+        // handler, which resumes at `nt_fault_write_end`.
+        unsafe { nt_fault_write(self.addr + off, v) }
+    }
+
+    /// Unmap it; its address (now unmapped) stays usable for probes.
+    pub fn unmap(self) -> u64 {
+        let a = self.addr;
+        drop(self);
+        a
+    }
+}
+
+impl Drop for AnonPage {
+    fn drop(&mut self) {
+        let _ = raw(nr::MUNMAP, [self.addr, 4096, 0, 0, 0, 0]);
+    }
 }

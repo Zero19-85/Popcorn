@@ -14,6 +14,7 @@ use popcorn_gpu::kms::{ClientId, GpuDevice, Kms, Node};
 use crate::errno::*;
 use crate::jobs::{Close, Deferred, Dispatch, EDEFER, JobLog, LoadJob};
 use crate::mm::{Access, Mm, UserSpace};
+use crate::signals::FaultDelivery;
 use crate::vfs::{Dev, Dirent, Kind};
 
 /// Linux process / thread id.
@@ -341,6 +342,8 @@ pub struct Stats {
     pub kills: u64,
     /// System calls redirected to a `SIGSYS` handler (Syscall User Dispatch).
     pub dispatched: u64,
+    /// Synchronous faults delivered to a handler (`SIGSEGV`, `SIGBUS`, ...).
+    pub fault_signals: u64,
     /// Successful `rt_sigreturn`s.
     pub sigreturns: u64,
     /// Bypass lanes created.
@@ -1397,39 +1400,60 @@ impl<S: UserSpace> Linux<S> {
             // A fork is copying this space: retry the access once it is back.
             return Step::Wait { deadline: None };
         }
-        let signo = match vector {
-            14 => {
-                let access = if error_code & 0x10 != 0 {
-                    Access::Exec
-                } else if error_code & 2 != 0 {
-                    Access::Write
-                } else {
-                    Access::Read
-                };
-                let served = self.mm(tid).and_then(|m| m.fault(cr2, access));
-                if served.is_ok() {
-                    self.stats.page_faults += 1;
-                    return Step::Resume;
-                }
-                sig::SEGV
+        let mut mapped = false;
+        if vector == 14 {
+            let access = if error_code & 0x10 != 0 {
+                Access::Exec
+            } else if error_code & 2 != 0 {
+                Access::Write
+            } else {
+                Access::Read
+            };
+            let served = self.mm(tid).and_then(|m| m.fault(cr2, access));
+            if served.is_ok() {
+                self.stats.page_faults += 1;
+                return Step::Resume;
             }
-            0 | 16 | 19 => sig::FPE,
-            6 => sig::ILL,
-            1 | 3 => sig::TRAP,
-            17 => sig::BUS,
-            _ => sig::SEGV,
+            mapped = self.mm(tid).is_ok_and(|m| m.covers(cr2));
+        }
+        let f = crate::signals::classify(vector, cr2, ctx.regs.rip, mapped, ctx.x87_status(), ctx.mxcsr());
+        // The program's own handler first (JavaScript engines, Rust's stack
+        // overflow report; a process on a soft-start trial included).
+        let trap = popcorn_frame::signal::Trap { vector, error_code, cr2 };
+        let (signo, why) = match self.fault_to_handler(tid, ctx, f, trap) {
+            FaultDelivery::Delivered => return Step::Resume,
+            FaultDelivery::Unhandled => (f.signo, None),
+            FaultDelivery::NoFrame(at) => (sig::SEGV, Some(at)),
         };
         // A shim on trial: the process is kept (frozen) so it can be rewound.
         if let Some(step) = self.contain_fault(tid, ctx) {
             return step;
         }
         let comm = self.procs.get(&pid).map(|p| p.comm.clone()).unwrap_or_default();
-        host.log(format_args!(
-            "linux: pid {} ({}) killed by signal {}: vector {} at rip {:#x}, addr {:#x}, error {:#x}",
-            pid, comm, signo, vector, ctx.regs.rip, cr2, error_code
-        ));
+        match why {
+            None => host.log(format_args!(
+                "linux: pid {} ({}) killed by signal {}: vector {} at rip {:#x}, addr {:#x}, error {:#x}",
+                pid, comm, signo, vector, ctx.regs.rip, cr2, error_code
+            )),
+            Some(at) => host.log(format_args!(
+                "linux: pid {} ({}) killed by signal {}: no room for the signal {} frame at {:#x} (vector {} at rip {:#x})",
+                pid, comm, signo, f.signo, at, vector, ctx.regs.rip
+            )),
+        }
         self.stats.kills += 1;
         self.exit_group(host, pid, ExitStatus::Signal(signo), Some(tid));
+        Step::Exit
+    }
+
+    /// Thread `tid`'s context cannot enter Ring 3 (e.g. a handler pointed
+    /// RIP at the kernel half, which `rt_sigreturn` restored): Linux would
+    /// fault the return, so the process ends by `SIGSEGV`.
+    pub fn unenterable<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, rip: u64) -> Step {
+        if let Ok(pid) = self.pid_of(tid) {
+            host.log(format_args!("linux: pid {pid}: cannot resume at rip {rip:#x}: killed by signal 11"));
+            self.stats.kills += 1;
+            self.exit_group(host, pid, ExitStatus::Signal(sig::SEGV), Some(tid));
+        }
         Step::Exit
     }
 

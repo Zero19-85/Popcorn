@@ -104,6 +104,7 @@ fn main() -> ExitCode {
         "reboot" => desktop::reboot(rest),
         "ramroot" => ramroot(rest),
         "cputime" => report("cputime", cputime()),
+        "overflow" => events::overflow(),
         other => {
             eprintln!("lxtest: unknown command '{other}'");
             127
@@ -415,6 +416,7 @@ fn suite() -> i32 {
         ("time", t_time),
         ("eventfd", events::t_eventfd),
         ("timerfd", events::t_timerfd),
+        ("stack-overflow", events::t_overflow),
     ];
     println!("suite: pid {}, {} tests", process::id(), tests.len());
     let mut failed = 0;

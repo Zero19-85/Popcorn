@@ -139,8 +139,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - **Signals and Syscall User Dispatch (`frame::signal`).** The frame owns the x86-64 Linux
   `rt_sigframe` layout (pretcode, 304-byte `ucontext_t` with `mcontext` gregs at +40, 128-byte
   `siginfo_t`, 64-byte-aligned 512-byte FXSAVE64 image; 128-byte red zone skipped; handler RSP
-  = 16n + 8) and every write of a redirected RIP: `deliver` / `redirect_syscall` build the frame
-  through `UserMemory` (validated copies only) and point RIP at the handler with a reset FPU;
+  = 16n + 8) and every write of a redirected RIP: `deliver` / `deliver_fault` / `redirect_syscall`
+  build the frame through `UserMemory` (validated copies only) and point RIP at the handler with a
+  reset FPU; `deliver_fault` also writes the exception (`Trap`: vector, error code, CR2) into
+  `REG_TRAPNO` / `REG_ERR` / `REG_CR2`, and `UserContext::x87_status` (FCW, FSW) is read-only;
   `sigreturn` restores GPRs/RIP/RSP/RFLAGS from the frame but forces the user CS/SS, and loads
   the FPU image only if its MXCSR passes this CPU's MXCSR_MASK (otherwise nothing changes and the
   personality kills the thread). Both resume with IRETQ (RCX/R11 exact); `user::run` still refuses
@@ -267,7 +269,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - CPU tables (frame-owned, loaded in `_start` before anything else can fault):
   GDT `null | kcode 0x08 | kdata 0x10 | udata 0x18 | ucode 0x20 | TSS 0x28` (no 32-bit
   segments; user order fixed for `SYSRET` with STAR base 0x13). IST1 = #DF, IST2 = NMI,
-  IST3 = #MC. All 256 IDT vectors are present interrupt gates. Legacy 8259 PIC is masked.
+  IST3 = #MC. All 256 IDT vectors are present interrupt gates, DPL 0 except #BP (DPL 3, as on
+  Linux: a Ring-3 `int3` raises #BP, an `Exit::Fault` like any user exception; `int n` to any
+  other vector from Ring 3 raises #GP). Legacy 8259 PIC is masked.
 - The kernel runs on the frame's boot stack, not Limine's. Every kernel/IST stack has an
   unmapped guard page beneath it, so overflow becomes #PF → #DF on IST1, never a triple
   fault. Don't move #DF off its IST or remove guards; `selftest stack-overflow` checks this.
@@ -593,7 +597,7 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         child's time moves to the parent's children total at wait4),
                         ~135 syscalls; eventfd.rs (eventfd + timerfd: a counter, timers counted on
                         demand from the personality's clock); signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
-                        prctl), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
+                        prctl, CPU exceptions -> Linux fault signals + si_code), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
                         popcorn-ring), snap.rs (freeze/park threads, capture, restore, fork from a
                         checkpoint), win32.rs (native Win32 fast paths: WIN32_IMPORT / WIN32_CALL syscalls
                         into popcorn-win32-rs, LxEnv, soft-start blocking + sandbox containment +
@@ -770,7 +774,10 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         client on a /dev/popcorn-net raw lane (src/net.rs, safe) + the policy ioctls,
                         `net ro`: the refusals, `scope`: directory snapshot + rollback of /tmp/scope,
                         child scopes + RESTRICT, /dev/popcorn-bus kernel intents + a PUBLIC intent served
-                        to a child (src/scope.rs, safe)); the one unsafe user program (src/sys.rs only, see
+                        to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
+                        that read si_code, si_addr and REG_TRAPNO/ERR/CR2 and resume past the
+                        faulting instruction, and a fault inside a handler that kills); the one unsafe
+                        user program (src/sys.rs only, see
                         rule 1); no dependencies
 xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test for x86_64-unknown-linux-musl and writes
@@ -807,7 +814,8 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
                                # PopcornFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
                                # PIE + interpreter, AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
-                               # tty, eventfd + timerfd, /dev/popcorn-net lanes, /dev/popcorn-bus +
+                               # tty, eventfd + timerfd, fault signals (every vector, si_code, nesting,
+                               # altstack, the kill paths), /dev/popcorn-net lanes, /dev/popcorn-bus +
                                # PR_POPCORN_CAPS + directory snapshots, reboot, ntsync, signals/SUD, lanes, gaming
                                # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF,
                                # SHA3/SHA-256/ML-KEM/ML-DSA incl. OpenSSL interop, PCRs/log/quotes/HID batches,
@@ -850,9 +858,12 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # linux/linux-amd/linux-4level (Linux userland image under VT-d/AMD-Vi:
                                # /sbin/init run twice, refusals, zero-leak accounting, `lxtest cputime`:
                                # a 2 s spin's own ticks vs wall clock and CLOCK_PROCESS_CPUTIME_ID,
-                               # /proc/stat sums, per-CPU elapsed, idle other CPUs; `nt-test scope` 3 runs
-                               # with zero leaks, no Ring-3
-                               # snapshot or bus state left; reboot persistence),
+                               # /proc/stat sums, per-CPU elapsed, idle other CPUs; the suite's eventfd/
+                               # timerfd wake-ups and a thread stack overflow caught by Rust's SIGSEGV
+                               # handler on its altstack; `nt-test scope` 3 runs with zero leaks, no Ring-3
+                               # snapshot or bus state left; `nt-test faults` 3 runs (9 fault signals
+                               # handled each, the third leaving every count as the second); reboot
+                               # persistence),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
@@ -1035,10 +1046,19 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   Blocking calls return `Step::Block` and record a `Pending` (what they wait for) instead of
   sleeping under the lock. Wake-ups and new threads come back as `Effects` and are applied
   before the lock is dropped (so a new thread is attached before it can run). Signal
-  handlers run for one source only: a SUD `SIGSYS` (`signals.rs`; `rt_sigaction` per process,
-  mask and `sigaltstack` per thread; a blocked, ignored or default SIGSYS kills, as do an
-  unreadable selector (SIGSEGV) and a refused `rt_sigreturn` frame (SIGSEGV)). Every other
-  signal takes its default action (SIGCHLD/URG/WINCH/CONT ignored, everything else kills),
+  handlers run for two sources only (`signals.rs`; `rt_sigaction` per process, mask and
+  `sigaltstack` per thread): a SUD `SIGSYS` (a blocked, ignored or default SIGSYS kills, as do an
+  unreadable selector (SIGSEGV) and a refused `rt_sigreturn` frame (SIGSEGV)), and the
+  **synchronous fault signals**: a Ring-3 exception that demand paging does not serve becomes
+  Linux's signal (`signals::classify`: #DE -> FPE_INTDIV, #DB -> TRAP_BRKPT, #BP -> SIGTRAP
+  `SI_KERNEL`, #UD -> ILL_ILLOPN, #NP/#SS -> SIGBUS `SI_KERNEL`, #PF -> SEGV_MAPERR / ACCERR at
+  CR2, #MF / #XM -> the FPE code of the unmasked x87 / SSE flag, #AC -> BUS_ADRALN, #GP and the
+  rest -> SIGSEGV `SI_KERNEL`, as Linux reports them) delivered on the faulting thread's handler
+  (SA_ONSTACK, SA_NODEFER, SA_RESETHAND honoured) with `REG_TRAPNO`/`ERR`/`CR2` filled in.
+  A fault signal that is blocked, ignored, default, without `SA_RESTORER`, or whose frame does
+  not fit (SIGSEGV: "no room") kills, as on Linux; so does a fault inside its own handler (the
+  signal is masked there). During a soft-start trial the handler runs first; only a fault that
+  would kill is contained. Every other signal takes its default action (SIGCHLD/URG/WINCH/CONT ignored, everything else kills),
   unless the process set it to `SIG_IGN` (never possible for SIGKILL/SIGSTOP): `Linux::deliver`
   is the one place that decides. There is no job control: stop signals kill, no `^Z`.
   `execve` clears the SUD configuration and resets handled signals. W^X is absolute: no W+X
@@ -1371,8 +1391,8 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     `Win32Missing`: without the soft-start service the call returns
     `STATUS_ENTRYPOINT_NOT_FOUND`; with it the thread blocks (`Wait::Symbol`) and one
     `AdaptEvent::Missing` is queued (a re-issued or restarted call queues none).
-  - While a shim is on trial the process is **sandboxed**: a fault or an exit request freezes
-    and parks it (never kills it), a shim trap blocks the caller; each is an `AdaptEvent`.
+  - While a shim is on trial the process is **sandboxed**: a fault it does not handle (one that
+    would kill) or an exit request freezes and parks it (never kills it), a shim trap blocks the caller; each is an `AdaptEvent`.
     Leaving the sandbox thaws a contained process (a held exit then completes).
   - Checkpoints carry the Win32 state (personality `STATE_VERSION` 2: imports, allocations,
     handles, sync-object states, file offsets; lane handles -> `-EOPNOTSUPP`), never per-process

@@ -1,6 +1,8 @@
 //! `eventfd` and `timerfd` from Ring 3 (suite tests `eventfd`, `timerfd`):
 //! the waker an event loop such as mio/tokio builds on an eventfd, and a
-//! periodic timer joined to an epoll set.
+//! periodic timer joined to an epoll set. Also `stack-overflow`: Rust's own
+//! SIGSEGV handler reports a thread that overflowed its stack (a fault
+//! signal delivered on the alternate stack).
 
 use std::os::fd::OwnedFd;
 use std::sync::mpsc;
@@ -139,4 +141,40 @@ pub fn t_timerfd() -> Outcome {
         "periodic 10 ms: {total} expirations in {} ms over {wakes} epoll wake-ups; one-shot fired once",
         elapsed.as_millis()
     ))
+}
+
+/// `lxtest overflow`: a thread recurses until it runs into its guard page.
+/// Rust's runtime catches the SIGSEGV on its alternate stack, prints
+/// "thread '...' has overflowed its stack" and aborts (SIGABRT).
+pub fn overflow() -> i32 {
+    // (The base case is never reached: `black_box` hides that from the
+    // optimizer, which would otherwise see a loop.)
+    fn deeper(n: u64) -> u64 {
+        let frame = std::hint::black_box([n; 32]);
+        if std::hint::black_box(n) == u64::MAX {
+            return 0;
+        }
+        deeper(n + 1).wrapping_add(frame[n as usize % 32])
+    }
+    let t = thread::Builder::new().name("deep".into()).stack_size(128 << 10).spawn(|| deeper(0));
+    match t.map(|h| h.join()) {
+        Ok(_) => println!("lxtest-overflow: the recursion returned"),
+        Err(e) => println!("lxtest-overflow: spawn: {e}"),
+    }
+    1
+}
+
+/// Run `lxtest overflow` and check std's report and the abort.
+pub fn t_overflow() -> Outcome {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    let out = io("spawn overflow", Command::new("/bin/lxtest").arg("overflow").output())?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    check!(
+        err.contains("thread 'deep'") && err.contains("has overflowed its stack"),
+        "stderr {err:?}, stdout {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    check!(out.status.signal() == Some(6), "the child ended with {}", out.status);
+    Ok("a thread's stack overflow is reported by Rust's SIGSEGV handler on its alternate stack, then SIGABRT".into())
 }

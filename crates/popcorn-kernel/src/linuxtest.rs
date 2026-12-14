@@ -218,6 +218,36 @@ fn scope() {
     kprintln!("selftest: scope third run left every count as the second: zero leaks");
 }
 
+/// Synchronous fault signals: `nt-test faults` three times (a PROT_NONE
+/// read, an unmapped address, a read-only store, `ud2` and `int3`, each
+/// caught by its handler, which moves RIP past it; then a child whose
+/// handler faults again, killed by SIGSEGV). Run 3 must leave every count
+/// as run 2 did.
+fn faults() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let before = linux::snapshot().expect("personality").stats.fault_signals;
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "faults"], ENV, Rights::READ)
+            .expect("selftest: spawn nt-test faults");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test faults run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: faults residue");
+        let delivered = snap.stats.fault_signals - before;
+        // 5 probes + 3 repeats in the parent, 1 in the child before it dies.
+        assert_eq!(delivered, 9, "selftest: fault signals delivered in run {run}");
+        kprintln!("selftest: faults run {run}: nt-test faults exit 0, {delivered} fault signals delivered to handlers");
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: faults resources leaked between runs");
+    kprintln!("selftest: faults third run left every count as the second: zero leaks");
+}
+
 /// Boot-time self-test entry.
 #[cfg_attr(not(feature = "selftest-linux"), allow(dead_code))]
 pub fn run() {
@@ -248,6 +278,7 @@ pub fn run() {
     kprintln!("selftest: linux second run left every count unchanged: zero leaks");
     cputime();
     scope();
+    faults();
     kprintln!("selftest: linux OK");
 }
 

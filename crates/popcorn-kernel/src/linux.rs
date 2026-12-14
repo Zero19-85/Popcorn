@@ -499,7 +499,10 @@ impl UserHandler for LinuxThread {
 
     fn refused(&mut self, ctx: &mut UserContext, why: Refusal) -> Step {
         kprintln!("linux: thread {} cannot enter Ring 3 ({:?}, rip {:#x}); killed", self.tid, why, ctx.regs.rip);
-        Step::Exit
+        // E.g. a signal handler's ucontext named a kernel-half RIP: the
+        // process ends by SIGSEGV, as on Linux.
+        let (tid, rip) = (self.tid, ctx.regs.rip);
+        self.with(|l, h| l.unenterable(h, tid, rip)).unwrap_or(Step::Exit)
     }
 
     fn exited(&mut self) {
