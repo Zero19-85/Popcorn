@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v3.4.2
+## Status: v4.0.0
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -68,7 +68,11 @@ replaced files keep their mapped contents). v3.4.2 makes `epoll` behave as event
 mio and tokio expect: `EPOLL_CTL_ADD` / `MOD` from another thread wakes a blocked `epoll_wait`,
 `EPOLLET` reports each new edge once (an idle loop sleeps instead of spinning), and interest goes
 away with the watched file's last close; small programs are also loaded from the bytes `execve`
-already read. What exists today:
+already read. v4.0.0 is the Aetherion release: the kernel crates take their Nine-Choir names
+(`seraph-*`, `cherub-*`, `ophanim-*`, `dominion-*`, `virtue-*`, `power-*`, united by
+`aetherion-kernel`), the Ring-3 devices are `/dev/aetherion-*`, and the on-disk, signing, Wasm
+and CPUID identifiers carry the new names, so AetherionFS volumes, quotes and shim bundles from
+earlier versions are not compatible. What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -164,7 +168,7 @@ cargo xtask selftest mesh hv        # selected self-tests
 cargo xtask check-unsafe            # framekernel unsafe-code guardrails only
 ```
 
-A successful boot prints its version and commit (`aetherion   v3.4.2 (<commit>)`) under the banner
+A successful boot prints its version and commit (`aetherion   v4.0.0 (<commit>)`) under the banner
 and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.

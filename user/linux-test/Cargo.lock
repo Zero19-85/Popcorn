@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "cherub-crypto"
-version = "3.4.2"
+version = "4.0.0"
 
 [[package]]
 name = "drm"
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "ophanim-attest"
-version = "3.4.2"
+version = "4.0.0"
 dependencies = [
  "cherub-crypto",
 ]

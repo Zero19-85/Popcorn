@@ -59,7 +59,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "3.4.2"
+version = "4.0.0"
 edition = "2024"
 authors = ["The Aetherion Project Developers"]
 repository = "https://github.com/Zero19-85/Aetherion"
