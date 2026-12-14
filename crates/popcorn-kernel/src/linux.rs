@@ -490,7 +490,23 @@ impl UserHandler for LinuxThread {
 
     fn fault(&mut self, ctx: &mut UserContext, vector: u8, error_code: u64, cr2: u64) -> Step {
         let tid = self.tid;
-        let step = self.with(|l, h| l.fault(h, tid, ctx, vector, error_code, cr2)).unwrap_or(Step::Exit);
+        let mut next = self.with(|l, h| l.fault(h, tid, ctx, vector, error_code, cr2));
+        let step = loop {
+            match next {
+                None => break Step::Exit,
+                Some(Dispatch::Step(step)) => break step,
+                Some(Dispatch::Job(job)) => {
+                    // A file-backed page: read it with `LINUX` dropped, then
+                    // take the fault again (it finds the page, or asks again).
+                    let out = job.run(&mut KernelHost);
+                    next = with_linux(|l, h| {
+                        l.job_done(tid, out);
+                        l.owns(tid, me()).then(|| l.fault(h, tid, ctx, vector, error_code, cr2))
+                    })
+                    .flatten();
+                }
+            }
+        };
         self.hold(step)
     }
 
@@ -540,6 +556,8 @@ pub struct Snapshot {
     pub net_lanes: usize,
     /// Pseudo-terminal pairs.
     pub ptys: usize,
+    /// File backings still held (program images, file mappings).
+    pub backings: usize,
     /// `/dev/popcorn-bus` (descriptors, served intents, calls).
     pub bus: (usize, usize, usize),
 }
@@ -561,6 +579,7 @@ pub fn snapshot() -> Option<Snapshot> {
         shm: l.shm_residue(),
         net_lanes: l.net_residue(),
         ptys: l.pty_residue(),
+        backings: l.backing_residue(),
         bus: l.bus_residue(),
     })
 }
@@ -902,6 +921,12 @@ pub fn capture<R>(
     let r = copy(&c);
     with_linux(|l, _| l.finish_capture(c));
     Ok(r)
+}
+
+/// File bytes for pages a checkpoint copies that were never filled (no
+/// lock held: takes `STORAGE`).
+pub fn fill_pages(req: &popcorn_linux_abi::mm::FillReq) -> Result<alloc::vec::Vec<u8>, Errno> {
+    popcorn_linux_abi::jobs::run_fill(&mut KernelHost, req)
 }
 
 /// A fresh address space for a checkpoint's rebuilt memory.

@@ -104,7 +104,9 @@ Popcorn is a research-grade kernel. Please read this list before building on it.
   yet with real `ld-musl`. Signal handlers run only for Syscall User Dispatch `SIGSYS` and the
   synchronous fault signals; signals sent with `kill` take their default action (no asynchronous
   handlers, no job control). `/proc/cpuinfo` omits the AVX family and XSAVE: Ring 3 has
-  FXSAVE state only.
+  FXSAVE state only. Programs (up to 1 GiB) and read-only file mappings are paged in on demand,
+  but each process fills its own copy of the pages it touches: there is no page cache shared
+  between processes yet.
 - **Win32:** native fast paths for a set of NT primitives, not a complete Windows environment.
 - **Devices:** VirtIO-GPU or the UEFI framebuffer for graphics (no drivers for real GPUs yet),
   VirtIO-Net and the Realtek RTL8125 for networking, NVMe only for storage, the NPU is simulated. USB reads HID keyboards and mice on root ports and behind USB 2.0

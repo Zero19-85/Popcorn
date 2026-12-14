@@ -42,6 +42,12 @@ fn usage() -> Usage {
         fs.gc().expect("selftest: gc");
         fs.drop_caches();
     });
+    // And the heap's: free pages it keeps mapped (small runs and slab pages
+    // are retired only on trim) would leave page tables whose number
+    // depends on where transient buffers (program streams, page fills) fell.
+    if let Some(h) = popcorn_mm::heap() {
+        h.trim(0);
+    }
     let c = mem::census();
     let h = popcorn_mm::heap().map(|h| h.stats()).unwrap_or_default();
     let cfg_agent = linux::agent().expect("personality");
@@ -248,6 +254,64 @@ fn faults() {
     kprintln!("selftest: faults third run left every count as the second: zero leaks");
 }
 
+/// Demand-paged programs (#21): `/bin/ntbig big` three times. A 128 MiB
+/// static program (twice the old load limit) is measured whole at execve,
+/// then filled page by page: Ring-3 loads at its end, a `write(2)` from
+/// pages it never touched, a resident set far below its size, a forked
+/// child that fills its own pages, `ETXTBSY` on its own binary and an exec
+/// of itself. Every run reads only a small part of the program, no fill
+/// fails, nothing is left (no backing, file, address space), and run 3
+/// leaves every count as run 2 did.
+fn big() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let start = platform::now_ns();
+        let before = linux::snapshot().expect("personality").stats;
+        let pid = linux::spawn("/bin/ntbig", &["ntbig", "big"], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn ntbig big");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: ntbig big run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: ntbig residue");
+        assert_eq!(snap.backings, 0, "selftest: ntbig left a file backing open");
+        let fills = snap.stats.file_fills - before.file_fills;
+        let errors = snap.stats.fill_errors - before.fill_errors;
+        assert_eq!(errors, 0, "selftest: ntbig fills failed in run {run}");
+        // Two images of 2048 windows each: a run reads a small part.
+        assert!(fills > 0 && fills < 512, "selftest: ntbig run {run}: {fills} fills");
+        kprintln!(
+            "selftest: big run {}: ntbig big (128 MiB program) exit 0 in {} ms; {} page fills of 64 KiB, none failed, no backing left",
+            run,
+            (platform::now_ns() - start) / 1_000_000,
+            fills
+        );
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    let (second, third) = (second.expect("run 2"), third.expect("run 3"));
+    kprintln!(
+        "selftest: big counts: frames {} -> {}, page tables {} -> {}, heap blocks {} -> {}, agents {} -> {}, caps {} -> {}, threads {} -> {}",
+        second.owned_frames,
+        third.owned_frames,
+        second.page_tables,
+        third.page_tables,
+        second.heap_blocks,
+        third.heap_blocks,
+        second.agents,
+        third.agents,
+        second.personality_caps,
+        third.personality_caps,
+        second.sched_threads,
+        third.sched_threads,
+    );
+    assert_eq!(second, third, "selftest: big resources leaked between runs");
+    kprintln!("selftest: big third run left every count as the second: zero leaks");
+}
+
 /// Boot-time self-test entry.
 #[cfg_attr(not(feature = "selftest-linux"), allow(dead_code))]
 pub fn run() {
@@ -279,6 +343,7 @@ pub fn run() {
     cputime();
     scope();
     faults();
+    big();
     kprintln!("selftest: linux OK");
 }
 

@@ -13,7 +13,7 @@ use popcorn_gpu::kms::{ClientId, GpuDevice, Kms, Node};
 
 use crate::errno::*;
 use crate::jobs::{Close, Deferred, Dispatch, EDEFER, JobLog, LoadJob};
-use crate::mm::{Access, Mm, UserSpace};
+use crate::mm::{Access, EFILL, Mm, UserSpace};
 use crate::signals::FaultDelivery;
 use crate::vfs::{Dev, Dirent, Kind};
 
@@ -338,6 +338,10 @@ pub struct Stats {
     pub execs: u64,
     /// Demand-paging faults served.
     pub page_faults: u64,
+    /// Fills of file-backed pages run (faults, kernel copies, detaches).
+    pub file_fills: u64,
+    /// Fills that failed (I/O error, a program changed since it was measured).
+    pub fill_errors: u64,
     /// Processes killed by faults or signals.
     pub kills: u64,
     /// System calls redirected to a `SIGSYS` handler (Syscall User Dispatch).
@@ -668,6 +672,8 @@ pub struct Linux<S: UserSpace> {
     pub(crate) next_obj: u64,
     pub(crate) effects: Effects,
     pub(crate) deferred: Deferred<S>,
+    /// Backings alive (leak accounting: [`Linux::backing_residue`]).
+    pub(crate) tally: crate::mm::Tally,
     /// Job logs of calls in progress, by thread (0: kernel callers).
     pub(crate) logs: BTreeMap<Id, JobLog<S>>,
     /// Whose call is being dispatched (the thread; 0: a kernel caller).
@@ -740,6 +746,7 @@ impl<S: UserSpace> Linux<S> {
             next_obj: 1,
             effects: Effects::default(),
             deferred: Deferred::default(),
+            tally: crate::mm::Tally::default(),
             logs: BTreeMap::new(),
             caller: 0,
             stats: Stats::default(),
@@ -1381,7 +1388,10 @@ impl<S: UserSpace> Linux<S> {
         self.shm_sweep();
     }
 
-    /// Thread `tid` faulted: serve demand paging or kill the process.
+    /// Thread `tid` faulted: serve demand paging (a file-backed page is a
+    /// job: run it, hand it to [`Linux::job_done`], dispatch the fault
+    /// again), deliver the fault signal to the thread's handler, or kill
+    /// the process.
     pub fn fault<H: Host<Space = S>>(
         &mut self,
         host: &mut H,
@@ -1390,20 +1400,37 @@ impl<S: UserSpace> Linux<S> {
         vector: u8,
         error_code: u64,
         cr2: u64,
-    ) -> Step {
+    ) -> Dispatch<S> {
+        let step = self.fault_step(host, tid, ctx, vector, error_code, cr2);
+        match step {
+            Err(job) => Dispatch::Job(*job),
+            Ok(step) => Dispatch::Step(step),
+        }
+    }
+
+    fn fault_step<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        ctx: &mut UserContext,
+        vector: u8,
+        error_code: u64,
+        cr2: u64,
+    ) -> Result<Step, alloc::boxed::Box<crate::Job<S>>> {
         if self.threads.get(&tid).is_none_or(|t| t.killed) {
             self.exit_thread(host, tid);
-            return Step::Exit;
+            return Ok(Step::Exit);
         }
         if let Some(step) = self.park_in_user(tid, ctx) {
-            return step;
+            return Ok(step);
         }
-        let Ok(pid) = self.pid_of(tid) else { return Step::Exit };
+        let Ok(pid) = self.pid_of(tid) else { return Ok(Step::Exit) };
         if vector == 14 && self.mm_busy(tid).is_some() {
             // A fork is copying this space: retry the access once it is back.
-            return Step::Wait { deadline: None };
+            return Ok(Step::Wait { deadline: None });
         }
         let mut mapped = false;
+        let mut unreadable = false;
         if vector == 14 {
             let access = if error_code & 0x10 != 0 {
                 Access::Exec
@@ -1412,25 +1439,39 @@ impl<S: UserSpace> Linux<S> {
             } else {
                 Access::Read
             };
-            let served = self.mm(tid).and_then(|m| m.fault(cr2, access));
-            if served.is_ok() {
-                self.stats.page_faults += 1;
-                return Step::Resume;
+            match self.mm(tid).and_then(|m| m.fault(cr2, access)) {
+                Ok(()) => {
+                    self.stats.page_faults += 1;
+                    return Ok(Step::Resume);
+                }
+                Err(EFILL) => {
+                    if let Some(job) = self.fault_fill(tid) {
+                        return Err(alloc::boxed::Box::new(job));
+                    }
+                }
+                Err(crate::errno::EIO) => unreadable = true,
+                Err(_) => {}
             }
             mapped = self.mm(tid).is_ok_and(|m| m.covers(cr2));
         }
-        let f = crate::signals::classify(vector, cr2, ctx.regs.rip, mapped, ctx.x87_status(), ctx.mxcsr());
+        let mut f = crate::signals::classify(vector, cr2, ctx.regs.rip, mapped, ctx.x87_status(), ctx.mxcsr());
+        if unreadable {
+            // A file page that could not be read (I/O error, or a program
+            // whose file no longer matches what was measured): Linux's
+            // SIGBUS for a mapping it cannot fill.
+            f = crate::signals::bus_adrerr(cr2);
+        }
         // The program's own handler first (JavaScript engines, Rust's stack
         // overflow report; a process on a soft-start trial included).
         let trap = popcorn_frame::signal::Trap { vector, error_code, cr2 };
         let (signo, why) = match self.fault_to_handler(tid, ctx, f, trap) {
-            FaultDelivery::Delivered => return Step::Resume,
+            FaultDelivery::Delivered => return Ok(Step::Resume),
             FaultDelivery::Unhandled => (f.signo, None),
             FaultDelivery::NoFrame(at) => (sig::SEGV, Some(at)),
         };
         // A shim on trial: the process is kept (frozen) so it can be rewound.
         if let Some(step) = self.contain_fault(tid, ctx) {
-            return step;
+            return Ok(step);
         }
         let comm = self.procs.get(&pid).map(|p| p.comm.clone()).unwrap_or_default();
         match why {
@@ -1445,7 +1486,7 @@ impl<S: UserSpace> Linux<S> {
         }
         self.stats.kills += 1;
         self.exit_group(host, pid, ExitStatus::Signal(signo), Some(tid));
-        Step::Exit
+        Ok(Step::Exit)
     }
 
     /// Thread `tid`'s context cannot enter Ring 3 (e.g. a handler pointed
@@ -1548,13 +1589,14 @@ impl<S: UserSpace> Linux<S> {
             }
             return Dispatch::Step(Step::Block { deadline: None });
         }
-        if !self.replaying(tid) {
+        let again = self.replaying(tid) || self.refilled(tid);
+        if !again {
             self.stats.syscalls += 1;
             if pending.is_none() {
                 *self.stats.by_nr.entry(sc.nr).or_default() += 1;
             }
         }
-        let fresh = pending.is_none() && !self.replaying(tid);
+        let fresh = pending.is_none() && !again;
         self.rewind_jobs(tid);
         self.caller = tid;
         self.now = host.now_ns();
@@ -1565,6 +1607,22 @@ impl<S: UserSpace> Linux<S> {
             Some(r) => r,
             None => self.dispatch(host, tid, ctx, sc.nr, sc.args, pending),
         };
+        // A kernel copy met a file page not filled yet: fill it and run the
+        // call again, whatever the handler made of the error.
+        if let Some(job) = self.take_fill() {
+            self.refill(tid);
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.pending = pending;
+            }
+            return Dispatch::Job(job);
+        }
+        if matches!(r, Err(crate::fill::EMMWAIT)) {
+            // Needs an address space another thread's fork has out.
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.pending = pending;
+            }
+            return Dispatch::Step(Step::Block { deadline: None });
+        }
         match self.take_job(tid) {
             Ok(Some(job)) => {
                 if let Some(t) = self.threads.get_mut(&tid) {

@@ -1018,6 +1018,9 @@ const LINUX_EXPECT: &[&str] = &[
     "nt-test: faults: PROT_NONE read -> SIGSEGV SEGV_ACCERR at the address (REG_TRAPNO 14, CR2), resumed past it; unmapped -> SEGV_MAPERR; read-only store -> SEGV_ACCERR (write in REG_ERR); ud2 -> SIGILL ILL_ILLOPN; int3 -> SIGTRAP SI_KERNEL; a fault inside the handler -> killed by SIGSEGV",
     "selftest: faults run 3: nt-test faults exit 0, 9 fault signals delivered to handlers",
     "selftest: faults third run left every count as the second: zero leaks",
+    "nt-test: big: 128 MiB program, marker + 16 samples read, write(2) from unfilled pages, VmRSS ",
+    "selftest: big run 3: ntbig big (128 MiB program) exit 0 in ",
+    "selftest: big third run left every count as the second: zero leaks",
     "selftest: linux OK",
     BOOT_COMPLETE,
 ];
@@ -1029,6 +1032,7 @@ const LINUX_REBOOT_EXPECT: &[&str] = &[
     "lxtest-cputime: spun ",
     "selftest: scope third run left every count as the second: zero leaks",
     "selftest: faults third run left every count as the second: zero leaks",
+    "selftest: big third run left every count as the second: zero leaks",
     "selftest: linux OK",
     BOOT_COMPLETE,
 ];

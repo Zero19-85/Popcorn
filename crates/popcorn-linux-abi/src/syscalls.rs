@@ -10,7 +10,7 @@ use crate::errno::*;
 use crate::files::{AT_FDCWD, DirOp, ev, o};
 use crate::jobs::{FsJob, FsVal, LoadJob};
 use crate::linux::{ExitStatus, Fd, Host, Id, Linux, Obj, Pending, Proc, Ret, SysResult, Thread, Wait, comm_of};
-use crate::mm::{PAGE, Prot, UserSpace, VmaKind};
+use crate::mm::{Backing, PAGE, Prot, UserSpace, VmaKind};
 use crate::procfs;
 use crate::stack::{MAX_ARG_BYTES, MAX_ARGS};
 use crate::vfs::{self, Route};
@@ -217,8 +217,9 @@ mod futex_op {
 }
 
 const NS: u64 = 1_000_000_000;
-/// Most bytes of a file one private `mmap` copies in (the rest of the
-/// mapping reads as zeros, as past the end of a file).
+/// Most bytes of a file one *writable* private `mmap` copies in (more:
+/// `ENOMEM`; past the end of the file the mapping reads as zeros).
+/// Read-only private mappings are filled on demand, without a limit.
 const MAX_FILE_MAP: u64 = 64 << 20;
 
 fn io_block(nr: u64) -> Ret {
@@ -1119,8 +1120,28 @@ impl<S: UserSpace> Linux<S> {
         if prot.is_wx() {
             return Err(EACCES);
         }
-        // Read the file first (a job), then map: nothing changes before it.
+        // Read-only: pieces of the file, each page filled on demand from the
+        // personality's own handle (the descriptor may close first).
+        if !prot.contains(Prot::WRITE)
+            && let Some(r) = self.map_file_backed(tid, file, obj, addr, len, prot, fixed, noreplace, off)
+        {
+            return r;
+        }
+        // Writable: a private copy of the file's bytes, read now (a job,
+        // then the mapping: nothing changes before it), at most
+        // MAX_FILE_MAP of them: a mapping that would need more is refused
+        // (one byte past the limit is probed first, so nothing big is read
+        // only to be refused).
         let agent = self.cfg.agent;
+        if crate::mm::page_up(len) > MAX_FILE_MAP {
+            let at = off.checked_add(MAX_FILE_MAP).ok_or(EINVAL)?;
+            let FsVal::Data(probe) = self.fs(FsJob::Read { agent, cap, off: at, len: 1 })? else {
+                return Err(EIO);
+            };
+            if !probe.is_empty() {
+                return Err(ENOMEM);
+            }
+        }
         let span = crate::mm::page_up(len).min(MAX_FILE_MAP);
         let FsVal::Data(data) = self.fs(FsJob::Read { agent, cap, off, len: span as usize })? else {
             return Err(EIO);
@@ -1134,6 +1155,69 @@ impl<S: UserSpace> Linux<S> {
             }
         }
         Ok(Ret::Val(start as i64))
+    }
+
+    /// A read-only private mapping of volume description `file` (object
+    /// `obj`) backed by the file: `None` if the file at its path is no
+    /// longer that object (then it is copied like a writable one).
+    #[allow(clippy::too_many_arguments)]
+    fn map_file_backed(
+        &mut self,
+        tid: Id,
+        file: u64,
+        obj: u64,
+        addr: u64,
+        len: u64,
+        prot: Prot,
+        fixed: bool,
+        noreplace: bool,
+        off: u64,
+    ) -> Option<SysResult> {
+        let existing = match self.mm(tid) {
+            Ok(mm) => mm.backings().find(|b| b.obj == obj && !b.pinned()).cloned(),
+            Err(e) => return Some(Err(e)),
+        };
+        let (backing, fresh) = match existing {
+            Some(b) => (b, false),
+            None => {
+                let Some(Obj::Vol { path, .. }) = self.files.get(&file).map(|f| &f.obj) else {
+                    return Some(Err(ENODEV));
+                };
+                let path = path.clone();
+                let (agent, vol) = match self.cfg.vol {
+                    Some(v) => (self.cfg.agent, v),
+                    None => return Some(Err(ENODEV)),
+                };
+                let opened = self.fs(FsJob::Open { agent, vol, path, flags: o::RDONLY, mode: None, busy: Vec::new() });
+                let (own, st) = match opened {
+                    Ok(FsVal::Opened { cap, stat, .. }) => (cap, stat),
+                    Ok(_) => return Some(Err(EIO)),
+                    // The path names nothing now: copy through the descriptor.
+                    Err(crate::jobs::EDEFER) => return Some(Err(crate::jobs::EDEFER)),
+                    Err(_) => return None,
+                };
+                if st.obj != obj {
+                    self.close_vol(own, false);
+                    return None;
+                }
+                let ticket = self.tally.ticket();
+                let b = Backing { obj, handle: Some((agent, own)), size: st.size, digests: None, ticket };
+                (alloc::sync::Arc::new(b), true)
+            }
+        };
+        let mm = match self.mm(tid) {
+            Ok(mm) => mm,
+            Err(e) => return Some(Err(e)),
+        };
+        let r = mm.map_anon(addr, len, prot, VmaKind::File, fixed, noreplace);
+        if let Ok(start) = r {
+            mm.add_piece(start, crate::mm::page_up(len), off, &backing);
+        }
+        if fresh {
+            // Held by the mapping now, or let go (the last holder closes it).
+            self.deferred.backings.push(backing);
+        }
+        Some(r.map(|start| Ret::Val(start as i64)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1644,6 +1728,8 @@ impl<S: UserSpace> Linux<S> {
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
         let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
         let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+        // A file renamed over keeps what processes mapped of it.
+        let doomed = if flags & EXCHANGE == 0 { self.before_removal(agent, vol, to)? } else { None };
         self.fs(FsJob::Rename {
             agent,
             vol,
@@ -1653,7 +1739,9 @@ impl<S: UserSpace> Linux<S> {
             exchange: flags & EXCHANGE != 0,
             commit,
         })?;
-        // After the last job: paths follow the move.
+        // After the last job: mappings of a replaced file let go of it,
+        // paths follow the move.
+        self.after_removal(doomed);
         let moved = |p: &str, a: &str, b: &str| -> Option<String> {
             if p == a {
                 Some(b.into())

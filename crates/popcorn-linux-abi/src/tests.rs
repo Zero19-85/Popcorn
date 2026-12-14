@@ -519,6 +519,21 @@ impl World {
         out
     }
 
+    /// Raise exception `vector` on `tid` (context `c`) as the kernel does:
+    /// file-backed pages are filled (jobs) and the fault is taken again.
+    fn fault_on(&mut self, tid: Id, c: &mut UserContext, vector: u8, error: u64, cr2: u64) -> Step {
+        loop {
+            match self.l.fault(&mut self.h, tid, c, vector, error, cr2) {
+                Dispatch::Step(s) => return s,
+                Dispatch::Job(job) => {
+                    self.jobs += 1;
+                    let out = job.run(&mut self.h);
+                    self.l.job_done(tid, out);
+                }
+            }
+        }
+    }
+
     /// Start a call that must need a job: the job, not yet run (the
     /// "lock" is dropped; other threads may act before [`World::finish`]).
     fn begin(&mut self, tid: Id, n: u64, a: &[u64]) -> crate::Job<MockSpace> {
@@ -572,9 +587,27 @@ impl World {
         self.l.mm(tid).unwrap().copy_out(addr, data).unwrap();
     }
 
+    /// Run the fill a kernel copy asked for (as a system call would).
+    fn run_fill(&mut self) -> bool {
+        match self.l.take_fill() {
+            Some(job) => {
+                self.jobs += 1;
+                let out = job.run(&mut self.h);
+                self.l.job_done(0, out);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn peek(&mut self, tid: Id, addr: u64, len: usize) -> Vec<u8> {
         let mut b = vec![0u8; len];
-        self.l.mm(tid).unwrap().copy_in(addr, &mut b).unwrap();
+        loop {
+            match self.l.mm(tid).unwrap().copy_in(addr, &mut b) {
+                Err(crate::mm::EFILL) if self.run_fill() => {}
+                r => break r.unwrap(),
+            }
+        }
         b
     }
 
@@ -638,6 +671,7 @@ impl World {
         assert_eq!(self.h.blk.as_ref().map_or(0, |b| b.attached.len()), 0, "lane memory still device-visible");
         assert_eq!(self.l.thread_count(), 0);
         assert_eq!(self.l.checkpoint_holds(), 0, "checkpoints still hold file descriptions");
+        assert_eq!(self.l.backing_residue(), 0, "file backings still open");
         assert!(self.l.futexes.is_empty());
         for (i, s) in self.h.spaces.iter().enumerate() {
             assert_eq!(s.live(), 0, "pages still allocated in space {i}");
@@ -786,14 +820,14 @@ fn memory_is_demand_paged_and_accounted() {
     assert_eq!(w.h.spaces[0].live(), before, "anonymous memory is lazy");
     // A user touch faults; the personality maps a zeroed page.
     let mut ctx = w.ctx[&pid].clone();
-    assert_eq!(w.l.fault(&mut w.h, pid, &mut ctx, 14, 0x6, a + 0x5000), Step::Resume);
+    assert_eq!(w.fault_on(pid, &mut ctx, 14, 0x6, a + 0x5000), Step::Resume);
     assert_eq!(w.h.spaces[0].live(), before + 1);
     assert_eq!(w.h.spaces[0].prot(a + 0x5000), Some(crate::Prot::RW));
     assert_eq!(w.l.stats().page_faults, 1);
     assert_eq!(w.call(pid, nr::MUNMAP, &[a, 1 << 20]), 0);
     assert_eq!(w.h.spaces[0].live(), before);
     // Touching it now kills the process with SIGSEGV.
-    assert_eq!(w.l.fault(&mut w.h, pid, &mut ctx, 14, 0x6, a + 0x5000), Step::Exit);
+    assert_eq!(w.fault_on(pid, &mut ctx, 14, 0x6, a + 0x5000), Step::Exit);
     w.pump(); // the dead address space is released after the call, as in the kernel
     w.ctx.remove(&pid);
     assert_eq!(w.l.reap(pid), Some(ExitStatus::Signal(11)));
@@ -1353,7 +1387,7 @@ fn fork_checks_the_parent_space_out_and_siblings_wait() {
     // instead of touching it.
     assert_eq!(w.sys(t, nr::GETPID, &[]), Out::Blocked(None));
     let mut ctx = w.ctx[&t].clone();
-    assert_eq!(w.l.fault(&mut w.h, t, &mut ctx, 14, 0x6, mem + 0x10_0000), Step::Wait { deadline: None });
+    assert_eq!(w.fault_on(t, &mut ctx, 14, 0x6, mem + 0x10_0000), Step::Wait { deadline: None });
     let child = match w.finish(pid, job) {
         Out::Val(c) => c as Id,
         other => panic!("fork: {other:?}"),
@@ -2872,8 +2906,13 @@ mod checkpoints {
         cp.regions = c.regions.clone();
         cp.handles = c.handles.clone();
         cp.process = c.process.clone();
-        c.mm.for_each_page(|va, prot, data| cp.add_page(store, &KEY, va, prot.bits(), data).map_err(|_| va), |va| va)
-            .unwrap();
+        let h = &mut w.h;
+        c.mm.for_each_page(
+            |req| crate::jobs::run_fill(h, req).map_err(|_| 0),
+            |va, prot, data| cp.add_page(store, &KEY, va, prot.bits(), data).map_err(|_| va),
+            |va| va,
+        )
+        .unwrap();
         w.l.finish_capture(c);
         cp.seal(&KEY).unwrap();
         cp
@@ -2918,6 +2957,9 @@ mod checkpoints {
         assert_eq!(w.call(pid, nr::RT_SIGACTION, &[31, act, 0, 8]), 0);
         assert_eq!(w.call(pid, nr::UMASK, &[0o077]), 0o022);
         let pages_before = w.l.mm(pid).unwrap().pages();
+        // A checkpoint reads in the program's pages not filled yet.
+        let unfilled = w.l.mm(pid).unwrap().unfilled_pages();
+        assert!(unfilled > 0, "read-only program pages are filled on demand");
 
         // Not frozen / not parked yet: refused.
         assert_eq!(w.l.capture(pid, 1).unwrap_err(), EBUSY);
@@ -2930,7 +2972,7 @@ mod checkpoints {
         assert_eq!(cp.threads.len(), 2);
         let tt = cp.threads.iter().find(|x| x.tid == t).unwrap();
         assert_eq!(tt.restart, Some(nr::FUTEX), "the blocked call restarts");
-        assert_eq!(store.live, pages_before);
+        assert_eq!(store.live, pages_before + unfilled);
         w.l.thaw(pid);
         w.pump();
         // Thawed: the futex waiter is still waiting, the main thread runs.
@@ -2957,7 +2999,7 @@ mod checkpoints {
         w.pump();
         assert_eq!(w.l.stats().restores, 1);
         assert_eq!(w.peek(pid, mem + 4096, 25), b"state A: the world before");
-        assert_eq!(w.l.mm(pid).unwrap().pages(), pages_before, "the new mapping is gone");
+        assert_eq!(w.l.mm(pid).unwrap().pages(), pages_before + unfilled, "the new mapping is gone");
         let tids: Vec<Id> = w.l.procs[&pid].threads.iter().copied().collect();
         assert_eq!(tids, [pid, t], "the same threads, the extra one gone");
         assert!(!w.l.threads.contains_key(&t3));
@@ -3329,7 +3371,7 @@ mod win32 {
         assert_eq!(w.resume(pid), Out::Val(3002));
         // A fault on trial is contained: frozen and parked, not killed.
         let mut c = w.ctx[&pid].clone();
-        assert_eq!(w.l.fault(&mut w.h, pid, &mut c, 14, 4, 0xdead_0000), Step::Wait { deadline: None });
+        assert_eq!(w.fault_on(pid, &mut c, 14, 4, 0xdead_0000), Step::Wait { deadline: None });
         assert_eq!(w.l.take_adapt_events(), vec![AdaptEvent::Fault { pid }]);
         assert!(w.l.exit_status(pid).is_none());
         assert_eq!(w.l.resume_parked(&mut w.h, pid), None, "stays parked");
@@ -3342,7 +3384,7 @@ mod win32 {
         assert!(w.l.sandboxed(pid));
         assert_eq!(w.sigaction(pid, 11, HANDLER, SA_SIGINFO_RESTORER, 0), 0);
         let mut c = w.ctx[&pid].clone();
-        assert_eq!(w.l.fault(&mut w.h, pid, &mut c, 14, 4, 0xdead_0000), Step::Resume);
+        assert_eq!(w.fault_on(pid, &mut c, 14, 4, 0xdead_0000), Step::Resume);
         assert_eq!(c.regs.rip, HANDLER);
         assert!(w.l.take_adapt_events().is_empty(), "not contained");
         assert_eq!(w.sigaction(pid, 11, 0, 0, 0), 0);
@@ -3545,3 +3587,6 @@ mod faults;
 
 #[path = "tests_sysfs.rs"]
 mod sysfs;
+
+#[path = "tests_exec.rs"]
+mod exec;

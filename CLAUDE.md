@@ -591,8 +591,10 @@ crates/popcorn-fs       safe PopcornFS: pure-Rust BLAKE3 (hash/keyed/derive_key)
                         Object::Volume/Object::File capabilities + file.* intents; MemDisk with write cache +
                         power-loss model (host-tested)
 crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 loader (static, static-pie, PIE +
-                        PT_INTERP interpreter, strict W^X, no overlap), SysV initial stack (argc/argv/envp/auxv), VMAs over a UserSpace
-                        (demand paging, brk/mmap/munmap/mprotect/mremap, PROT_NONE parking, fork copy, exact
+                        PT_INTERP interpreter, strict W^X, no overlap, programs up to 1 GiB measured whole and
+                        paged in on demand), SysV initial stack (argc/argv/envp/auxv), VMAs over a UserSpace
+                        (demand paging, file-backed pieces filled by jobs (fill.rs), clean vs. private pages,
+                        brk/mmap/munmap/mprotect/mremap, PROT_NONE parking, fork copy, exact
                         page accounting), processes = agents holding an attenuated volume cap, threads,
                         fds/pipes/epoll/poll, futexes, clone/fork/vfork/execve/wait4, /proc /sys /dev,
                         CPU time from Host::{thread_time, cpu_times, load} (getrusage self/children/
@@ -782,11 +784,13 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         child scopes + RESTRICT, /dev/popcorn-bus kernel intents + a PUBLIC intent served
                         to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
                         that read si_code, si_addr and REG_TRAPNO/ERR/CR2 and resume past the
-                        faulting instruction, and a fault inside a handler that kills); the one unsafe
-                        user program (src/sys.rs only, see
-                        rule 1); no dependencies
+                        faulting instruction, and a fault inside a handler that kills; the `big`
+                        feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
+                        demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
+                        (src/sys.rs only, see rule 1); no dependencies
 xtask                   host build runner (std + workspace popcorn-fs, no crates.io deps); disk.rs builds
-                        user/linux-test and user/nt-test for x86_64-unknown-linux-musl and writes
+                        user/linux-test and user/nt-test (and nt-test `--features big` with its 128 MiB
+                        periodic blob, target/user-big) for x86_64-unknown-linux-musl and writes
                         PopcornFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust
                         (host-tested, including an independent FAT reader)
 boot/limine.conf        Limine config (copied into the ISO and the USB image)
@@ -814,12 +818,14 @@ cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland:
                                # (namespace 2 = a 16 MiB lane.img served to /dev/nvme-lane, namespace 3 =
                                # a 16 MiB kv.img, the KV cold tier: with a GPU attached, kv + accel start)
 cargo xtask disk [PATH]        # build user/linux-test + user/nt-test, write target/popcorn/linux.img
-                               # (PopcornFS: /bin/lxtest = /sbin/init = /bin/sh, /bin/nt-test, /etc/rc,
-                               # /etc/motd, /tmp, /var)
+                               # (PopcornFS: /bin/lxtest = /sbin/init = /bin/sh, /bin/nt-test, /bin/ntbig
+                               # (128 MiB, a few deduplicated extents), /etc/rc, /etc/motd, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
                                # PopcornFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
-                               # PIE + interpreter, AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
+                               # PIE + interpreter, demand-paged programs + file mappings (an 80 MiB program,
+                               # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
+                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, fault signals (every vector, si_code, nesting,
                                # altstack, the kill paths), /sys inventory + /proc/cpuinfo (CPUID decoding,
                                # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link), /dev/popcorn-net lanes, /dev/popcorn-bus +
@@ -869,7 +875,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # timerfd wake-ups and a thread stack overflow caught by Rust's SIGSEGV
                                # handler on its altstack; `nt-test scope` 3 runs with zero leaks, no Ring-3
                                # snapshot or bus state left; `nt-test faults` 3 runs (9 fault signals
-                               # handled each, the third leaving every count as the second); reboot
+                               # handled each, the third leaving every count as the second); `ntbig big`
+                               # 3 runs: a 128 MiB program paged in on demand (marker + samples, write(2)
+                               # from unfilled pages, VmRSS far below its size, a forked child refilling,
+                               # ETXTBSY, an exec of itself; fewer than 512 fills, none failed, no backing
+                               # left, the third run leaving every count as the second); reboot
                                # persistence),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
@@ -1078,7 +1088,10 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   `rename`/`renameat`/`renameat2` (NOREPLACE, EXCHANGE) are one PopcornFS job (WRITE on the
   volume; across `/proc`, `/sys`, `/dev` -> `EXDEV`; a directory into itself -> `EINVAL`); open
   descriptions and working directories under the moved path follow it. `CLOCK_REALTIME` is `platform::realtime_ns()` (CMOS RTC at boot + TSC; 2026-01-01 fallback).
-  Memory accounting in tests: run `PopcornFs::gc` + `drop_caches` before comparing heap counts.
+  Memory accounting in tests: run `PopcornFs::gc` + `drop_caches` before comparing heap counts
+  (and `Heap::trim(0)` before comparing page tables across a cold first run: freed small runs
+  and slab pages stay mapped until a trim, so their page tables depend on where transient
+  buffers fell).
 - **Dynamic programs** (`linux-abi/elf.rs`, `jobs.rs` `load`): static, static-pie, PIE and
   `ET_EXEC` programs with or without `PT_INTERP`. A PIE loads at `DYN_BASE` (0x5555_5555_0000), its
   interpreter at `INTERP_BASE` (0x7f00_0000_0000), each with strict W^X and no overlap; an
@@ -1089,6 +1102,39 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   writes into a loaded image. The image ships `/bin/pie` + `/lib/ld-popcorn-x86_64.so.1`
   (hand-assembled in `xtask/src/dynelf.rs`; the same pair runs on a host Linux kernel); real
   ld-musl is not tested yet.
+- **Demand-paged programs and file mappings** (`linux-abi/fill.rs`, `mm.rs`, `jobs.rs` `load`):
+  - `execve` streams the program once (1 MiB reads, at most `MAX_PROGRAM` = 1 GiB; an image may
+    span `MAX_DYN_SPAN` = 4 GiB): SHA-256 for PCR 9 (before it runs), a BLAKE3 digest per 64 KiB
+    chunk (`CHUNK` = PopcornFS's extent size), and the bytes of writable segments, which are
+    populated at once. Read-only segments become *pieces* of an `Arc<Backing>` (the personality's
+    own READ handle, the object, the size and, for programs, the chunk digests: the image is
+    **pinned**) and are filled on demand.
+  - Fills are jobs (the volume needs `STORAGE`, never under `LINUX`): a Ring-3 fault returns
+    `Dispatch::Job` and the kernel takes the fault again after `job_done`; a kernel copy
+    (`copy_in`) answers the internal `EFILL`, the memory records what it wants, and the dispatcher
+    runs the fill and replays the call whatever the handler made of the error (no job-log entry:
+    fills never change a call's job sequence). One fill covers up to 64 KiB of the faulting
+    address's window forward. A pinned chunk whose digest no longer matches (the file changed)
+    fails: `SIGBUS` (`BUS_ADRERR`) on a fault, `EFAULT` on a copy. File mmaps have no digests
+    (Linux semantics: a read-only private mapping sees the live file until a page is filled).
+  - Writable file-backed pages are always populated (eager `.data`, eager writable private
+    mmaps, `mprotect` adding WRITE fills its range first), so `copy_out` never needs a fill.
+    A writable private file mapping reads at most 64 MiB of the file (`MAX_FILE_MAP`; needing
+    more -> `ENOMEM`, probed with one byte).
+  - Accounting: filled read-only pages are *clean* (`MAX_CLEAN`, 2 GiB), the rest *private*
+    (`MAX_PAGES`, 2 GiB); `PROT_NONE` drops a clean page (filled again later), adding WRITE makes
+    it private, `fork` copies private pages only (the child fills its own clean pages).
+  - A pinned program's file cannot be opened for writing or `O_TRUNC` nor truncated while it
+    runs (`ETXTBSY`). Unlink and rename over a mapped file first fill every page of it in every
+    address space (`before_removal`: a stat job, then fills; `EMMWAIT` blocks while a fork has
+    a space out), then, after the removal job (the call's last), every space lets go of it
+    (`after_removal`: pieces dropped, clean pages private). A directory rollback (snapshot or
+    checkpoint restore) that replaces a running program's file is not materialized: its next
+    fill fails the digest check (`SIGBUS`). Checkpoints read every unfilled page in at capture
+    (self-contained images, no format change).
+  - The last holder of a backing closes its handle in `Deferred::run`;
+    `Linux::backing_residue()` must be 0 once every process is gone (the self-tests check the
+    kernel snapshot's `backings`). Stats: `file_fills`, `fill_errors`.
 - **File modes and ownership** (`files.rs` `chmod_path` / `chmod_fd`, PopcornFS `set_mode`): permission
   bits (`0o7777`) are stored per inode; a file `open(O_CREAT)` creates and a directory `mkdir` creates
   get `mode & ~umask`; never-set inodes report the defaults (files and directories `0o755`).
@@ -1383,7 +1429,8 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
     ntsync / attest descriptors (`-EOPNOTSUPP`). Held open file
     descriptions are reference-counted by the checkpoint (`checkpoint_holds()` is 0 when none
     exist). Pages are copied into kernel-only frames (never mapped into Ring 3) and charged to the
-    creator's `MemoryBytes` budget (refunded on drop).
+    creator's `MemoryBytes` budget (refunded on drop); file-backed pages not filled yet are read in
+    for the copy (`for_each_page`'s filler, `linux::fill_pages`), the process itself unchanged.
   - **Integrity:** every page's keyed BLAKE3 digest is bound to (checkpoint id, address,
     protection) and a manifest MAC covers everything else, under a per-boot random key (a
     checkpoint never outlives the boot). Restore and fork verify *everything* first; any

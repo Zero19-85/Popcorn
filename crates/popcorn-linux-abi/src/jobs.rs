@@ -67,7 +67,7 @@ use popcorn_gpu::{DeviceInfo, Rect};
 
 use crate::attest::AttestVal;
 use crate::linux::{Host, Id, Linux, Loaded, from_service};
-use crate::mm::{Mm, PAGE, STACK_TOP, UserSpace};
+use crate::mm::{Backing, CHUNK, FillReq, Mm, PAGE, STACK_TOP, Tally, UserSpace};
 use crate::stack::{self, at};
 use crate::vfs;
 
@@ -90,7 +90,9 @@ pub(crate) enum FsJob {
     /// Open (creating / truncating per Linux `flags`): stat, checks, open, fstat.
     /// A file it creates gets permission bits `mode` (already masked by the
     /// umask; `None`: left unset).
-    Open { agent: AgentId, vol: CapId, path: String, flags: u32, mode: Option<u32> },
+    /// A file of `busy` (a running program) is not opened for writing or
+    /// truncated (`ETXTBSY`).
+    Open { agent: AgentId, vol: CapId, path: String, flags: u32, mode: Option<u32>, busy: Vec<u64> },
     /// List a directory.
     Readdir { agent: AgentId, vol: CapId, path: String },
     /// Commit the volume.
@@ -98,7 +100,7 @@ pub(crate) enum FsJob {
     /// `ftruncate` of an open file capability.
     Truncate { agent: AgentId, cap: CapId, size: u64 },
     /// `truncate` of a path: open for writing, truncate, close, commit.
-    TruncatePath { agent: AgentId, vol: CapId, path: String, size: u64 },
+    TruncatePath { agent: AgentId, vol: CapId, path: String, size: u64, busy: Vec<u64> },
     /// `mkdir` / `unlink` / `rmdir` with the process's authority, then a
     /// commit with the personality's.
     /// `mode`: permission bits of a directory `mkdir` creates.
@@ -359,7 +361,7 @@ enum Out<S: UserSpace> {
     Attest(Result<AttestVal, Errno>),
     /// Served once (it owns an address space).
     Load(Option<Result<Box<Loaded<S>>, Errno>>),
-    Fork(Option<Result<Mm<S>, Errno>>),
+    Fork(Option<Result<Box<Mm<S>>, Errno>>),
     Gpu(GpuResult<S>),
     Lane(Result<LaneVal, Errno>),
     Shim(Result<u64, i64>),
@@ -371,7 +373,7 @@ pub(crate) enum Served<S: UserSpace> {
     Fs(Result<FsVal, Errno>),
     Attest(Result<AttestVal, Errno>),
     Load(Result<Box<Loaded<S>>, Errno>),
-    Fork(Result<Mm<S>, Errno>),
+    Fork(Result<Box<Mm<S>>, Errno>),
     Gpu(GpuResult<S>),
     Lane(Result<LaneVal, Errno>),
     Shim(Result<u64, i64>),
@@ -384,36 +386,59 @@ pub(crate) struct JobLog<S: UserSpace> {
     cursor: usize,
     want: Option<Key>,
     running: Option<Key>,
+    /// The call is run again after a fill (no log entry of its own).
+    refilled: bool,
 }
 
 impl<S: UserSpace> Default for JobLog<S> {
     fn default() -> Self {
-        Self { done: Vec::new(), cursor: 0, want: None, running: None }
+        Self { done: Vec::new(), cursor: 0, want: None, running: None, refilled: false }
     }
 }
 
 enum Work<S: UserSpace> {
     Fs(FsJob),
     Attest(crate::attest::AttestJob),
-    Load(LoadJob),
-    Fork { mm: u64, parent: Mm<S> },
+    Load(LoadJob, Tally),
+    Fork {
+        mm: u64,
+        parent: Box<Mm<S>>,
+    },
     Gpu(GpuJob),
-    Lane { core: Option<Arc<LaneCore<S::Shared>>>, max: u32, write: bool },
+    Lane {
+        core: Option<Arc<LaneCore<S::Shared>>>,
+        max: u32,
+        write: bool,
+    },
     BlkGeometry,
-    Present { core: Option<Arc<LaneCore<S::Shared>>>, fb: u32, rect: [u32; 4] },
-    Shim { pid: Id, shim: u64, args: Vec<u64> },
+    Present {
+        core: Option<Arc<LaneCore<S::Shared>>>,
+        fb: u32,
+        rect: [u32; 4],
+    },
+    Shim {
+        pid: Id,
+        shim: u64,
+        args: Vec<u64>,
+    },
     Host(HostJob),
+    /// File bytes for pages of address space `mm` (no log entry).
+    Fill {
+        mm: u64,
+        req: FillReq,
+    },
 }
 
 enum Done<S: UserSpace> {
     Attest(Result<AttestVal, Errno>),
     Fs(Result<FsVal, Errno>),
     Load(Result<Box<Loaded<S>>, Errno>),
-    Fork { mm: u64, parent: Mm<S>, child: Result<Mm<S>, Errno> },
+    Fork { mm: u64, parent: Box<Mm<S>>, child: Result<Box<Mm<S>>, Errno> },
     Gpu(GpuResult<S>),
     Lane(Result<LaneVal, Errno>),
     Shim(Result<u64, i64>),
     Host(HostResult<S>),
+    Fill { mm: u64, req: FillReq, data: Result<Vec<u8>, Errno> },
 }
 
 /// Slow work a system call needs, to be run without the personality lock
@@ -440,6 +465,7 @@ impl<S: UserSpace> core::fmt::Debug for JobOut<S> {
             Done::Lane(_) => "lane",
             Done::Shim(_) => "shim",
             Done::Host(_) => "host",
+            Done::Fill { .. } => "fill",
         };
         write!(f, "JobOut({k})")
     }
@@ -461,12 +487,13 @@ impl<S: UserSpace> Job<S> {
         match &self.0 {
             Work::Fs(_) => "fs",
             Work::Attest(_) => "attest",
-            Work::Load(_) => "load",
+            Work::Load(..) => "load",
             Work::Fork { .. } => "fork",
             Work::Gpu(_) => "gpu",
             Work::Lane { .. } | Work::BlkGeometry | Work::Present { .. } => "lane",
             Work::Shim { .. } => "shim",
             Work::Host(_) => "host",
+            Work::Fill { .. } => "fill",
         }
     }
 
@@ -476,9 +503,9 @@ impl<S: UserSpace> Job<S> {
         JobOut(match self.0 {
             Work::Fs(j) => Done::Fs(run_fs(host, j)),
             Work::Attest(j) => Done::Attest(crate::attest::run(host, j)),
-            Work::Load(j) => Done::Load(load(host, &j).map(Box::new)),
+            Work::Load(j, tally) => Done::Load(load(host, &j, &tally).map(Box::new)),
             Work::Fork { mm, parent } => {
-                let child = host.new_space().and_then(|space| parent.fork(space));
+                let child = host.new_space().and_then(|space| parent.fork(space)).map(Box::new);
                 Done::Fork { mm, parent, child }
             }
             Work::Gpu(j) => Done::Gpu(run_gpu(host, j)),
@@ -491,8 +518,48 @@ impl<S: UserSpace> Job<S> {
             }
             Work::Shim { pid, shim, args } => Done::Shim(host.shim(pid, shim, &args)),
             Work::Host(j) => Done::Host(run_host(host, j)),
+            Work::Fill { mm, req } => {
+                let data = run_fill(host, &req);
+                Done::Fill { mm, req, data }
+            }
         })
     }
+
+    /// A fill of file-backed pages of address space `mm`.
+    pub(crate) fn fill(mm: u64, req: FillReq) -> Self {
+        Job(Work::Fill { mm, req })
+    }
+}
+
+/// Read the file bytes of a fill: whole chunks, each checked against the
+/// digest it was measured with (pinned backings: `EBADMSG` if the file
+/// changed).
+pub fn run_fill<H: Host>(host: &mut H, req: &FillReq) -> Result<Vec<u8>, Errno> {
+    let (agent, cap) = req.handle.ok_or(EIO)?;
+    req.compose(|c| {
+        let lo = c * CHUNK;
+        let n = req.size.saturating_sub(lo).min(CHUNK) as usize;
+        let mut buf = alloc::vec![0u8; n];
+        let mut got = 0;
+        host.fs(|v, r| {
+            while got < n {
+                match v.read(r, agent, cap, lo + got as u64, &mut buf[got..]) {
+                    Ok(0) => break,
+                    Ok(k) => got += k,
+                    Err(e) => return Err(from_service(e)),
+                }
+            }
+            Ok(())
+        })
+        .ok_or(EIO)??;
+        buf.truncate(got);
+        if let Some(want) = req.digest(c)
+            && popcorn_crypto::blake3::hash(&buf).as_bytes() != want
+        {
+            return Err(EBADMSG);
+        }
+        Ok(buf)
+    })
 }
 
 /// Close work queued while the lock is held, run after it is dropped.
@@ -530,11 +597,13 @@ pub struct Deferred<S: UserSpace> {
     pub(crate) lanes: Vec<Arc<LaneCore<S::Shared>>>,
     /// Shared file caches to write back.
     pub(crate) writeback: Vec<Writeback<S::Shared>>,
+    /// Backings let go: the last holder closes the handle.
+    pub(crate) backings: Vec<Arc<Backing>>,
 }
 
 impl<S: UserSpace> Default for Deferred<S> {
     fn default() -> Self {
-        Self { release: Vec::new(), close: Vec::new(), lanes: Vec::new(), writeback: Vec::new() }
+        Self { release: Vec::new(), close: Vec::new(), lanes: Vec::new(), writeback: Vec::new(), backings: Vec::new() }
     }
 }
 
@@ -554,7 +623,11 @@ impl<S: UserSpace> core::fmt::Debug for Deferred<S> {
 impl<S: UserSpace> Deferred<S> {
     /// Nothing to do.
     pub fn is_empty(&self) -> bool {
-        self.release.is_empty() && self.close.is_empty() && self.lanes.is_empty() && self.writeback.is_empty()
+        self.release.is_empty()
+            && self.close.is_empty()
+            && self.lanes.is_empty()
+            && self.writeback.is_empty()
+            && self.backings.is_empty()
     }
 
     /// Do it (no personality lock held).
@@ -597,8 +670,15 @@ impl<S: UserSpace> Deferred<S> {
         for core in self.lanes {
             crate::lanes::close_lane(host, core);
         }
-        for mm in self.release {
+        let mut backings = self.backings;
+        for mut mm in self.release {
+            backings.extend(mm.take_backings());
             drop(mm.release());
+        }
+        for b in backings {
+            if let Some(b) = Arc::into_inner(b) {
+                close_backing(host, b);
+            }
         }
     }
 }
@@ -708,14 +788,17 @@ fn fs_op<D: popcorn_fs::BlockDevice>(
             let n = v.write(r, agent, cap, off, &data).map_err(e)?;
             Ok(FsVal::Wrote { n, at: off })
         }
-        FsJob::Open { agent, vol, path, flags, mode } => open_file(v, r, agent, vol, &path, flags, mode),
+        FsJob::Open { agent, vol, path, flags, mode, busy } => open_file(v, r, agent, vol, &path, flags, mode, &busy),
         FsJob::Readdir { agent, vol, path } => v.readdir(r, agent, vol, &path).map(FsVal::Entries).map_err(e),
         FsJob::Sync { agent, vol } => v.sync(r, agent, vol).map(|_| FsVal::Unit).map_err(e),
         FsJob::Truncate { agent, cap, size } => v.truncate(r, agent, cap, size).map(|()| FsVal::Unit).map_err(e),
-        FsJob::TruncatePath { agent, vol, path, size } => {
+        FsJob::TruncatePath { agent, vol, path, size, busy } => {
             let st = v.stat(r, agent, vol, &path).map_err(e)?;
             if st.kind == ObjectKind::Dir {
                 return Err(EISDIR);
+            }
+            if busy.contains(&st.obj) {
+                return Err(ETXTBSY);
             }
             let cap = v.open(r, agent, vol, &path, open::READ | open::WRITE).map_err(e)?;
             let res = v.truncate(r, agent, cap, size).map_err(e);
@@ -762,6 +845,7 @@ fn fs_op<D: popcorn_fs::BlockDevice>(
 
 /// `open` of a volume path (the process's authority was checked already;
 /// this is the personality's handle).
+#[allow(clippy::too_many_arguments)]
 fn open_file<D: popcorn_fs::BlockDevice>(
     v: &mut popcorn_fs::service::Volume<D>,
     r: &mut popcorn_agent::Registry,
@@ -770,10 +854,16 @@ fn open_file<D: popcorn_fs::BlockDevice>(
     path: &str,
     flags: u32,
     mode: Option<u32>,
+    busy: &[u64],
 ) -> Result<FsVal, Errno> {
     let acc = flags & o::ACCMODE;
     let (exists, is_dir) = match v.stat(r, agent, vol, path) {
-        Ok(st) => (true, st.kind == ObjectKind::Dir),
+        Ok(st) => {
+            if busy.contains(&st.obj) && (acc != o::RDONLY || flags & o::TRUNC != 0) {
+                return Err(ETXTBSY);
+            }
+            (true, st.kind == ObjectKind::Dir)
+        }
         Err(ServiceError::Fs(FsError::NotFound)) => (false, false),
         Err(e) => return Err(from_service(e)),
     };
@@ -820,9 +910,52 @@ fn open_file<D: popcorn_fs::BlockDevice>(
     }
 }
 
-/// Read a whole PopcornFS file for exec.
-fn read_program<H: Host>(host: &mut H, agent: AgentId, vol: Option<CapId>, path: &str) -> Result<Vec<u8>, Errno> {
-    const MAX_PROGRAM: u64 = 64 << 20;
+/// Largest program (or interpreter) `execve` loads. It is read once, as
+/// it is measured, a [`STREAM`] at a time, and never held whole: its
+/// read-only pages are filled on demand.
+pub const MAX_PROGRAM: u64 = 1 << 30;
+/// Bytes read per volume call while a program is measured.
+const STREAM: usize = 1 << 20;
+
+/// A program opened for loading: the personality's read handle (kept as
+/// the image's backing), its object and size, and its first bytes.
+struct Program {
+    agent: AgentId,
+    cap: CapId,
+    obj: u64,
+    size: u64,
+    head: Vec<u8>,
+}
+
+/// Read `buf.len()` bytes at `off` (`EIO` if the file ends first).
+fn read_exact<D: popcorn_fs::BlockDevice>(
+    v: &mut popcorn_fs::service::Volume<D>,
+    r: &mut popcorn_agent::Registry,
+    agent: AgentId,
+    cap: CapId,
+    off: u64,
+    buf: &mut [u8],
+) -> Result<(), Errno> {
+    let mut got = 0;
+    while got < buf.len() {
+        match v.read(r, agent, cap, off + got as u64, &mut buf[got..]) {
+            Ok(0) => return Err(EIO),
+            Ok(n) => got += n,
+            Err(e) => return Err(from_service(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Delete the personality's handle `cap`.
+fn close_handle<H: Host>(host: &mut H, agent: AgentId, cap: CapId) {
+    host.fs(|_, r| {
+        let _ = r.delete(agent, cap);
+    });
+}
+
+/// Open a PopcornFS program for exec and read its first [`elf::HEAD`] bytes.
+fn open_program<H: Host>(host: &mut H, agent: AgentId, vol: Option<CapId>, path: &str) -> Result<Program, Errno> {
     if vfs::route(path)? != vfs::Route::Volume {
         return Err(EACCES);
     }
@@ -836,26 +969,61 @@ fn read_program<H: Host>(host: &mut H, agent: AgentId, vol: Option<CapId>, path:
             return Err(ENOMEM);
         }
         let cap = v.open(r, agent, vol, path, open::READ).map_err(from_service)?;
-        let mut buf = alloc::vec![0u8; st.size as usize];
-        let mut got = 0;
-        let res = loop {
-            if got == buf.len() {
-                break Ok(());
+        let mut head = alloc::vec![0u8; (st.size as usize).min(elf::HEAD)];
+        match read_exact(v, r, agent, cap, 0, &mut head) {
+            Ok(()) => Ok(Program { agent, cap, obj: st.obj, size: st.size, head }),
+            Err(e) => {
+                let _ = r.delete(agent, cap);
+                Err(e)
             }
-            match v.read(r, agent, cap, got as u64, &mut buf[got..]) {
-                Ok(0) => break Err(EIO),
-                Ok(n) => got += n,
-                Err(e) => break Err(from_service(e)),
-            }
-        };
-        let _ = r.delete(agent, cap);
-        res.map(|()| buf)
+        }
     })
     .ok_or(ENOENT)?
 }
 
+/// Read program `p` once, start to end: its SHA-256 (the measurement), the
+/// BLAKE3 of every chunk (what its pages must be filled with from now on),
+/// and the bytes of its writable pages into `mm`. Returns the backing that
+/// pins it and the digest.
+fn stream_program<S: UserSpace, H: Host<Space = S>>(
+    host: &mut H,
+    p: &Program,
+    img: &elf::Image,
+    mm: &mut Mm<S>,
+    tally: &Tally,
+) -> Result<(Arc<Backing>, [u8; 32]), Errno> {
+    let mut sha = popcorn_crypto::sha2::Sha256::new();
+    let mut digests = Vec::with_capacity(p.size.div_ceil(CHUNK) as usize);
+    let mut buf = alloc::vec![0u8; STREAM.min(p.size as usize)];
+    let mut off = 0u64;
+    while off < p.size {
+        let n = ((p.size - off) as usize).min(STREAM);
+        let chunk = &mut buf[..n];
+        host.fs(|v, r| read_exact(v, r, p.agent, p.cap, off, chunk)).ok_or(EIO)??;
+        // The headers were parsed from the first read: the bytes measured
+        // must be those.
+        if off == 0 && chunk[..p.head.len()] != p.head[..] {
+            return Err(EIO);
+        }
+        sha.update(chunk);
+        for c in chunk.chunks(CHUNK as usize) {
+            digests.push(*popcorn_crypto::blake3::hash(c).as_bytes());
+        }
+        mm.write_segments(img, off, chunk)?;
+        off += n as u64;
+    }
+    let backing = Backing {
+        obj: p.obj,
+        handle: Some((p.agent, p.cap)),
+        size: p.size,
+        digests: Some(digests),
+        ticket: tally.ticket(),
+    };
+    Ok((Arc::new(backing), sha.finalize()))
+}
+
 /// Load `path` (following one `#!` line) into a fresh address space.
-fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<Loaded<S>, Errno> {
+fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob, tally: &Tally) -> Result<Loaded<S>, Errno> {
     if let Some((agent, vol)) = j.auth {
         let vol = vol.ok_or(EACCES)?;
         match host.registry(|r| r.lookup(agent, vol, Rights::READ)) {
@@ -865,10 +1033,13 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<L
     }
     let mut path = j.path.clone();
     let mut argv = j.argv.clone();
-    let mut file = read_program(host, j.agent, j.vol, &path)?;
-    if file.starts_with(b"#!") {
-        let line_end = file.iter().position(|&b| b == b'\n').unwrap_or(file.len()).min(256);
-        let line = core::str::from_utf8(&file[2..line_end]).map_err(|_| ENOEXEC)?.trim();
+    let mut prog = open_program(host, j.agent, j.vol, &path)?;
+    if prog.head.starts_with(b"#!") {
+        let head = &prog.head;
+        let line_end = head.iter().position(|&b| b == b'\n').unwrap_or(head.len()).min(256);
+        let line = core::str::from_utf8(&head[2..line_end]).map_err(|_| ENOEXEC);
+        close_handle(host, prog.agent, prog.cap);
+        let line = line?.trim();
         let mut parts = line.splitn(2, char::is_whitespace);
         let interp = String::from(parts.next().filter(|s| !s.is_empty()).ok_or(ENOEXEC)?);
         let mut new_argv = alloc::vec![interp.clone().into_bytes()];
@@ -879,9 +1050,15 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<L
         new_argv.extend(argv.into_iter().skip(1));
         argv = new_argv;
         path = interp;
-        file = read_program(host, j.agent, j.vol, &path)?;
+        prog = open_program(host, j.agent, j.vol, &path)?;
     }
-    let img = elf::parse(&file).map_err(|e| e.errno())?;
+    let img = match elf::parse_head(&prog.head, prog.size, elf::DYN_BASE) {
+        Ok(img) => img,
+        Err(e) => {
+            close_handle(host, prog.agent, prog.cap);
+            return Err(e.errno());
+        }
+    };
     // A dynamically linked program: its interpreter (the dynamic linker) is
     // loaded at a base of its own and started first; it finds the program
     // through the auxiliary vector (AT_PHDR / AT_ENTRY / AT_BASE). The
@@ -890,69 +1067,132 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob) -> Result<L
     let interp = match &img.interp {
         None => None,
         Some(ipath) => {
-            let ifile = read_program(host, j.agent, j.vol, ipath)?;
-            let iimg = elf::parse_at(&ifile, elf::INTERP_BASE).map_err(|e| e.errno())?;
-            if iimg.interp.is_some() {
-                return Err(elf::ElfError::Interpreter.errno());
+            let iprog = match open_program(host, j.agent, j.vol, ipath) {
+                Ok(p) => p,
+                Err(e) => {
+                    close_handle(host, prog.agent, prog.cap);
+                    return Err(e);
+                }
+            };
+            let iimg = elf::parse_head(&iprog.head, iprog.size, elf::INTERP_BASE)
+                .map_err(|e| e.errno())
+                .and_then(|i| if i.interp.is_some() { Err(elf::ElfError::Interpreter.errno()) } else { Ok(i) });
+            match iimg {
+                Ok(iimg) => Some((ipath.clone(), iimg, iprog)),
+                Err(e) => {
+                    close_handle(host, iprog.agent, iprog.cap);
+                    close_handle(host, prog.agent, prog.cap);
+                    return Err(e);
+                }
             }
-            let idigest = popcorn_crypto::sha2::sha256(&[&ifile]);
-            host.attest(|a| a.measure_program(ipath, &idigest));
-            Some((iimg, ifile))
         }
     };
-    // Measured boot for Ring 3: every distinct program goes into PCR 9 the
-    // first time it is loaded (before any of it runs).
-    let digest = popcorn_crypto::sha2::sha256(&[&file]);
-    host.attest(|a| a.measure_program(&path, &digest));
-    let space = host.new_space()?;
-    let mut mm = Mm::new(space);
-    let built = (|| {
-        mm.load_image(&img, &file)?;
-        let (base, start) = match &interp {
-            Some((iimg, ifile)) => {
-                // Overlap with the program is refused (EEXIST -> ENOEXEC).
-                mm.load_segments(iimg, ifile).map_err(|_| ENOEXEC)?;
-                (iimg.bias, iimg.entry)
-            }
-            None => (0, img.entry),
-        };
-        let mut random = [0u8; 16];
-        host.random(&mut random);
-        let aux = [
-            (at::PHDR, img.phdr),
-            (at::PHENT, 56),
-            (at::PHNUM, img.phnum),
-            (at::PAGESZ, PAGE),
-            (at::BASE, base),
-            (at::FLAGS, 0),
-            (at::ENTRY, img.entry),
-            (at::UID, 0),
-            (at::EUID, 0),
-            (at::GID, 0),
-            (at::EGID, 0),
-            (at::SECURE, 0),
-            (at::HWCAP, 0x178b_fbff),
-            (at::CLKTCK, 100),
-        ];
-        let a: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
-        let e: Vec<&[u8]> = j.envp.iter().map(Vec::as_slice).collect();
-        let st = stack::build(STACK_TOP, &a, &e, &aux, random, path.as_bytes())?;
-        mm.load_stack(&st.bytes)?;
-        Ok::<(u64, u64), Errno>((st.sp, start))
-    })();
-    let (sp, start) = match built {
-        Ok(sp) => sp,
+    let space = match host.new_space() {
+        Ok(s) => s,
         Err(e) => {
-            drop(mm.release());
+            if let Some((_, _, ip)) = &interp {
+                close_handle(host, ip.agent, ip.cap);
+            }
+            close_handle(host, prog.agent, prog.cap);
             return Err(e);
         }
     };
-    let mut cmdline = Vec::new();
-    for a in &argv {
-        cmdline.extend_from_slice(a);
-        cmdline.push(0);
+    let mut mm = Mm::new(space);
+    let built = load_into(host, j, tally, &mut mm, &path, &argv, &img, &prog, interp.as_ref());
+    match built {
+        Ok((ctx, digest)) => {
+            let mut cmdline = Vec::new();
+            for a in &argv {
+                cmdline.extend_from_slice(a);
+                cmdline.push(0);
+            }
+            Ok(Loaded { mm, ctx, exe: path, cmdline, digest })
+        }
+        Err(e) => {
+            // Handles the backings own are closed with them; the others here.
+            let backed = mm.take_backings();
+            drop(mm.release());
+            let mut open = alloc::vec![prog.cap];
+            if let Some((_, _, ip)) = &interp {
+                open.push(ip.cap);
+            }
+            for b in backed {
+                if let Some(b) = Arc::into_inner(b) {
+                    open.retain(|c| Some(*c) != b.handle.map(|h| h.1));
+                    close_backing(host, b);
+                }
+            }
+            for cap in open {
+                close_handle(host, j.agent, cap);
+            }
+            Err(e)
+        }
     }
-    Ok(Loaded { mm, ctx: UserContext::new(start, sp), exe: path, cmdline, digest })
+}
+
+/// Close the handle of a backing whose last holder let it go.
+pub(crate) fn close_backing<H: Host>(host: &mut H, b: Backing) {
+    if let Some((agent, cap)) = b.handle {
+        close_handle(host, agent, cap);
+    }
+}
+
+/// Build the address space of a loaded program (see [`load`]): the
+/// program's and the interpreter's images, both read and measured once
+/// before anything runs, then the stack. Returns the start context and the
+/// program's digest.
+#[allow(clippy::too_many_arguments)]
+fn load_into<S: UserSpace, H: Host<Space = S>>(
+    host: &mut H,
+    j: &LoadJob,
+    tally: &Tally,
+    mm: &mut Mm<S>,
+    path: &str,
+    argv: &[Vec<u8>],
+    img: &elf::Image,
+    prog: &Program,
+    interp: Option<&(String, elf::Image, Program)>,
+) -> Result<(UserContext, [u8; 32]), Errno> {
+    mm.load_image(img)?;
+    let (backing, digest) = stream_program(host, prog, img, mm, tally)?;
+    mm.back_segments(img, &backing);
+    let (base, start) = match interp {
+        Some((ipath, iimg, iprog)) => {
+            // Overlap with the program is refused (EEXIST -> ENOEXEC).
+            mm.load_segments(iimg).map_err(|_| ENOEXEC)?;
+            let (ibacking, idigest) = stream_program(host, iprog, iimg, mm, tally)?;
+            mm.back_segments(iimg, &ibacking);
+            host.attest(|a| a.measure_program(ipath, &idigest));
+            (iimg.bias, iimg.entry)
+        }
+        None => (0, img.entry),
+    };
+    // Measured boot for Ring 3: every distinct program goes into PCR 9 the
+    // first time it is loaded (before any of it runs).
+    host.attest(|a| a.measure_program(path, &digest));
+    let mut random = [0u8; 16];
+    host.random(&mut random);
+    let aux = [
+        (at::PHDR, img.phdr),
+        (at::PHENT, 56),
+        (at::PHNUM, img.phnum),
+        (at::PAGESZ, PAGE),
+        (at::BASE, base),
+        (at::FLAGS, 0),
+        (at::ENTRY, img.entry),
+        (at::UID, 0),
+        (at::EUID, 0),
+        (at::GID, 0),
+        (at::EGID, 0),
+        (at::SECURE, 0),
+        (at::HWCAP, 0x178b_fbff),
+        (at::CLKTCK, 100),
+    ];
+    let a: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+    let e: Vec<&[u8]> = j.envp.iter().map(Vec::as_slice).collect();
+    let st = stack::build(STACK_TOP, &a, &e, &aux, random, path.as_bytes())?;
+    mm.load_stack(&st.bytes)?;
+    Ok((UserContext::new(start, st.sp), digest))
 }
 
 // ---- the log ------------------------------------------------------------------
@@ -1071,7 +1311,7 @@ impl<S: UserSpace> Linux<S> {
     /// A copy of address space `mm` for the current caller.
     pub(crate) fn fork_job(&mut self, mm: u64) -> Result<Mm<S>, Errno> {
         match self.job(Key::Fork(mm))? {
-            Served::Fork(r) => r,
+            Served::Fork(r) => r.map(|m| *m),
             _ => Err(EIO),
         }
     }
@@ -1083,7 +1323,7 @@ impl<S: UserSpace> Linux<S> {
                 self.deferred.close.push(Close::Vol { agent: self.cfg.agent, sync: None, cap });
             }
             Out::Load(Some(Ok(l))) => self.deferred.release.push(l.mm),
-            Out::Fork(Some(Ok(m))) => self.deferred.release.push(m),
+            Out::Fork(Some(Ok(m))) => self.deferred.release.push(*m),
             Out::Gpu(Ok(GpuVal::Client(client))) => self.deferred.close.push(Close::Gpu { client }),
             // A session sealed for a call that did not commit it.
             Out::Attest(Ok(AttestVal::Sealed { session, .. })) => self.deferred.close.push(Close::Unseal { session }),
@@ -1110,6 +1350,19 @@ impl<S: UserSpace> Linux<S> {
         self.logs.get(&who).is_some_and(|l| !l.done.is_empty())
     }
 
+    /// The current call of `who` is run again after a fill: what it asked
+    /// for in this round is dropped (it asks again).
+    pub(crate) fn refill(&mut self, who: Id) {
+        let log = self.logs.entry(who).or_default();
+        log.want = None;
+        log.refilled = true;
+    }
+
+    /// Whether `who`'s call is being run again after a fill.
+    pub(crate) fn refilled(&self, who: Id) -> bool {
+        self.logs.get(&who).is_some_and(|l| l.refilled)
+    }
+
     /// The call of `who` ended: forget its log, releasing unserved results.
     pub(crate) fn finish_jobs(&mut self, who: Id) {
         if let Some(mut log) = self.logs.remove(&who) {
@@ -1129,7 +1382,7 @@ impl<S: UserSpace> Linux<S> {
         let work = match &key {
             Key::Fs(j) => Work::Fs(j.clone()),
             Key::Attest(j) => Work::Attest(j.clone()),
-            Key::Load(j) => Work::Load(j.clone()),
+            Key::Load(j) => Work::Load(j.clone(), self.tally.clone()),
             Key::Gpu(j) => Work::Gpu(j.clone()),
             // A lane closed or revoked meanwhile is served as EACCES.
             Key::Lane { lane, max, write } => {
@@ -1144,7 +1397,7 @@ impl<S: UserSpace> Linux<S> {
             Key::Fork(mm) => {
                 let slot = self.mms.get_mut(mm).ok_or(*mm)?;
                 match slot.mm.take() {
-                    Some(parent) => Work::Fork { mm: *mm, parent },
+                    Some(parent) => Work::Fork { mm: *mm, parent: Box::new(parent) },
                     None => {
                         slot.waiters.insert(who);
                         return Err(*mm);
@@ -1163,8 +1416,13 @@ impl<S: UserSpace> Linux<S> {
     /// first (waking whoever waits for it).
     pub fn job_done(&mut self, who: Id, out: JobOut<S>) {
         let out = match out.0 {
+            // Pages, not a result of the call: nothing for its log.
+            Done::Fill { mm, req, data } => {
+                self.fill_done(mm, &req, data);
+                return;
+            }
             Done::Fork { mm, parent, child } => {
-                self.check_in(mm, parent);
+                self.check_in(mm, *parent);
                 Out::Fork(Some(child))
             }
             Done::Fs(r) => Out::Fs(r),

@@ -24,6 +24,11 @@ description = "Popcorn Windows-primitives test program: ntsync stress, Syscall U
 
 [dependencies]
 
+[features]
+# /bin/ntbig: nt-test with a 128 MiB read-only blob (src/big.rs). xtask
+# writes the blob and names it in NT_BIG_BLOB.
+big = []
+
 [lints.rust]
 unsafe_code = "deny"
 

@@ -26,7 +26,7 @@ impl World {
     fn raise(&mut self, tid: Id, vector: u8, error: u64, cr2: u64) -> Step {
         let mut c = self.ctx.remove(&tid).expect("no such thread");
         c.regs.rip = AT;
-        let step = self.l.fault(&mut self.h, tid, &mut c, vector, error, cr2);
+        let step = self.fault_on(tid, &mut c, vector, error, cr2);
         if step != Step::Exit {
             self.ctx.insert(tid, c);
         }

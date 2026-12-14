@@ -59,6 +59,7 @@ pub(crate) mod code {
     pub const SEGV_MAPERR: i32 = 1;
     pub const SEGV_ACCERR: i32 = 2;
     pub const BUS_ADRALN: i32 = 1;
+    pub const BUS_ADRERR: i32 = 2;
     pub const ILL_ILLOPN: i32 = 2;
     pub const FPE_INTDIV: i32 = 1;
     pub const FPE_FLTDIV: i32 = 3;
@@ -117,6 +118,12 @@ pub(crate) fn classify(vector: u8, cr2: u64, rip: u64, mapped: bool, x87: (u16, 
         19 => f(sig::FPE, fpe_code(!(mxcsr >> 7) & mxcsr), rip),
         _ => f(sig::SEGV, code::SI_KERNEL, 0),
     }
+}
+
+/// A file-backed page that could not be filled: `SIGBUS` / `BUS_ADRERR`
+/// at the faulting address, as Linux reports a mapping it cannot read.
+pub(crate) fn bus_adrerr(addr: u64) -> FaultSignal {
+    FaultSignal { signo: sig::BUS, code: code::BUS_ADRERR, addr }
 }
 
 /// How a fault signal went.

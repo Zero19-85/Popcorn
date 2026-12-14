@@ -45,6 +45,10 @@
 //!   outside untouched), `PR_POPCORN_CAPS` child scopes and restriction,
 //!   and `/dev/popcorn-bus` (kernel intents, a PUBLIC intent served to a
 //!   child) (`scope.rs`, safe).
+//! * `nt-test faults [nested]`: synchronous fault signals caught by
+//!   handlers that read si_code, si_addr and REG_TRAPNO/ERR/CR2.
+//! * `ntbig big` (built with the `big` feature, `/bin/ntbig`): a 128 MiB
+//!   program paged in on demand (`big.rs`, safe).
 //!
 //! Exit code 0 when every check passed; failures print `nt-test: FAIL ...`.
 
@@ -75,6 +79,10 @@ macro_rules! check {
 
 type R = Result<(), ()>;
 
+// After `check!`, which it uses.
+#[cfg(feature = "big")]
+mod big;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let arg = |i: usize, d: u64| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
@@ -93,9 +101,13 @@ fn main() -> ExitCode {
         Some("faults") if args.get(2).is_some_and(|a| a == "nested") => faults_nested(),
         Some("faults") => faults(),
         Some("scope-child") => scope::child_main(args.get(2).map_or("-", String::as_str)),
+        #[cfg(feature = "big")]
+        Some("big") => big::run(),
+        #[cfg(feature = "big")]
+        Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | scope | faults"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | scope | faults | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

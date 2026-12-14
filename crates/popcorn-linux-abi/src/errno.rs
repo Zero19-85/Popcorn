@@ -27,6 +27,7 @@ pub const EISDIR: Errno = 21;
 pub const EINVAL: Errno = 22;
 pub const EMFILE: Errno = 24;
 pub const ENOTTY: Errno = 25;
+pub const ETXTBSY: Errno = 26;
 pub const EFBIG: Errno = 27;
 pub const ENOSPC: Errno = 28;
 pub const ESPIPE: Errno = 29;

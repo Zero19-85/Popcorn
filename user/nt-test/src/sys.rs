@@ -45,6 +45,10 @@ mod nr {
     pub const ARCH_PRCTL: u64 = 158;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const MEMFD_CREATE: u64 = 319;
+    #[cfg(feature = "big")]
+    pub const FORK: u64 = 57;
+    #[cfg(feature = "big")]
+    pub const WAIT4: u64 = 61;
 }
 
 /// One raw system call. Private: every caller in this module passes only
@@ -958,4 +962,34 @@ impl Drop for AnonPage {
     fn drop(&mut self) {
         let _ = raw(nr::MUNMAP, [self.addr, 4096, 0, 0, 0, 0]);
     }
+}
+
+/// `fork()`: `Ok(0)` in the child, the child's pid in the parent. Refused
+/// (`EINVAL`) unless this process has exactly one thread
+/// (`/proc/self/status`): with one thread nothing can start another
+/// meanwhile, and the child cannot inherit a lock some other thread held
+/// half-way, so it may run any code. (musl's cached thread id stays the
+/// parent's in the child; nothing here uses it.)
+#[cfg(feature = "big")]
+pub fn fork() -> Result<u32, Errno> {
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|_| EINVAL)?;
+    if !status.lines().any(|l| l.split_whitespace().eq(["Threads:", "1"])) {
+        return Err(EINVAL);
+    }
+    ret(raw(nr::FORK, [0; 6])).map(|pid| pid as u32)
+}
+
+/// Wait for child `pid` to end: its raw wait status.
+#[cfg(feature = "big")]
+pub fn wait_pid(pid: u32) -> Result<i32, Errno> {
+    let mut status = 0i32;
+    ret(raw(nr::WAIT4, [u64::from(pid), &raw mut status as u64, 0, 0, 0, 0]))?;
+    Ok(status)
+}
+
+/// End the process at once with `code` (no exit handlers: a forked child).
+#[cfg(feature = "big")]
+pub fn exit_now(code: i32) -> ! {
+    raw(nr::EXIT_GROUP, [code as u64, 0, 0, 0, 0, 0]);
+    unreachable!("exit_group returned")
 }

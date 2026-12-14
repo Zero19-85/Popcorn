@@ -4,6 +4,20 @@
 //!   populated lazily on the first fault or kernel copy (anonymous memory,
 //!   heap, stack, `.bss`), or eagerly when they carry file data (ELF
 //!   segments).
+//! * **File-backed pages** ([`Backing`]): ELF segments and read-only
+//!   private file mappings are *pieces* of a file mapped at an address. A
+//!   read-only page with file bytes is filled on demand: the fault (or
+//!   kernel copy) records a [`FillReq`] and fails with the internal
+//!   [`EFILL`]; the personality reads the bytes in a job (the volume cannot
+//!   be read under its lock) and [`Mm::install`]s them, and the access runs
+//!   again. Such *clean* pages are not charged like private memory
+//!   ([`MAX_PAGES`] vs [`MAX_CLEAN`]), are not copied by `fork` (the child
+//!   fills them again) and are dropped rather than parked by
+//!   `PROT_NONE`. A program's backing is **pinned**: its 64 KiB chunks were
+//!   hashed when it was measured, and a fill that reads anything else fails
+//!   (`SIGBUS`). Writable pages with file bytes are filled eagerly
+//!   (`.data`), and `mprotect` adding write fills a range first, so a
+//!   kernel write into user memory never needs a fill.
 //! * **W^X is strict**: no area or page is ever writable and executable;
 //!   `mmap`/`mprotect` asking for both fail with `EACCES`, and the frame's
 //!   user mappings cannot express RWX anyway.
@@ -22,13 +36,19 @@
 //!   carry `memfd` pages, `MAP_SHARED` file caches ([`crate::shm`]) and
 //!   Ring-3 mesh lanes ([`crate::netdev`]).
 
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use popcorn_agent::AgentId;
+use popcorn_cap::CapId;
 
 use crate::elf::{Image, USER_BOTTOM, USER_TOP};
-use crate::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, Errno};
+use crate::errno::{EACCES, EEXIST, EFAULT, EINVAL, EIO, ENOMEM, Errno};
 
 /// Page size.
 pub const PAGE: u64 = 4096;
@@ -38,8 +58,158 @@ pub const STACK_TOP: u64 = 0x7fff_ffff_f000;
 pub const STACK_SIZE: u64 = 8 << 20;
 /// `mmap` allocates downwards from here.
 pub const MMAP_TOP: u64 = STACK_TOP - STACK_SIZE - (1 << 30);
-/// Pages one address space may populate (256 MiB).
-pub const MAX_PAGES: usize = 1 << 16;
+/// Private pages one address space may hold (2 GiB): anonymous memory,
+/// heap, stack, written and parked pages.
+pub const MAX_PAGES: usize = 1 << 19;
+/// Clean file-backed pages one address space may hold (2 GiB).
+pub const MAX_CLEAN: usize = 1 << 19;
+/// A pinned backing's chunk (one digest each; PopcornFS's extent size).
+pub const CHUNK: u64 = 64 << 10;
+/// Pages one fill reads at most (the faulting page's 64 KiB window).
+pub const FILL_PAGES: u64 = CHUNK / PAGE;
+
+/// Internal "fill a file-backed page first" marker (see the module docs):
+/// never returned to user space.
+pub(crate) const EFILL: Errno = (1 << 20) | 1;
+
+/// A file that pages are filled from: the personality's own read handle
+/// (it outlives the descriptor and the process that mapped it). Shared by
+/// every address space mapping it (`Arc`); the last holder closes the
+/// handle ([`crate::jobs::Deferred`]).
+#[derive(Debug)]
+pub struct Backing {
+    /// PopcornFS object.
+    pub obj: u64,
+    /// The personality's agent and its read handle (`None` only for an
+    /// in-memory image in host tests).
+    pub handle: Option<(AgentId, CapId)>,
+    /// File size when it was opened.
+    pub size: u64,
+    /// BLAKE3 of every [`CHUNK`] as measured (a program image): fills are
+    /// checked against them. `None`: a file mapping, which reads what the
+    /// file holds now (as Linux does for pages not yet faulted in).
+    pub digests: Option<Vec<[u8; 32]>>,
+    /// Counted in the personality's [`Tally`] while it lives.
+    pub ticket: Ticket,
+}
+
+/// Counts the backings alive (leak accounting:
+/// [`Linux::backing_residue`](crate::Linux::backing_residue)). A counter,
+/// not weak references: a `Weak` would keep a dead backing's allocation
+/// until it was pruned, and heap counts would depend on when that ran.
+#[derive(Clone, Debug, Default)]
+pub struct Tally(Arc<AtomicUsize>);
+
+impl Tally {
+    /// A place for one more backing.
+    pub fn ticket(&self) -> Ticket {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ticket(Some(self.0.clone()))
+    }
+
+    /// Backings alive.
+    pub fn live(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// One backing's place in a [`Tally`] (`None`: not counted, host tests).
+#[derive(Debug)]
+pub struct Ticket(Option<Arc<AtomicUsize>>);
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            t.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Backing {
+    /// The content is pinned to what was measured.
+    pub fn pinned(&self) -> bool {
+        self.digests.is_some()
+    }
+}
+
+/// `[start, end)` holds the backing's bytes from `off` on.
+#[derive(Clone, Debug)]
+struct Piece {
+    end: u64,
+    off: u64,
+    backing: Arc<Backing>,
+}
+
+/// File bytes of one page: (offset in the page, file offset, length).
+pub type Part = (u16, u64, u16);
+
+/// Pages to read from one backing (a job's work, no lock held).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FillReq {
+    /// The backing's object.
+    pub obj: u64,
+    /// Its holder and read handle.
+    pub handle: Option<(AgentId, CapId)>,
+    /// File size when opened.
+    pub size: u64,
+    /// Digests of the chunks the parts touch (pinned backings only).
+    pub digests: Vec<(u64, [u8; 32])>,
+    /// Each page with its parts (the rest of the page is zero).
+    pub pages: Vec<(u64, Vec<Part>)>,
+}
+
+impl FillReq {
+    /// The digest chunk `c` must have (pinned backings).
+    pub fn digest(&self, c: u64) -> Option<&[u8; 32]> {
+        self.digests.iter().find(|(k, _)| *k == c).map(|(_, d)| d)
+    }
+
+    /// The pages' bytes, `chunk(c)` giving the file's [`CHUNK`] `c`
+    /// (checked against its digest by the caller; shorter at the end of
+    /// the file, whose missing bytes read as zeros).
+    pub fn compose(&self, mut chunk: impl FnMut(u64) -> Result<Vec<u8>, Errno>) -> Result<Vec<u8>, Errno> {
+        let mut out = alloc::vec![0u8; self.pages.len() * PAGE as usize];
+        let mut cache: Option<(u64, Vec<u8>)> = None;
+        for (i, (_, parts)) in self.pages.iter().enumerate() {
+            let page = &mut out[i * PAGE as usize..][..PAGE as usize];
+            for &(dst, off, len) in parts {
+                let mut done = 0u64;
+                while done < u64::from(len) {
+                    let at = off + done;
+                    let c = at / CHUNK;
+                    let within = at - c * CHUNK;
+                    let n = (u64::from(len) - done).min(CHUNK - within);
+                    if cache.as_ref().is_none_or(|(k, _)| *k != c) {
+                        cache = Some((c, chunk(c)?));
+                    }
+                    let data = &cache.as_ref().expect("filled").1;
+                    let have = (data.len() as u64).saturating_sub(within).min(n);
+                    let to = usize::from(dst) + done as usize;
+                    page[to..to + have as usize].copy_from_slice(&data[within as usize..][..have as usize]);
+                    done += n;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Test helper: an in-memory backing of `file` (pinned).
+#[cfg(test)]
+pub(crate) fn test_backing(file: &[u8]) -> Backing {
+    let digests = file.chunks(CHUNK as usize).map(|c| *popcorn_crypto::blake3::hash(c).as_bytes()).collect();
+    Backing { obj: u64::MAX, handle: None, size: file.len() as u64, digests: Some(digests), ticket: Ticket(None) }
+}
+
+/// Test helper: a fill served from `file` in memory.
+#[cfg(test)]
+pub(crate) fn fill_from(file: &[u8], req: &FillReq) -> Vec<u8> {
+    req.compose(|c| {
+        let lo = (c * CHUNK) as usize;
+        Ok(file[lo.min(file.len())..(lo + CHUNK as usize).min(file.len())].to_vec())
+    })
+    .expect("in memory")
+}
 
 /// Round down to a page boundary.
 pub const fn page_down(x: u64) -> u64 {
@@ -182,6 +352,17 @@ pub struct Mm<S: UserSpace> {
     mapped: BTreeMap<u64, Prot>,
     parked: BTreeMap<u64, S::Page>,
     devices: BTreeMap<u64, DeviceMap<S::Shared>>,
+    /// File bytes behind address ranges (non-overlapping).
+    pieces: BTreeMap<u64, Piece>,
+    /// Mapped pages filled from a backing and never writable since.
+    clean: BTreeSet<u64>,
+    /// Pages whose fill failed (I/O error, changed file): `SIGBUS`.
+    failed: BTreeSet<u64>,
+    /// Backings no piece names any more, kept until release (the last
+    /// holder closes the handle after the personality lock).
+    retired: Vec<Arc<Backing>>,
+    /// The fill the last [`EFILL`] asked for.
+    want: Option<Box<FillReq>>,
     /// Start of the heap.
     pub brk_start: u64,
     /// Current program break.
@@ -190,6 +371,8 @@ pub struct Mm<S: UserSpace> {
     pub peak_pages: usize,
     /// Pages populated on demand (faults + kernel copies).
     pub demand_faults: u64,
+    /// Pages filled from a backing.
+    pub file_fills: u64,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Mm<S> {
@@ -228,10 +411,16 @@ impl<S: UserSpace> Mm<S> {
             mapped: BTreeMap::new(),
             parked: BTreeMap::new(),
             devices: BTreeMap::new(),
+            pieces: BTreeMap::new(),
+            clean: BTreeSet::new(),
+            failed: BTreeSet::new(),
+            retired: Vec::new(),
+            want: None,
             brk_start: 0,
             brk: 0,
             peak_pages: 0,
             demand_faults: 0,
+            file_fills: 0,
         }
     }
 
@@ -240,9 +429,19 @@ impl<S: UserSpace> Mm<S> {
         &self.space
     }
 
-    /// Pages held (mapped + parked).
+    /// Pages held (mapped + parked), clean file pages included.
     pub fn pages(&self) -> usize {
         self.mapped.len() + self.parked.len()
+    }
+
+    /// Private pages (charged against [`MAX_PAGES`]).
+    pub fn private_pages(&self) -> usize {
+        self.pages() - self.clean.len()
+    }
+
+    /// Clean file-backed pages (charged against [`MAX_CLEAN`]).
+    pub fn clean_pages(&self) -> usize {
+        self.clean.len()
     }
 
     /// Pages of device memory mapped (not private memory).
@@ -292,7 +491,7 @@ impl<S: UserSpace> Mm<S> {
     }
 
     fn charge(&mut self) -> Result<(), Errno> {
-        if self.pages() >= MAX_PAGES {
+        if self.private_pages() >= MAX_PAGES {
             return Err(ENOMEM);
         }
         Ok(())
@@ -316,8 +515,23 @@ impl<S: UserSpace> Mm<S> {
         Ok(())
     }
 
+    /// Populate `page` with file bytes `init`, mapped `prot` (readable, not
+    /// writable): a clean page.
+    fn populate_clean(&mut self, page: u64, prot: Prot, init: &[u8]) -> Result<(), Errno> {
+        if self.clean.len() >= MAX_CLEAN {
+            return Err(ENOMEM);
+        }
+        let p = self.space.alloc_page(init)?;
+        self.space.map(page, p, prot)?;
+        self.mapped.insert(page, prot);
+        self.clean.insert(page);
+        self.note_peak();
+        Ok(())
+    }
+
     /// Drop the page at `page`, wherever it is.
     fn drop_page(&mut self, page: u64) {
+        self.clean.remove(&page);
         if self.mapped.remove(&page).is_some() {
             if let Some(p) = self.space.unmap(page) {
                 self.space.free_page(p);
@@ -329,6 +543,17 @@ impl<S: UserSpace> Mm<S> {
 
     /// Give `page` new permissions, keeping its contents.
     fn reprotect(&mut self, page: u64, prot: Prot) -> Result<(), Errno> {
+        if self.clean.contains(&page) {
+            if prot == Prot::NONE {
+                // It can be filled again: no need to keep it.
+                self.drop_page(page);
+                return Ok(());
+            }
+            if prot.contains(Prot::WRITE) {
+                // Writable from now on: a private page.
+                self.clean.remove(&page);
+            }
+        }
         if let Some(old) = self.mapped.get(&page).copied() {
             if old == prot {
                 return Ok(());
@@ -377,6 +602,252 @@ impl<S: UserSpace> Mm<S> {
         for p in self.pages_in(start, end) {
             self.drop_page(p);
         }
+        self.trim_pieces(start, end);
+        let failed: Vec<u64> = self.failed.range(start..end).copied().collect();
+        for p in failed {
+            self.failed.remove(&p);
+        }
+    }
+
+    /// Cut `[start, end)` out of the file pieces.
+    fn trim_pieces(&mut self, start: u64, end: u64) {
+        let hit: Vec<u64> = self.pieces.range(..end).filter(|(_, p)| p.end > start).map(|(&s, _)| s).collect();
+        for s in hit {
+            let Some(p) = self.pieces.remove(&s) else { continue };
+            if s < start {
+                self.pieces.insert(s, Piece { end: start, ..p.clone() });
+            }
+            if p.end > end {
+                self.pieces.insert(end, Piece { end: p.end, off: p.off + (end - s), backing: p.backing.clone() });
+            }
+            self.retire(p.backing);
+        }
+    }
+
+    /// Keep `b` until release if no piece names it any more.
+    fn retire(&mut self, b: Arc<Backing>) {
+        let named = self.pieces.values().any(|p| Arc::ptr_eq(&p.backing, &b));
+        if !named && !self.retired.iter().any(|r| Arc::ptr_eq(r, &b)) {
+            self.retired.push(b);
+        }
+    }
+
+    /// Map `[start, start + len)` to `backing`'s bytes from `off` on
+    /// (inside existing areas, nothing populated there yet).
+    pub fn add_piece(&mut self, start: u64, len: u64, off: u64, backing: &Arc<Backing>) {
+        if len > 0 {
+            self.trim_pieces(start, start + len);
+            self.pieces.insert(start, Piece { end: start + len, off, backing: backing.clone() });
+        }
+    }
+
+    /// The file bytes of `page` and the backing they come from.
+    fn parts(&self, page: u64) -> Option<(Arc<Backing>, Vec<Part>)> {
+        let mut parts = Vec::new();
+        let mut from: Option<Arc<Backing>> = None;
+        for (&s, p) in self.pieces.range(..page + PAGE).rev() {
+            if p.end <= page {
+                break;
+            }
+            let lo = s.max(page);
+            let hi = p.end.min(page + PAGE);
+            let off = p.off + (lo - s);
+            // Bytes past the end of the file read as zeros.
+            let hi = hi.min(lo + p.backing.size.saturating_sub(off));
+            if lo >= hi {
+                continue;
+            }
+            match &from {
+                Some(b) if !Arc::ptr_eq(b, &p.backing) => continue,
+                Some(_) => {}
+                None => from = Some(p.backing.clone()),
+            }
+            parts.push(((lo - page) as u16, off, (hi - lo) as u16));
+        }
+        parts.reverse();
+        from.map(|b| (b, parts))
+    }
+
+    /// The fill for `page` and the unfilled file-backed pages after it in
+    /// its 64 KiB window and area, from the same backing.
+    fn fill_req(&self, page: u64) -> Option<FillReq> {
+        let (b, first) = self.parts(page)?;
+        let (_, v) = self.vma(page)?;
+        let hi = (page_down(page) & !(CHUNK - 1)).saturating_add(CHUNK).min(v.end);
+        let mut pages = alloc::vec![(page, first)];
+        let mut at = page + PAGE;
+        while at < hi {
+            if self.mapped.contains_key(&at) || self.parked.contains_key(&at) || self.failed.contains(&at) {
+                break;
+            }
+            match self.parts(at) {
+                Some((bb, parts)) if Arc::ptr_eq(&bb, &b) => pages.push((at, parts)),
+                _ => break,
+            }
+            at += PAGE;
+        }
+        let digests = match &b.digests {
+            None => Vec::new(),
+            Some(d) => {
+                let mut chunks: BTreeSet<u64> = BTreeSet::new();
+                for (_, parts) in &pages {
+                    for &(_, off, len) in parts {
+                        for c in off / CHUNK..=(off + u64::from(len) - 1) / CHUNK {
+                            chunks.insert(c);
+                        }
+                    }
+                }
+                chunks.into_iter().filter_map(|c| d.get(c as usize).map(|h| (c, *h))).collect()
+            }
+        };
+        Some(FillReq { obj: b.obj, handle: b.handle, size: b.size, digests, pages })
+    }
+
+    /// The fill the last [`EFILL`] asked for (taken).
+    pub fn take_want(&mut self) -> Option<FillReq> {
+        self.want.take().map(|r| *r)
+    }
+
+    /// Put the bytes of a fill in (`Err`: it failed; its pages fault with
+    /// `SIGBUS` from now on). A page that was populated, unmapped or mapped
+    /// to other bytes in the meantime is left alone.
+    pub fn install(&mut self, req: &FillReq, data: Result<&[u8], Errno>) {
+        for (i, (va, parts)) in req.pages.iter().enumerate() {
+            let va = *va;
+            if self.mapped.contains_key(&va) || self.parked.contains_key(&va) {
+                continue;
+            }
+            let Some((_, v)) = self.vma(va) else { continue };
+            match self.parts(va) {
+                Some((b, now)) if b.obj == req.obj && b.handle == req.handle && now == *parts => {}
+                _ => continue,
+            }
+            let r = match data {
+                Ok(d) => {
+                    let page = &d[i * PAGE as usize..][..PAGE as usize];
+                    if v.prot == Prot::NONE || v.prot.contains(Prot::WRITE) {
+                        // Materialised for a detach, or made writable.
+                        self.populate(va, v.prot, page)
+                    } else {
+                        self.populate_clean(va, v.prot, page)
+                    }
+                }
+                Err(_) => Err(EIO),
+            };
+            match r {
+                Ok(()) => self.file_fills += 1,
+                Err(_) => {
+                    self.failed.insert(va);
+                }
+            }
+        }
+    }
+
+    /// A page of `[start, end)` that still needs file bytes: its fill.
+    fn unfilled_in(&self, start: u64, end: u64, obj: Option<u64>) -> Option<FillReq> {
+        for (&s, p) in self.pieces.range(..end).filter(|(_, p)| p.end > start) {
+            if obj.is_some_and(|o| o != p.backing.obj) {
+                continue;
+            }
+            let mut page = page_down(s.max(start));
+            while page < p.end.min(end) {
+                if !self.mapped.contains_key(&page)
+                    && !self.parked.contains_key(&page)
+                    && !self.failed.contains(&page)
+                    && self.vma(page).is_some()
+                    && self.parts(page).is_some()
+                {
+                    return self.fill_req(page);
+                }
+                page += PAGE;
+            }
+        }
+        None
+    }
+
+    /// Whether any piece maps object `obj`'s bytes.
+    pub fn maps_object(&self, obj: u64) -> bool {
+        self.pieces.values().any(|p| p.backing.obj == obj)
+    }
+
+    /// Objects whose bytes are mapped (`pinned`: program images only).
+    pub fn objects(&self, pinned: bool) -> impl Iterator<Item = u64> + '_ {
+        self.pieces.values().filter(move |p| !pinned || p.backing.pinned()).map(|p| p.backing.obj)
+    }
+
+    /// A fill for a page of object `obj` not filled yet.
+    pub fn unfilled_of(&self, obj: u64) -> Option<FillReq> {
+        self.unfilled_in(0, USER_TOP, Some(obj))
+    }
+
+    /// Record `req` as the fill this memory wants (see [`EFILL`]).
+    pub fn set_want(&mut self, req: FillReq) {
+        self.want = Some(Box::new(req));
+    }
+
+    /// Object `obj` went away (unlink, rename over it) after every page of
+    /// it was filled ([`unfilled_of`](Self::unfilled_of) was `None`): drop
+    /// its pieces; its clean pages become private ones (they can no longer
+    /// be filled again). A page that lost its contents since (a racing
+    /// `PROT_NONE`) cannot be filled any more either: it faults with
+    /// `SIGBUS` rather than reading as zeros.
+    pub fn detach(&mut self, obj: u64) {
+        let doomed: Vec<(u64, u64)> =
+            self.pieces.iter().filter(|(_, p)| p.backing.obj == obj).map(|(&s, p)| (s, p.end)).collect();
+        for (s, e) in doomed {
+            let pages: Vec<u64> = self.clean.range(page_down(s)..page_up(e)).copied().collect();
+            for p in pages {
+                self.clean.remove(&p);
+            }
+            let mut page = page_down(s);
+            while page < e {
+                if !self.mapped.contains_key(&page)
+                    && !self.parked.contains_key(&page)
+                    && self.vma(page).is_some()
+                    && self.parts(page).is_some()
+                {
+                    self.failed.insert(page);
+                }
+                page += PAGE;
+            }
+            self.trim_pieces(s, e);
+        }
+    }
+
+    /// File-backed pages not filled yet (what a checkpoint reads in).
+    pub fn unfilled_pages(&self) -> usize {
+        let mut pages = BTreeSet::new();
+        for (&s, p) in &self.pieces {
+            let mut page = page_down(s);
+            while page < p.end {
+                if !self.mapped.contains_key(&page)
+                    && !self.parked.contains_key(&page)
+                    && self.vma(page).is_some()
+                    && self.parts(page).is_some()
+                {
+                    pages.insert(page);
+                }
+                page += PAGE;
+            }
+        }
+        pages.len()
+    }
+
+    /// The backings pieces name.
+    pub fn backings(&self) -> impl Iterator<Item = &Arc<Backing>> + '_ {
+        self.pieces.values().map(|p| &p.backing)
+    }
+
+    /// The backings this memory holds (pieces and retired), each once:
+    /// hand them to whoever closes the last handle.
+    pub fn take_backings(&mut self) -> Vec<Arc<Backing>> {
+        let mut out: Vec<Arc<Backing>> = core::mem::take(&mut self.retired);
+        for (_, p) in core::mem::take(&mut self.pieces) {
+            if !out.iter().any(|b| Arc::ptr_eq(b, &p.backing)) {
+                out.push(p.backing);
+            }
+        }
+        out
     }
 
     /// A free range of `len` bytes below the mmap top (highest first).
@@ -553,6 +1024,18 @@ impl<S: UserSpace> Mm<S> {
                 Err(EINVAL)
             };
         }
+        if prot.contains(Prot::WRITE) {
+            // File bytes first (jobs; nothing changes before them), then the
+            // clean pages become private ones: room for them is checked now.
+            if let Some(req) = self.unfilled_in(addr, end, None) {
+                self.want = Some(Box::new(req));
+                return Err(EFILL);
+            }
+            let cleaned = self.clean.range(addr..end).count();
+            if self.private_pages() + cleaned > MAX_PAGES {
+                return Err(ENOMEM);
+            }
+        }
         self.split(addr);
         self.split(end);
         let starts: Vec<u64> = self.vmas.range(addr..end).map(|(&s, _)| s).collect();
@@ -594,7 +1077,10 @@ impl<S: UserSpace> Mm<S> {
 
     /// A page fault at `addr`: populate it if an area allows `access`.
     /// `Ok` also for a fault that is already resolved (raced with another
-    /// thread or `mprotect`).
+    /// thread or `mprotect`). `EFILL`: the page needs file bytes first
+    /// ([`take_want`](Self::take_want)); `EIO`: its fill failed (`SIGBUS`);
+    /// `EFAULT`: no area allows the access (the permission is checked before
+    /// anything is read).
     pub fn fault(&mut self, addr: u64, access: Access) -> Result<(), Errno> {
         let page = page_down(addr);
         if let Some(p) = self.mapped.get(&page) {
@@ -608,6 +1094,13 @@ impl<S: UserSpace> Mm<S> {
         // the kernel does not copy through them.
         if !access.allowed(v.prot) || v.kind == VmaKind::Device {
             return Err(EFAULT);
+        }
+        if self.failed.contains(&page) {
+            return Err(EIO);
+        }
+        if let Some(req) = self.fill_req(page) {
+            self.want = Some(Box::new(req));
+            return Err(EFILL);
         }
         self.populate(page, v.prot, &[])?;
         self.demand_faults += 1;
@@ -646,7 +1139,8 @@ impl<S: UserSpace> Mm<S> {
         let end = addr.checked_add(len as u64).filter(|&e| e <= USER_TOP).ok_or(EFAULT)?;
         let mut page = page_down(addr);
         while page < end {
-            self.fault(page, access)?;
+            // A page that cannot be filled is a bad address to a system call.
+            self.fault(page, access).map_err(|e| if e == EIO { EFAULT } else { e })?;
             page += PAGE;
         }
         Ok(())
@@ -787,10 +1281,14 @@ impl<S: UserSpace> Mm<S> {
     }
 
     /// Load an executable: one area per run of pages with equal
-    /// permissions, pages with file data populated now, `.bss`-only pages
-    /// on demand. Sets the break after the image.
-    pub fn load_image(&mut self, img: &Image, file: &[u8]) -> Result<(), Errno> {
-        self.load_segments(img, file)?;
+    /// permissions; writable pages with file bytes are populated now
+    /// (zeroed: the loader copies their bytes in with
+    /// [`write_segments`](Self::write_segments) as it reads the file), the
+    /// rest on demand: read-only file bytes once the image is backed
+    /// ([`back_segments`](Self::back_segments)), `.bss` as zeros. Sets the
+    /// break after the image.
+    pub fn load_image(&mut self, img: &Image) -> Result<(), Errno> {
+        self.load_segments(img)?;
         let end = img.end();
         self.brk_start = end;
         self.brk = end;
@@ -800,7 +1298,7 @@ impl<S: UserSpace> Mm<S> {
     /// Load an image's segments like [`load_image`](Self::load_image)
     /// without touching the break (a program interpreter beside the
     /// program). Refuses (`EEXIST`) an image overlapping existing areas.
-    pub fn load_segments(&mut self, img: &Image, file: &[u8]) -> Result<(), Errno> {
+    pub fn load_segments(&mut self, img: &Image) -> Result<(), Errno> {
         let first = page_down(img.segments[0].vaddr);
         let end = img.end();
         if self.overlaps(first, end) {
@@ -822,24 +1320,62 @@ impl<S: UserSpace> Mm<S> {
                     run = n.map(|q| (page, q));
                 }
             }
-            if covered {
-                let mut buf = [0u8; PAGE as usize];
-                let mut has_data = false;
-                for s in &img.segments {
-                    let lo = s.vaddr.max(page);
-                    let hi = (s.vaddr + s.filesz).min(page + PAGE);
-                    if lo < hi {
-                        let off = (s.offset + (lo - s.vaddr)) as usize;
-                        let len = (hi - lo) as usize;
-                        buf[(lo - page) as usize..][..len].copy_from_slice(&file[off..off + len]);
-                        has_data = true;
-                    }
-                }
-                if has_data {
-                    self.populate(page, prot, &buf)?;
-                }
-            }
             page += PAGE;
+        }
+        // Writable pages with file bytes are private from the start.
+        for s in img.segments.iter().filter(|s| s.filesz > 0) {
+            let mut page = page_down(s.vaddr);
+            while page < s.vaddr + s.filesz {
+                let prot = img.page_prot(page);
+                if prot.contains(Prot::WRITE) && !self.mapped.contains_key(&page) {
+                    self.populate(page, prot, &[])?;
+                }
+                page += PAGE;
+            }
+        }
+        Ok(())
+    }
+
+    /// The loader read `data` at file offset `off` of `img`'s file: copy
+    /// what falls on its writable pages.
+    pub fn write_segments(&mut self, img: &Image, off: u64, data: &[u8]) -> Result<(), Errno> {
+        let end = off + data.len() as u64;
+        for s in &img.segments {
+            let lo = s.offset.max(off);
+            let hi = (s.offset + s.filesz).min(end);
+            let mut at = lo;
+            while at < hi {
+                let va = s.vaddr + (at - s.offset);
+                let n = (page_down(va) + PAGE - va).min(hi - at);
+                if img.page_prot(page_down(va)).contains(Prot::WRITE) {
+                    let src = &data[(at - off) as usize..][..n as usize];
+                    self.space.write(va, src).map_err(|_| EFAULT)?;
+                }
+                at += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// Back `img`'s segments with `backing`: their read-only pages are
+    /// filled from it on demand.
+    pub fn back_segments(&mut self, img: &Image, backing: &Arc<Backing>) {
+        for s in &img.segments {
+            self.add_piece(s.vaddr, s.filesz, s.offset, backing);
+        }
+    }
+
+    /// Test helper: load a whole image in memory (its own backing, with no
+    /// handle) and fill every file page now.
+    #[cfg(test)]
+    pub(crate) fn load_bytes(&mut self, img: &Image, file: &[u8]) -> Result<(), Errno> {
+        self.load_image(img)?;
+        self.write_segments(img, 0, file)?;
+        let b = Arc::new(test_backing(file));
+        self.back_segments(img, &b);
+        while let Some(req) = self.unfilled_in(0, USER_TOP, None) {
+            let data = fill_from(file, &req);
+            self.install(&req, Ok(&data));
         }
         Ok(())
     }
@@ -850,16 +1386,23 @@ impl<S: UserSpace> Mm<S> {
         self.copy_out(STACK_TOP - image.len() as u64, image)
     }
 
-    /// A private copy of this memory in `space` (fork): areas, break and
-    /// every page's contents.
+    /// A private copy of this memory in `space` (fork): areas, break, file
+    /// pieces and every private page's contents. Clean file pages are not
+    /// copied: the child fills them from the same backing when it touches
+    /// them.
     pub fn fork(&self, space: S) -> Result<Mm<S>, Errno> {
         let mut m = Mm::new(space);
         m.vmas = self.vmas.clone();
+        m.pieces = self.pieces.clone();
+        m.failed = self.failed.clone();
         m.brk_start = self.brk_start;
         m.brk = self.brk;
         let mut buf = alloc::vec![0u8; PAGE as usize];
         let copy = |m: &mut Mm<S>, page: u64, prot: Prot, buf: &[u8]| m.populate(page, prot, buf);
         for (&page, &prot) in &self.mapped {
+            if self.clean.contains(&page) {
+                continue;
+            }
             if let Err(e) =
                 self.space.read(page, &mut buf).map_err(|_| EFAULT).and_then(|()| copy(&mut m, page, prot, &buf))
             {
@@ -898,34 +1441,86 @@ impl<S: UserSpace> Mm<S> {
         !self.devices.is_empty()
     }
 
-    /// Visit every private page in address order with its permissions and
-    /// contents (parked pages as `Prot::NONE`): a checkpoint's copy. Stops at
-    /// the first error `f` returns.
+    /// Visit every page in address order with its permissions and
+    /// contents (parked pages as `Prot::NONE`): a checkpoint's copy. File
+    /// pages not filled yet are read through `fill` (no personality lock
+    /// held: the space is checked out), so a checkpoint never depends on a
+    /// file. Stops at the first error.
     pub fn for_each_page<E>(
         &self,
+        mut fill: impl FnMut(&FillReq) -> Result<Vec<u8>, E>,
         mut f: impl FnMut(u64, Prot, &[u8; PAGE as usize]) -> Result<(), E>,
         unreadable: impl Fn(u64) -> E,
     ) -> Result<(), E> {
-        let mut buf = [0u8; PAGE as usize];
-        let mut parked = self.parked.iter().peekable();
-        let mut mapped = self.mapped.iter().peekable();
-        loop {
-            let take_mapped = match (mapped.peek(), parked.peek()) {
-                (Some((m, _)), Some((p, _))) => m < p,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => return Ok(()),
-            };
-            if take_mapped {
-                let (&va, &prot) = mapped.next().expect("peeked");
-                self.space.read(va, &mut buf).map_err(|_| unreadable(va))?;
-                f(va, prot, &buf)?;
-            } else {
-                let (&va, p) = parked.next().expect("peeked");
-                self.space.page_bytes(p, &mut buf);
-                f(va, Prot::NONE, &buf)?;
+        enum Src {
+            Mapped(Prot),
+            Parked,
+            Unfilled(Prot),
+        }
+        let mut all: BTreeMap<u64, Src> = BTreeMap::new();
+        for (&va, &p) in &self.mapped {
+            all.insert(va, Src::Mapped(p));
+        }
+        for &va in self.parked.keys() {
+            all.insert(va, Src::Parked);
+        }
+        for (&s, p) in &self.pieces {
+            let mut page = page_down(s);
+            while page < p.end {
+                if !all.contains_key(&page)
+                    && let Some((_, v)) = self.vma(page)
+                {
+                    if self.failed.contains(&page) {
+                        return Err(unreadable(page));
+                    }
+                    if self.parts(page).is_some() {
+                        all.insert(page, Src::Unfilled(v.prot));
+                    }
+                }
+                page += PAGE;
             }
         }
+        let mut buf = [0u8; PAGE as usize];
+        let mut it = all.iter().peekable();
+        while let Some((&va, src)) = it.next() {
+            match *src {
+                Src::Mapped(prot) => {
+                    self.space.read(va, &mut buf).map_err(|_| unreadable(va))?;
+                    f(va, prot, &buf)?;
+                }
+                Src::Parked => {
+                    let p = self.parked.get(&va).ok_or_else(|| unreadable(va))?;
+                    self.space.page_bytes(p, &mut buf);
+                    f(va, Prot::NONE, &buf)?;
+                }
+                Src::Unfilled(prot) => {
+                    // This page and the unfilled ones right after it that
+                    // one fill reads.
+                    let req = self.fill_req(va).ok_or_else(|| unreadable(va))?;
+                    let data = fill(&req)?;
+                    if data.len() < req.pages.len() * PAGE as usize {
+                        return Err(unreadable(va));
+                    }
+                    for (i, (pva, _)) in req.pages.iter().enumerate() {
+                        if i > 0 {
+                            match it.peek() {
+                                Some((next, Src::Unfilled(_))) if **next == *pva => {
+                                    it.next();
+                                }
+                                _ => break,
+                            }
+                        }
+                        let prot = match self.vma(*pva) {
+                            Some((_, v)) => v.prot,
+                            None => prot,
+                        };
+                        buf.copy_from_slice(&data[i * PAGE as usize..][..PAGE as usize]);
+                        f(*pva, prot, &buf)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Memory rebuilt from a checkpoint: `areas` (start, end, prot, kind)
@@ -976,7 +1571,9 @@ impl<S: UserSpace> Mm<S> {
         self.populate(va, prot, data)
     }
 
-    /// Give every page back; returns the space (now empty).
+    /// Give every page back; returns the space (now empty). Backings still
+    /// held are dropped: take them first ([`take_backings`](Self::take_backings))
+    /// where they may be the last holders.
     pub fn release(mut self) -> S {
         let pages: Vec<u64> = self.mapped.keys().chain(self.parked.keys()).copied().collect();
         for p in pages {
@@ -1268,6 +1865,89 @@ mod tests {
     }
 
     #[test]
+    fn file_pages_compose_fill_and_let_go() {
+        use crate::elf;
+        // Two read-only segments share the page at 0x40_2000, from
+        // different file offsets.
+        let f = elf::build(
+            2,
+            0x40_1000,
+            &[(1, 5, 0x1000, 0x40_1000, 0x1800, 0x1800), (1, 5, 0x4800, 0x40_2800, 0x2000, 0x2000)],
+        );
+        let img = elf::parse(&f).unwrap();
+        let (mut m, s) = mm();
+        m.load_image(&img).unwrap();
+        m.write_segments(&img, 0, &f).unwrap();
+        let b = Arc::new(test_backing(&f));
+        m.back_segments(&img, &b);
+        assert_eq!((s.live(), m.clean_pages(), m.unfilled_pages()), (0, 0, 4), "nothing read yet");
+        // A copy asks for a fill: one window, the shared page composed of
+        // both segments.
+        let mut x = [0u8; 2];
+        assert_eq!(m.copy_in(0x40_1000, &mut x), Err(EFILL));
+        let req = m.take_want().expect("a fill");
+        assert_eq!(req.pages.len(), 4, "the window (forward) covers every page of the image");
+        let shared = &req.pages.iter().find(|(va, _)| *va == 0x40_2000).unwrap().1;
+        assert_eq!(shared.len(), 2, "two parts: {shared:?}");
+        m.install(&req, Ok(&fill_from(&f, &req)));
+        m.copy_in(0x40_27ff, &mut x).unwrap();
+        assert_eq!(x, [f[0x27ff], f[0x4800]], "each part from its own file offset");
+        assert_eq!((s.live(), m.clean_pages(), m.private_pages()), (4, 4, 0));
+        // Stale fills (the pages changed meanwhile) are dropped.
+        m.install(&req, Ok(&fill_from(&f, &req)));
+        assert_eq!(s.live(), 4);
+        // PROT_NONE drops a clean page; it is filled again afterwards.
+        m.mprotect(0x40_3000, PAGE, Prot::NONE).unwrap();
+        assert_eq!(m.clean_pages(), 3);
+        m.mprotect(0x40_3000, PAGE, Prot::READ.union(Prot::EXEC)).unwrap();
+        assert_eq!(m.fault(0x40_3000, Access::Read), Err(EFILL));
+        let req = m.take_want().unwrap();
+        assert_eq!(req.pages.len(), 1, "only what is missing");
+        // The file goes away while that page is missing: it cannot be
+        // filled any more and faults (SIGBUS) instead of reading zeros;
+        // the clean pages become private copies.
+        m.detach(u64::MAX);
+        assert_eq!((m.clean_pages(), m.private_pages(), m.unfilled_pages()), (0, 3, 0));
+        assert_eq!(m.fault(0x40_3000, Access::Read), Err(EIO));
+        assert_eq!(m.copy_in(0x40_3000, &mut x), Err(EFAULT));
+        m.copy_in(0x40_1000, &mut x).unwrap();
+        assert_eq!(x, [f[0x1000], f[0x1001]]);
+        // The backing is handed over once, by whoever releases the memory.
+        let held = m.take_backings();
+        assert_eq!(held.len(), 1);
+        assert!(Arc::ptr_eq(&held[0], &b));
+        drop(held);
+        assert_eq!(Arc::strong_count(&b), 1);
+        m.release();
+        assert_eq!(s.live(), 0);
+    }
+
+    #[test]
+    fn unmapping_trims_file_pieces() {
+        use crate::elf;
+        let f = elf::build(2, 0x40_1000, &[(1, 5, 0x1000, 0x40_1000, 0x4000, 0x4000)]);
+        let img = elf::parse(&f).unwrap();
+        let (mut m, s) = mm();
+        m.load_image(&img).unwrap();
+        m.back_segments(&img, &Arc::new(test_backing(&f)));
+        assert_eq!(m.unfilled_pages(), 4);
+        m.munmap(0x40_2000, 2 * PAGE).unwrap();
+        assert_eq!(m.unfilled_pages(), 2, "the hole has no piece left");
+        // A fill asked for before the unmap installs nothing in the hole.
+        let mut x = [0u8; 1];
+        assert_eq!(m.copy_in(0x40_4000, &mut x), Err(EFILL));
+        let req = m.take_want().unwrap();
+        assert!(req.pages.iter().all(|(va, _)| !(0x40_2000..0x40_4000).contains(va)));
+        m.install(&req, Ok(&fill_from(&f, &req)));
+        m.copy_in(0x40_4000, &mut x).unwrap();
+        assert_eq!(x[0], f[0x4000]);
+        assert_eq!(m.copy_in(0x40_2000, &mut x), Err(EFAULT), "unmapped");
+        let _ = m.take_backings();
+        m.release();
+        assert_eq!(s.live(), 0);
+    }
+
+    #[test]
     fn images_load_with_segment_permissions() {
         use crate::elf;
         let f = elf::build(
@@ -1281,7 +1961,7 @@ mod tests {
         );
         let img = elf::parse(&f).unwrap();
         let (mut m, s) = mm();
-        m.load_image(&img, &f).unwrap();
+        m.load_bytes(&img, &f).unwrap();
         assert_eq!(s.prot(0x40_0000), Some(Prot::READ));
         assert_eq!(s.prot(0x40_1000), Some(Prot::READ.union(Prot::EXEC)));
         assert_eq!(s.prot(0x40_2000), Some(Prot::RW));

@@ -29,7 +29,7 @@ pub const DYN_BASE: u64 = 0x5555_5555_0000;
 pub const INTERP_BASE: u64 = 0x7f00_0000_0000;
 /// Largest span (first to last byte) of an `ET_DYN` image: keeps a biased
 /// program clear of the interpreter and the interpreter clear of the stack.
-pub const MAX_DYN_SPAN: u64 = 1 << 30;
+pub const MAX_DYN_SPAN: u64 = 4 << 30;
 /// Longest interpreter path (`PATH_MAX`).
 pub const MAX_INTERP: u64 = 4096;
 /// Highest address an image may occupy (exclusive): the 47-bit user half.
@@ -198,6 +198,18 @@ pub fn parse(file: &[u8]) -> Result<Image, ElfError> {
 /// Parse and validate `file`, biasing an `ET_DYN` image by `dyn_bias`
 /// ([`INTERP_BASE`] for a program interpreter; `ET_EXEC` is never biased).
 pub fn parse_at(file: &[u8], dyn_bias: u64) -> Result<Image, ElfError> {
+    parse_head(file, file.len() as u64, dyn_bias)
+}
+
+/// Bytes of a program the loader reads before it parses: the ELF header,
+/// the program headers and the interpreter path must lie in them.
+pub const HEAD: usize = 64 << 10;
+
+/// Parse and validate a program from its first bytes `file` (at least the
+/// headers and the `PT_INTERP` string: [`HEAD`] bytes, or the whole file if
+/// shorter) and its size: segments are checked against `size`, so the rest
+/// of the file need not be read (it is mapped on demand).
+pub fn parse_head(file: &[u8], size: u64, dyn_bias: u64) -> Result<Image, ElfError> {
     if file.len() < 64 {
         return Err(ElfError::Truncated);
     }
@@ -268,7 +280,7 @@ pub fn parse_at(file: &[u8], dyn_bias: u64) -> Result<Image, ElfError> {
                 })
             }
             PT_LOAD if p.memsz > 0 => {
-                if p.filesz > p.memsz || p.offset.checked_add(p.filesz).is_none_or(|e| e > file.len() as u64) {
+                if p.filesz > p.memsz || p.offset.checked_add(p.filesz).is_none_or(|e| e > size) {
                     return Err(ElfError::BadSegment);
                 }
                 if p.vaddr % PAGE != p.offset % PAGE {
@@ -572,7 +584,7 @@ mod tests {
         let wx = build_dynamic(3, 0x1000, &[(PT_LOAD, PF_R | PF_W | PF_X, 0x1000, 0x1000, 8, 8)], "/lib/ld.so", 0x100);
         assert_eq!(parse(&wx), Err(ElfError::WriteExecute));
         // An ET_DYN image wider than the span limit.
-        let wide = build(3, 0x1000, &[(PT_LOAD, RX, 0x1000, 0x1000, 8, 8), (PT_LOAD, RW, 0x2000, 0x4000_2000, 8, 8)]);
+        let wide = build(3, 0x1000, &[(PT_LOAD, RX, 0x1000, 0x1000, 8, 8), (PT_LOAD, RW, 0x2000, 0x1_0000_2000, 8, 8)]);
         assert_eq!(parse(&wide), Err(ElfError::OutOfRange));
     }
 }

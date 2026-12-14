@@ -412,7 +412,7 @@ impl<S: UserSpace> Linux<S> {
         let mode = (flags & o::CREAT != 0).then_some(mode & !umask & 0o7777);
         let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
         let FsVal::Opened { cap, stat, dir, changed } =
-            self.fs(FsJob::Open { agent, vol, path: path.clone(), flags, mode })?
+            self.fs(FsJob::Open { agent, vol, path: path.clone(), flags, mode, busy: self.mapped_objects(true) })?
         else {
             return Err(EIO);
         };
@@ -577,7 +577,9 @@ impl<S: UserSpace> Linux<S> {
             }
             let mut b = alloc::vec![0u8; k];
             if let Err(e) = self.mm(tid)?.copy_in(addr, &mut b) {
-                if out.is_empty() {
+                // A page still to be filled is not a short write: the call
+                // runs again once it is (nothing was written yet).
+                if out.is_empty() || e == crate::mm::EFILL {
                     return Err(e);
                 }
                 break;
@@ -1098,7 +1100,11 @@ impl<S: UserSpace> Linux<S> {
         let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
         let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
         let mode = (op == DirOp::Mkdir).then_some(mode & !p.umask & 0o7777);
-        self.fs(FsJob::Dir { agent, vol, path: path.into(), op, mode, commit }).map(|_| ())
+        // An unlinked file keeps what processes mapped of it.
+        let doomed = if op == DirOp::Unlink { self.before_removal(agent, vol, path)? } else { None };
+        self.fs(FsJob::Dir { agent, vol, path: path.into(), op, mode, commit })?;
+        self.after_removal(doomed);
+        Ok(())
     }
 
     /// `chmod` / `fchmodat` of a normalised path. Volume files and
@@ -1209,7 +1215,8 @@ impl<S: UserSpace> Linux<S> {
         }
         self.authorize(host, pid, Rights::WRITE)?;
         let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
-        self.fs(FsJob::TruncatePath { agent, vol, path: path.into(), size }).map(|_| ())
+        let busy = self.mapped_objects(true);
+        self.fs(FsJob::TruncatePath { agent, vol, path: path.into(), size, busy }).map(|_| ())
     }
 }
 

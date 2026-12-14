@@ -253,6 +253,9 @@ pub(crate) fn take_checkpoint(pid: i32, id: u64, scope: Option<Scope<'_>>) -> Re
         cp.process = c.process.clone();
         let mut store = FrameStore;
         let r = c.mm.for_each_page(
+            // File pages not filled yet are read now: a checkpoint holds every
+            // page itself and never depends on a file.
+            |req| linux::fill_pages(req).map_err(|_| SnapError::Malformed(Section::Pages)),
             |va, prot, data| cp.add_page(&mut store, &key, va, prot.bits(), data),
             |_| SnapError::Malformed(Section::Pages),
         );
