@@ -163,6 +163,10 @@ impl<S: UserSpace> Linux<S> {
                 }
                 self.wake_all(waiters);
             }
+            // Threads still waiting through another reference: let them
+            // see the descriptor gone.
+            Obj::EventFd(crate::eventfd::Counter { waiters, .. })
+            | Obj::TimerFd(crate::eventfd::Timer { waiters, .. }) => self.wake_all(waiters),
             _ => {}
         }
     }
@@ -480,6 +484,10 @@ impl<S: UserSpace> Linux<S> {
             }
             Obj::NetDev | Obj::NetLane(_) | Obj::Dev(Dev::Net | Dev::Bus | Dev::Input(_), _) => return Err(EINVAL),
             Obj::BusDev(_) => return if at.is_some() { Err(ESPIPE) } else { self.busdev_read(tid, id, iov) },
+            Obj::EventFd(_) | Obj::TimerFd(_) => {
+                let total = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1));
+                return if at.is_some() { Err(ESPIPE) } else { self.counter_read(tid, id, iov, total, nonblock) };
+            }
             Obj::Memfd(_) => return Err(EBADF),
             Obj::NtSyncDev { .. } | Obj::NtObject { .. } | Obj::Dev(Dev::NtSync, _) => return Err(EINVAL),
             Obj::BlkLanes | Obj::Lane { .. } | Obj::Dev(Dev::NvmeLane, _) => return Err(EINVAL),
@@ -619,6 +627,13 @@ impl<S: UserSpace> Linux<S> {
             self.wake_all(waiters);
             return Ok(Some(data.len()));
         }
+        if matches!(f.obj, Obj::EventFd(_) | Obj::TimerFd(_)) {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            let nonblock = f.flags & o::NONBLOCK != 0;
+            return self.counter_write(tid, id, iov, nonblock);
+        }
         if matches!(f.obj, Obj::Unix(_)) {
             if at.is_some() {
                 return Err(ESPIPE);
@@ -711,6 +726,7 @@ impl<S: UserSpace> Linux<S> {
 
     /// `fstat` of an open description.
     pub(crate) fn fstat_file<H: Host<Space = S>>(&mut self, _host: &mut H, pid: Id, fd: i32) -> Result<StatBuf, Errno> {
+        let file_ino = self.fd(pid, fd)?;
         let f = self.file(pid, fd)?;
         let chardev = |rdev: u64| {
             let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
@@ -732,6 +748,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Pts(n) => chardev(vfs::makedev(136, *n)),
             Obj::NetDev => chardev(vfs::makedev(10, 242)),
             Obj::BusDev(_) => chardev(vfs::makedev(10, 243)),
+            Obj::EventFd(_) | Obj::TimerFd(_) => StatBuf::new(DEV_PROC + 10, file_ino, Kind::File, 0),
             Obj::NetLane(l) => StatBuf::new(DEV_PROC + 9, *l, Kind::File, 0),
             Obj::Synth { data, path } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::File, data.len() as u64),
             Obj::SynthDir { path, .. } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::Dir, 0),
@@ -956,6 +973,8 @@ impl<S: UserSpace> Linux<S> {
             Obj::Input(_) => self.input_readiness(file),
             Obj::NetLane(l) => self.netlane_readiness(*l),
             Obj::BusDev(d) => self.busdev_readiness(*d),
+            Obj::EventFd(c) => c.readiness(),
+            Obj::TimerFd(t) => t.readiness(self.now),
             Obj::Drm { events, .. } => {
                 if events.ready(self.now) {
                     ev::IN
@@ -1000,7 +1019,15 @@ impl<S: UserSpace> Linux<S> {
                     let l = *l;
                     self.netlane_wait(tid, l);
                 }
-                _ => {}
+                Some(_) => {
+                    if let Some(OpenFile { obj: Obj::EventFd(crate::eventfd::Counter { waiters, .. }), .. })
+                    | Some(OpenFile { obj: Obj::TimerFd(crate::eventfd::Timer { waiters, .. }), .. }) =
+                        self.files.get_mut(&f)
+                    {
+                        waiters.insert(tid);
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -1012,6 +1039,7 @@ impl<S: UserSpace> Linux<S> {
             .iter()
             .filter_map(|f| match self.files.get(f).map(|f| &f.obj) {
                 Some(Obj::Drm { events, .. }) => events.next_due(),
+                Some(Obj::TimerFd(t)) => t.next,
                 _ => None,
             })
             .min()

@@ -131,6 +131,8 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
         | Obj::NetDev
         | Obj::NetLane(_)
         | Obj::BusDev(_)
+        | Obj::EventFd(_)
+        | Obj::TimerFd(_)
         | Obj::Ptm(_)
         | Obj::Pts(_) => return None,
     })

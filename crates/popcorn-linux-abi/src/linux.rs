@@ -453,6 +453,10 @@ pub(crate) enum Obj {
     Pts(u32),
     /// An open `/dev/popcorn-bus` ([`crate::bus`]).
     BusDev(u64),
+    /// An eventfd ([`crate::eventfd`]).
+    EventFd(crate::eventfd::Counter),
+    /// A timerfd ([`crate::eventfd`]).
+    TimerFd(crate::eventfd::Timer),
 }
 
 impl Obj {

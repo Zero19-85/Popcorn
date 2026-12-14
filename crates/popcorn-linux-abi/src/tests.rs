@@ -3041,6 +3041,14 @@ mod checkpoints {
         assert_eq!(w.l.checkpoint_holds(), 0, "a refused capture holds nothing");
         w.l.thaw(pid);
         assert_eq!(w.call(pid, nr::CLOSE, &[gpu as u64]), 0);
+        // Neither is an eventfd or a timerfd.
+        for (n, a) in [(nr::EVENTFD2, [0u64, 0]), (nr::TIMERFD_CREATE, [1, 0])] {
+            let fd = w.call(pid, n, &a);
+            park_all(&mut w, pid, &[]);
+            assert_eq!(w.l.capture(pid, 1).unwrap_err(), EOPNOTSUPP);
+            w.l.thaw(pid);
+            assert_eq!(w.call(pid, nr::CLOSE, &[fd as u64]), 0);
+        }
         // A kill while parked ends the thread.
         park_all(&mut w, pid, &[]);
         w.l.kill(&mut w.h, pid, 9);
@@ -3516,3 +3524,6 @@ mod modes;
 
 #[path = "tests_scope.rs"]
 mod scope;
+
+#[path = "tests_eventfd.rs"]
+mod eventfd;

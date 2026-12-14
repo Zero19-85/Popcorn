@@ -167,6 +167,11 @@ pub mod nr {
     pub const REBOOT: u64 = 169;
     pub const ACCEPT4: u64 = 288;
     pub const MEMFD_CREATE: u64 = 319;
+    pub const TIMERFD_CREATE: u64 = 283;
+    pub const EVENTFD: u64 = 284;
+    pub const TIMERFD_SETTIME: u64 = 286;
+    pub const TIMERFD_GETTIME: u64 = 287;
+    pub const EVENTFD2: u64 = 290;
 }
 
 mod clone_flags {
@@ -220,7 +225,7 @@ fn io_block(nr: u64) -> Ret {
     Ret::Block(Pending { nr, deadline: None, wait: Wait::Other })
 }
 
-fn timespec(b: [u8; 16]) -> Result<u64, Errno> {
+pub(crate) fn timespec(b: [u8; 16]) -> Result<u64, Errno> {
     let sec = i64::from_le_bytes(b[..8].try_into().expect("8"));
     let nsec = i64::from_le_bytes(b[8..].try_into().expect("8"));
     if sec < 0 || !(0..NS as i64).contains(&nsec) {
@@ -229,7 +234,7 @@ fn timespec(b: [u8; 16]) -> Result<u64, Errno> {
     Ok((sec as u64).saturating_mul(NS).saturating_add(nsec as u64))
 }
 
-fn ts_bytes(ns: u64) -> [u8; 16] {
+pub(crate) fn ts_bytes(ns: u64) -> [u8; 16] {
     let mut b = [0u8; 16];
     b[..8].copy_from_slice(&(ns / NS).to_le_bytes());
     b[8..].copy_from_slice(&(ns % NS).to_le_bytes());
@@ -398,6 +403,13 @@ impl<S: UserSpace> Linux<S> {
                 }
                 v(0)
             }
+            nr::EVENTFD | nr::EVENTFD2 => {
+                let flags = if n == nr::EVENTFD2 { a[1] as u32 } else { 0 };
+                self.eventfd(host, pid, a[0] as u32, flags)
+            }
+            nr::TIMERFD_CREATE => self.timerfd_create(host, pid, a[0] as u32, a[1] as u32),
+            nr::TIMERFD_SETTIME => self.timerfd_settime(host, tid, fd0, a[1], a[2], a[3]),
+            nr::TIMERFD_GETTIME => self.timerfd_gettime(tid, fd0, a[1]),
             nr::DUP => v(i64::from(self.dup(host, pid, fd0, None, 0, false)?)),
             nr::DUP2 => {
                 self.fd(pid, fd0)?;

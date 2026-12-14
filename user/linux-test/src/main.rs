@@ -49,6 +49,7 @@
 mod desktop;
 mod drm;
 mod enclave;
+mod events;
 mod game;
 mod snap;
 
@@ -412,6 +413,8 @@ fn suite() -> i32 {
         ("signals", t_kill),
         ("process-groups", t_pgrp),
         ("time", t_time),
+        ("eventfd", events::t_eventfd),
+        ("timerfd", events::t_timerfd),
     ];
     println!("suite: pid {}, {} tests", process::id(), tests.len());
     let mut failed = 0;

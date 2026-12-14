@@ -52,6 +52,7 @@ pub mod dirsnap;
 pub mod drm;
 pub mod elf;
 pub mod errno;
+mod eventfd;
 mod files;
 pub mod input;
 pub mod jobs;

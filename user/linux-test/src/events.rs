@@ -1,0 +1,142 @@
+//! `eventfd` and `timerfd` from Ring 3 (suite tests `eventfd`, `timerfd`):
+//! the waker an event loop such as mio/tokio builds on an eventfd, and a
+//! periodic timer joined to an epoll set.
+
+use std::os::fd::OwnedFd;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::event::{EventfdFlags, epoll, eventfd};
+use rustix::io::Errno;
+use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec};
+
+type Outcome = Result<String, String>;
+
+macro_rules! check {
+    ($cond:expr, $($fmt:tt)+) => {
+        if !$cond {
+            return Err(format!($($fmt)+));
+        }
+    };
+}
+
+fn io<T, E: std::fmt::Display>(what: &str, r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{what}: {e}"))
+}
+
+fn read_u64(fd: &OwnedFd) -> rustix::io::Result<u64> {
+    let mut b = [0u8; 8];
+    let n = rustix::io::read(fd, &mut b)?;
+    if n != 8 {
+        return Err(Errno::IO);
+    }
+    Ok(u64::from_le_bytes(b))
+}
+
+fn write_u64(fd: &OwnedFd, v: u64) -> rustix::io::Result<usize> {
+    rustix::io::write(fd, &v.to_le_bytes())
+}
+
+/// Wait on `ep` with no timeout; the user data of the first event.
+fn wait_one(ep: &OwnedFd) -> Result<u64, String> {
+    let mut events = Vec::with_capacity(4);
+    let n = io("epoll_wait", epoll::wait(ep, rustix::buffer::spare_capacity(&mut events), None))?;
+    check!(n >= 1, "epoll_wait returned {n} events");
+    let data = events[0].data;
+    Ok(data.u64())
+}
+
+/// One tick of the kernel's clock (100 Hz).
+const TICK: Duration = Duration::from_millis(10);
+
+/// A tokio-style loop: `epoll_wait` on an eventfd that a second thread
+/// writes, 20 times; every wake-up comes within one tick of the write.
+pub fn t_eventfd() -> Outcome {
+    // The semantics first: counter, semaphore, EAGAIN, the limit.
+    let c = io("eventfd", eventfd(5, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC))?;
+    io("write", write_u64(&c, 2))?;
+    check!(io("read", read_u64(&c))? == 7, "the counter is not 5 + 2");
+    check!(read_u64(&c) == Err(Errno::AGAIN), "an empty non-blocking eventfd must give EAGAIN");
+    check!(write_u64(&c, u64::MAX) == Err(Errno::INVAL), "u64::MAX must be EINVAL");
+    io("write", write_u64(&c, u64::MAX - 1))?;
+    check!(write_u64(&c, 1) == Err(Errno::AGAIN), "a full counter must give EAGAIN");
+    let s = io("eventfd", eventfd(2, EventfdFlags::SEMAPHORE | EventfdFlags::NONBLOCK))?;
+    check!(io("read", read_u64(&s))? == 1 && io("read", read_u64(&s))? == 1, "semaphore reads are not 1");
+    check!(read_u64(&s) == Err(Errno::AGAIN), "the semaphore must be empty");
+
+    let waker = io("eventfd", eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK))?;
+    let ep = io("epoll_create1", epoll::create(epoll::CreateFlags::CLOEXEC))?;
+    io("epoll_ctl", epoll::add(&ep, &waker, epoll::EventData::new_u64(42), epoll::EventFlags::IN))?;
+    let theirs = io("dup", rustix::io::dup(&waker))?;
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (at_tx, at_rx) = mpsc::channel::<Instant>();
+    const ROUNDS: usize = 20;
+    let other = thread::spawn(move || {
+        for _ in 0..ROUNDS {
+            if go_rx.recv().is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(3));
+            let at = Instant::now();
+            let _ = write_u64(&theirs, 1);
+            let _ = at_tx.send(at);
+        }
+    });
+    let mut worst = Duration::ZERO;
+    for round in 0..ROUNDS {
+        io("signal", go_tx.send(()).map_err(|e| e.to_string()))?;
+        check!(wait_one(&ep)? == 42, "round {round}: the event is not the waker's");
+        let woke = Instant::now();
+        let at = io("written at", at_rx.recv().map_err(|e| e.to_string()))?;
+        worst = worst.max(woke.saturating_duration_since(at));
+        check!(io("drain", read_u64(&waker))? == 1, "round {round}: the waker did not hold 1");
+    }
+    check!(other.join().is_ok(), "the writer thread panicked");
+    check!(worst < TICK, "a wake-up took {worst:?}, more than one tick");
+    Ok(format!(
+        "{ROUNDS} epoll wake-ups from another thread's write, each within one tick (worst {} us)",
+        worst.as_micros()
+    ))
+}
+
+/// A periodic 10 ms timer in an epoll set reports at least 9 expirations
+/// in 100 ms; a one-shot is disarmed after it fired.
+pub fn t_timerfd() -> Outcome {
+    let ms = |n: i64| Timespec { tv_sec: 0, tv_nsec: n * 1_000_000 };
+    let zero = Timespec { tv_sec: 0, tv_nsec: 0 };
+    let t = io("timerfd_create", rustix::time::timerfd_create(TimerfdClockId::Monotonic, TimerfdFlags::CLOEXEC))?;
+    let ep = io("epoll_create1", epoll::create(epoll::CreateFlags::CLOEXEC))?;
+    io("epoll_ctl", epoll::add(&ep, &t, epoll::EventData::new_u64(9), epoll::EventFlags::IN))?;
+    let start = Instant::now();
+    let spec = Itimerspec { it_interval: ms(10), it_value: ms(10) };
+    io("timerfd_settime", rustix::time::timerfd_settime(&t, TimerfdTimerFlags::empty(), &spec))?;
+    let mut total = 0;
+    let mut wakes = 0;
+    while start.elapsed() < Duration::from_millis(100) {
+        check!(wait_one(&ep)? == 9, "the event is not the timer's");
+        wakes += 1;
+        total += io("read", read_u64(&t))?;
+    }
+    let elapsed = start.elapsed();
+    check!(total >= 9, "{total} expirations in {elapsed:?}");
+    let cur = io("timerfd_gettime", rustix::time::timerfd_gettime(&t))?;
+    check!(cur.it_interval.tv_nsec == 10_000_000 && cur.it_interval.tv_sec == 0, "interval {:?}", cur.it_interval);
+    // One-shot: fires once, then reads EAGAIN and reports itself disarmed.
+    let once = io(
+        "timerfd_create",
+        rustix::time::timerfd_create(TimerfdClockId::Boottime, TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC),
+    )?;
+    let spec = Itimerspec { it_interval: zero, it_value: ms(5) };
+    io("timerfd_settime", rustix::time::timerfd_settime(&once, TimerfdTimerFlags::empty(), &spec))?;
+    check!(read_u64(&once) == Err(Errno::AGAIN), "a one-shot read before its expiry must give EAGAIN");
+    thread::sleep(Duration::from_millis(20));
+    check!(io("read", read_u64(&once))? == 1, "the one-shot did not fire exactly once");
+    check!(read_u64(&once) == Err(Errno::AGAIN), "a fired one-shot must read EAGAIN");
+    let cur = io("timerfd_gettime", rustix::time::timerfd_gettime(&once))?;
+    check!(cur.it_value.tv_sec == 0 && cur.it_value.tv_nsec == 0, "a fired one-shot is still armed");
+    Ok(format!(
+        "periodic 10 ms: {total} expirations in {} ms over {wakes} epoll wake-ups; one-shot fired once",
+        elapsed.as_millis()
+    ))
+}

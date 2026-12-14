@@ -591,7 +591,8 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         thread, times, CLOCK_{PROCESS,THREAD}_CPUTIME_ID, /proc/stat cpu = sum of cpuN
                         with irq/softirq/steal 0, /proc/<pid>/stat 14-17, /proc/loadavg; a reaped
                         child's time moves to the parent's children total at wait4),
-                        ~130 syscalls; signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
+                        ~135 syscalls; eventfd.rs (eventfd + timerfd: a counter, timers counted on
+                        demand from the personality's clock); signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
                         prctl), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
                         popcorn-ring), snap.rs (freeze/park threads, capture, restore, fork from a
                         checkpoint), win32.rs (native Win32 fast paths: WIN32_IMPORT / WIN32_CALL syscalls
@@ -806,7 +807,7 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
                                # PopcornFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
                                # PIE + interpreter, AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
-                               # tty, /dev/popcorn-net lanes, /dev/popcorn-bus +
+                               # tty, eventfd + timerfd, /dev/popcorn-net lanes, /dev/popcorn-bus +
                                # PR_POPCORN_CAPS + directory snapshots, reboot, ntsync, signals/SUD, lanes, gaming
                                # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF,
                                # SHA3/SHA-256/ML-KEM/ML-DSA incl. OpenSSL interop, PCRs/log/quotes/HID batches,
@@ -1080,6 +1081,15 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   (`EOPNOTSUPP`: no in-flight cycles to collect); a stream never merges bytes across a later
   segment that carries descriptors. `Linux::socket_residue()` must be `(0, 0)` once every
   process is gone and every name unlinked.
+- **eventfd / timerfd** (`linux-abi/eventfd.rs`): open file descriptions like any other (shared by
+  `dup`/`fork`, `CLOEXEC`, `O_NONBLOCK` by `fcntl`, `anon_inode:[eventfd]` / `[timerfd]` in
+  `/proc/<pid>/fd`), refused by checkpoints (`EOPNOTSUPP`). An eventfd is a counter (Linux's
+  semantics: `EFD_SEMAPHORE`, the `u64::MAX - 1` limit, blocked readers and writers wake each
+  other). A timerfd (`CLOCK_REALTIME`, `MONOTONIC`, `BOOTTIME`; one-shot or periodic, relative or
+  `TFD_TIMER_ABSTIME`; `CANCEL_ON_SET` -> `EINVAL`) runs nothing when it expires: expirations are
+  counted on demand from `Linux::now`, and a blocked read, `poll` or `epoll_wait` sleeps until the
+  next expiry as its deadline (tick-granular wake-ups, exact counts). A realtime absolute time is
+  converted to a monotonic deadline when the timer is set.
 - **Shared memory** (`linux-abi/shm.rs`): `memfd_create` (seals: SEAL/SHRINK/GROW/WRITE) and
   writable `MAP_SHARED` file mappings. A file mapped shared gets a page cache (1-page chunks,
   64 MiB max) opened with the personality's own volume capability; `read`/`write`/`ftruncate`/
