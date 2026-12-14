@@ -54,7 +54,10 @@ pub struct SimDevice {
     pub stall_set_idle: bool,
     pub address: u8,
     pub configured: u8,
+    /// Interfaces sent SET_PROTOCOL(boot).
     pub boot_protocol: Vec<u8>,
+    /// Interfaces sent SET_PROTOCOL(report).
+    pub report_protocol: Vec<u8>,
     pub idle_set: Vec<u8>,
     /// Reports waiting per endpoint address.
     pub reports: BTreeMap<u8, VecDeque<Vec<u8>>>,
@@ -215,6 +218,14 @@ impl SimDevice {
         m.stall_set_idle = true;
         m
     }
+    /// A boot mouse (interface 0, endpoint 0x81) whose report descriptor
+    /// is `desc` (a gaming or wireless mouse: report protocol, report IDs,
+    /// wide axes).
+    pub fn report_mouse(desc: &[u8], max_packet: u16) -> Self {
+        let mut m = Self::new(1, 8, 0x1532, 0x00b4, 0, "Gaming Mouse", vec![(3, 1, 2, 0x81, max_packet, 1)]);
+        m.report_descs.insert(0, desc.to_vec());
+        m
+    }
     /// A boot keyboard whose second interface is a consumer control
     /// (report protocol) described by `desc`.
     pub fn assistant_keyboard(desc: &[u8], max_packet: u16) -> Self {
@@ -290,6 +301,7 @@ impl SimDevice {
             address: 0,
             configured: 0,
             boot_protocol: Vec::new(),
+            report_protocol: Vec::new(),
             idle_set: Vec::new(),
             reports: BTreeMap::new(),
             report_descs: BTreeMap::new(),
@@ -1344,7 +1356,7 @@ impl Hc {
                     Ok(Vec::new())
                 }
                 (0x21, usb::SET_PROTOCOL) => {
-                    dev.boot_protocol.push(index as u8);
+                    if value == 0 { &mut dev.boot_protocol } else { &mut dev.report_protocol }.push(index as u8);
                     Ok(Vec::new())
                 }
                 (0x21, usb::SET_IDLE) if dev.stall_set_idle => Err(cc::STALL),

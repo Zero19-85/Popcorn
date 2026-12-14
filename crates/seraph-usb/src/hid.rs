@@ -1,6 +1,7 @@
-//! HID boot protocol: keyboard reports diffed into key presses and
+//! HID input: boot keyboard reports diffed into key presses and
 //! releases (Linux key codes, the codes `ophanim-attest` batches carry),
-//! mouse reports into buttons and relative motion, and the US-layout
+//! mouse reports (boot layout, or the layout of the mouse's report
+//! descriptor) into buttons and relative motion, and the US-layout
 //! text typed (for the terminal and the kernel console's echo): printable
 //! ASCII, Enter, Backspace, Tab, Esc, and control characters for
 //! Ctrl+letter (`^C`, `^D`, `^U`, ...). Also the Consumer page keys of a
@@ -232,48 +233,102 @@ impl Keyboard {
     }
 }
 
-/// Mouse state between boot reports.
+/// Mouse state between reports: the 3- or 4-byte boot layout (buttons,
+/// dx, dy, optional wheel), or the layout its report descriptor gives
+/// ([`crate::report::MouseMap`]: a leading report ID, 12- or 16-bit axes,
+/// buttons anywhere in the report).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mouse {
     buttons: u8,
+    map: Option<crate::report::MouseMap>,
     /// Reports too short to decode.
     pub short: u64,
+    /// Reports with another report ID than the pointer's (ignored).
+    pub other: u64,
 }
 
 impl Mouse {
-    /// Decode one boot report (buttons, dx, dy, optional wheel).
+    /// A decoder for report-protocol reports laid out as `map` says.
+    pub fn with_map(map: crate::report::MouseMap) -> Self {
+        Self { map: Some(map), ..Self::default() }
+    }
+
+    /// Whether reports are decoded through a report descriptor (report
+    /// protocol) rather than as boot reports.
+    pub fn report_protocol(&self) -> bool {
+        self.map.is_some()
+    }
+
+    /// Decode one report: button changes, then dx, dy and the wheel (each
+    /// only when non-zero).
     pub fn report(&mut self, r: &[u8], out: &mut Vec<Input>) {
-        if r.len() < 3 {
+        let Some(m) = self.map else {
+            if r.len() < 3 {
+                self.short += 1;
+                return;
+            }
+            let wheel = r.get(3).map_or(0, |&w| i32::from(w as i8));
+            self.emit(r[0], i32::from(r[1] as i8), i32::from(r[2] as i8), wheel, out);
+            return;
+        };
+        let data = if m.ids {
+            match r.split_first() {
+                Some((&id, rest)) if id == m.report_id => rest,
+                Some(_) => {
+                    self.other += 1;
+                    return;
+                }
+                None => {
+                    self.short += 1;
+                    return;
+                }
+            }
+        } else {
+            r
+        };
+        let (Some(x), Some(y)) = (m.x.read(data), m.y.read(data)) else {
             self.short += 1;
             return;
+        };
+        let mut buttons = 0u8;
+        for (i, b) in m.buttons.iter().enumerate() {
+            if b.and_then(|b| b.read(data)).is_some_and(|v| v != 0) {
+                buttons |= 1 << i;
+            }
         }
+        let wheel = m.wheel.and_then(|w| w.read(data)).unwrap_or(0);
+        self.emit(buttons, clamp(x), clamp(y), clamp(wheel), out);
+    }
+
+    fn emit(&mut self, buttons: u8, dx: i32, dy: i32, wheel: i32, out: &mut Vec<Input>) {
         let ev = |kind: Kind, code: u16, value: i32| Input {
             raw: RawInput { device: Device::Mouse, kind, code, value },
             ascii: None,
         };
+        let buttons = buttons & 7;
         for (bit, code) in [code::BTN_LEFT, code::BTN_RIGHT, code::BTN_MIDDLE].into_iter().enumerate() {
             let m = 1u8 << bit;
-            if (self.buttons ^ r[0]) & m != 0 {
-                out.push(ev(Kind::Key, code, i32::from(r[0] & m != 0)));
+            if (self.buttons ^ buttons) & m != 0 {
+                out.push(ev(Kind::Key, code, i32::from(buttons & m != 0)));
             }
         }
-        self.buttons = r[0] & 7;
-        for (code, v) in [(code::REL_X, r[1]), (code::REL_Y, r[2])] {
+        self.buttons = buttons;
+        for (code, v) in [(code::REL_X, dx), (code::REL_Y, dy), (code::REL_WHEEL, wheel)] {
             if v != 0 {
-                out.push(ev(Kind::Rel, code, i32::from(v as i8)));
+                out.push(ev(Kind::Rel, code, v));
             }
-        }
-        if let Some(&w) = r.get(3)
-            && w != 0
-        {
-            out.push(ev(Kind::Rel, code::REL_WHEEL, i32::from(w as i8)));
         }
     }
 
     /// Release held buttons (the device went away).
     pub fn release_all(&mut self, out: &mut Vec<Input>) {
-        self.report(&[0, 0, 0], out);
+        self.emit(0, 0, 0, 0, out);
     }
+}
+
+/// A report value as an event value (a 32-bit unsigned field saturates).
+fn clamp(v: i64) -> i32 {
+    i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX })
 }
 
 /// Consumer keys held at once per interface (more are ignored until some

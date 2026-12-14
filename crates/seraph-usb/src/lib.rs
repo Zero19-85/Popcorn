@@ -46,6 +46,8 @@ pub mod spec;
 mod tests;
 #[cfg(test)]
 mod tests_hub;
+#[cfg(test)]
+mod tests_mouse;
 pub mod xhci;
 
 use core::fmt;

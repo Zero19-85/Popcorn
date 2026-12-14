@@ -757,19 +757,22 @@ crates/seraph-usb       safe USB stack (host-tested against sim.rs: a simulated 
                         report descriptor length, SS companions, the hub interface + its Multi-TT alternate),
                         hub class (hub descriptor 0x29, port status/change bits, features);
                         report.rs = bounded HID report-descriptor parser (short items, report IDs, array
-                        and variable fields; only the Consumer keys below are kept); ring.rs = producer rings (Link TRB + toggle cycle) and the event ring
+                        and variable fields; only the Consumer keys below and a mouse's pointer report are
+                        kept: `parse_mouse` = buttons 1..3 + relative X / Y / wheel at any bit offset and
+                        width, after a report ID); ring.rs = producer rings (Link TRB + toggle cycle) and the event ring
                         (one-segment ERST, consumer cycle state, ERDP | EHB); xhci.rs = Xhci (USB Legacy
                         Support handoff + SMIs off, halt/HCRST/CNR, scratchpads, DCBAA, command ring,
                         interrupter 0, Supported Protocol ports, USB2 port reset / USB3 warm reset, Enable
                         Slot / Address Device / Evaluate Context / Configure Endpoint, GET_DESCRIPTOR +
-                        strings, SET_CONFIGURATION, SET_PROTOCOL(boot), SET_IDLE, Normal TRBs IOC|ISP, halted
+                        strings, SET_CONFIGURATION, SET_PROTOCOL (boot; report for a mouse with a pointer
+                        report), SET_IDLE, Normal TRBs IOC|ISP, halted
                         endpoint reset + Set TR Dequeue, hot plug, every wait bounded, a timed-out command
                         marks the controller broken; USB 2.0 hubs: Topo = root port + route string, TT
                         propagation, hub bring-up, port power/reset/debounce, status-change endpoint,
                         deepest-first teardown); hid.rs = boot keyboard diff -> Linux key codes (Linux's
                         full hid_keyboard table: F13..F24, Menu, keypad extras, LANG keys) + US ASCII echo,
-                        Consumer reports -> the six media keys + KEY_ASSISTANT, boot mouse -> buttons /
-                        REL_X / REL_Y / wheel; hw.rs = frame binding
+                        Consumer reports -> the six media keys + KEY_ASSISTANT, mouse (boot layout or its
+                        report descriptor's `MouseMap`) -> buttons / REL_X / REL_Y / wheel; hw.rs = frame binding
                         (BAR 0, IOMMU DmaSpace below 4 GiB, MSI-X entry 0 or MSI)
 crates/seraph-console   safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
@@ -895,7 +898,9 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # sixth, unplug/replug behind a hub releasing keys and memory, a USB3 hub listed
                                # beside its working USB2 half, hostile hub descriptors / hanging resets /
                                # over-current, slots running out behind a hub, shutdown with hubs), HID
-                               # boot report decoding, descriptor parsing, HID report descriptors + Consumer
+                               # boot report decoding, descriptor parsing, mouse reports in both protocols
+                               # (3/4-byte boot, report IDs, 12/16-bit axes, a combo interface, boot
+                               # fallback), HID report descriptors + Consumer
                                # keys (fixtures written from the HID spec's layouts) + fuzzing, GOP simpledrm blits, FADT reset /
                                # PM1 blocks + DSDT `\_S5_`, the hand-assembled dynamic pair)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
@@ -1641,7 +1646,15 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     Linux key codes through Linux's `hid_keyboard` table (usages past 0x65 included: F13..F24 =
     183..194; a Copilot key is the chord LMeta + LShift + F23), error rollover ignored, typed text
     from `hid::typed`: US layout, Ctrl+letter as its control character 0x01..0x1a,
-    Ctrl+`[`/`\`/`]` and Esc as 0x1b/0x1c/0x1d/0x1b; mouse: buttons + relative motion + wheel.
+    Ctrl+`[`/`\`/`]` and Esc as 0x1b/0x1c/0x1d/0x1b. Mice: buttons + relative motion + wheel.
+    A boot mouse's report descriptor is read first (as Linux reads every mouse): when
+    `report::parse_mouse` finds a report with relative X and Y, the interface gets
+    SET_PROTOCOL(report) and is decoded through that layout (a leading report ID, 12/16-bit axes,
+    buttons anywhere; other report IDs on the interface ignored), because many gaming and
+    wireless mice keep sending report-protocol reports after SET_PROTOCOL(boot) (read as boot
+    reports, a click becomes motion right and X becomes Y). No descriptor, a malformed one or an
+    absolute pointer: SET_PROTOCOL(boot) and the 3/4-byte boot layout. evdev still reports three
+    buttons.
     Report-protocol interfaces (after SET_CONFIGURATION: GET_DESCRIPTOR(Report), at most
     `MAX_REPORT_INTERFACES` per device, a second Configure Endpoint) are kept only when
     `report::parse_consumer` finds Consumer-page (0x0C) keys, and only seven are read: Mute,

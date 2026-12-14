@@ -143,7 +143,11 @@ pub fn describe(d: &DeviceInfo) -> alloc::string::String {
     if let Some(tt) = d.tt {
         s.push_str(&alloc::format!(" (TT: slot {} port {})", tt.hub_slot, tt.port));
     }
-    if d.keyboards + d.mice > 0 {
+    if d.report_mice > 0 && d.keyboards + d.mice == d.report_mice {
+        s.push_str(" (HID report protocol)");
+    } else if d.report_mice > 0 {
+        s.push_str(" (HID boot + report protocol)");
+    } else if d.keyboards + d.mice > 0 {
         s.push_str(" (HID boot protocol)");
     }
     if let Some(e) = d.error {

@@ -18,8 +18,12 @@
 //! the default control endpoint's packet
 //! size, reads its device, string and configuration descriptors, and
 //! configures the HID boot keyboards and mice it finds: Configure Endpoint
-//! (interrupt IN), SET_CONFIGURATION, SET_PROTOCOL(boot), SET_IDLE(0) and
-//! [`Config::transfers`] Normal TRBs (IOC | ISP) queued per endpoint. A
+//! (interrupt IN), SET_CONFIGURATION, SET_PROTOCOL, SET_IDLE(0) and
+//! [`Config::transfers`] Normal TRBs (IOC | ISP) queued per endpoint.
+//! Keyboards get boot protocol. A mouse whose report descriptor describes a
+//! pointer report (relative X and Y) stays in report protocol and is
+//! decoded through that layout (report ID, axis widths); any other mouse
+//! gets boot protocol and the 3/4-byte boot layout. A
 //! report-protocol HID interface (the extra interface of a keyboard with
 //! media or assistant keys) is read once the device is configured: its
 //! report descriptor is fetched and parsed ([`crate::report`]); only one
@@ -78,6 +82,10 @@ const PORT_RESET_MS: u64 = 500;
 const RESET_RECOVERY_MS: u64 = 10;
 /// SET_ADDRESS recovery.
 const ADDRESS_RECOVERY_MS: u64 = 2;
+/// SET_PROTOCOL wValue: boot protocol.
+const PROTOCOL_BOOT: u16 = 0;
+/// SET_PROTOCOL wValue: report protocol.
+const PROTOCOL_REPORT: u16 = 1;
 /// Events kept aside while waiting for a specific one.
 const MAX_DEFERRED: usize = 1024;
 /// Consecutive transfer errors before an endpoint is given up.
@@ -300,6 +308,9 @@ pub struct DeviceInfo {
     pub keyboards: u8,
     /// HID boot mice configured.
     pub mice: u8,
+    /// Of those, mice read through their report descriptor (report
+    /// protocol); the rest send boot reports.
+    pub report_mice: u8,
     /// Report-protocol interfaces read for Consumer page keys.
     pub consumer: u8,
     /// A hub.
@@ -1276,7 +1287,8 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
     }
 
     /// Configure Endpoint for the boot interfaces, SET_CONFIGURATION,
-    /// boot protocol, idle 0; then the report-protocol interfaces whose
+    /// boot protocol (report protocol for a mouse whose report descriptor
+    /// describes a pointer report), idle 0; then the report-protocol interfaces whose
     /// report descriptor has Consumer page keys (a second Configure
     /// Endpoint, idle 0); transfers queued on all of them.
     fn configure_hid(&mut self, d: usize, config: &Configuration) -> Result<(), UsbError> {
@@ -1290,9 +1302,29 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         self.control(d, usb::setup(0x00, usb::SET_CONFIGURATION, u16::from(config.value), 0, 0), None)?;
         for b in &config.boot {
             let iface = u16::from(b.interface);
-            // Boot protocol (optional for devices that only speak it) and
+            // A mouse is read through its report descriptor when it has a
+            // pointer report (report protocol, as Linux reads it): many
+            // gaming and wireless mice keep sending report-protocol reports
+            // (a leading report ID, 12/16-bit axes) after SET_PROTOCOL(boot).
+            // Without a usable descriptor, the boot layout.
+            let mut protocol = PROTOCOL_BOOT;
+            if b.protocol == 2 && b.report_len > 0 {
+                match self.report_descriptor(d, b.interface, b.report_len) {
+                    Ok(desc) => {
+                        if let Ok(map) = crate::report::parse_mouse(&desc)
+                            && let Some(h) = self.devices[d].hid.iter_mut().find(|h| h.iface.interface == b.interface)
+                        {
+                            h.mouse = Mouse::with_map(map);
+                            protocol = PROTOCOL_REPORT;
+                        }
+                    }
+                    Err(e) if self.broken => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            // The protocol (optional for devices that only speak boot) and
             // no idle repeats; both may stall, which changes nothing.
-            let _ = self.control(d, usb::setup(0x21, usb::SET_PROTOCOL, 0, iface, 0), None);
+            let _ = self.control(d, usb::setup(0x21, usb::SET_PROTOCOL, protocol, iface, 0), None);
             let _ = self.control(d, usb::setup(0x21, usb::SET_IDLE, 0, iface, 0), None);
         }
         // Report-protocol interfaces: only ones whose report descriptor
@@ -1332,6 +1364,9 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
                 1 => info.keyboards += 1,
                 2 => info.mice += 1,
                 _ => info.consumer += 1,
+            }
+            if proto == 2 && self.devices[d].hid[h].mouse.report_protocol() {
+                self.devices[d].info.report_mice += 1;
             }
             self.fill_transfers(d, h)?;
         }

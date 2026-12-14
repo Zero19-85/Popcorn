@@ -135,6 +135,10 @@ fn one_run(run: u32) {
         let kbd = x.find(true).expect("selftest: no USB keyboard enumerated");
         let mouse = x.find(false).expect("selftest: no USB mouse enumerated");
         let devs: Vec<_> = x.devices().cloned().collect();
+        // QEMU's usb-mouse has a report descriptor with a relative pointer:
+        // it is read through it (report protocol), as a gaming mouse is.
+        assert_eq!(devs[mouse].report_mice, 1, "selftest: the mouse is not read through its report descriptor");
+        assert_eq!(devs[kbd].report_mice, 0);
         for d in [kbd, mouse] {
             assert_eq!(x.slot_state(d).map(|s| s.0), Some(3), "selftest: slot not Configured");
             assert_eq!(x.endpoint_state(d, 0), Some(1), "selftest: interrupt endpoint not running");
