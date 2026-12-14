@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v3.3.0
+## Status: v3.4.0
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -54,7 +54,13 @@ Consumer-page report interfaces, and removes the last intermittent one-heap-bloc
 from the zero-leak self-tests. v3.3.0 reads keyboards and mice behind USB 2.0 hubs (a desktop's
 internal hub, a monitor's or a dock's): route strings up to five hub tiers, transaction
 translators for low- and full-speed devices behind high-speed hubs (Single- and Multi-TT), and
-hot plug on hub ports. What exists today:
+hot plug on hub ports. v3.4.0 fills three gaps Linux programs hit: `eventfd` and `timerfd`
+(the wake-up and timer primitives of epoll event loops such as mio/tokio), synchronous fault
+signals delivered to user handlers (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP` with
+Linux's `si_code`, `si_addr` and the trap registers, so Rust's stack-overflow guard, JITs and
+emulators work), and a read-only hardware inventory in `/sys` with a real `/proc/cpuinfo` (CPUID
+identity and flags, CPU topology and caches, PCI ids, NVMe, DRM, network and input devices). What
+exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -63,7 +69,7 @@ hot plug on hub ports. What exists today:
 | IPC | Zero-copy SPSC/MPSC rings, a typed intent bus with schemas and audit |
 | Storage | Multi-queue NVMe driver, PopcornFS (copy-on-write BLAKE3 Merkle tree, O(1) snapshots, rollback) |
 | Graphics and AI | VirtIO-GPU with a DRM/KMS core and `/dev/dri`, a tiered KV-cache pool (VRAM, DDR, NVMe), a deadline accelerator scheduler (simulated NPU + CPU int8) |
-| Compatibility | Linux x86-64 personality (~130 syscalls, pseudo-terminals, file modes), `/dev/popcorn-bus` intents and per-process capability scopes, `/dev/ntsync`, Syscall User Dispatch, native Win32 hot paths, "soft-start" Wasm shims for missing Win32 symbols with checkpoint/rollback |
+| Compatibility | Linux x86-64 personality (~135 syscalls, pseudo-terminals, file modes, eventfd/timerfd, fault signals, `/sys` inventory), `/dev/popcorn-bus` intents and per-process capability scopes, `/dev/ntsync`, Syscall User Dispatch, native Win32 hot paths, "soft-start" Wasm shims for missing Win32 symbols with checkpoint/rollback |
 | Trust | Post-quantum crypto (ML-KEM-768, ML-DSA-65), measured boot, signed quotes, sealed Ring-3 enclaves, signed HID input provenance |
 | Extensibility | Fuel-metered Wasm extensions in Ring 0 (no JIT), live process checkpoints with tamper detection |
 | Virtualization and network | A Type-1 hypervisor (AMD-V with nested paging, plus an emulated vCPU) with IOMMU-confined passthrough; an IOMMU-confined VirtIO-Net driver with a zero-copy streaming mesh, raw-frame lanes for a Ring-3 network stack, and a Ring-0 telemetry blackhole |
@@ -72,7 +78,7 @@ hot plug on hub ports. What exists today:
 
 Every change must pass:
 
-- **526 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **546 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA.
 - **60/60 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
@@ -94,16 +100,17 @@ Popcorn is a research-grade kernel. Please read this list before building on it.
   guests yet.
 - **No TPM in testing:** `swtpm` is not part of the test setup, so self-tests use the software
   PCR bank and a per-boot machine key. The TPM 2.0 driver is tested against a simulated TPM only.
-- **Linux personality:** static and static-PIE ELF binaries only (no dynamic loader yet), no
-  shared file mappings, no `rename`, and signal handlers only for Syscall User Dispatch `SIGSYS`
-  (other signals take their default action).
+- **Linux personality:** dynamic programs are tested with Popcorn's own minimal interpreter, not
+  yet with real `ld-musl`. Signal handlers run only for Syscall User Dispatch `SIGSYS` and the
+  synchronous fault signals; signals sent with `kill` take their default action (no asynchronous
+  handlers, no job control). `/proc/cpuinfo` omits the AVX family and XSAVE: Ring 3 has
+  FXSAVE state only.
 - **Win32:** native fast paths for a set of NT primitives, not a complete Windows environment.
-- **Devices:** VirtIO-GPU and VirtIO-Net only (no drivers for real GPUs or NICs yet), NVMe only for
-  storage, the NPU is simulated. USB reads HID keyboards and mice on root ports and behind USB 2.0
+- **Devices:** VirtIO-GPU or the UEFI framebuffer for graphics (no drivers for real GPUs yet),
+  VirtIO-Net and the Realtek RTL8125 for networking, NVMe only for storage, the NPU is simulated. USB reads HID keyboards and mice on root ports and behind USB 2.0
   hubs; USB3 hubs are listed only (devices on their USB2 half work), and there is no USB mass
   storage yet. QEMU's hub is full speed only, so the high-speed hub paths are host-tested only.
-  No interrupt remapping yet (MSIs pass through untranslated). No RTC driver (the wall clock
-  starts at 2026-01-01).
+  No interrupt remapping yet (MSIs pass through untranslated).
 - **Network:** a UDP streaming mesh, not a general TCP/IP stack. Mesh lanes serve kernel clients
   and Ring 3 (`/dev/popcorn-net`), one receiving stream per NIC, and sessions without a
   pre-shared key are encrypted but not authenticated (an active man-in-the-middle is possible).
@@ -147,7 +154,7 @@ cargo xtask selftest mesh hv        # selected self-tests
 cargo xtask check-unsafe            # framekernel unsafe-code guardrails only
 ```
 
-A successful boot prints its version and commit (`popcorn     v3.3.0 (<commit>)`) under the banner
+A successful boot prints its version and commit (`popcorn     v3.4.0 (<commit>)`) under the banner
 and ends with `Popcorn Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
