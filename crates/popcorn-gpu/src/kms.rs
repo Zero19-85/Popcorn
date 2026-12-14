@@ -472,6 +472,28 @@ impl<G: GpuDevice> Kms<G> {
         &self.info
     }
 
+    /// Every connector as user space names it (`Virtual-N`, the connector
+    /// type `MODE_GETCONNECTOR` reports), whether a display is connected and
+    /// its modes as `WxH`, preferred first (Linux's sysfs `status` / `modes`).
+    pub fn outputs(&self) -> Vec<(String, bool, Vec<String>)> {
+        (0..self.displays.len())
+            .map(|i| {
+                let mut name = String::new();
+                let _ = core::fmt::write(&mut name, format_args!("Virtual-{}", i + 1));
+                let modes = self
+                    .modes(i)
+                    .iter()
+                    .map(|m| {
+                        let mut s = String::new();
+                        let _ = core::fmt::write(&mut s, format_args!("{}x{}", m.hdisplay, m.vdisplay));
+                        s
+                    })
+                    .collect();
+                (name, self.displays[i].enabled, modes)
+            })
+            .collect()
+    }
+
     /// Counters.
     pub fn stats(&self) -> KmsStats {
         KmsStats {
@@ -1029,6 +1051,17 @@ mod tests {
 
     fn kms() -> Kms<SoftGpu> {
         Kms::new(SoftGpu::new(&[(1280, 800)])).unwrap()
+    }
+
+    #[test]
+    fn outputs_name_connectors_and_list_their_modes() {
+        let k = kms();
+        let out = k.outputs();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "Virtual-1");
+        assert!(out[0].1, "connected");
+        assert_eq!(out[0].2[0], "1280x800", "preferred first");
+        assert!(out[0].2.iter().any(|m| m == "1024x768"));
     }
 
     #[test]

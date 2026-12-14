@@ -141,6 +141,12 @@ fn name(dev: u8) -> &'static [u8] {
     if dev == KEYBOARD { b"Popcorn USB HID Keyboard\0" } else { b"Popcorn USB HID Mouse\0" }
 }
 
+/// An evdev device's name (`EVIOCGNAME` without the NUL; `/sys/class/input`).
+pub(crate) fn device_name(dev: u8) -> &'static str {
+    let n = name(dev);
+    core::str::from_utf8(&n[..n.len() - 1]).unwrap_or("")
+}
+
 /// Encode an `input_event`.
 fn encode(ns: u64, ty: u16, code: u16, value: i32) -> [u8; EVENT] {
     let mut e = [0u8; EVENT];

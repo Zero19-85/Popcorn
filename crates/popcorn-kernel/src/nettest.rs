@@ -13,6 +13,11 @@
 //!    removes it, and built-in rule 1 cannot be removed.
 //! 2. `nt-test net ro` (a read-only process): `NIC_INFO` answers, a raw lane
 //!    and `POLICY_ADD` are refused with `EACCES`.
+//! 3. `lxtest sysinfo` checks `/proc/cpuinfo` and `/sys` against what the
+//!    kernel passes it: the CPUID brand string, the NIC's MAC, namespace 1's
+//!    size, the virtio-net and xHCI (a bare `qemu-xhci`) PCI functions; every
+//!    node refuses writes. `lxtest sysinfo ro` (a read-only process) is
+//!    refused the NVMe serial number (`EACCES`).
 //!
 //! After each run the NIC has its boot address again, no raw lane, the
 //! policy table its five built-in rules. Leaks: every count (frames, page
@@ -30,6 +35,7 @@ use crate::{kprintln, linux, net, platform};
 
 const ENV: &[&str] = &["HOME=/", "PATH=/bin:/sbin", "TERM=linux"];
 const NT: &str = "/bin/nt-test";
+const LXTEST: &str = "/bin/lxtest";
 /// The address `net::init` gives NIC 0.
 const BOOT_IP: [u8; 4] = [10, 77, 0, 1];
 
@@ -88,6 +94,35 @@ fn nt(args: &[&str], rights: Rights) -> Option<ExitStatus> {
     status
 }
 
+/// `lxtest sysinfo` with what the kernel knows, then `lxtest sysinfo ro`.
+fn sysinfo(run: u32) {
+    let mut buf = [0u8; 48];
+    let brand = alloc::string::String::from(popcorn_frame::cpu::brand_string(&mut buf));
+    let m = net::nic_info(0).expect("nic").mac;
+    let mac = alloc::format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
+    let sectors = crate::storage::served_nvme()
+        .and_then(|c| c.namespaces.iter().find(|n| n.0 == 1).map(|n| n.1))
+        .expect("selftest: no NVMe namespace 1");
+    let find = |f: &dyn Fn(&popcorn_hal::pci::PciDevice) -> bool| {
+        platform::devices().iter().find(|d| f(d)).map(|d| alloc::format!("{}", d.addr))
+    };
+    let nic = find(&|d| (d.vendor, d.device) == (0x1af4, 0x1041)).expect("selftest: no virtio-net function");
+    let xhci = find(&|d| (d.class, d.subclass, d.prog_if) == (0x0c, 0x03, 0x30)).expect("selftest: no xHCI function");
+    let sectors = alloc::format!("{sectors}");
+    let argv = ["lxtest", "sysinfo", brand.as_str(), mac.as_str(), sectors.as_str(), nic.as_str(), xhci.as_str()];
+    let rw = Rights::READ | Rights::WRITE;
+    let pid = linux::spawn(LXTEST, &argv, ENV, rw).expect("selftest: spawn lxtest sysinfo");
+    assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: lxtest sysinfo run {run}");
+    crate::selftest::wait_threads_gone();
+    let pid =
+        linux::spawn(LXTEST, &["lxtest", "sysinfo", "ro"], ENV, Rights::READ).expect("selftest: spawn sysinfo ro");
+    assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: lxtest sysinfo ro run {run}");
+    crate::selftest::wait_threads_gone();
+    kprintln!(
+        "selftest: netraw run {run}: /proc/cpuinfo and /sys checked from Ring 3 (NVMe serial withheld from a reader)"
+    );
+}
+
 fn run_once(run: u32) {
     let start = platform::now_ns();
     let blocked0 = net::policy().expect("policy").1;
@@ -95,6 +130,7 @@ fn run_once(run: u32) {
     let rw = Rights::READ | Rights::WRITE;
     assert_eq!(nt(&["net"], rw), Some(ExitStatus::Code(0)), "selftest: nt-test net run {run}");
     assert_eq!(nt(&["net", "ro"], Rights::READ), Some(ExitStatus::Code(0)), "selftest: nt-test net ro run {run}");
+    sysinfo(run);
     let (rules, blocked1, _) = net::policy().expect("policy");
     let n = net::nic_info(0).expect("nic");
     assert!(blocked1 - blocked0 >= 2, "selftest: the OTLP SYN and the user rule's DNS query were not blackholed");

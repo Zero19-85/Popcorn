@@ -40,6 +40,7 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use popcorn_agent::sched::{self, Pid, Placement, Tid};
@@ -55,7 +56,9 @@ use popcorn_frame::user::{Refusal, UserContext};
 use popcorn_frame::{cpu, smp};
 use popcorn_fs::blake3;
 use popcorn_fs::service::Volume;
+use popcorn_hal::topology::{CacheKind, cache_sharers};
 use popcorn_linux_abi::errno::{self, Errno};
+use popcorn_linux_abi::sysfs;
 use popcorn_linux_abi::{
     Config, CpuTime, Deferred, Dispatch, ExitStatus, Host, Linux, Progress, Prot, SystemInfo, UserSpace,
 };
@@ -651,6 +654,8 @@ pub fn init() -> bool {
     if let Some((rows, cols, xpixel, ypixel)) = crate::console::grid() {
         linux.set_console_size(rows, cols, xpixel, ypixel);
     }
+    // `GPU` (sleeping) is taken inside, `LINUX` is not held yet.
+    linux.set_inventory(inventory());
     *LINUX.lock() = Some(linux);
     crate::usb::attach_tty_if_keyboard();
     sched::install_idle_hook();
@@ -680,12 +685,89 @@ pub fn attach_net() {
         let pol = r.delegate(init, init_pol, to_linux, Rights::READ | Rights::WRITE | Rights::GRANT).ok();
         (net, pol)
     });
+    // `NET` is taken (and dropped) for each NIC before `LINUX`.
+    let nics: Vec<sysfs::Nic> = (0..)
+        .map_while(crate::net::nic_info)
+        .map(|i| sysfs::Nic { mac: i.mac, mtu: u32::from(crate::net::MTU) })
+        .collect();
+    with_linux(|l, _| l.set_nics(nics));
     if let Some(cap) = cap {
         with_linux(|l, _| l.set_net(Some(cap), pol));
         kprintln!(
             "  linux       mesh cap -> /dev/popcorn-net (Ring-3 stream + raw lanes){}",
             if pol.is_some() { ", policy cap -> blackhole rules (block only)" } else { "" }
         );
+    }
+}
+
+/// The hardware inventory for `/sys` and `/proc/cpuinfo`: CPUID, every CPU's
+/// placement and caches, the PCI functions, the NVMe controller holding the
+/// volume and the boot GPU (NICs follow in [`attach_net`]). Takes `GPU`.
+fn inventory() -> sysfs::Inventory {
+    let cpu = sysfs::identify(|leaf, sub| {
+        let r = cpu::cpuid(leaf, sub);
+        [r.eax, r.ebx, r.ecx, r.edx]
+    });
+    let records = platform::cpu_records();
+    let cpus = platform::topology().map_or_else(Vec::new, |t| {
+        t.cpus
+            .iter()
+            .map(|p| {
+                let mut thread_siblings: Vec<u32> = p.siblings.iter().map(|&s| s as u32).collect();
+                thread_siblings.push(p.cpu as u32);
+                thread_siblings.sort_unstable();
+                let package_cpus = t.cpus.iter().filter(|o| o.package == p.package).map(|o| o.cpu as u32).collect();
+                let caches = records.iter().find(|r| r.cpu == p.cpu).map_or_else(Vec::new, |me| {
+                    me.caches()
+                        .map(|c| sysfs::CacheNode {
+                            level: c.level,
+                            kind: match c.kind {
+                                CacheKind::Data => sysfs::CacheType::Data,
+                                CacheKind::Instruction => sysfs::CacheType::Instruction,
+                                CacheKind::Unified => sysfs::CacheType::Unified,
+                            },
+                            size: c.size,
+                            line: c.line,
+                            ways: c.ways,
+                            shared: cache_sharers(records, me, c).into_iter().map(|x| x as u32).collect(),
+                        })
+                        .collect()
+                });
+                sysfs::CpuNode {
+                    apic_id: p.x2apic_id,
+                    package: p.package as u32,
+                    core: p.core as u32,
+                    thread_siblings,
+                    package_cpus,
+                    caches,
+                }
+            })
+            .collect()
+    });
+    let pci = platform::devices()
+        .iter()
+        .map(|d| {
+            // Subsystem IDs live at 0x2C in a type-0 header only.
+            let sub = if d.header_type & 0x7f == 0 { popcorn_frame::pci::read32(d.addr, 0x2c).unwrap_or(0) } else { 0 };
+            sysfs::PciFunction {
+                addr: (d.addr.segment(), d.addr.bus(), d.addr.device(), d.addr.function()),
+                vendor: d.vendor,
+                device: d.device,
+                class: u32::from(d.class) << 16 | u32::from(d.subclass) << 8 | u32::from(d.prog_if),
+                revision: d.revision,
+                subsystem_vendor: sub as u16,
+                subsystem_device: (sub >> 16) as u16,
+            }
+        })
+        .collect();
+    sysfs::Inventory {
+        cpu: Some(cpu),
+        tsc_khz: platform::clock().map_or(0, |c| c.tsc_hz / 1000),
+        cpus,
+        pci,
+        nvme: crate::storage::served_nvme().into_iter().collect(),
+        gpu: crate::gpu::card(),
+        nics: Vec::new(),
     }
 }
 

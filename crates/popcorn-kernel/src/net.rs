@@ -570,6 +570,9 @@ pub fn open_user(
     })
 }
 
+/// IP MTU of every NIC (`NIC_INFO`, `/sys/class/net/*/mtu`).
+pub const MTU: u16 = 1500;
+
 /// `/dev/popcorn-net` `NIC_INFO`: NIC `nic`'s facts through `client`'s
 /// `Object::Net` capability `net` (READ). `-ENODEV` for no such NIC.
 pub fn nic_facts(client: AgentId, net: CapId, nic: u32) -> Result<popcorn_linux_abi::netdev::NicFacts, i64> {
@@ -583,7 +586,7 @@ pub fn nic_facts(client: AgentId, net: CapId, nic: u32) -> Result<popcorn_linux_
         raw: i.raw.is_some(),
         receiving: i.receiver.is_some(),
         mac: i.mac,
-        mtu: 1500,
+        mtu: MTU,
         speed_mbps: i.link.mbps,
         ipv4: i.ip,
         driver: i.kind,

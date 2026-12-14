@@ -324,6 +324,18 @@ pub fn init() {
     g.cap = Some(cap);
 }
 
+/// `card0` as `/sys/class/drm` shows it: its PCI function (none for the
+/// GOP framebuffer) and its connectors with their modes.
+pub fn card() -> Option<popcorn_linux_abi::sysfs::GpuCard> {
+    let g = GPU.lock();
+    let kms = g.kms.as_ref()?;
+    let pci = kms.device().virtio().map(|v| {
+        let a = v.addr();
+        (a.segment(), a.bus(), a.device(), a.function())
+    });
+    Some(popcorn_linux_abi::sysfs::GpuCard { pci, connectors: kms.outputs() })
+}
+
 /// `init`'s GPU capability, if a GPU is up.
 pub fn cap() -> Option<CapId> {
     GPU.lock().cap

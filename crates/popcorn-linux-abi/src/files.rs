@@ -212,8 +212,8 @@ impl<S: UserSpace> Linux<S> {
                 Ok(StatBuf::new(DEV_PROC, node.ino, node.kind, node.size))
             }
             Route::Sys(rest) => {
-                let node = procfs::sys_lookup(host, &rest)?;
-                Ok(StatBuf::new(DEV_PROC + 1, node.ino, node.kind, node.size))
+                let node = self.sys_lookup(host, &rest)?;
+                Ok(StatBuf::new(DEV_PROC + 1, node.ino, node.kind, node.size).with_perm(sys_perm(node.kind)))
             }
             Route::DevDir => Ok(StatBuf::new(DEV_PROC + 2, 1, Kind::Dir, 0)),
             Route::DriDir => Ok(StatBuf::new(DEV_PROC + 2, 2, Kind::Dir, 0)),
@@ -282,7 +282,7 @@ impl<S: UserSpace> Linux<S> {
                 if wants_write {
                     return Err(EACCES);
                 }
-                match procfs::sys_open(host, &rest)? {
+                match self.sys_open(host, pid, &rest)? {
                     procfs::Opened::Dir(entries) => Obj::SynthDir { path, entries },
                     procfs::Opened::File(data) => Obj::Synth { data, path },
                     procfs::Opened::Follow(_) => return Err(ENOENT),
@@ -750,6 +750,14 @@ impl<S: UserSpace> Linux<S> {
             Obj::BusDev(_) => chardev(vfs::makedev(10, 243)),
             Obj::EventFd(_) | Obj::TimerFd(_) => StatBuf::new(DEV_PROC + 10, file_ino, Kind::File, 0),
             Obj::NetLane(l) => StatBuf::new(DEV_PROC + 9, *l, Kind::File, 0),
+            // `/sys` files report a sysfs attribute's size, as `stat` does.
+            Obj::Synth { path, .. } if path.starts_with("/sys/") => {
+                StatBuf::new(DEV_PROC + 1, procfs::ino(path), Kind::File, crate::sysfs::ATTR_SIZE)
+                    .with_perm(sys_perm(Kind::File))
+            }
+            Obj::SynthDir { path, .. } if path == "/sys" || path.starts_with("/sys/") => {
+                StatBuf::new(DEV_PROC + 1, procfs::ino(path), Kind::Dir, 0).with_perm(sys_perm(Kind::Dir))
+            }
             Obj::Synth { data, path } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::File, data.len() as u64),
             Obj::SynthDir { path, .. } => StatBuf::new(DEV_PROC, procfs::ino(path), Kind::Dir, 0),
             Obj::Dev(_, rdev) | Obj::Drm { rdev, .. } => {
@@ -1054,6 +1062,7 @@ impl<S: UserSpace> Linux<S> {
     ) -> Result<String, Errno> {
         match vfs::route(path)? {
             Route::Proc(rest) => procfs::readlink(self, pid, &rest),
+            Route::Sys(rest) => self.sys_readlink(host, &rest),
             _ => {
                 self.stat_path(host, pid, path)?;
                 Err(EINVAL)
@@ -1210,4 +1219,13 @@ pub(crate) enum DirOp {
     Mkdir,
     Unlink,
     Rmdir,
+}
+
+/// Permission bits of a `/sys` node: read-only files and directories.
+fn sys_perm(kind: Kind) -> Option<u16> {
+    match kind {
+        Kind::File => Some(0o444),
+        Kind::Dir => Some(0o555),
+        _ => None,
+    }
 }

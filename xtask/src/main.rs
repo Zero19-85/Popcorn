@@ -1417,6 +1417,12 @@ const NETRAW_EXPECT: &[&str] = &[
     " blocked DNS -> EPERM, removed; built-in rule 1 stays (EPERM)",
     "nt-test: net OK",
     "nt-test: net ro: NIC_INFO answered; raw lane and POLICY_ADD refused (EACCES)",
+    "PCI function(s) (virtio-net ",
+    "eth0 52:54:00:12:34:56 up, nvme0n1 131072 sectors, 7 nodes refuse writes",
+    "lxtest: sysinfo: read-only process: nvme0 model 'QEMU NVMe Ctrl' readable, serial refused (EACCES)",
+    "lxtest: sysinfo OK",
+    "selftest: netraw run 1: /proc/cpuinfo and /sys checked from Ring 3 (NVMe serial withheld from a reader)",
+    "selftest: netraw run 4: /proc/cpuinfo and /sys checked from Ring 3 (NVMe serial withheld from a reader)",
     "selftest: netraw run 1: DHCP + ARP + DNS + TCP from Ring 3 on a raw lane",
     "selftest: netraw run 2: DHCP + ARP + DNS + TCP from Ring 3 on a raw lane",
     "selftest: netraw run 3: DHCP + ARP + DNS + TCP from Ring 3 on a raw lane",
@@ -1428,7 +1434,8 @@ const NETRAW_EXPECT: &[&str] = &[
 
 /// Raw lanes from Ring 3 under the IOMMU `qemu` adds: the Linux image and one
 /// VirtIO-Net on QEMU's user network (DHCP, DNS, a `guestfwd` TCP echo at
-/// 10.0.2.100:7, a `cat` per connection).
+/// 10.0.2.100:7, a `cat` per connection); a bare xHCI for `lxtest sysinfo`'s
+/// PCI check.
 const fn netraw_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
     SelfTest {
         qemu,
@@ -2099,6 +2106,8 @@ const SELFTESTS: &[SelfTest] = &[
             "user,id=n0,guestfwd=tcp:10.0.2.100:7-cmd:cat",
             "-device",
             "virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56,iommu_platform=on,disable-legacy=on",
+            "-device",
+            "qemu-xhci",
         ],
     ),
     netraw_case(
@@ -2110,6 +2119,8 @@ const SELFTESTS: &[SelfTest] = &[
             "user,id=n0,guestfwd=tcp:10.0.2.100:7-cmd:cat",
             "-device",
             "virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56,iommu_platform=on,disable-legacy=on",
+            "-device",
+            "qemu-xhci",
         ],
     ),
     mesh_case(

@@ -69,6 +69,7 @@ mod signals;
 pub mod snap;
 pub mod stack;
 mod syscalls;
+pub mod sysfs;
 pub mod tty;
 pub mod unix;
 pub mod vfs;
@@ -84,4 +85,5 @@ pub use linux::{
 };
 pub use mm::{Prot, UserSpace};
 pub use snap::{Captured, build_mm};
+pub use sysfs::Inventory;
 pub use win32::{AdaptEvent, VALUES_ONLY, WIN32_CALL, WIN32_IMPORT};

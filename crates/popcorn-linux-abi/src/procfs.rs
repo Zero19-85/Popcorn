@@ -85,16 +85,7 @@ pub(crate) fn open<S: UserSpace, H: Host<Space = S>>(
             sys.mem_free / 1024,
             sys.mem_free / 1024
         ),
-        "cpuinfo" => {
-            let mut s = String::new();
-            for i in 0..sys.cpus {
-                let _ = write!(
-                    s,
-                    "processor\t: {i}\nvendor_id\t: Popcorn\nmodel name\t: x86-64-v3\nflags\t\t: fpu sse sse2 popcnt lzcnt bmi1 bmi2 movbe\n\n"
-                );
-            }
-            s
-        }
+        "cpuinfo" => crate::sysfs::cpuinfo(&l.hw, sys.cpus),
         "uptime" => {
             let cs = sys.uptime_ns / 10_000_000;
             format!("{}.{:02} 0.00\n", cs / 100, cs % 100)
@@ -292,37 +283,5 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
                 None => return Err(ENOENT),
             })
         }
-    }
-}
-
-/// Open `/sys/<rest>`.
-pub(crate) fn sys_open<H: Host>(host: &mut H, rest: &str) -> Result<Opened, Errno> {
-    let cpus = host.system().cpus.max(1);
-    let path = format!("/sys/{rest}");
-    Ok(match rest {
-        "" => dir("/sys", &[("devices", Kind::Dir), ("kernel", Kind::Dir)]),
-        "devices" => dir(&path, &[("system", Kind::Dir)]),
-        "devices/system" => dir(&path, &[("cpu", Kind::Dir)]),
-        "devices/system/cpu" => dir(
-            &path,
-            &[("online", Kind::File), ("possible", Kind::File), ("present", Kind::File), ("kernel_max", Kind::File)],
-        ),
-        "devices/system/cpu/online" | "devices/system/cpu/possible" | "devices/system/cpu/present" => {
-            Opened::File(if cpus == 1 { "0\n".into() } else { format!("0-{}\n", cpus - 1) }.into_bytes())
-        }
-        "devices/system/cpu/kernel_max" => Opened::File(b"255\n".to_vec()),
-        "kernel" => dir(&path, &[("osrelease", Kind::File), ("personality", Kind::File)]),
-        "kernel/osrelease" => Opened::File(format!("{RELEASE}\n").into_bytes()),
-        "kernel/personality" => Opened::File(b"linux-x86_64\n".to_vec()),
-        _ => return Err(ENOENT),
-    })
-}
-
-/// Metadata of `/sys/<rest>`.
-pub(crate) fn sys_lookup<H: Host>(host: &mut H, rest: &str) -> Result<Node, Errno> {
-    let path = format!("/sys/{rest}");
-    match sys_open(host, rest)? {
-        Opened::File(d) => Ok(Node { ino: ino(&path), kind: Kind::File, size: d.len() as u64 }),
-        _ => Ok(Node { ino: ino(&path), kind: Kind::Dir, size: 0 }),
     }
 }

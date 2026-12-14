@@ -423,6 +423,25 @@ pub fn build(cpus: &[CpuTopology]) -> SystemTopology {
     }
 }
 
+/// The CPUs sharing `me`'s instance of `cache` (one of `me`'s caches): those
+/// with a cache of the same level and kind whose APIC ID matches `me`'s above
+/// the sharing bits. Includes `me`; ascending (Linux's `shared_cpu_list`).
+pub fn cache_sharers(cpus: &[CpuTopology], me: &CpuTopology, cache: &Cache) -> Vec<usize> {
+    let key = |c: &CpuTopology, sharing: u32| {
+        let shift = if sharing == 0 { c.package_shift } else { ceil_log2(sharing) };
+        (shift, shr(c.x2apic_id, shift))
+    };
+    let mine = key(me, cache.sharing);
+    let mut v: Vec<usize> = cpus
+        .iter()
+        .filter(|o| o.caches().any(|k| k.level == cache.level && k.kind == cache.kind && key(o, k.sharing) == mine))
+        .map(|o| o.cpu)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +507,22 @@ mod tests {
         assert_eq!(t.cpus[6].siblings, [7]);
         assert_eq!((t.cpus[6].l3, t.cpus[17].l3), (Some(0), Some(1)));
         assert!(!t.hybrid);
+    }
+
+    #[test]
+    fn cache_sharers_follow_each_cache_instance() {
+        let cpus: Vec<_> = (0..32).map(zen4_x3d).collect();
+        let me = &cpus[5];
+        let caches: Vec<Cache> = me.caches().copied().collect();
+        assert_eq!(caches.len(), 4);
+        let sharers: Vec<Vec<usize>> = caches.iter().map(|c| cache_sharers(&cpus, me, c)).collect();
+        assert_eq!(sharers[0], [4, 5], "L1d: the core's two threads");
+        assert_eq!(sharers[1], [4, 5], "L1i");
+        assert_eq!(sharers[2], [4, 5], "L2: per core");
+        assert_eq!(sharers[3], (0..16).collect::<Vec<_>>(), "L3: the V-Cache CCD");
+        let other = &cpus[20];
+        let l3 = other.caches().find(|c| c.level == 3).unwrap();
+        assert_eq!(cache_sharers(&cpus, other, l3), (16..32).collect::<Vec<_>>());
     }
 
     /// Intel hybrid: 2 P-cores with HT (APIC 0..3) + 4 E-cores (APIC 8, 10, 12,

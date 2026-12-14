@@ -3542,3 +3542,6 @@ mod eventfd;
 
 #[path = "tests_faults.rs"]
 mod faults;
+
+#[path = "tests_sysfs.rs"]
+mod sysfs;

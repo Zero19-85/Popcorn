@@ -375,7 +375,11 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (`/dev/input/event*`, minted when an xHCI is up) and EXECUTE|GRANT on `Object::Power(1)`
   (`reboot`); `init` keeps both originals. The mesh starts later, so `linux::attach_net` (right
   after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` and
-  READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/popcorn-net`, `Linux::set_net`).
+  READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/popcorn-net`, `Linux::set_net`) and
+  hands it the NIC list (`Linux::set_nics`). `linux::init` also hands over the hardware inventory
+  (`Linux::set_inventory`, built by `linux::inventory`: CPUID, every CPU's placement and caches
+  from `platform::cpu_records`, the PCI functions with their subsystem IDs, the NVMe controller
+  holding the volume from `storage::served_nvme`, `gpu::card`), taking `GPU` before `LINUX`.
   Processes get attenuated copies at spawn: Input READ; Power EXECUTE, Net READ|WRITE|EXECUTE,
   NetPolicy READ|WRITE, volume READ|WRITE|EXECUTE and `app` WRITE only for processes that may write
   the volume (Net READ and NetPolicy READ otherwise); EXECUTE on the kernel intents for every
@@ -509,7 +513,7 @@ crates/popcorn-hal      safe device services: framebuffer console + font (intege
                         >= 3200x1600 / 6400x3200 modes, any stride, BGRX/RGBX), ACPI parsers (MADT, MCFG,
                         DMAR, IVRS incl. IVMD, FADT incl. century/RTC-absent/reset support, DSDT
                         `\_S5_` scan, HPET), CPUID topology +
-                        cache domains, timer calibration (RefClock: PM timer, HPET), rtc.rs (CMOS
+                        cache domains (cache_sharers: Linux's shared_cpu_list), timer calibration (RefClock: PM timer, HPET), rtc.rs (CMOS
                         decode: BCD/binary, 12/24 h, century, DateTime <-> Unix seconds), hpet.rs,
                         inventory.rs (device kinds, vendor names, compact PCI lines, bridge checks),
                         PCI enumeration, hid.rs (HidSource trait, monotonic TSC Stamper (`tick` is the
@@ -567,7 +571,7 @@ crates/popcorn-gpu      safe GPU stack (host-tested): VirtIO-GPU 1.x protocol en
                         framebuffers, CRTC/encoder/connector, capability rights, master_owner, buffer
                         bytes; GpuDevice::map_window/unmap_window/window_pages = pinned device-visible
                         windows for popcorn-kv's hot tier; page_flip / vblank_hz; DeviceInfo::fixed_mode
-                        = only the native mode); soft.rs = in-memory GpuDevice; gop.rs = GopGpu, the
+                        = only the native mode; outputs = connectors + modes for /sys/class/drm); soft.rs = in-memory GpuDevice; gop.rs = GopGpu, the
                         simpledrm-style GOP framebuffer device; hw.rs binds frame virtio + IOMMU
                         DmaSpace + MSI-X (PciGpu)
 crates/popcorn-nvme     safe NVMe driver: spec encoding, admin + per-CPU I/O queue pairs (phase tags, PRP
@@ -609,7 +613,9 @@ crates/popcorn-linux-abi safe Linux x86-64 personality (host-tested): ELF64 load
                         bus.rs (/dev/popcorn-bus: record wire format, BusJob/BusHost = the kernel
                         side, BusState = descriptors, served intents, calls), caps.rs (PR_POPCORN_CAPS:
                         LIST/RESTRICT/child scopes), dirsnap.rs ('P' directory-snapshot ioctls),
-                        power.rs (reboot); Linux<S>::syscall is the dispatcher, Host is the kernel side
+                        power.rs (reboot), sysfs.rs (/sys hardware inventory + /proc/cpuinfo: Inventory,
+                        CPUID decoding with Ring-3-unusable flags masked); Linux<S>::syscall is the
+                        dispatcher, Host is the kernel side
 crates/popcorn-npu      safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
                         (kind NPU/GPU/CPU, cost model, engines, start/poll/next_event), Op::{Gemv, Present},
                         TensorMemory operands, software int8 GEMV; soft.rs = SoftDevice (modelled clock: the
@@ -753,7 +759,7 @@ crates/popcorn-kernel   safe kernel core: kmain, platform bring-up (+ wall clock
                         sleeping mutex: xHCI attach, usbd thread, HID_QUEUE for attest's UsbHid source,
                         console echo / live key test; selftests usbtest.rs, hubtest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, setsid, family, suite, cputime, drm, game, enclave, intruder,
-                        desktop, hub, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
+                        desktop, hub, sysinfo, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
                         workspace's popcorn-attest (no `service`) + popcorn-crypto by path for `lxtest
@@ -815,7 +821,8 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # PopcornFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
                                # PIE + interpreter, AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, fault signals (every vector, si_code, nesting,
-                               # altstack, the kill paths), /dev/popcorn-net lanes, /dev/popcorn-bus +
+                               # altstack, the kill paths), /sys inventory + /proc/cpuinfo (CPUID decoding,
+                               # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link), /dev/popcorn-net lanes, /dev/popcorn-bus +
                                # PR_POPCORN_CAPS + directory snapshots, reboot, ntsync, signals/SUD, lanes, gaming
                                # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF,
                                # SHA3/SHA-256/ML-KEM/ML-DSA incl. OpenSSL interop, PCRs/log/quotes/HID batches,
@@ -912,7 +919,10 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # echoes and closes a TCP connection, all on a raw lane from Ring 3; a SYN to
                                # :4317 blackholed (-EPERM before DMA), a POLICY_ADD rule blocks DNS and is
                                # removed, built-in rule 1 cannot be; a second raw lane -EBUSY; `nt-test net ro`
-                               # refused with EACCES; 4 runs: NIC back at 10.77.0.1, 5 rules, no lane, and runs
+                               # refused with EACCES; a bare qemu-xhci: `lxtest sysinfo` checks /proc/cpuinfo's
+                               # model name against the kernel's CPUID brand string, every cpuN topology/cache
+                               # node, the PCI ids (virtio-net + xHCI among them), eth0's MAC, nvme0n1's size and
+                               # that writes are refused, `lxtest sysinfo ro` is refused the NVMe serial; 4 runs: NIC back at 10.77.0.1, 5 rules, no lane, and runs
                                # 3 and 4 each leave every frame/page-table/heap/agent/cap/thread/stream/IOVA
                                # count as the run before),
                                # xhci/xhci-amd (VT-d/AMD-Vi + qemu-xhci with usb-kbd + usb-mouse: attest's HID
@@ -1110,6 +1120,24 @@ Self-test logs: `target/popcorn/selftest/<case>.log` (second boots: `<case>-rebo
   counted on demand from `Linux::now`, and a blocked read, `poll` or `epoll_wait` sleeps until the
   next expiry as its deadline (tick-granular wake-ups, exact counts). A realtime absolute time is
   converted to a monotonic deadline when the timer is set.
+- **`/sys` and `/proc/cpuinfo`** (`linux-abi/sysfs.rs`): a read-only, Linux-compatible view of
+  the kernel's `Inventory` (a snapshot handed over at boot, formatted under `LINUX` without any
+  kernel mutex; only a NIC's live link state is a job).
+  `/proc/cpuinfo` has the real vendor, family/model/stepping, brand string, `cpu MHz` (TSC),
+  topology (`physical id`, `siblings`, `core id`, `cpu cores`), `cache size` (L2 on AMD, the last
+  level elsewhere, as Linux) and CPUID `flags` in Linux's names, **minus what Ring 3 cannot use**:
+  user state is FXSAVE-only (CR4.OSXSAVE never set), so xsave/osxsave, the AVX family (avx, avx2,
+  avx512*, f16c, fma, fma4, xop, vaes, vpclmulqdq, avx_vnni), fsgsbase and pku/ospke are never
+  reported. `/sys`: `devices/system/cpu/cpuN/{topology,cache/indexM}`, `bus/pci/devices/DDDD:BB:DD.F`
+  (vendor, device, class, revision, subsystem ids), `class/nvme/nvme0/{model,serial,firmware_rev}`
+  and `block/nvme0nM/size` (512-byte sectors; the controller holding the volume only), `class/drm`
+  (`card0/dev`, `card0/device` -> the PCI node, the one link, absent for the GOP; `card0-Virtual-N/
+  {modes,status}`), `class/net/ethN/{address,mtu,operstate,speed}` (link state read live: one
+  `NIC_INFO` job through the personality's mesh capability), `class/input/eventN/{dev,device/name}`.
+  Files are 0444 with size 4096 (a sysfs attribute), directories 0555; a write open is `EACCES`.
+  The NVMe **serial** identifies the machine: only a process that may write the volume reads it
+  (others `EACCES`; it is still listed). It is not complete Linux sysfs: no `uevent`, no
+  `devices/pci*` tree, NICs are `eth0..` in mesh order.
 - **Shared memory** (`linux-abi/shm.rs`): `memfd_create` (seals: SEAL/SHRINK/GROW/WRITE) and
   writable `MAP_SHARED` file mappings. A file mapped shared gets a page cache (1-page chunks,
   64 MiB max) opened with the personality's own volume capability; `read`/`write`/`ftruncate`/

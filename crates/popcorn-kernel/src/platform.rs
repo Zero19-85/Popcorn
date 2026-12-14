@@ -53,6 +53,7 @@ static CLOCK: InitOnce<Option<Calibration>> = InitOnce::new(None);
 static TICK_COUNT: InitOnce<u32> = InitOnce::new(0);
 static RAW_TOPOLOGY: SpinLock<Vec<CpuTopology>> = SpinLock::new(Vec::new());
 static TOPOLOGY: InitOnce<Option<SystemTopology>> = InitOnce::new(None);
+static CPU_RECORDS: InitOnce<Vec<CpuTopology>> = InitOnce::new(Vec::new());
 static FIREWALL: InitOnce<Firewall> = InitOnce::new(Firewall::Unavailable);
 static DEVICES: InitOnce<Vec<PciDevice>> = InitOnce::new(Vec::new());
 
@@ -86,6 +87,12 @@ pub fn clock() -> Option<Calibration> {
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))] // read by later phases + self-tests
 pub fn topology() -> Option<&'static SystemTopology> {
     TOPOLOGY.get().and_then(Option::as_ref)
+}
+
+/// Every CPU's own topology record (caches as it reports them), by logical
+/// index; empty until every CPU reported.
+pub fn cpu_records() -> &'static [CpuTopology] {
+    CPU_RECORDS.get().map_or(&[], Vec::as_slice)
 }
 
 /// Nanoseconds since an arbitrary point (TSC based; 0 before calibration).
@@ -617,6 +624,7 @@ fn finish_topology() {
     let t = topology::build(&raw);
     report_topology(&raw, &t);
     TOPOLOGY.init(|s| *s = Some(t));
+    CPU_RECORDS.init(|s| *s = raw);
 }
 
 fn report_topology(raw: &[CpuTopology], t: &SystemTopology) {

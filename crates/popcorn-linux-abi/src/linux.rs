@@ -705,6 +705,8 @@ pub struct Linux<S: UserSpace> {
     /// A handler that returned "would block" asks to be woken by then
     /// (timed events: DRM reads).
     pub(crate) block_until: Option<u64>,
+    /// The kernel's hardware inventory (`/sys`, `/proc/cpuinfo`).
+    pub(crate) hw: crate::sysfs::Inventory,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Linux<S> {
@@ -753,6 +755,7 @@ impl<S: UserSpace> Linux<S> {
             unix: Default::default(),
             shm: Default::default(),
             input: Default::default(),
+            hw: Default::default(),
             ptys: Default::default(),
             net: Default::default(),
             ibus: Default::default(),

@@ -52,6 +52,7 @@ mod enclave;
 mod events;
 mod game;
 mod snap;
+mod sysinfo;
 
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -105,6 +106,7 @@ fn main() -> ExitCode {
         "ramroot" => ramroot(rest),
         "cputime" => report("cputime", cputime()),
         "overflow" => events::overflow(),
+        "sysinfo" => sysinfo::run(rest),
         other => {
             eprintln!("lxtest: unknown command '{other}'");
             127

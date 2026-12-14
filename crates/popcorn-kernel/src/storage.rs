@@ -61,11 +61,13 @@ use popcorn_frame::boot::Module;
 use popcorn_frame::mem::PhysFrame;
 use popcorn_frame::shm::SharedMemory;
 use popcorn_frame::smp;
+use popcorn_frame::sync::SpinLock;
 use popcorn_fs::blake3;
 use popcorn_fs::service::{self, Volume};
 use popcorn_fs::{BLOCK_SIZE, BlockDevice, FsError, IoError, PopcornFs};
 use popcorn_hal::pci::{self as pcidev, PciDevice};
 use popcorn_linux_abi::errno::{self, Errno};
+use popcorn_linux_abi::sysfs::NvmeController;
 use popcorn_linux_abi::{BlockGeometry, BlockLanes, BlockOp, BlockOpKind};
 use popcorn_mm::Bytes;
 use popcorn_nvme::hw::{self, PciNvme};
@@ -527,6 +529,29 @@ pub static STORAGE: Mutex<Storage> = Mutex::new(Storage {
     kv_cold: None,
 });
 
+/// The controller holding the volume, as `/sys/class/nvme/nvme0` and
+/// `/sys/block` show it (a leaf lock: set once at mount, copied out).
+static SERVED_NVME: SpinLock<Option<NvmeController>> = SpinLock::new(None);
+
+/// The controller holding the volume (Identify facts, namespaces in
+/// 512-byte sectors), if the volume is on NVMe.
+pub fn served_nvme() -> Option<NvmeController> {
+    SERVED_NVME.lock().clone()
+}
+
+fn record_served(nvme: &PciNvme) {
+    let c = nvme.controller();
+    let id = &c.info().identify;
+    let facts = NvmeController {
+        model: id.model.clone(),
+        serial: id.serial.clone(),
+        firmware: id.firmware.clone(),
+        namespaces: c.namespaces().iter().map(|ns| (ns.nsid, ns.bytes() / 512)).collect(),
+    };
+    let old = SERVED_NVME.lock().replace(facts);
+    drop(old);
+}
+
 /// The first NVMe controller (class 01:08:02) found on PCI.
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))] // the NVMe self-test
 pub fn find_nvme() -> Option<PciDevice> {
@@ -827,6 +852,7 @@ fn probe_nvme() {
                 report_volume(&fs);
                 // Only the controller holding the volume gets its raw
                 // namespaces served (and so ever written).
+                record_served(&keep);
                 serve_raw_namespaces(&keep);
                 drop(keep);
                 serve(fs);
