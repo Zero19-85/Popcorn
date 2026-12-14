@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v3.4.0
+## Status: v3.4.1
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -59,8 +59,12 @@ hot plug on hub ports. v3.4.0 fills three gaps Linux programs hit: `eventfd` and
 signals delivered to user handlers (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP` with
 Linux's `si_code`, `si_addr` and the trap registers, so Rust's stack-overflow guard, JITs and
 emulators work), and a read-only hardware inventory in `/sys` with a real `/proc/cpuinfo` (CPUID
-identity and flags, CPU topology and caches, PCI ids, NVMe, DRM, network and input devices). What
-exists today:
+identity and flags, CPU topology and caches, PCI ids, NVMe, DRM, network and input devices).
+v3.4.1 loads programs on demand: a binary of up to 1 GiB (the limit was 64 MiB) is measured whole
+at `execve` and then paged in as it runs, each 64 KiB checked against its measurement, so a
+large static program holds only the pages it touches; read-only file mappings are paged in the
+same way, and a running program's file is protected as on Linux (`ETXTBSY`, unlinked or
+replaced files keep their mapped contents). What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -78,7 +82,7 @@ exists today:
 
 Every change must pass:
 
-- **546 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **556 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA.
 - **60/60 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
@@ -156,7 +160,7 @@ cargo xtask selftest mesh hv        # selected self-tests
 cargo xtask check-unsafe            # framekernel unsafe-code guardrails only
 ```
 
-A successful boot prints its version and commit (`popcorn     v3.4.0 (<commit>)`) under the banner
+A successful boot prints its version and commit (`popcorn     v3.4.1 (<commit>)`) under the banner
 and ends with `Popcorn Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
