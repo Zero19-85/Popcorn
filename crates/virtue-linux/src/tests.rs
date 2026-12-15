@@ -1053,6 +1053,129 @@ fn wait4_sleeps_until_a_child_exits() {
 
 const THREAD_FLAGS: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x80000 | 0x100000 | 0x200000;
 
+/// Linux's `FUTEX_OP(op, oparg, cmp, cmparg)`.
+const fn futex_op(op: u32, oparg: i32, cmp: u32, cmparg: i32) -> u64 {
+    (((op & 0xf) << 28) | ((cmp & 0xf) << 24) | (((oparg as u32) & 0xfff) << 12) | ((cmparg as u32) & 0xfff)) as u64
+}
+
+#[test]
+fn futex_wake_op_encodings() {
+    use crate::syscalls::WakeOp;
+    let d = |op, oparg, cmp, cmparg| WakeOp::decode(futex_op(op, oparg, cmp, cmparg) as u32).unwrap();
+    // glibc's FUTEX_OP_CLEAR_WAKE_IF_GT_ONE = (4 << 24) | 1.
+    assert_eq!(futex_op(0, 0, 4, 1), (4 << 24) | 1);
+    let clear = d(0, 0, 4, 1);
+    assert_eq!((clear.apply(7), clear.holds(2), clear.holds(1)), (0, true, false));
+    // SET, ADD (negative oparg: sign-extended 12 bits), OR, ANDN, XOR.
+    assert_eq!(d(0, 0x7ff, 0, 0).apply(1), 0x7ff);
+    assert_eq!(d(1, -1, 0, 0).apply(5), 4);
+    assert_eq!(d(1, -2048, 0, 0).apply(0), (-2048i32) as u32);
+    assert_eq!(d(1, 1, 0, 0).apply(u32::MAX), 0, "ADD wraps");
+    assert_eq!(d(2, 0b1010, 0, 0).apply(0b0101), 0b1111);
+    assert_eq!(d(3, 0b0110, 0, 0).apply(0b1111), 0b1001);
+    assert_eq!(d(4, 0xff, 0, 0).apply(0x0f0), 0x00f);
+    // FUTEX_OP_OPARG_SHIFT (op | 8): oparg is a bit number; out of range is
+    // masked to 0..=31 as Linux does.
+    const SHIFT: u32 = 8;
+    const SET: u32 = 0;
+    const OR: u32 = 2;
+    assert_eq!(d(SHIFT | OR, 5, 0, 0).apply(0), 1 << 5);
+    assert_eq!(d(SHIFT | SET, 31, 0, 0).apply(0), 1 << 31);
+    assert_eq!(d(SHIFT | SET, 33, 0, 0).apply(0), 1 << 1);
+    assert_eq!(d(SHIFT | SET, -1, 0, 0).apply(0), 1 << 31);
+    // Comparisons are signed, against a sign-extended cmparg.
+    let lt = d(0, 0, 2, -1);
+    assert!(lt.holds((-2i32) as u32) && !lt.holds((-1i32) as u32) && !lt.holds(u32::MAX >> 1));
+    assert!(d(0, 0, 0, 0).holds(0) && !d(0, 0, 0, 0).holds(1), "EQ");
+    assert!(d(0, 0, 1, 0).holds(1) && !d(0, 0, 1, 0).holds(0), "NE");
+    assert!(d(0, 0, 3, 5).holds(5) && !d(0, 0, 3, 5).holds(6), "LE");
+    assert!(d(0, 0, 4, 5).holds(6) && !d(0, 0, 4, 5).holds(5), "GT");
+    assert!(d(0, 0, 5, -2048).holds(0) && d(0, 0, 5, 2047).holds(2047) && !d(0, 0, 5, 2047).holds(2046), "GE");
+    // Unknown operations and comparisons.
+    assert_eq!(WakeOp::decode(futex_op(5, 0, 0, 0) as u32), Err(ENOSYS));
+    assert_eq!(WakeOp::decode(futex_op(7, 0, 0, 0) as u32), Err(ENOSYS));
+    assert_eq!(WakeOp::decode(futex_op(0, 0, 6, 0) as u32), Err(ENOSYS));
+    assert_eq!(WakeOp::decode(futex_op(0, 0, 15, 0) as u32), Err(ENOSYS));
+}
+
+#[test]
+fn futex_wake_op_updates_atomically_then_wakes() {
+    const WAKE_OP: u64 = 128 | 5;
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let mem = w.scratch(pid, 3 * 4096);
+    let (word, stack) = (mem, mem + 3 * 4096);
+    // The second word is in a fresh anonymous page nobody touched yet: the
+    // update faults it in.
+    let page = w.call(pid, nr::MMAP, &[0, 4096, 3, 0x22, u64::MAX, 0]) as u64;
+    let word2 = page + 64;
+    let t = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, stack, mem + 8, 0, 0]) as Id;
+    let t2 = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, stack - 4096, mem + 8, 0, 0]) as Id;
+    w.poke(pid, word, &1u32.to_le_bytes());
+    assert_eq!(w.sys(t, nr::FUTEX, &[word, 128, 1, 0]), Out::Blocked(None));
+    assert_eq!(w.sys(t2, nr::FUTEX, &[word2, 128, 0, 0]), Out::Blocked(None));
+    // *word2 += 5 (old 0 == 0): both woken.
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, WAKE_OP, 1, 1, word2, futex_op(1, 5, 0, 0)]), 2);
+    assert_eq!(w.peek(pid, word2, 4), 5u32.to_le_bytes());
+    assert_eq!((w.resume(t), w.resume(t2)), (Out::Val(0), Out::Val(0)));
+    // Old 5 fails "== 0": only the first word's waiter is woken; the
+    // store happens regardless.
+    assert_eq!(w.sys(t, nr::FUTEX, &[word, 128, 1, 0]), Out::Blocked(None));
+    assert_eq!(w.call(t2, nr::FUTEX, &[word2, 128, 7, 0]), -EAGAIN);
+    assert_eq!(w.sys(t2, nr::FUTEX, &[word2, 128, 5, 0]), Out::Blocked(None));
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, WAKE_OP, 1, 1, word2, futex_op(0, 9, 0, 0)]), 1);
+    assert_eq!(w.peek(pid, word2, 4), 9u32.to_le_bytes());
+    assert_eq!(w.resume(t), Out::Val(0));
+    assert_eq!(w.resume(t2), Out::Blocked(None), "still asleep");
+    // nr_wake2 = 0 wakes nobody on the second word even if the test holds.
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, WAKE_OP, 1, 0, word2, futex_op(0, 9, 0, 9)]), 0);
+    // OR with a passing comparison wakes the second word's waiter.
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, WAKE_OP, 1, 1, word2, futex_op(2, 0x100, 5, 9)]), 1, "9 >= 9");
+    assert_eq!(w.peek(pid, word2, 4), 0x109u32.to_le_bytes());
+    assert_eq!(w.resume(t2), Out::Val(0));
+    // A word other CPUs never stop storing to: EAGAIN, nothing woken.
+    for s in &w.h.spaces {
+        s.0.borrow_mut().contended = true;
+    }
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, WAKE_OP, 1, 1, word2, futex_op(4, 1, 0, 0)]), -EAGAIN);
+    assert_eq!(w.peek(pid, word2, 4), 0x109u32.to_le_bytes());
+    for s in &w.h.spaces {
+        s.0.borrow_mut().contended = false;
+    }
+    // A word in a MAP_SHARED memfd is updated through the shared memory's
+    // atomic words; the other half of its 64-bit word is kept.
+    let name = w.cstr(pid, "futex");
+    let m = w.call(pid, nr::MEMFD_CREATE, &[name, 0]) as u64;
+    assert_eq!(w.call(pid, nr::FTRUNCATE, &[m, 4096]), 0);
+    let sh = w.call(pid, nr::MMAP, &[0, 4096, 3, 1, m, 0]) as u64;
+    let io = w.scratch(pid, 4096);
+    w.poke(pid, io, &[0xaabb_ccddu32.to_le_bytes(), 0x10u32.to_le_bytes()].concat());
+    assert_eq!(w.call(pid, nr::PWRITE64, &[m, io, 8, 0]), 8);
+    assert_eq!(w.call(pid, nr::FUTEX, &[sh + 4, WAKE_OP, 1, 1, sh + 4, futex_op(2, 1, 0, 0x10)]), 0, "no waiters");
+    assert_eq!(w.call(pid, nr::PREAD64, &[m, io, 8, 0]), 8);
+    assert_eq!(w.peek(pid, io, 8), [0xaabb_ccddu32.to_le_bytes(), 0x11u32.to_le_bytes()].concat());
+    assert_eq!(w.call(pid, nr::MUNMAP, &[sh, 4096]), 0);
+    assert_eq!(w.call(pid, nr::CLOSE, &[m]), 0);
+    // Refusals change nothing and wake nobody.
+    assert_eq!(w.sys(t, nr::FUTEX, &[word, 128, 1, 0]), Out::Blocked(None));
+    let before = w.peek(pid, word2, 4);
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, WAKE_OP, 1, 1, word2 + 2, futex_op(0, 1, 0, 0)]), -EINVAL);
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, WAKE_OP, 1, 1, word2, futex_op(6, 1, 0, 0)]), -ENOSYS);
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, WAKE_OP, 1, 1, word2, futex_op(0, 1, 9, 0)]), -ENOSYS);
+    assert_eq!(w.call(pid, nr::MPROTECT, &[page, 4096, 1]), 0);
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, WAKE_OP, 1, 1, word2, futex_op(0, 1, 0, 0)]), -EFAULT, "read-only");
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, WAKE_OP, 1, 1, 0x1000, futex_op(0, 1, 0, 0)]), -EFAULT, "unmapped");
+    assert_eq!(w.peek(pid, word2, 4), before);
+    assert_eq!(w.resume(t), Out::Blocked(None), "nobody was woken");
+    assert_eq!(w.call(pid, nr::FUTEX, &[word, 128 | 1, 1]), 1);
+    assert_eq!(w.resume(t), Out::Val(0));
+    assert_eq!(w.sys(t, nr::EXIT, &[0]), Out::Exit);
+    assert_eq!(w.sys(t2, nr::EXIT, &[0]), Out::Exit);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
 #[test]
 fn threads_futexes_and_clear_child_tid() {
     let mut w = world();

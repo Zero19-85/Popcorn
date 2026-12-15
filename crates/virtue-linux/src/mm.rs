@@ -50,7 +50,7 @@ use cherub_cap::CapId;
 use ophanim_agent::AgentId;
 
 use crate::elf::{Image, USER_BOTTOM, USER_TOP};
-use crate::errno::{EACCES, EEXIST, EFAULT, EINVAL, EIO, ENOMEM, Errno};
+use crate::errno::{EACCES, EAGAIN, EEXIST, EFAULT, EINVAL, EIO, ENOMEM, Errno};
 
 /// Page size.
 pub const PAGE: u64 = 4096;
@@ -69,6 +69,44 @@ pub const MAX_CLEAN: usize = 1 << 19;
 pub const CHUNK: u64 = 64 << 10;
 /// Pages one fill reads at most (the faulting page's 64 KiB window).
 pub const FILL_PAGES: u64 = CHUNK / PAGE;
+/// A user-atomic read-modify-write of a `u32` ([`UserSpace::rmw_u32`]):
+/// the operations of `FUTEX_WAKE_OP`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rmw {
+    /// Store the operand.
+    Set(u32),
+    /// Add the operand (wrapping).
+    Add(u32),
+    /// OR the operand in.
+    Or(u32),
+    /// Clear the operand's bits.
+    AndNot(u32),
+    /// XOR the operand in.
+    Xor(u32),
+}
+
+impl Rmw {
+    /// The new value for `old`.
+    pub const fn apply(self, old: u32) -> u32 {
+        match self {
+            Rmw::Set(v) => v,
+            Rmw::Add(v) => old.wrapping_add(v),
+            Rmw::Or(v) => old | v,
+            Rmw::AndNot(v) => old & !v,
+            Rmw::Xor(v) => old ^ v,
+        }
+    }
+}
+
+/// Why [`UserSpace::rmw_u32`] changed nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RmwFault {
+    /// Not mapped writable at this address.
+    Fault(u64),
+    /// Other CPUs kept storing to the word (the bitwise operations retry a
+    /// bounded number of times).
+    Contended,
+}
 
 /// Internal "fill a file-backed page first" marker (see the module docs):
 /// never returned to user space.
@@ -355,6 +393,10 @@ pub trait UserSpace: Clone {
     fn read(&self, va: u64, buf: &mut [u8]) -> Result<(), u64>;
     /// Copy into mapped, writable user memory.
     fn write(&self, va: u64, data: &[u8]) -> Result<(), u64>;
+    /// Apply `op` to the `u32` at `va` (4-byte aligned, mapped writable) as
+    /// **one** atomic access: user threads on other CPUs see a single update
+    /// and none of theirs is lost. Returns the old value.
+    fn rmw_u32(&self, va: u64, op: Rmw) -> Result<u32, RmwFault>;
     /// Map every page of `mem` at `va` (rw- if `writable`, else r--; never
     /// executable). The space keeps a handle to `mem` until unmapped.
     fn map_shared(&self, va: u64, mem: &Self::Shared, writable: bool) -> Result<(), Errno>;
@@ -1357,6 +1399,31 @@ impl<S: UserSpace> Mm<S> {
         Ok(u32::from_le_bytes(b))
     }
 
+    /// Apply `op` atomically to the `u32` at `addr` (4-byte aligned,
+    /// writable) and return the old value: user threads on other CPUs see
+    /// one update and none of theirs is lost. The page is faulted in first,
+    /// as for [`copy_out`](Self::copy_out); shared and device mappings are
+    /// updated through their atomic words. `EAGAIN` if other CPUs kept
+    /// storing to the word ([`RmwFault::Contended`]; arm64 Linux bounds its
+    /// loop the same way).
+    pub fn atomic_u32(&mut self, addr: u64, op: Rmw) -> Result<u32, Errno> {
+        if !addr.is_multiple_of(4) {
+            return Err(EINVAL);
+        }
+        let end = addr.checked_add(4).ok_or(EFAULT)?;
+        if self.touches_device(addr, end) {
+            return match self.device_at(addr) {
+                Some((c, off, true, _)) => crate::shm::mem_rmw_u32(&c, off, |v| op.apply(v)).ok_or(EFAULT),
+                _ => Err(EFAULT),
+            };
+        }
+        self.ensure(addr, 4, Access::Write)?;
+        self.space.rmw_u32(addr, op).map_err(|e| match e {
+            RmwFault::Fault(_) => EFAULT,
+            RmwFault::Contended => EAGAIN,
+        })
+    }
+
     /// Write a little-endian u32.
     pub fn write_u32(&mut self, addr: u64, v: u32) -> Result<(), Errno> {
         self.copy_out(addr, &v.to_le_bytes())
@@ -1734,6 +1801,8 @@ pub(crate) mod mock {
         pub allocs: u64,
         /// Shared mappings: start -> (memory, writable).
         pub shared: HashMap<u64, (seraph_gpu::soft::SoftMemory, bool)>,
+        /// `rmw_u32` answers `Contended` (other CPUs keep storing).
+        pub contended: bool,
     }
 
     /// Shared so tests can inspect it after handing a clone to an `Mm`.
@@ -1759,6 +1828,19 @@ pub(crate) mod mock {
 
     impl UserSpace for MockSpace {
         type Page = Box<[u8; 4096]>;
+        fn rmw_u32(&self, va: u64, op: Rmw) -> Result<u32, RmwFault> {
+            assert!(va.is_multiple_of(4), "mock: misaligned atomic at {va:#x}");
+            let mut b = [0u8; 4];
+            self.read(va, &mut b).map_err(RmwFault::Fault)?;
+            let old = u32::from_le_bytes(b);
+            if self.0.borrow().contended {
+                // Still checked: a read-only page faults first.
+                self.write(va, &b).map_err(RmwFault::Fault)?;
+                return Err(RmwFault::Contended);
+            }
+            self.write(va, &op.apply(old).to_le_bytes()).map_err(RmwFault::Fault)?;
+            Ok(old)
+        }
         type Shared = seraph_gpu::soft::SoftMemory;
         fn map_shared(&self, va: u64, mem: &Self::Shared, writable: bool) -> Result<(), Errno> {
             let mut s = self.0.borrow_mut();

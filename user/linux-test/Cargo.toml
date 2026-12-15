@@ -28,7 +28,7 @@ cherub-crypto = { path = "../../crates/cherub-crypto" }
 # group (`process`: Pid, getpid, setsid, TIOCSCTTY), reboot, the CPU-time
 # clocks (`time`) and pseudo-terminals (`pty`) (already a dependency of
 # `drm`; no new crate).
-rustix = { version = "1", default-features = false, features = ["std", "net", "fs", "event", "pipe", "termios", "process", "system", "time", "pty"] }
+rustix = { version = "1", default-features = false, features = ["std", "net", "fs", "event", "pipe", "termios", "process", "system", "time", "pty", "thread"] }
 
 [lints.rust]
 unsafe_code = "forbid"

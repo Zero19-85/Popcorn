@@ -155,6 +155,26 @@ pub fn mem_write<M: Memory>(chunks: &[M], mut off: u64, data: &[u8]) {
     }
 }
 
+/// Atomically replace the `u32` at byte `off` (4-byte aligned) of `chunk`
+/// with `f(old)`; returns `old`, or `None` if `off` is outside the chunk.
+/// One compare-and-exchange of the containing 64-bit word, retried until no
+/// other writer came in between, so Ring 3's own atomics on the other half
+/// of the word are never lost.
+pub fn mem_rmw_u32<M: Memory>(chunk: &M, off: u64, f: impl Fn(u32) -> u32) -> Option<u32> {
+    if !off.is_multiple_of(4) || off >= chunk.pages() as u64 * PAGE {
+        return None;
+    }
+    let shift = (off % 8) * 8;
+    let w = &chunk.words()[(off / 8) as usize];
+    let prev = w
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            let old = (v >> shift) as u32;
+            Some((v & !(u64::from(u32::MAX) << shift)) | (u64::from(f(old)) << shift))
+        })
+        .unwrap_or_else(|v| v);
+    Some((prev >> shift) as u32)
+}
+
 impl<S: UserSpace> Linux<S> {
     fn shm_obj(&self, id: u64) -> Result<&Shm<S::Shared>, Errno> {
         self.shm.objs.get(&id).ok_or(EBADF)

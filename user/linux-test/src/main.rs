@@ -415,6 +415,7 @@ fn suite() -> i32 {
         ("file-modes", t_modes),
         ("memory", t_memory),
         ("futex-threads", t_threads),
+        ("futex-wake-op", t_wake_op),
         ("preemption", t_preemption),
         ("spawn-exec", t_spawn),
         ("pipes", t_pipes),
@@ -711,6 +712,78 @@ fn t_memory() -> Outcome {
     }
     check!(boxes.len() == 6667 && grow.iter().map(|&x| u64::from(x)).sum::<u64>() == 499_999_500_000, "heap corrupt");
     Ok(format!("{MB} MiB anonymous mmap demand-paged + freed, 20000 small + 4 MiB growing allocations"))
+}
+
+/// `FUTEX_WAKE_OP` from Ring 3: atomic updates of a word that three other
+/// threads hammer with their own atomics (none lost on either side: ADD is
+/// the kernel's `LOCK XADD`, XOR its `LOCK CMPXCHG` loop), then a waiter
+/// woken only when the comparison holds.
+fn t_wake_op() -> Outcome {
+    use rustix::thread::futex::{self, Flags, WakeOp, WakeOpCmp};
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    const HAMMERS: usize = 3;
+    const ADDS: u32 = 2000;
+    const XORS: u32 = 1001;
+    static NOBODY: AtomicU32 = AtomicU32::new(0);
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    static GO: AtomicBool = AtomicBool::new(false);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    let hammers: Vec<_> = (0..HAMMERS)
+        .map(|_| {
+            thread::spawn(|| {
+                while !GO.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                let mut n = 0u32;
+                while !STOP.load(Ordering::Acquire) {
+                    WORD.fetch_add(1, Ordering::Relaxed);
+                    n += 1;
+                }
+                n
+            })
+        })
+        .collect();
+    GO.store(true, Ordering::Release);
+    let wake = |op, oparg| futex::wake_op(&NOBODY, Flags::PRIVATE, 1, 1, &WORD, op, WakeOpCmp::Eq, oparg, 0);
+    let mut seen_moving = 0u32;
+    let mut last = 0;
+    for i in 0..ADDS + XORS {
+        let r = if i % 2 == 1 && i / 2 < XORS { wake(WakeOp::XOrShift, 31) } else { wake(WakeOp::Add, 1) };
+        check!(r == Ok(0), "wake_op {i}: {r:?}");
+        let now = WORD.load(Ordering::Relaxed) & 0x7fff_ffff;
+        if now > last + 1 {
+            seen_moving += 1;
+        }
+        last = now;
+    }
+    STOP.store(true, Ordering::Release);
+    let mut hammered = 0u32;
+    for h in hammers {
+        hammered += h.join().map_err(|_| "a hammer thread panicked".to_string())?;
+    }
+    let want = (hammered + ADDS) ^ if XORS % 2 == 1 { 1 << 31 } else { 0 };
+    let got = WORD.load(Ordering::Relaxed);
+    check!(got == want, "word {got:#x}, want {want:#x}: an update was lost ({hammered} increments, {ADDS} adds, {XORS} xors)");
+    check!(seen_moving > 0, "the other threads never ran during the wake-ops");
+    // The comparison decides whether the second word's waiter is woken.
+    static FLAG: AtomicU32 = AtomicU32::new(0);
+    let waiter = thread::spawn(|| {
+        while FLAG.load(Ordering::Acquire) == 0 {
+            let _ = futex::wait(&FLAG, Flags::PRIVATE, 0, None);
+        }
+    });
+    thread::sleep(Duration::from_millis(100));
+    let r = futex::wake_op(&NOBODY, Flags::PRIVATE, 1, 1, &FLAG, WakeOp::Set, WakeOpCmp::Ne, 0, 0);
+    check!(r == Ok(0), "old 0 != 0 is false, nobody woken: {r:?}");
+    check!(FLAG.load(Ordering::Relaxed) == 0, "SET 0");
+    let r = futex::wake_op(&NOBODY, Flags::PRIVATE, 1, 1, &FLAG, WakeOp::Set, WakeOpCmp::Eq, 7, 0);
+    check!(r == Ok(1), "old 0 == 0: the waiter is woken: {r:?}");
+    waiter.join().map_err(|_| "the waiter panicked".to_string())?;
+    check!(FLAG.load(Ordering::Relaxed) == 7, "SET 7");
+    Ok(format!(
+        "{} atomic updates beside {hammered} increments from {HAMMERS} threads, none lost; a waiter woken by the comparison",
+        ADDS + XORS
+    ))
 }
 
 fn t_threads() -> Outcome {

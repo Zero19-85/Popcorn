@@ -50,8 +50,8 @@ use ophanim_agent::sched::{self, Pid, Placement, Tid};
 use ophanim_agent::user::{self, Step, UserHandler};
 use ophanim_agent::{Budget, Object, Registry, with_registry};
 use seraph_frame::addr::PageSize;
-use seraph_frame::mem::PhysFrame;
-use seraph_frame::paging::{AddressSpace, UserAccess};
+use seraph_frame::mem::{self, PhysFrame};
+use seraph_frame::paging::{AddressSpace, UserAccess, UserRmwError};
 use seraph_frame::shm::SharedMemory;
 use seraph_frame::sync::SpinLock;
 use seraph_frame::user::{Refusal, UserContext};
@@ -60,7 +60,7 @@ use seraph_hal::topology::{CacheKind, cache_sharers};
 use virtue_linux::errno::{self, Errno};
 use virtue_linux::sysfs;
 use virtue_linux::{
-    Config, CpuTime, Deferred, Dispatch, ExitStatus, Host, Linux, Progress, Prot, SystemInfo, UserSpace,
+    Config, CpuTime, Deferred, Dispatch, ExitStatus, Host, Linux, Progress, Prot, Rmw, RmwFault, SystemInfo, UserSpace,
 };
 
 use crate::gpu::{GPU, KGpu};
@@ -130,6 +130,20 @@ impl UserSpace for KSpace {
 
     fn write(&self, va: u64, data: &[u8]) -> Result<(), u64> {
         self.0.write_user(va, data).map_err(|f| f.addr)
+    }
+
+    fn rmw_u32(&self, va: u64, op: Rmw) -> Result<u32, RmwFault> {
+        let op = match op {
+            Rmw::Set(v) => mem::Rmw::Swap(v),
+            Rmw::Add(v) => mem::Rmw::Add(v),
+            Rmw::Or(v) => mem::Rmw::Or(v),
+            Rmw::AndNot(v) => mem::Rmw::AndNot(v),
+            Rmw::Xor(v) => mem::Rmw::Xor(v),
+        };
+        self.0.rmw_user_u32(va, op).map_err(|e| match e {
+            UserRmwError::Fault(f) => RmwFault::Fault(f.addr),
+            UserRmwError::Contended => RmwFault::Contended,
+        })
     }
 
     fn map_shared(&self, va: u64, mem: &SharedMemory, writable: bool) -> Result<(), Errno> {

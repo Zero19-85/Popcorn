@@ -114,6 +114,48 @@ pub(crate) fn init(info: &crate::boot::BootInfo) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A read-modify-write of a `u32` ([`PhysFrame::rmw_u32`], and the
+/// user-atomic primitive `AddressSpace::rmw_user_u32` built on it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rmw {
+    /// Store the operand.
+    Swap(u32),
+    /// Add the operand (wrapping).
+    Add(u32),
+    /// OR the operand in.
+    Or(u32),
+    /// Clear the operand's bits.
+    AndNot(u32),
+    /// XOR the operand in.
+    Xor(u32),
+}
+
+impl Rmw {
+    /// The new value for `old`.
+    pub const fn apply(self, old: u32) -> u32 {
+        match self {
+            Rmw::Swap(v) => v,
+            Rmw::Add(v) => old.wrapping_add(v),
+            Rmw::Or(v) => old | v,
+            Rmw::AndNot(v) => old & !v,
+            Rmw::Xor(v) => old ^ v,
+        }
+    }
+}
+
+/// Compare-and-exchange attempts of a bitwise [`Rmw`] before it gives up
+/// (every failed one means another CPU stored to the word in between).
+pub const RMW_ATTEMPTS: usize = 4096;
+
+/// Why a [`PhysFrame::rmw_u32`] changed nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RmwError {
+    /// The offset is misaligned or outside the block.
+    Bounds,
+    /// The word changed under every one of [`RMW_ATTEMPTS`] attempts.
+    Contended,
+}
+
 /// Exclusive ownership of a physically contiguous, size-aligned block of RAM.
 ///
 /// Not `Clone`/`Copy`; only [`claim`] creates one. Dropping it leaks the
@@ -203,6 +245,73 @@ impl PhysFrame {
         // SAFETY: as for `write_u64`.
         unsafe { ptr::write_volatile(p as *mut u32, value) };
         true
+    }
+
+    /// One locked read-modify-write of the `u32` at `offset` (4-byte
+    /// aligned): another CPU accessing the word at the same time (user code
+    /// on a mapping of this frame, with its own atomics or plain stores) sees
+    /// it before or after, never torn, and none of its updates is lost.
+    /// `Swap` is `XCHG`, `Add` is `LOCK XADD`, the bitwise operations are a
+    /// `LOCK CMPXCHG` loop of at most [`RMW_ATTEMPTS`] tries. Returns the old
+    /// value.
+    pub fn rmw_u32(&self, offset: u64, op: Rmw) -> Result<u32, RmwError> {
+        let p = self.item(offset, 4).ok_or(RmwError::Bounds)?;
+        match op {
+            Rmw::Swap(v) => {
+                let old: u32;
+                // SAFETY: owned RAM in this block (checked by `item`), mapped
+                // rw- through the HHDM, 4-byte aligned; the frame is not used
+                // by any Rust object (see `write_u64`) and the instruction
+                // reaches it through a raw address: no reference is made. It
+                // touches those 4 bytes and the declared register only.
+                unsafe {
+                    core::arch::asm!(
+                        "xchg dword ptr [{p}], {v:e}",
+                        p = in(reg) p,
+                        v = inout(reg) v => old,
+                        options(nostack, preserves_flags),
+                    );
+                }
+                Ok(old)
+            }
+            Rmw::Add(v) => {
+                let old: u32;
+                // SAFETY: as for `Swap`; XADD also writes the flags (not
+                // preserved).
+                unsafe {
+                    core::arch::asm!(
+                        "lock xadd dword ptr [{p}], {v:e}",
+                        p = in(reg) p,
+                        v = inout(reg) v => old,
+                        options(nostack),
+                    );
+                }
+                Ok(old)
+            }
+            Rmw::Or(_) | Rmw::AndNot(_) | Rmw::Xor(_) => {
+                // SAFETY: as for `read_u32`: owned RAM, aligned, volatile, by copy.
+                let mut old = unsafe { ptr::read_volatile(p as *const u32) };
+                for _ in 0..RMW_ATTEMPTS {
+                    let found: u32;
+                    // SAFETY: as for `Swap`; CMPXCHG also uses EAX and the
+                    // flags (both declared).
+                    unsafe {
+                        core::arch::asm!(
+                            "lock cmpxchg dword ptr [{p}], {new:e}",
+                            p = in(reg) p,
+                            new = in(reg) op.apply(old),
+                            inout("eax") old => found,
+                            options(nostack),
+                        );
+                    }
+                    if found == old {
+                        return Ok(old);
+                    }
+                    old = found;
+                }
+                Err(RmwError::Contended)
+            }
+        }
     }
 
     /// Copy `out.len()` bytes starting at byte `offset` of the block into
@@ -479,4 +588,19 @@ pub fn boot_alloc_atomics(words: usize) -> Option<&'static [AtomicU64]> {
         ptr::write_bytes(base.cast::<u8>(), 0, (pages * PAGE_SIZE) as usize);
         core::slice::from_raw_parts(base, words)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rmw;
+
+    #[test]
+    fn rmw_operations() {
+        assert_eq!(Rmw::Swap(7).apply(3), 7);
+        assert_eq!(Rmw::Add(1).apply(u32::MAX), 0, "wraps");
+        assert_eq!(Rmw::Add(u32::MAX).apply(5), 4, "a negative operand");
+        assert_eq!(Rmw::Or(0b1010).apply(0b0101), 0b1111);
+        assert_eq!(Rmw::AndNot(0b0110).apply(0b1111), 0b1001);
+        assert_eq!(Rmw::Xor(1 << 31).apply(1), (1 << 31) | 1);
+    }
 }

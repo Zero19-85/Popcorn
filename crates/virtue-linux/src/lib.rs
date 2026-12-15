@@ -87,7 +87,7 @@ pub use lanes::{BlockGeometry, BlockLanes, BlockOp, BlockOpKind};
 pub use linux::{
     Config, CpuTime, Effects, ExitStatus, Host, KINTENTS, Linux, NewThread, ProcInfo, Progress, Stats, SystemInfo,
 };
-pub use mm::{Prot, UserSpace};
+pub use mm::{Prot, Rmw, RmwFault, UserSpace};
 pub use snap::{Captured, build_mm};
 pub use sysfs::Inventory;
 pub use win32::{AdaptEvent, VALUES_ONLY, WIN32_CALL, WIN32_IMPORT};

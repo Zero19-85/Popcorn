@@ -210,10 +210,77 @@ mod futex_op {
     pub const WAKE: u64 = 1;
     pub const REQUEUE: u64 = 3;
     pub const CMP_REQUEUE: u64 = 4;
+    pub const WAKE_OP: u64 = 5;
     pub const WAIT_BITSET: u64 = 9;
     pub const WAKE_BITSET: u64 = 10;
     pub const PRIVATE: u64 = 128;
     pub const CLOCK_REALTIME: u64 = 256;
+}
+
+/// A decoded `FUTEX_WAKE_OP` operation (Linux's `FUTEX_OP(op, oparg, cmp,
+/// cmparg)` encoding: op in bits 31:28 with bit 31 = `FUTEX_OP_OPARG_SHIFT`,
+/// cmp in 27:24, a signed 12-bit oparg in 23:12, a signed 12-bit cmparg in
+/// 11:0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WakeOp {
+    rmw: crate::mm::Rmw,
+    cmp: u32,
+    cmparg: i32,
+}
+
+impl WakeOp {
+    /// Decode `val3`. An unknown operation or comparison is `ENOSYS`, as on
+    /// Linux (which checks the comparison only after the store; here
+    /// nothing is stored for either).
+    pub(crate) fn decode(enc: u32) -> Result<Self, Errno> {
+        let sext12 = |v: u32| ((v << 20) as i32) >> 20;
+        let op = (enc >> 28) & 7;
+        let cmp = (enc >> 24) & 15;
+        let mut oparg = sext12(enc >> 12);
+        if enc & (8 << 28) != 0 {
+            // FUTEX_OP_OPARG_SHIFT: Linux masks a shift out of range.
+            oparg = 1i32.wrapping_shl((oparg & 31) as u32);
+        }
+        use crate::mm::Rmw;
+        let v = oparg as u32;
+        let rmw = match op {
+            0 => Rmw::Set(v),
+            1 => Rmw::Add(v),
+            2 => Rmw::Or(v),
+            3 => Rmw::AndNot(v),
+            4 => Rmw::Xor(v),
+            _ => return Err(ENOSYS),
+        };
+        if cmp > 5 {
+            return Err(ENOSYS);
+        }
+        Ok(Self { rmw, cmp, cmparg: sext12(enc) })
+    }
+
+    /// The update of the word (SET, ADD, OR, ANDN, XOR).
+    pub(crate) fn rmw(self) -> crate::mm::Rmw {
+        self.rmw
+    }
+
+    /// The new value of the word for `old`.
+    #[cfg(test)]
+    pub(crate) fn apply(self, old: u32) -> u32 {
+        self.rmw.apply(old)
+    }
+
+    /// Whether the old value (signed) passes the comparison (EQ, NE, LT,
+    /// LE, GT, GE).
+    pub(crate) fn holds(self, old: u32) -> bool {
+        let (v, c) = (old as i32, self.cmparg);
+        match self.cmp {
+            0 => v == c,
+            1 => v != c,
+            2 => v < c,
+            3 => v <= c,
+            4 => v > c,
+            _ => v >= c,
+        }
+    }
 }
 
 const NS: u64 = 1_000_000_000;
@@ -1625,6 +1692,22 @@ impl<S: UserSpace> Linux<S> {
                     }
                 }
                 Ok(Ret::Val((woken + moved) as i64))
+            }
+            f::WAKE_OP => {
+                // futex(uaddr, FUTEX_WAKE_OP, nr_wake, nr_wake2, uaddr2, op):
+                // one atomic update of *uaddr2, then wake uaddr's waiters and,
+                // if the old value passes the comparison, uaddr2's.
+                let (uaddr2, nr_wake2) = (a[4], u64::from(a[3] as u32));
+                if uaddr2 % 4 != 0 {
+                    return Err(EINVAL);
+                }
+                let wop = WakeOp::decode(a[5] as u32)?;
+                let old = self.mm(tid)?.atomic_u32(uaddr2, wop.rmw())?;
+                let mut woken = self.futex_wake(mm, uaddr, u64::from(val), u32::MAX);
+                if wop.holds(old) {
+                    woken += self.futex_wake(mm, uaddr2, nr_wake2, u32::MAX);
+                }
+                Ok(Ret::Val(woken as i64))
             }
             _ => Err(ENOSYS),
         }

@@ -1159,6 +1159,15 @@ pub struct UserFault {
     pub write: bool,
 }
 
+/// Why [`AddressSpace::rmw_user_u32`] changed nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserRmwError {
+    /// The word is not in a private page mapped rw- (or is misaligned).
+    Fault(UserFault),
+    /// Other CPUs kept storing to it ([`crate::mem::RMW_ATTEMPTS`]).
+    Contended,
+}
+
 struct ProcessRoot {
     root: u64,
     regions: SpinLock<BTreeMap<u64, UserRegion>>,
@@ -1390,6 +1399,31 @@ impl AddressSpace {
     /// failure.
     pub fn write_user(&self, va: u64, data: &[u8]) -> Result<(), UserFault> {
         self.copy_user(va, data.len(), true, |frame, off, at, len| frame.write_bytes(off, &data[at..at + len]))
+    }
+
+    /// The user-atomic primitive: one locked read-modify-write of the `u32`
+    /// at user address `va` (4-byte aligned) through its owned frame
+    /// ([`PhysFrame::rmw_u32`]), so user threads running on other CPUs see a
+    /// single atomic update and none of theirs is lost (what `FUTEX_WAKE_OP`
+    /// needs). The page must be a private page mapped rw-, as for
+    /// [`write_user`](Self::write_user); it is checked and the update done
+    /// under the regions lock, so it cannot be unmapped in between. Returns
+    /// the old value; a misaligned `va` is a fault.
+    pub fn rmw_user_u32(&self, va: u64, op: crate::mem::Rmw) -> Result<u32, UserRmwError> {
+        let fault = UserRmwError::Fault(UserFault { addr: va, write: true });
+        if !va.is_multiple_of(4) {
+            return Err(fault);
+        }
+        let mut out = Err(fault);
+        self.copy_user(va, 4, true, |frame, off, _, _| {
+            out = frame.rmw_u32(off, op).map_err(|e| match e {
+                crate::mem::RmwError::Contended => UserRmwError::Contended,
+                crate::mem::RmwError::Bounds => fault,
+            });
+            out != Err(fault)
+        })
+        .map_err(UserRmwError::Fault)?;
+        out
     }
 
     /// Check every page of `[va, va + len)` first, then copy page by page

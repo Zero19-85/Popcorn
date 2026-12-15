@@ -202,6 +202,12 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   of the range is checked under the regions lock first (any mapping for reads, a private rw-
   page for writes; shared regions refused), then copied through the owned frames. Nothing is
   copied on failure (`UserFault { addr, write }`). Never dereference a user pointer.
+  The one **user-atomic** primitive is `AddressSpace::rmw_user_u32(va, mem::Rmw)` (4-byte
+  aligned, a private rw- page checked under the regions lock, like `write_user`): one locked
+  read-modify-write through the owned frame (`PhysFrame::rmw_u32`: `Swap` = `XCHG`, `Add` =
+  `LOCK XADD`, `Or`/`AndNot`/`Xor` = a `LOCK CMPXCHG` loop of at most `RMW_ATTEMPTS`, then
+  `UserRmwError::Contended`), inline asm on the HHDM address, so no reference is made and user
+  threads on other CPUs never lose an update. `FUTEX_WAKE_OP` is its user.
 - `smp::set_idle_hook` lets idle APs run scheduler work (called with interrupts off);
   `smp::kick` sends the wake IPI. `cpu::rdrand64` is CPUID-gated and only ever mixed.
 - **DMA: frame validates, iommu decides.** `pci::init` clears bus mastering on every
@@ -735,7 +741,8 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         (demand paging, file-backed pieces filled by jobs (fill.rs), clean vs. private pages,
                         brk/mmap/munmap/mprotect/mremap, PROT_NONE parking, fork copy, exact
                         page accounting), processes = agents holding an attenuated volume cap, threads,
-                        fds/pipes/epoll/poll, futexes, clone/fork/vfork/execve/wait4, /proc /sys /dev,
+                        fds/pipes/epoll/poll, futexes (incl. FUTEX_WAKE_OP over the frame's user-atomic
+                        RMW), clone/fork/vfork/execve/wait4, /proc /sys /dev,
                         CPU time from Host::{thread_time, cpu_times, load} (getrusage self/children/
                         thread, times, CLOCK_{PROCESS,THREAD}_CPUTIME_ID, /proc/stat cpu = sum of cpuN
                         with irq/softirq/steal 0, /proc/<pid>/stat 14-17, /proc/loadavg; a reaped
@@ -1072,7 +1079,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # /sbin/init run twice (its programs' read-only pages prefilled at exec),
                                # refusals, zero-leak accounting, `lxtest cputime`:
                                # a 2 s spin's own ticks vs wall clock and CLOCK_PROCESS_CPUTIME_ID,
-                               # /proc/stat sums, per-CPU elapsed, idle other CPUs; the suite's eventfd/
+                               # /proc/stat sums, per-CPU elapsed, idle other CPUs; the suite's
+                               # FUTEX_WAKE_OP (ADD + XOR of a word three threads hammer with their own
+                               # atomics: no update lost; a waiter woken only when the comparison holds), eventfd/
                                # timerfd wake-ups, epoll (a cross-thread ADD wakes a blocked waiter, EPOLLET
                                # 1,0,1,0, an idle ET wait sleeps 300 ms on almost no CPU, a closed fd's
                                # number re-added; no epoll watch left) and a thread stack overflow caught by Rust's SIGSEGV
