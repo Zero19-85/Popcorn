@@ -541,6 +541,31 @@ impl Ivmd {
     pub fn exclusion(&self) -> bool {
         self.flags & (1 << 3) != 0
     }
+
+    /// Whether it is declared for device `id` (requester ID).
+    pub fn applies_to(&self, id: u16) -> bool {
+        match self.scope {
+            IvmdScope::All => true,
+            IvmdScope::Device(d) => d == id,
+            IvmdScope::Range(r) => r.contains(id),
+        }
+    }
+
+    /// Whether physical address `addr` is inside the range.
+    pub fn contains(&self, addr: u64) -> bool {
+        addr >= self.start && addr - self.start < self.length
+    }
+}
+
+impl Ivrs {
+    /// The IVMD block declared for device `source` that covers `address`:
+    /// a blocked DMA request firmware said that device may make (Aetherion
+    /// keeps default deny and applies none; such a fault is flagged
+    /// `IVMD-covered`). The segment is not checked: the parsed IVMD carries
+    /// none (segment 0).
+    pub fn ivmd_for(&self, source: u16, address: u64) -> Option<&Ivmd> {
+        self.memory.iter().find(|m| m.applies_to(source) && m.contains(address))
+    }
 }
 
 /// Parsed IVRS.
@@ -1081,6 +1106,29 @@ pub(crate) mod tests {
         b.resize(fixed, 0);
         b.extend(entries);
         b
+    }
+
+    #[test]
+    fn ivmd_covered_faults() {
+        // The 9800X3D / B850 board's three exclusion ranges.
+        let range = IvmdScope::Range(DeviceRange { start: 0x0000, end: 0x0fff });
+        let ivrs = Ivrs {
+            memory: [0x8a69_5000, 0x8a69_4000, 0x9566_3000]
+                .map(|start| Ivmd { scope: range, flags: 0x08, start, length: 0x1000 })
+                .to_vec(),
+            ..Ivrs::default()
+        };
+        let nic = 0x0700; // 07:00.0
+        assert_eq!(ivrs.ivmd_for(nic, 0x8a69_4ffc).map(|m| m.start), Some(0x8a69_4000));
+        assert_eq!(ivrs.ivmd_for(nic, 0x9566_3000).map(|m| m.exclusion()), Some(true));
+        assert!(ivrs.ivmd_for(nic, 0x9566_4000).is_none(), "one past the end");
+        assert!(ivrs.ivmd_for(nic, 0x8a69_3fff).is_none());
+        assert!(ivrs.ivmd_for(0x1000, 0x8a69_5000).is_none(), "bus 0x10 is outside 00:00.0..0f:1f.7");
+        assert!(ivrs.ivmd_for(nic, 0).is_none(), "QEMU's amd-iommu reports every address as 0");
+        let one = Ivmd { scope: IvmdScope::Device(0x0010), flags: 0b0111, start: 0x1000, length: 0x2000 };
+        assert!(one.applies_to(0x0010) && !one.applies_to(0x0011));
+        let all = Ivmd { scope: IvmdScope::All, flags: 1, start: u64::MAX - 0xfff, length: 0x1000 };
+        assert!(all.applies_to(0xffff) && all.contains(u64::MAX) && !all.contains(0));
     }
 
     fn ivmd(kind: u8, flags: u8, id: u16, aux: u16, start: u64, len: u64) -> Vec<u8> {

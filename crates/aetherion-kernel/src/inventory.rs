@@ -7,7 +7,8 @@
 //!
 //! Everything here is read-only: it reports what boot found and probes
 //! nothing new (no MSR or port touched that boot did not already use, apart
-//! from the CPUID-gated `SYSCFG` read in `cpu::memory_encryption`). The
+//! from the CPUID-gated `SYSCFG` read in `cpu::memory_encryption`; the
+//! IOMMU fault logs are drained, which only consumes their entries). The
 //! layout is sized from the console grid so it stays on one screen.
 
 use alloc::string::String;
@@ -17,6 +18,7 @@ use core::fmt::Write;
 use cherub_mm::{Bytes, MemoryStats};
 use power_iommu::Firewall;
 use seraph_frame::boot::BootInfo;
+use seraph_frame::iommu::{self, Fault};
 use seraph_frame::{cpu, paging, pci, smp, svm};
 use seraph_hal::fbcon::FbConsole;
 use seraph_hal::inventory::{self as inv, BridgeProblem, Compact, DeviceKind};
@@ -126,6 +128,61 @@ fn root_line() {
     }
 }
 
+/// Fault detail lines at most (the rest are counted).
+const FAULT_LINES: usize = 2;
+
+/// Blocked DMA since boot, only when there was any. Nothing else drains the
+/// fault logs in a normal boot, so this is where a bare-metal fault shows.
+/// A fault on an IVRS IVMD block declared for its device (firmware asked for
+/// that memory to stay reachable; Aetherion keeps default deny and applies
+/// none) is flagged `IVMD-covered`: the evidence that an identity map would
+/// be needed (issue #26).
+fn fault_lines() {
+    let faults = iommu::drain_faults();
+    let total = iommu::faults_seen();
+    if total == 0 {
+        return;
+    }
+    let units = iommu::units();
+    let ivmd = |f: &Fault| {
+        let amd = units.get(f.unit).is_some_and(|u| u.kind == iommu::Kind::AmdVi);
+        let ivrs = platform::firmware().ivrs.as_ref();
+        amd && f.segment == 0 && ivrs.and_then(|i| i.ivmd_for(f.source, f.address)).is_some()
+    };
+    let covered = faults.iter().filter(|f| ivmd(f)).count();
+    let mut line = alloc::format!("\x1b[93m{} blocked since boot\x1b[0m", total);
+    if total > faults.len() as u64 {
+        let _ = write!(line, " ({} drained earlier)", total - faults.len() as u64);
+    }
+    if covered > 0 {
+        let _ = write!(line, ", \x1b[91m{} IVMD-covered\x1b[0m", covered);
+    }
+    kprintln!("  dma faults  {}", line);
+    // IVMD-covered faults first: they are the ones that decide #26.
+    let mut shown: Vec<&Fault> = faults.iter().filter(|f| ivmd(f)).collect();
+    shown.extend(faults.iter().filter(|f| !ivmd(f)));
+    for f in shown.iter().take(FAULT_LINES) {
+        let kind = units.get(f.unit).map_or(iommu::Kind::AmdVi, |u| u.kind);
+        let src = pci::PciAddress::new(
+            f.segment,
+            (f.source >> 8) as u8,
+            ((f.source >> 3) & 0x1f) as u8,
+            (f.source & 7) as u8,
+        );
+        kprintln!(
+            "              {} {} {:#x}: {}{}",
+            src.map_or_else(|| alloc::format!("{:#06x}", f.source), |a| alloc::format!("{}", a)),
+            if f.write { "write" } else { "read" },
+            f.address,
+            power_iommu::describe(kind, f.reason),
+            if ivmd(f) { " \x1b[91mIVMD-covered\x1b[0m" } else { "" }
+        );
+    }
+    if shown.len() > FAULT_LINES {
+        kprintln!("              (+{} more)", shown.len() - FAULT_LINES);
+    }
+}
+
 fn security_lines() {
     let iommu = match platform::firewall() {
         Firewall::Unavailable => "\x1b[91munavailable\x1b[0m (no DMAR/IVRS: no device may master the bus)".into(),
@@ -144,6 +201,7 @@ fn security_lines() {
         TpmStatus::Unknown => "not probed".into(),
     };
     kprintln!("  iommu       {}", iommu);
+    fault_lines();
     kprintln!("  tpm         {}", tpm);
 
     let mut virt = String::new();

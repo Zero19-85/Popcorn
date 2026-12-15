@@ -434,6 +434,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   - Online cores vs. the MADT, packages, SMT, L3 domains with V-Cache, and 4/5-level paging.
   - Usable RAM and the GOP mode, format and stride.
   - IOMMU state, TPM 2.0 status (`attest::tpm_status`), and AMD-V/VT-x with SME/SEV/SEV-SNP.
+    When any DMA was blocked since boot, a `dma faults` line (the total; the fault logs are drained
+    here, nothing else drains them in a normal boot) and up to two faults (source, direction,
+    address, cause), **`IVMD-covered`** ones first: an AMD-Vi fault whose device and address fall
+    in an IVRS IVMD block (`Ivrs::ivmd_for`), the evidence an identity map would be needed.
   - One `usb` line per attached xHCI (its HID keyboards / mice, its hubs and the devices behind
     them, a count of other devices) and
     one `ethernet` line per attached NIC (driver, chip, MAC, live link: up/down + speed); an
@@ -450,7 +454,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 
   The IVRS parser handles several IVHDs (types 0x10/0x11/0x40), IVMD regions (0x20-0x22: logged,
   **not applied**; default deny stays), alias/ACPI-HID/unknown entries and unknown or truncated
-  blocks, and logs instead of panicking.
+  blocks, and logs instead of panicking. No IVMD is ever honoured with an identity map unless a
+  real boot shows an `IVMD-covered` fault (a rule change, decided explicitly).
 - **Lock order** (kernel; also in `kernel/linux.rs`):
   - Sleeping mutexes (`ophanim_agent::sync::Mutex`: may block, held with interrupts on):
     `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`, `USB`. Never taken under any spinlock,
