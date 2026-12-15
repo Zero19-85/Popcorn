@@ -33,7 +33,7 @@ SCHEMA=aetherion-hw-probe/1
 TARGETS="10ec-8125 10ec-8922 10de-2f04"
 # Raw ACPI tables. Never MSDM (it holds the Windows product key).
 ACPI_TABLES="IVRS DMAR APIC MCFG FACP HPET TPM2"
-MATCH='r8169|r8125|rtl8125|realtek|amd-vi|amd_iommu|ivrs|ivhd|dmar|iommu|aspm|x2apic|xhci'
+MATCH='r8169|r8125|rtl8125|realtek|bring-up|amd-vi|amd_iommu|ivrs|ivhd|dmar|iommu|aspm|x2apic|xhci'
 
 utc=$(date -u +%Y%m%dT%H%M%SZ)
 bundle="$out/hw-probe-$utc-linux"

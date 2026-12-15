@@ -55,7 +55,9 @@ pci/<vvvv-dddd>[.n]/         each target: 10ec-8125 (RTL8125), 10ec-8922 (RTL892
     linux-adapter.txt          linux: interface, ethtool (link, -i, --show-eee, -c, -S)
 pci/lspci-Dnnvvv.txt         linux: every function (+ lspci-tree.txt, aspm-policy.txt)
 log/kernel.txt               the kernel log (Linux dmesg; Aetherion's boot log)
-log/kernel-match.txt         lines matching r8169|r8125|realtek|amd-vi|amd_iommu|ivrs|ivhd|dmar|iommu|aspm|x2apic|xhci
+log/kernel-match.txt         lines matching, case-insensitive (grep -Ei):
+                               r8169|r8125|rtl8125|realtek|bring-up|amd-vi|amd_iommu|ivrs|ivhd|dmar|iommu|aspm|x2apic|xhci
+                               (rtl8125 and bring-up: Aetherion's driver name and its `bring-up:` line)
 iommu/                       linux: cmdline.txt, groups.txt, <unit>.txt; windows: windows-dma-protection.txt
 firmware/power.txt           windows: Fast Startup (HiberbootEnabled), powercfg /a; linux: EFI, Secure Boot, sleep states
 usb/devices.txt              USB and HID devices (+ linux: lsusb-tree.txt, lsusb-vvv.txt)
