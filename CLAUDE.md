@@ -30,7 +30,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (`clippy::undocumented_unsafe_blocks = deny`), with no `unsafe fn`/`unsafe trait`;
   `src/main.rs` is `#![deny(unsafe_code)]`. It is Ring-3 test code that the kernel already
   treats as hostile, not part of the TCB. Do not extend the exception to another file or crate.
-- `cargo xtask check-unsafe` enforces these rules and runs on every `build`/`iso`/`run`.
+- `cargo xtask check-unsafe` enforces these rules (and the frame's reference allowlist, rule 2)
+  and runs on every `build`/`iso`/`run`.
 
 ### 2. Rules inside `seraph-frame`
 - Every `unsafe` block has a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks = deny`).
@@ -41,6 +42,23 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   print, etc.) belongs in the safe crates; the frame provides mechanism.
 - Shared hardware memory is exposed as atomics (e.g. framebuffer = `&'static [AtomicU32]`),
   so safe code can use it lock-free without data races.
+- **Reference allowlist (`xtask/src/frame_refs.rs`).** Every raw pointer -> reference site inside a
+  frame `unsafe` block (`from_raw_parts[_mut]`, a raw `.as_ref()` / `.as_mut()`, `&*`, `&mut *`,
+  `transmute`, `assume_init_ref/_mut`) is listed there by file and exact source line with the memory
+  it views (`View`: atomic RAM, atomic framebuffer, RAM, an `UnsafeCell`, a fn pointer);
+  `check-unsafe` fails on an unlisted or changed site and on a stale entry. **Never a reference over
+  side-effecting reads:** a reference is `dereferenceable`, so the compiler may load through it
+  speculatively (atomics too). `View` has no device-register kind, the device-register files
+  (`MMIO_FILES`: mmio, apic, ioapic, hpet, pmtimer, port, pci, power, rtc, serial, tpm, virtio,
+  iommu/) may hold no site at all (registers are reached by volatile copies only), and a site whose
+  line or unsafe block names an `Atomic` type must be an atomic view of RAM or the framebuffer.
+  Adding a site means reviewing it and listing it in the same change.
+- **Stack bounds (`cargo xtask stack-check`).** No function frame over 16 KiB, and the static
+  #DF / NMI / #MC path (CPU frame + stub + `common_entry` + `trap::dispatch` + the kernel's
+  `trap::on_trap` policy) within the IST stack (`stack::IST_STACK_PAGES`). Large working sets go
+  on the heap or are produced where they are used (`BootInfo` is filled in place in its static
+  slot; ML-KEM's encryption derives t and e1 row by row). Indirect calls (beyond the reviewed
+  `HINTS` in `xtask/src/stack.rs`) and recursion are reported as unbounded, not failed.
 - `entry_point!` (which uses `allow_internal_unsafe`) is the one sanctioned way for
   the kernel to register its entry; do not add other `allow_internal_unsafe` macros
   without an explicit design decision.
@@ -917,7 +935,11 @@ xtask                   host build runner (std + workspace cherub-fs, no crates.
                         periodic blob, target/user-big) for x86_64-unknown-linux-musl and writes
                         AetherionFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust,
                         optionally with the `SOVLOGS` log partition (preallocated record files), and reads
-                        its records back (`log_records`) (host-tested, including an independent FAT reader)
+                        its records back (`log_records`) (host-tested, including an independent FAT reader);
+                        frame_refs.rs = the seraph-frame reference allowlist + its unsafe-block scanner
+                        (check-unsafe); stack.rs = stack-check (`-Z emit-stack-sizes` + `-Z build-std` build in
+                        target/stack-check, own ELF parser for .stack_sizes / .symtab / read-only GOT slots,
+                        call graph from llvm-objdump, Tarjan SCCs, IST roots) (host-tested)
 boot/limine.conf        Limine config (copied into the ISO and the USB image)
 scripts/hw-probe-*      read-only ground-truth collectors for bare-metal bring-up (Windows PowerShell: raw ACPI via
                         GetSystemFirmwareTable, PnP + adapter settings; Linux live USB: tables, config space, lspci,
@@ -1147,10 +1169,14 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=aetherion0,drive=nvm   # NVMe (mounts an AetherionFS volume, e.g. a selftest image)
-cargo xtask check-unsafe       # framekernel guardrails only
+cargo xtask check-unsafe       # framekernel guardrails only (+ the frame reference allowlist)
+cargo xtask stack-check [--release]  # kernel rebuilt with -Z emit-stack-sizes (target/stack-check):
+                               # fails on a frame > 16 KiB or a #DF/NMI/#MC static path > the IST
+                               # stack; prints the worst IST paths and what is unbounded (indirect
+                               # calls, recursion). Needs the llvm-tools component (llvm-objdump).
 cargo clippy --workspace --exclude xtask && cargo fmt --all
 ```
-Before declaring kernel work done: `cargo xtask check-unsafe`, `cargo fmt --all --check`,
+Before declaring kernel work done: `cargo xtask check-unsafe`, `cargo xtask stack-check`, `cargo fmt --all --check`,
 clippy clean (workspace, all `aetherion-kernel/selftest-*` features together, xtask, and the host
 crates with `--tests`), `cargo xtask test`, `cargo xtask selftest` all PASS, and `cargo xtask run
 --headless` boots to `Aetherion Framekernel: Boot complete` without panic.

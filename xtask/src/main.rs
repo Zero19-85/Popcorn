@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 mod disk;
 mod dynelf;
+mod frame_refs;
 mod screen;
+mod stack;
 mod usb;
 
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
@@ -42,7 +44,12 @@ commands:
                  Partition (Limine BOOTX64.EFI, limine.conf, the kernel) for
                  real UEFI machines (default target/aetherion/aetherion-usb.img;
                  flash with `dd` or Rufus in DD mode, Secure Boot off)
-  check-unsafe   verify framekernel unsafe-code guardrails
+  check-unsafe   verify framekernel unsafe-code guardrails (incl. the
+                 seraph-frame reference allowlist)
+  stack-check    build the kernel with -Z emit-stack-sizes and bound its
+                 stacks: fails on a frame > 16 KiB or a #DF/NMI/#MC path
+                 larger than its IST stack; lists unbounded parts (indirect
+                 calls, recursion)
   fetch-limine   clone the Limine binary release into ./limine
 
 options:
@@ -178,6 +185,7 @@ fn main() -> ExitCode {
             })
         }
         Some("check-unsafe") => check_unsafe(),
+        Some("stack-check") => stack::stack_check(opts.release),
         Some("fetch-limine") => fetch_limine(),
         Some("help" | "-h" | "--help") => {
             println!("{USAGE}");
@@ -292,6 +300,9 @@ fn check_unsafe() -> Result {
             }
         }
     }
+    // Inside the frame: every raw pointer -> reference site is reviewed.
+    let frame_src = root().join("crates").join(FRAME_CRATE).join("src");
+    let refs = frame_refs::check(&frame_src, frame_refs::SITES, &mut problems)?;
     // User programs (built for Linux, run by the personality) follow the
     // same rule: safe Rust only. One documented exception: user/nt-test may
     // use `unsafe` (raw syscalls, a SIGSYS handler, GS loads) in src/sys.rs
@@ -331,7 +342,7 @@ fn check_unsafe() -> Result {
     }
     if problems.is_empty() {
         println!(
-            "xtask: unsafe guardrails ok (only {FRAME_CRATE} may contain unsafe code; user/ programs are safe Rust, except {UNSAFE_USER_CRATE}/{UNSAFE_USER_FILE})"
+            "xtask: unsafe guardrails ok (only {FRAME_CRATE} may contain unsafe code; user/ programs are safe Rust, except {UNSAFE_USER_CRATE}/{UNSAFE_USER_FILE}; {refs} reviewed frame reference sites)"
         );
         Ok(())
     } else {

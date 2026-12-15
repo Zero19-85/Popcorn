@@ -528,33 +528,33 @@ pub(crate) fn collect() -> Result<&'static BootInfo, &'static str> {
         return Err("bootloader does not support Limine base revision 3");
     }
 
-    let mut info = BootInfo::empty();
+    // Filled in place: a BootInfo is too large to build on the stack and copy.
+    super::publish(|info| {
+        if let Some(bl) = response(&BOOTLOADER_INFO_REQUEST) {
+            copy_cstr(info, bl.name);
+            info.push_bootloader_str(b" ");
+            copy_cstr(info, bl.version);
+        }
 
-    if let Some(bl) = response(&BOOTLOADER_INFO_REQUEST) {
-        copy_cstr(&mut info, bl.name);
-        info.push_bootloader_str(b" ");
-        copy_cstr(&mut info, bl.version);
-    }
+        info.hhdm_offset = response(&HHDM_REQUEST).ok_or("no HHDM response")?.offset;
 
-    info.hhdm_offset = response(&HHDM_REQUEST).ok_or("no HHDM response")?.offset;
+        let mm = response(&MEMMAP_REQUEST).ok_or("no memory map response")?;
+        if mm.entries.is_null() {
+            return Err("memory map response has no entries");
+        }
+        let count = usize::try_from(mm.entry_count).map_err(|_| "memory map too large")?;
+        info.regions_truncated = count > MAX_MEMORY_REGIONS;
+        info.region_count = count.min(MAX_MEMORY_REGIONS);
+        for i in 0..info.region_count {
+            // SAFETY: `entries` points to `entry_count` valid pointers, each to a
+            // valid entry; `i < entry_count`.
+            let e = unsafe { &**mm.entries.add(i) };
+            info.regions[i] = MemoryRegion { base: e.base, len: e.length, kind: memory_kind(e.kind) };
+        }
 
-    let mm = response(&MEMMAP_REQUEST).ok_or("no memory map response")?;
-    if mm.entries.is_null() {
-        return Err("memory map response has no entries");
-    }
-    let count = usize::try_from(mm.entry_count).map_err(|_| "memory map too large")?;
-    info.regions_truncated = count > MAX_MEMORY_REGIONS;
-    info.region_count = count.min(MAX_MEMORY_REGIONS);
-    for i in 0..info.region_count {
-        // SAFETY: `entries` points to `entry_count` valid pointers, each to a
-        // valid entry; `i < entry_count`.
-        let e = unsafe { &**mm.entries.add(i) };
-        info.regions[i] = MemoryRegion { base: e.base, len: e.length, kind: memory_kind(e.kind) };
-    }
-
-    info.framebuffer = parse_framebuffer();
-    parse_modules(&mut info);
-    info.boot_medium = parse_boot_medium();
-
-    super::publish(info)
+        info.framebuffer = parse_framebuffer();
+        parse_modules(info);
+        info.boot_medium = parse_boot_medium();
+        Ok(())
+    })
 }

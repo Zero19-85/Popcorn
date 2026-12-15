@@ -5,7 +5,6 @@
 
 use core::cell::UnsafeCell;
 use core::fmt;
-use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::framebuffer::Framebuffer;
@@ -348,37 +347,43 @@ impl fmt::Debug for BootInfo {
     }
 }
 
-/// Write-once global slot for [`BootInfo`].
+/// Write-once global slot for [`BootInfo`]. It starts as
+/// [`BootInfo::empty`] and is filled in place: a `BootInfo` (the memory map
+/// alone is 6 KiB) is never built on the boot stack and copied.
 struct BootSlot {
     claimed: AtomicBool,
     ready: AtomicBool,
-    info: UnsafeCell<MaybeUninit<BootInfo>>,
+    info: UnsafeCell<BootInfo>,
 }
 
-// SAFETY: `info` is written exactly once by the thread that wins the `claimed`
-// swap, before `ready` is published with Release ordering; afterwards it is
-// only ever read through shared references obtained after an Acquire load of
+// SAFETY: `info` is mutated only by the thread that wins the `claimed` swap,
+// before `ready` is published with Release ordering; afterwards it is only
+// ever read through shared references obtained after an Acquire load of
 // `ready`. There is therefore never a concurrent write and read.
 unsafe impl Sync for BootSlot {}
 
 static BOOT: BootSlot = BootSlot {
     claimed: AtomicBool::new(false),
     ready: AtomicBool::new(false),
-    info: UnsafeCell::new(MaybeUninit::uninit()),
+    info: UnsafeCell::new(BootInfo::empty()),
 };
 
-/// Publish boot info. Fails if called more than once.
+/// Fill the boot info in place with `fill` and publish it. Fails if called
+/// more than once, or with `fill`'s error (the info then stays unpublished).
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
-pub(crate) fn publish(info: BootInfo) -> Result<&'static BootInfo, &'static str> {
+pub(crate) fn publish(
+    fill: impl FnOnce(&mut BootInfo) -> Result<(), &'static str>,
+) -> Result<&'static BootInfo, &'static str> {
     if BOOT.claimed.swap(true, Ordering::AcqRel) {
         return Err("boot info published twice");
     }
     // SAFETY: we won the `claimed` swap, so no other writer exists, and no
-    // reader can hold a reference because `ready` is still false.
+    // reader can hold a reference because `ready` is still false (and stays
+    // false if `fill` fails).
     let slot = unsafe { &mut *BOOT.info.get() };
-    let info: &'static BootInfo = slot.write(info);
+    fill(slot)?;
     BOOT.ready.store(true, Ordering::Release);
-    Ok(info)
+    Ok(slot)
 }
 
 /// Boot info, once the frame has published it (always true inside the kernel
@@ -387,9 +392,9 @@ pub fn info() -> Option<&'static BootInfo> {
     if !BOOT.ready.load(Ordering::Acquire) {
         return None;
     }
-    // SAFETY: `ready` is only set after the value was fully initialised, and it
-    // is never written again (see `publish`).
-    Some(unsafe { (*BOOT.info.get()).assume_init_ref() })
+    // SAFETY: `ready` is only set after the value was filled, and it is never
+    // written again (see `publish`).
+    Some(unsafe { &*BOOT.info.get() })
 }
 
 #[cfg(test)]

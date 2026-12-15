@@ -294,25 +294,15 @@ fn kpke_keygen(d: &[u8; 32]) -> ([u8; EK_BYTES], [u8; 384 * K]) {
 }
 
 fn kpke_encrypt(ek: &[u8; EK_BYTES], m: &[u8; 32], r: &[u8; 32]) -> [u8; CT_BYTES] {
-    let mut t = [[0u32; N]; K];
-    for (i, p) in t.iter_mut().enumerate() {
-        *p = decode(&ek[384 * i..384 * (i + 1)], 12);
-    }
+    // Every row of t and every e1[i] is used once: they are decoded / sampled
+    // where they are needed (PRF nonces as in FIPS 203: y 0..K, e1 K..2K, e2
+    // 2K), so only y is held whole. This keeps the frame well under the
+    // kernel's 16 KiB limit (`cargo xtask stack-check`).
     let rho: [u8; 32] = ek[384 * K..].try_into().expect("32 bytes");
     let a = expand_a(&rho);
-    let mut nonce = 0u8;
     let mut y = [[0u32; N]; K];
-    for p in y.iter_mut() {
-        *p = sample_cbd::<ETA1>(r, nonce);
-        nonce += 1;
-    }
-    let mut e1 = [[0u32; N]; K];
-    for p in e1.iter_mut() {
-        *p = sample_cbd::<ETA2>(r, nonce);
-        nonce += 1;
-    }
-    let e2 = sample_cbd::<ETA2>(r, nonce);
-    for p in y.iter_mut() {
+    for (nonce, p) in y.iter_mut().enumerate() {
+        *p = sample_cbd::<ETA1>(r, nonce as u8);
         ntt(p);
     }
     let mut c = [0u8; CT_BYTES];
@@ -322,27 +312,30 @@ fn kpke_encrypt(ek: &[u8; EK_BYTES], m: &[u8; 32], r: &[u8; 32]) -> [u8; CT_BYTE
             mul_acc(&mut u, a.at(j, i), yj);
         }
         ntt_inv(&mut u);
-        for (x, e) in u.iter_mut().zip(e1[i]) {
+        let mut e1 = sample_cbd::<ETA2>(r, (K + i) as u8);
+        for (x, e) in u.iter_mut().zip(e1) {
             *x = compress(add(*x, e), DU);
         }
+        e1.wipe();
         let w = 32 * DU as usize;
         encode(&u, DU, &mut c[w * i..w * (i + 1)]);
     }
     let mut v = [0u32; N];
-    for j in 0..K {
-        mul_acc(&mut v, &t[j], &y[j]);
+    for (j, yj) in y.iter().enumerate() {
+        let t = decode(&ek[384 * j..384 * (j + 1)], 12);
+        mul_acc(&mut v, &t, yj);
     }
     ntt_inv(&mut v);
+    let mut e2 = sample_cbd::<ETA2>(r, (2 * K) as u8);
     let mu = decode(m, 1);
     for ((x, e), b) in v.iter_mut().zip(e2).zip(mu) {
         *x = compress(add(add(*x, e), decompress(b, 1)), DV);
     }
     encode(&v, DV, &mut c[32 * DU as usize * K..]);
     // The encryption randomness recovers `m`.
-    for p in y.iter_mut().chain(e1.iter_mut()) {
+    for p in y.iter_mut() {
         p.wipe();
     }
-    let mut e2 = e2;
     e2.wipe();
     c
 }
