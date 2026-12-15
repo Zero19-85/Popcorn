@@ -8,3 +8,5 @@ target/
 *.iso
 *.qcow2
 *.log
+# Hardware-probe bundles (scripts/hw-probe-*): MAC addresses and machine details, never tracked.
+/hw-probe/

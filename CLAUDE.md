@@ -859,6 +859,10 @@ xtask                   host build runner (std + workspace cherub-fs, no crates.
                         AetherionFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust
                         (host-tested, including an independent FAT reader)
 boot/limine.conf        Limine config (copied into the ISO and the USB image)
+scripts/hw-probe-*      read-only ground-truth collectors for bare-metal bring-up (Windows PowerShell: raw ACPI via
+                        GetSystemFirmwareTable, PnP + adapter settings; Linux live USB: tables, config space, lspci,
+                        dmesg, IOMMU groups, USB/HID), one bundle layout `aetherion-hw-probe/1` (docs/hw-probe.md);
+                        bundles go to ~/hw-probe, never into the repository
 limine/                 Limine v8.x binary release (git-ignored; `cargo xtask fetch-limine`)
 ```
 
@@ -1105,7 +1109,10 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   TCG deliver the `#UD`. So the hv self-test runs its hardware-backend guest with `VMMCALL`
   (`samples::hello_with(IdCall::Vmmcall)`) and covers `VMCALL` via `#UD` on the emulated backend
   and in host tests. Never relax the nested page protections to let the patch through.
-- **Real hardware (USB boot):** Limine is unsigned, so Secure Boot must be off. An AMD fTPM whose
+- **Real hardware (USB boot):** Limine is unsigned, so Secure Boot must be off. Check a board against
+  `scripts/hw-probe-*` bundles (docs/hw-probe.md) before guessing: raw IVRS/MADT/MCFG/FADT, the NIC's
+  revision, link and Windows power settings (Fast Startup + shutdown Wake-on-LAN leave an RTL8125
+  advertising 10 Mbit/s only; the bring-up renegotiates). An AMD fTPM whose
   `TPM2` start method needs ACPI methods is reported as unusable on the inventory screen (software
   PCR bank, per-boot keys), not fatal. Real-board firmware gets the same treatment: IVMD regions
   are logged, never applied, and unknown ACPI/IVRS structures are counted and logged, never a
