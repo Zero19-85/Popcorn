@@ -954,7 +954,8 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # handled each, the third leaving every count as the second); `ntbig big`
                                # 3 runs: a 128 MiB program paged in on demand (marker + samples, write(2)
                                # from unfilled pages, VmRSS far below its size, a forked child refilling,
-                               # ETXTBSY, an exec of itself; fewer than 512 fills, none failed, no backing
+                               # ETXTBSY, an exec of itself; fewer than 512 fills, at least half on pooled
+                               # buffers, none failed, no backing
                                # left, the third run leaving every count as the second); reboot
                                # persistence),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
@@ -1200,7 +1201,12 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     (`copy_in`) answers the internal `EFILL`, the memory records what it wants, and the dispatcher
     runs the fill and replays the call whatever the handler made of the error (no job-log entry:
     fills never change a call's job sequence). One fill covers up to 64 KiB of the faulting
-    address's window forward. A pinned chunk whose digest no longer matches (the file changed)
+    address's window forward. A fill job carries a reused buffer set (`mm::FillBufs`: the
+    composed pages + one chunk, 64 KiB each, a heap run whose release would be a TLB shootdown on
+    every CPU) out of `Linux::fill_pool` (at most `FILL_POOL` = 4 sets, taken and returned under
+    `LINUX`, no other lock) and back in `job_done`; with no process left the pool goes to
+    `Deferred` (freed with `LINUX` dropped), so between-run counts never depend on how many fills
+    overlapped. `linux::wait` reaps through `with_linux` so that happens before it returns. A pinned chunk whose digest no longer matches (the file changed)
     fails: `SIGBUS` (`BUS_ADRERR`) on a fault, `EFAULT` on a copy. File mmaps have no digests
     (Linux semantics: a read-only private mapping sees the live file until a page is filled).
   - Writable file-backed pages are always populated (eager `.data`, eager writable private
@@ -1220,7 +1226,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     (self-contained images, no format change).
   - The last holder of a backing closes its handle in `Deferred::run`;
     `Linux::backing_residue()` must be 0 once every process is gone (the self-tests check the
-    kernel snapshot's `backings`). Stats: `file_fills`, `fill_errors`, `prefilled_pages`.
+    kernel snapshot's `backings`). Stats: `file_fills`, `fill_errors`, `prefilled_pages`,
+    `fill_buffers_reused`.
 - **File modes and ownership** (`files.rs` `chmod_path` / `chmod_fd`, AetherionFS `set_mode`): permission
   bits (`0o7777`) are stored per inode; a file `open(O_CREAT)` creates and a directory `mkdir` creates
   get `mode & ~umask`; never-set inodes report the defaults (files and directories `0o755`).

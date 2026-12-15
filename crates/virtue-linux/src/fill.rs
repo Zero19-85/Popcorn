@@ -41,7 +41,7 @@ use ophanim_agent::AgentId;
 use crate::errno::Errno;
 use crate::jobs::{EDEFER, FsJob, FsVal, Job};
 use crate::linux::{Id, Linux};
-use crate::mm::{EFILL, FillReq, UserSpace};
+use crate::mm::{EFILL, FILL_POOL, FillBufs, FillReq, UserSpace};
 
 /// Internal "wait for an address space a job has checked out" marker.
 pub(crate) const EMMWAIT: Errno = (1 << 20) | 2;
@@ -56,20 +56,20 @@ impl<S: UserSpace> Linux<S> {
             if let Some(req) = mm.take_want()
                 && found.is_none()
             {
-                found = Some(Job::fill(id, req));
+                found = Some((id, req));
             }
         }
-        found
+        found.map(|(id, req)| self.fill_job(id, req))
     }
 
     /// The fill for address space `mm` is back.
-    pub(crate) fn fill_done(&mut self, mm: u64, req: &FillReq, data: Result<Vec<u8>, Errno>) {
+    pub(crate) fn fill_done(&mut self, mm: u64, req: &FillReq, data: Result<&[u8], Errno>) {
         self.stats.file_fills += 1;
         if data.is_err() {
             self.stats.fill_errors += 1;
         }
         if let Some(m) = self.mms.get_mut(&mm).and_then(|s| s.mm.as_mut()) {
-            m.install(req, data.as_deref().map_err(|e| *e));
+            m.install(req, data);
         }
     }
 
@@ -77,7 +77,29 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn fault_fill(&mut self, tid: Id) -> Option<Job<S>> {
         let id = self.mm_id(tid).ok()?;
         let req = self.mms.get_mut(&id)?.mm.as_mut()?.take_want()?;
-        Some(Job::fill(id, req))
+        Some(self.fill_job(id, req))
+    }
+
+    /// A fill job for `mm`, with a pooled buffer set when there is one.
+    fn fill_job(&mut self, mm: u64, req: FillReq) -> Job<S> {
+        let bufs = match self.fill_pool.pop() {
+            Some(b) => {
+                self.stats.fill_buffers_reused += 1;
+                b
+            }
+            None => FillBufs::default(),
+        };
+        Job::fill(mm, req, bufs)
+    }
+
+    /// A fill job's buffers are back: kept for the next fill, or (pool
+    /// full, or no process left to fault) released after the lock drops.
+    pub(crate) fn fill_pool_put(&mut self, bufs: FillBufs) {
+        if self.fill_pool.len() < FILL_POOL && !self.procs.is_empty() {
+            self.fill_pool.push(bufs);
+        } else {
+            self.deferred.fill_bufs.push(bufs);
+        }
     }
 
     /// File backings still held by anything (0 once every process and

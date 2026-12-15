@@ -67,7 +67,7 @@ use seraph_gpu::{DeviceInfo, Rect};
 
 use crate::attest::AttestVal;
 use crate::linux::{Host, Id, Linux, Loaded, from_service};
-use crate::mm::{Backing, CHUNK, FillReq, Mm, PAGE, STACK_TOP, Tally, UserSpace};
+use crate::mm::{Backing, CHUNK, FillBufs, FillReq, Mm, PAGE, STACK_TOP, Tally, UserSpace};
 use crate::stack::{self, at};
 use crate::vfs;
 
@@ -426,10 +426,12 @@ enum Work<S: UserSpace> {
         args: Vec<u64>,
     },
     Host(HostJob),
-    /// File bytes for pages of address space `mm` (no log entry).
+    /// File bytes for pages of address space `mm` (no log entry), composed
+    /// in a reused buffer set.
     Fill {
         mm: u64,
         req: FillReq,
+        bufs: FillBufs,
     },
 }
 
@@ -442,7 +444,7 @@ enum Done<S: UserSpace> {
     Lane(Result<LaneVal, Errno>),
     Shim(Result<u64, i64>),
     Host(HostResult<S>),
-    Fill { mm: u64, req: FillReq, data: Result<Vec<u8>, Errno> },
+    Fill { mm: u64, req: FillReq, data: Result<(), Errno>, bufs: FillBufs },
 }
 
 /// Slow work a system call needs, to be run without the personality lock
@@ -522,16 +524,16 @@ impl<S: UserSpace> Job<S> {
             }
             Work::Shim { pid, shim, args } => Done::Shim(host.shim(pid, shim, &args)),
             Work::Host(j) => Done::Host(run_host(host, j)),
-            Work::Fill { mm, req } => {
-                let data = run_fill(host, &req);
-                Done::Fill { mm, req, data }
+            Work::Fill { mm, req, mut bufs } => {
+                let data = run_fill_into(host, &req, &mut bufs);
+                Done::Fill { mm, req, data, bufs }
             }
         })
     }
 
-    /// A fill of file-backed pages of address space `mm`.
-    pub(crate) fn fill(mm: u64, req: FillReq) -> Self {
-        Job(Work::Fill { mm, req })
+    /// A fill of file-backed pages of address space `mm`, in `bufs`.
+    pub(crate) fn fill(mm: u64, req: FillReq, bufs: FillBufs) -> Self {
+        Job(Work::Fill { mm, req, bufs })
     }
 }
 
@@ -539,11 +541,19 @@ impl<S: UserSpace> Job<S> {
 /// digest it was measured with (pinned backings: `EBADMSG` if the file
 /// changed).
 pub fn run_fill<H: Host>(host: &mut H, req: &FillReq) -> Result<Vec<u8>, Errno> {
+    let mut bufs = FillBufs::default();
+    run_fill_into(host, req, &mut bufs)?;
+    Ok(bufs.into_data())
+}
+
+/// [`run_fill`] into a reused buffer set (the pages: [`FillBufs::data`]).
+pub fn run_fill_into<H: Host>(host: &mut H, req: &FillReq, bufs: &mut FillBufs) -> Result<(), Errno> {
     let (agent, cap) = req.handle.ok_or(EIO)?;
-    req.compose(|c| {
+    req.compose_into(bufs, |c, buf| {
         let lo = c * CHUNK;
         let n = req.size.saturating_sub(lo).min(CHUNK) as usize;
-        let mut buf = alloc::vec![0u8; n];
+        buf.clear();
+        buf.resize(n, 0);
         let mut got = 0;
         host.fs(|v, r| {
             while got < n {
@@ -558,11 +568,11 @@ pub fn run_fill<H: Host>(host: &mut H, req: &FillReq) -> Result<Vec<u8>, Errno> 
         .ok_or(EIO)??;
         buf.truncate(got);
         if let Some(want) = req.digest(c)
-            && cherub_crypto::blake3::hash(&buf).as_bytes() != want
+            && cherub_crypto::blake3::hash(buf).as_bytes() != want
         {
             return Err(EBADMSG);
         }
-        Ok(buf)
+        Ok(())
     })
 }
 
@@ -603,11 +613,21 @@ pub struct Deferred<S: UserSpace> {
     pub(crate) writeback: Vec<Writeback<S::Shared>>,
     /// Backings let go: the last holder closes the handle.
     pub(crate) backings: Vec<Arc<Backing>>,
+    /// Fill buffers the pool does not keep (freed with the lock dropped:
+    /// each release of a 64 KiB run is a TLB shootdown on every CPU).
+    pub(crate) fill_bufs: Vec<FillBufs>,
 }
 
 impl<S: UserSpace> Default for Deferred<S> {
     fn default() -> Self {
-        Self { release: Vec::new(), close: Vec::new(), lanes: Vec::new(), writeback: Vec::new(), backings: Vec::new() }
+        Self {
+            release: Vec::new(),
+            close: Vec::new(),
+            lanes: Vec::new(),
+            writeback: Vec::new(),
+            backings: Vec::new(),
+            fill_bufs: Vec::new(),
+        }
     }
 }
 
@@ -632,6 +652,7 @@ impl<S: UserSpace> Deferred<S> {
             && self.lanes.is_empty()
             && self.writeback.is_empty()
             && self.backings.is_empty()
+            && self.fill_bufs.is_empty()
     }
 
     /// Do it (no personality lock held).
@@ -1481,8 +1502,9 @@ impl<S: UserSpace> Linux<S> {
     pub fn job_done(&mut self, who: Id, out: JobOut<S>) {
         let out = match out.0 {
             // Pages, not a result of the call: nothing for its log.
-            Done::Fill { mm, req, data } => {
-                self.fill_done(mm, &req, data);
+            Done::Fill { mm, req, data, bufs } => {
+                self.fill_done(mm, &req, data.map(|()| bufs.data()));
+                self.fill_pool_put(bufs);
                 return;
             }
             Done::Fork { mm, parent, child } => {
@@ -1543,7 +1565,12 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// Teardown queued since the last call (run it with the lock dropped).
+    /// With no process left the fill pool goes too, so resource counts
+    /// taken between runs do not depend on how many fills overlapped.
     pub fn take_deferred(&mut self) -> Deferred<S> {
+        if self.procs.is_empty() {
+            self.deferred.fill_bufs.append(&mut self.fill_pool);
+        }
         core::mem::take(&mut self.deferred)
     }
 }

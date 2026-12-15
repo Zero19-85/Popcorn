@@ -170,8 +170,27 @@ impl FillReq {
     /// (checked against its digest by the caller; shorter at the end of
     /// the file, whose missing bytes read as zeros).
     pub fn compose(&self, mut chunk: impl FnMut(u64) -> Result<Vec<u8>, Errno>) -> Result<Vec<u8>, Errno> {
-        let mut out = alloc::vec![0u8; self.pages.len() * PAGE as usize];
-        let mut cache: Option<(u64, Vec<u8>)> = None;
+        let mut bufs = FillBufs::default();
+        self.compose_into(&mut bufs, |c, buf| {
+            *buf = chunk(c)?;
+            Ok(())
+        })?;
+        Ok(bufs.out)
+    }
+
+    /// [`FillReq::compose`] into reused buffers: the pages' bytes end up in
+    /// `bufs` ([`FillBufs::data`]); `read(c, buf)` replaces `buf`'s
+    /// contents with chunk `c` (keeping its capacity). Neither buffer is
+    /// reallocated once it has held a whole [`CHUNK`].
+    pub fn compose_into(
+        &self,
+        bufs: &mut FillBufs,
+        mut read: impl FnMut(u64, &mut Vec<u8>) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let FillBufs { out, chunk } = bufs;
+        out.clear();
+        out.resize(self.pages.len() * PAGE as usize, 0);
+        let mut cached: Option<u64> = None;
         for (i, (_, parts)) in self.pages.iter().enumerate() {
             let page = &mut out[i * PAGE as usize..][..PAGE as usize];
             for &(dst, off, len) in parts {
@@ -181,20 +200,52 @@ impl FillReq {
                     let c = at / CHUNK;
                     let within = at - c * CHUNK;
                     let n = (u64::from(len) - done).min(CHUNK - within);
-                    if cache.as_ref().is_none_or(|(k, _)| *k != c) {
-                        cache = Some((c, chunk(c)?));
+                    if cached != Some(c) {
+                        read(c, chunk)?;
+                        cached = Some(c);
                     }
-                    let data = &cache.as_ref().expect("filled").1;
-                    let have = (data.len() as u64).saturating_sub(within).min(n);
+                    let have = (chunk.len() as u64).saturating_sub(within).min(n);
                     let to = usize::from(dst) + done as usize;
-                    page[to..to + have as usize].copy_from_slice(&data[within as usize..][..have as usize]);
+                    page[to..to + have as usize].copy_from_slice(&chunk[within as usize..][..have as usize]);
                     done += n;
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
+
+/// The buffers of one fill: the composed pages and one file [`CHUNK`].
+/// Both reach 64 KiB, a heap run whose release unmaps it with a TLB
+/// shootdown on every CPU, so fill jobs reuse them
+/// ([`Linux`](crate::linux::Linux)'s pool, [`FILL_POOL`] sets).
+#[derive(Default)]
+pub struct FillBufs {
+    out: Vec<u8>,
+    chunk: Vec<u8>,
+}
+
+impl FillBufs {
+    /// The pages composed by the last [`FillReq::compose_into`].
+    pub fn data(&self) -> &[u8] {
+        &self.out
+    }
+
+    /// Take the composed pages.
+    pub fn into_data(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+impl core::fmt::Debug for FillBufs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "FillBufs({} + {} bytes)", self.out.capacity(), self.chunk.capacity())
+    }
+}
+
+/// Fill buffer sets the personality keeps for reuse (at most this many
+/// fills run at once without allocating).
+pub const FILL_POOL: usize = 4;
 
 /// Test helper: an in-memory backing of `file` (pinned).
 #[cfg(test)]
@@ -1776,6 +1827,50 @@ mod tests {
     fn mm() -> (Mm<MockSpace>, MockSpace) {
         let s = MockSpace::default();
         (Mm::new(s.clone()), s)
+    }
+
+    #[test]
+    fn fill_buffers_are_reused_without_stale_bytes() {
+        let file: Vec<u8> = (0..CHUNK + 3000).map(|i| (i % 251) as u8 + 1).collect();
+        let len = file.len();
+        let req = |pages: Vec<(u64, Vec<Part>)>| FillReq {
+            obj: 1,
+            handle: None,
+            size: len as u64,
+            digests: Vec::new(),
+            pages,
+        };
+        let read = |c: u64, buf: &mut Vec<u8>| {
+            let lo = ((c * CHUNK) as usize).min(len);
+            buf.clear();
+            buf.extend_from_slice(&file[lo..(lo + CHUNK as usize).min(len)]);
+            Ok(())
+        };
+        let mut bufs = FillBufs::default();
+        // A whole window: 16 pages of chunk 0.
+        let full = req((0..16).map(|i| (i * PAGE, alloc::vec![(0, i * PAGE, PAGE as u16)])).collect());
+        full.compose_into(&mut bufs, read).unwrap();
+        assert_eq!(bufs.data(), &file[..16 * PAGE as usize]);
+        let caps = (bufs.out.capacity(), bufs.chunk.capacity());
+        // The file's last page over the previous fill's bytes: 3000 bytes of
+        // chunk 1, then zeros.
+        req(alloc::vec![(CHUNK, alloc::vec![(0, CHUNK, 3000)])]).compose_into(&mut bufs, read).unwrap();
+        assert_eq!(bufs.data().len(), PAGE as usize);
+        assert_eq!(bufs.data()[..3000], file[CHUNK as usize..]);
+        assert!(bufs.data()[3000..].iter().all(|&b| b == 0), "no stale bytes past the file");
+        // A part inside a page: zeros around it.
+        req(alloc::vec![(0, alloc::vec![(100, 5000, 50)])]).compose_into(&mut bufs, read).unwrap();
+        assert!(bufs.data()[..100].iter().all(|&b| b == 0));
+        assert_eq!(bufs.data()[100..150], file[5000..5050]);
+        assert!(bufs.data()[150..].iter().all(|&b| b == 0));
+        assert_eq!((bufs.out.capacity(), bufs.chunk.capacity()), caps, "nothing reallocated");
+        // The one-shot path composes the same bytes.
+        let once = full.compose(|c| {
+            let mut b = Vec::new();
+            read(c, &mut b)?;
+            Ok(b)
+        });
+        assert_eq!(once.unwrap(), file[..16 * PAGE as usize]);
     }
 
     #[test]

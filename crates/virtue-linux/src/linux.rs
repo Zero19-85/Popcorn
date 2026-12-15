@@ -346,6 +346,9 @@ pub struct Stats {
     /// measured (programs of at most [`PREFILL_MAX`](crate::jobs::PREFILL_MAX)
     /// bytes), without a fill.
     pub prefilled_pages: u64,
+    /// Fill jobs that reused a pooled buffer set instead of allocating
+    /// (and later freeing, with a TLB shootdown) two 64 KiB runs.
+    pub fill_buffers_reused: u64,
     /// Processes killed by faults or signals.
     pub kills: u64,
     /// System calls redirected to a `SIGSYS` handler (Syscall User Dispatch).
@@ -680,6 +683,9 @@ pub struct Linux<S: UserSpace> {
     pub(crate) next_obj: u64,
     pub(crate) effects: Effects,
     pub(crate) deferred: Deferred<S>,
+    /// Fill buffer sets kept for reuse (at most [`FILL_POOL`](crate::mm::FILL_POOL); emptied
+    /// when no process is left).
+    pub(crate) fill_pool: Vec<crate::mm::FillBufs>,
     /// Backings alive (leak accounting: [`Linux::backing_residue`]).
     pub(crate) tally: crate::mm::Tally,
     /// Whether `execve` installs the read-only pages of small programs at
@@ -759,6 +765,7 @@ impl<S: UserSpace> Linux<S> {
             next_obj: 1,
             effects: Effects::default(),
             deferred: Deferred::default(),
+            fill_pool: Vec::new(),
             tally: crate::mm::Tally::default(),
             prefill: true,
             logs: BTreeMap::new(),

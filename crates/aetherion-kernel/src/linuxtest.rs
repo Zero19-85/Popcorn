@@ -293,11 +293,16 @@ fn big() {
         assert_eq!(prefilled, 0, "selftest: ntbig run {run}: a 128 MiB program was prefilled");
         // Two images of 2048 windows each: a run reads a small part.
         assert!(fills > 0 && fills < 512, "selftest: ntbig run {run}: {fills} fills");
+        // Fills run mostly one after another: most take a pooled buffer set
+        // instead of allocating two 64 KiB runs (freed with a shootdown).
+        let reused = snap.stats.fill_buffers_reused - before.fill_buffers_reused;
+        assert!(reused * 2 >= fills, "selftest: ntbig run {run}: {reused} of {fills} fills reused a buffer set");
         kprintln!(
-            "selftest: big run {}: ntbig big (128 MiB program) exit 0 in {} ms; {} page fills of 64 KiB, none failed, nothing prefilled, no backing left",
+            "selftest: big run {}: ntbig big (128 MiB program) exit 0 in {} ms; {} page fills of 64 KiB, none failed, nothing prefilled, no backing left; {} on pooled fill buffers",
             run,
             (platform::now_ns() - start) / 1_000_000,
-            fills
+            fills,
+            reused
         );
         match run {
             2 => second = Some(usage()),

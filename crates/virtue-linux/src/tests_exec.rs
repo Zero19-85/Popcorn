@@ -529,3 +529,32 @@ fn a_prefilled_program_outlives_a_change_its_fork_refills_and_fails() {
     w.l.reap(pid);
     w.assert_no_leaks();
 }
+
+/// Serial faults reuse one pooled buffer set (no 64 KiB run allocated and
+/// freed, with its TLB shootdown, per fill); the pool goes with the last
+/// process.
+#[test]
+fn fill_buffers_are_pooled_and_released_with_the_last_process() {
+    let mut w = world();
+    put_big(&mut w, "/bin/big");
+    let pid = w.start("/bin/big", &["big"], rw());
+    let mut c = w.ctx[&pid].clone();
+    let at = |i: u64| RO_VA + i * (4 << 20) + 0x10;
+    for i in 0..6 {
+        assert_eq!(w.fault_on(pid, &mut c, 14, 4, at(i)), Step::Resume);
+    }
+    assert_eq!(w.l.stats().file_fills, 6);
+    assert_eq!(w.l.stats().fill_buffers_reused, 5, "one set allocated, then reused");
+    assert_eq!(w.l.fill_pool.len(), 1);
+    for i in 0..6 {
+        assert_eq!(w.peek(pid, at(i), 64), big_bytes(at(i) - RO_VA + RO_OFF, 64), "window {i}");
+    }
+    w.exit(pid, 0);
+    assert_eq!(w.l.fill_pool.len(), 1, "a zombie keeps the pool");
+    w.l.reap(pid);
+    let d = w.l.take_deferred();
+    assert!(w.l.fill_pool.is_empty(), "no process left: the pool is released");
+    assert_eq!(d.fill_bufs.len(), 1);
+    d.run(&mut w.h);
+    w.assert_no_leaks();
+}

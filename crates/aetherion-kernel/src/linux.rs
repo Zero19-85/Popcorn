@@ -851,7 +851,9 @@ pub fn spawn(path: &str, argv: &[&str], envp: &[&str], rights: Rights) -> Result
 /// while waiting) and collect its status.
 pub fn wait(pid: i32) -> Option<ExitStatus> {
     sched::wait_until(|| LINUX.lock().as_ref().is_none_or(|l| l.exit_status(pid).is_some()));
-    LINUX.lock().as_mut()?.reap(pid)
+    // Through `with_linux`: what the reap lets go (the last process takes
+    // the fill buffer pool with it) is released before this returns.
+    with_linux(|l, _| l.reap(pid)).flatten()
 }
 
 /// Boot path: run `/sbin/init` if the volume has one.
