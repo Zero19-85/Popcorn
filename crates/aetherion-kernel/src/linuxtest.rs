@@ -272,6 +272,37 @@ fn faults() {
     kprintln!("selftest: faults third run left every count as the second: zero leaks");
 }
 
+/// A real musl dynamic program: `/bin/musl-dyn` (a std program linked
+/// against musl's `libc.so`) three times. The kernel maps it and its
+/// `PT_INTERP`, the real ld-musl (`/lib/ld-musl-x86_64.so.1`), which
+/// relocates both; the program checks where it was loaded, TLS in nine
+/// threads, a caught panic (libunwind through ld-musl's `dl_iterate_phdr`),
+/// files, a dynamic child, and ld-musl run as the program, mapping
+/// `/bin/musl-dyn` itself the way it maps every shared library. Run 3 must
+/// leave every count as run 2 did.
+fn musl_dynamic() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let pid = linux::spawn("/bin/musl-dyn", &["musl-dyn"], ENV, Rights::READ | Rights::WRITE).expect(
+            "selftest: spawn /bin/musl-dyn (xtask ships it only with musl's libc.so on the host: musl-dev or MUSL_LIB)",
+        );
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: musl-dyn run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: musl-dyn residue");
+        assert_eq!(snap.backings, 0, "selftest: musl-dyn left a file backing open");
+        kprintln!("selftest: musl-dyn run {run}: /bin/musl-dyn through /lib/ld-musl-x86_64.so.1 exit 0");
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: musl-dyn resources leaked between runs");
+    kprintln!("selftest: musl-dyn third run left every count as the second: zero leaks");
+}
+
 /// Demand-paged programs (#21): `/bin/ntbig big` three times. A 128 MiB
 /// static program (twice the old load limit) is measured whole at execve,
 /// then filled page by page: Ring-3 loads at its end, a `write(2)` from
@@ -372,6 +403,7 @@ pub fn run() {
     cputime();
     scope();
     faults();
+    musl_dynamic();
     big();
     kprintln!("selftest: linux OK");
 }

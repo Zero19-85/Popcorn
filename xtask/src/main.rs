@@ -36,7 +36,9 @@ commands:
   test           run host unit tests (descriptor encodings, ring buffer, memory map)
   selftest [N..] boot each self-test in QEMU and check dump + exit code
                  (default: all; `cargo xtask selftest --list` shows cases)
-  disk [PATH]    build user/linux-test (x86_64-unknown-linux-musl) and write a
+  disk [PATH]    build user/linux-test, user/nt-test and user/musl-dyn
+                 (x86_64-unknown-linux-musl; musl-dyn needs the host's musl
+                 libc.so: musl-dev or MUSL_LIB) and write a
                  AetherionFS image with /sbin/init, /bin/sh, /etc/rc (default
                  target/aetherion/linux.img)
   usb-image [PATH]
@@ -1113,6 +1115,15 @@ const LINUX_EXPECT: &[&str] = &[
     "selftest: faults run 3: nt-test faults exit 0, 10 fault signals delivered to handlers, 2 children killed by SIGSEGV",
     "cannot resume at rip 0x800000000000: killed by signal 11",
     "selftest: faults third run left every count as the second: zero leaks",
+    "musl-dyn: loaded  ok   program at 0x555555550000, ld-musl at 0x7f0000000000",
+    "musl-dyn: tls     ok   main + 8 threads, each from the initialiser on its own",
+    "musl-dyn: unwind  ok   panic caught by catch_unwind (libunwind via dl_iterate_phdr)",
+    "musl-dyn: files   ok",
+    "musl-dyn: spawn   ok   /bin/musl-dyn child exit 0 (TLS + unwinding; code at 0x5555",
+    "musl-dyn: ld-musl ok   /lib/ld-musl-x86_64.so.1 /bin/musl-dyn child exit 0 (TLS + unwinding; ld-musl mapped the program at ",
+    "musl-dyn: all 6 checks passed",
+    "selftest: musl-dyn run 3: /bin/musl-dyn through /lib/ld-musl-x86_64.so.1 exit 0",
+    "selftest: musl-dyn third run left every count as the second: zero leaks",
     "nt-test: big: 128 MiB program, marker + 16 samples read, write(2) from unfilled pages, VmRSS ",
     "selftest: big run 3: ntbig big (128 MiB program) exit 0 in ",
     "page fills of 64 KiB, none failed, nothing prefilled, no backing left; ",
@@ -1130,6 +1141,7 @@ const LINUX_REBOOT_EXPECT: &[&str] = &[
     "lxtest-cputime: spun ",
     "selftest: scope third run left every count as the second: zero leaks",
     "selftest: faults third run left every count as the second: zero leaks",
+    "selftest: musl-dyn third run left every count as the second: zero leaks",
     "selftest: big third run left every count as the second: zero leaks",
     "selftest: linux OK",
     BOOT_COMPLETE,

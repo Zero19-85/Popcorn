@@ -1,0 +1,28 @@
+[package]
+name = "musl-dyn"
+version = "0.1.0"
+edition = "2024"
+authors = ["The Aetherion Project Developers"]
+repository = "https://github.com/ZeroAetherion/Aetherion"
+# User-space code: see user/LICENSE-MIT, user/LICENSE-APACHE and LICENSING.md.
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Aetherion real-musl dynamic loading test: a std program linked against musl's libc.so, started through ld-musl (x86_64-unknown-linux-musl, dynamic PIE)"
+
+# Not part of the kernel workspace: an ordinary Linux program, built by
+# `cargo xtask` as a *dynamic* PIE against the host's musl libc.so
+# (`-C target-feature=-crt-static`, `-Z build-std` with LLVM's libunwind, so
+# it needs nothing but libc.so) and stored on AetherionFS as /bin/musl-dyn,
+# with that libc.so as its interpreter /lib/ld-musl-x86_64.so.1.
+[workspace]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 2
+codegen-units = 1
+# Panics unwind (the default): catch_unwind walks the loaded objects
+# through dl_iterate_phdr, which ld-musl answers.

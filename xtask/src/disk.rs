@@ -8,8 +8,10 @@
 //! test) and, built with its `big` feature, as `/bin/ntbig` (a 128 MiB
 //! program for demand-paged loading; its blob dedups to a few extents), the
 //! hand-assembled dynamic pair `/bin/pie` + its interpreter
-//! `/lib/ld-aetherion-x86_64.so.1` (`dynelf.rs`), plus `/etc/rc`, `/etc/motd`
-//! and empty `/tmp`, `/var`.
+//! `/lib/ld-aetherion-x86_64.so.1` (`dynelf.rs`), the real-musl dynamic
+//! program `user/musl-dyn` as `/bin/musl-dyn` with the host's musl `libc.so`
+//! as its interpreter `/lib/ld-musl-x86_64.so.1` (see [`build_musl_dyn`]),
+//! plus `/etc/rc`, `/etc/motd` and empty `/tmp`, `/var`.
 
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
@@ -25,6 +27,12 @@ pub const USER_TARGET: &str = "x86_64-unknown-linux-musl";
 pub const USER_CRATE: &str = "user/linux-test";
 /// The Windows-primitives test program's crate.
 pub const NT_CRATE: &str = "user/nt-test";
+/// The real-musl dynamic test program's crate.
+pub const MUSL_CRATE: &str = "user/musl-dyn";
+/// musl's dynamic loader in the image: the `PT_INTERP` `/bin/musl-dyn` names.
+pub const MUSL_LOADER: &str = "/lib/ld-musl-x86_64.so.1";
+/// The dynamic program in the image.
+pub const MUSL_PROGRAM: &str = "/bin/musl-dyn";
 
 /// The script `/sbin/init` runs.
 pub const RC: &str = "\
@@ -150,6 +158,90 @@ fn build_variant(krate: &str, bin: &str, target_dir: &str, args: &[&str], envs: 
     Ok(bin)
 }
 
+/// musl's `libc.so` on the host (musl's shared libc *is* its dynamic loader):
+/// in `MUSL_LIB` (a directory) if set, else where Debian/Ubuntu (`musl-dev`),
+/// Arch (`musl`) or a source build put it.
+pub fn musl_libc() -> Result<PathBuf> {
+    let dirs: Vec<PathBuf> = match std::env::var_os("MUSL_LIB") {
+        Some(d) => vec![d.into()],
+        None => ["/usr/lib/x86_64-linux-musl", "/usr/lib/musl/lib", "/usr/local/musl/lib"].map(PathBuf::from).to_vec(),
+    };
+    dirs.iter().map(|d| d.join("libc.so")).find(|p| p.is_file()).ok_or_else(|| {
+        format!(
+            "musl's libc.so not found in {dirs:?} ({MUSL_PROGRAM} links against it and the image ships it as \
+             {MUSL_LOADER}): install musl-dev (Ubuntu/Debian: `sudo apt install musl-dev`) or set MUSL_LIB to the \
+             directory holding libc.so"
+        )
+    })
+}
+
+/// An ELF64 x86-64 file's type (`e_type`) and the contents of its `PT_INTERP`.
+fn elf_kind(data: &[u8]) -> Option<(u16, Option<Vec<u8>>)> {
+    if data.len() < 64 || &data[..4] != b"\x7fELF" || data[4] != 2 || u16::from_le_bytes([data[18], data[19]]) != 62 {
+        return None;
+    }
+    let rd64 = |o: usize| Some(u64::from_le_bytes(data.get(o..o + 8)?.try_into().ok()?));
+    let phoff = rd64(32)? as usize;
+    let phnum = usize::from(u16::from_le_bytes([data[56], data[57]]));
+    let mut interp = None;
+    for i in 0..phnum {
+        let ph = phoff + i * 56;
+        if u32::from_le_bytes(data.get(ph..ph + 4)?.try_into().ok()?) == 3 {
+            let (off, len) = (rd64(ph + 8)? as usize, rd64(ph + 32)? as usize);
+            interp = Some(data.get(off..off + len)?.to_vec());
+        }
+    }
+    Some((u16::from_le_bytes([data[16], data[17]]), interp))
+}
+
+/// Build `/bin/musl-dyn`: a std program dynamically linked against the
+/// host's musl `libc.so` (`-crt-static`; Rust's self-contained musl start
+/// files; `PT_INTERP` = [`MUSL_LOADER`]). std is rebuilt with LLVM's
+/// libunwind linked in (`-Z build-std-features=llvm-libunwind`): Rust's
+/// dynamic musl std would otherwise need a musl `libgcc_s`, which
+/// distributions do not ship. Returns the program and the loader's bytes.
+pub fn build_musl_dyn() -> Result<(Vec<u8>, Vec<u8>)> {
+    let libc = musl_libc()?;
+    let libdir = libc.parent().ok_or("libc.so has no directory")?.to_str().ok_or("non-UTF-8 MUSL_LIB")?;
+    let target_dir = root().join("target").join("user-dyn");
+    // Encoded (0x1f-separated) so a MUSL_LIB with spaces stays one argument.
+    let flags = [
+        "-C",
+        "target-feature=-crt-static",
+        "-C",
+        "link-self-contained=yes",
+        "-L",
+        &format!("native={libdir}"),
+        "-C",
+        &format!("link-arg=-Wl,--dynamic-linker={MUSL_LOADER}"),
+    ]
+    .join("\x1f");
+    let mut cmd = cargo();
+    cmd.current_dir(root().join(MUSL_CRATE))
+        .args(["build", "--release", "--target", USER_TARGET, "--target-dir"])
+        .arg(&target_dir)
+        // Naming features replaces std's defaults: keep `panic-unwind`, or
+        // std would take panic_unwind (and a second core) from the sysroot.
+        .args(["-Z", "build-std=std,panic_unwind", "-Z", "build-std-features=llvm-libunwind,panic-unwind"])
+        .env_remove("RUSTFLAGS")
+        .env("CARGO_ENCODED_RUSTFLAGS", flags)
+        .env_remove("CARGO_BUILD_TARGET");
+    status(&mut cmd).map_err(|e| format!("{e} (building {MUSL_CRATE} against {})", libc.display()))?;
+    let bin = target_dir.join(USER_TARGET).join("release").join("musl-dyn");
+    let program = fs::read(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    let loader = fs::read(&libc).map_err(|e| format!("{}: {e}", libc.display()))?;
+    let want = [MUSL_LOADER.as_bytes(), b"\0"].concat();
+    match elf_kind(&program) {
+        Some((3, Some(i))) if i == want => {}
+        k => return Err(format!("{} is not a PIE with PT_INTERP {MUSL_LOADER}: {k:?}", bin.display())),
+    }
+    match elf_kind(&loader) {
+        Some((3, None)) => {}
+        k => return Err(format!("{} is not an ET_DYN loader without PT_INTERP: {k:?}", libc.display())),
+    }
+    Ok((program, loader))
+}
+
 /// Write a fresh `mib`-MiB image at `img` holding the Linux userland.
 pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     let bin = build_user()?;
@@ -161,6 +253,7 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     if big.len() < NTBIG_BLOB {
         return Err(format!("{}: {} bytes, the blob was optimised away", big_bin.display(), big.len()));
     }
+    let (musl_dyn, ld_musl) = build_musl_dyn()?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -187,20 +280,46 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     fs.write_file(crate::dynelf::INTERP_PATH, &crate::dynelf::interpreter())
         .map_err(|e| fail(crate::dynelf::INTERP_PATH, e))?;
     fs.write_file(crate::dynelf::PIE_PATH, &crate::dynelf::pie()).map_err(|e| fail(crate::dynelf::PIE_PATH, e))?;
+    // A real musl dynamic program and musl's loader.
+    fs.write_file(MUSL_LOADER, &ld_musl).map_err(|e| fail(MUSL_LOADER, e))?;
+    fs.write_file(MUSL_PROGRAM, &musl_dyn).map_err(|e| fail(MUSL_PROGRAM, e))?;
     fs.write_file("/etc/rc", RC.as_bytes()).map_err(|e| fail("/etc/rc", e))?;
     fs.write_file("/etc/motd", MOTD.as_bytes()).map_err(|e| fail("/etc/motd", e))?;
     fs.commit().map_err(|e| fail("commit", e))?;
     let info = fs.info();
     fs.unmount().map_err(|e| fail("unmount", e))?;
     println!(
-        "xtask: disk   {} ({} MiB AetherionFS, {} of {} blocks used; /bin/lxtest = /sbin/init = /bin/sh, {} KiB; /bin/nt-test {} KiB; /bin/ntbig {} MiB)",
+        "xtask: disk   {} ({} MiB AetherionFS, {} of {} blocks used; /bin/lxtest = /sbin/init = /bin/sh, {} KiB; /bin/nt-test {} KiB; /bin/ntbig {} MiB; {MUSL_PROGRAM} {} KiB + {MUSL_LOADER} {} KiB)",
         img.display(),
         mib,
         info.used_blocks,
         info.total_blocks,
         program.len() / 1024,
         nt.len() / 1024,
-        big.len() >> 20
+        big.len() >> 20,
+        musl_dyn.len() / 1024,
+        ld_musl.len() / 1024
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elf_kind;
+
+    #[test]
+    fn elf_kind_reads_type_and_interpreter() {
+        // The hand-assembled pair: a PIE naming its interpreter, and an
+        // ET_DYN interpreter without one (what ld-musl must look like).
+        let pie = crate::dynelf::pie();
+        let want = [crate::dynelf::INTERP_PATH.as_bytes(), b"\0"].concat();
+        assert_eq!(elf_kind(&pie), Some((3, Some(want))));
+        assert_eq!(elf_kind(&crate::dynelf::interpreter()), Some((3, None)));
+        // Not ELF64 x86-64, or truncated program headers.
+        assert_eq!(elf_kind(b"\x7fELF"), None);
+        let mut i386 = pie.clone();
+        i386[18] = 3;
+        assert_eq!(elf_kind(&i386), None);
+        assert_eq!(elf_kind(&pie[..80]), None);
+    }
 }

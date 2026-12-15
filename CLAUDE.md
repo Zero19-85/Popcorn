@@ -947,6 +947,10 @@ user/linux-test         static musl multi-call test program (init, sh, setsid, f
                         Ctrl+C / Ctrl+D checks alone, for the hub self-test) and `lxtest reboot`; also depends on
                         rustix (already drm's dependency) for safe sendmsg/recvmsg ancillary data, memfd
                         seals, renameat2, epoll, termios, reboot
+user/musl-dyn           real-musl dynamic loading test (safe std Rust, no dependencies): a dynamic PIE linked
+                        against the host's musl libc.so (`-crt-static`, `-Z build-std` with LLVM libunwind so
+                        nothing but libc.so is needed), run through the real ld-musl; checks its load addresses,
+                        TLS in 9 threads, catch_unwind, files, a dynamic child, and ld-musl run as the program
 user/nt-test            static musl Ring-3 test of the Windows primitives (ntsync stress, SUD -> SIGSYS ->
                         rt_sigreturn, per-thread GS TEBs, block + GPU lanes, `adapt DIR`: native Win32 fast
                         paths + a game loop calling a missing XInput symbol, `shared`: MAP_SHARED file +
@@ -963,7 +967,9 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         (src/sys.rs only, see rule 1); no dependencies
 xtask                   host build runner (std + workspace cherub-fs, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test (and nt-test `--features big` with its 128 MiB
-                        periodic blob, target/user-big) for x86_64-unknown-linux-musl and writes
+                        periodic blob, target/user-big) for x86_64-unknown-linux-musl, user/musl-dyn as a
+                        dynamic PIE against the host's musl libc.so (target/user-dyn; `musl_libc`: MUSL_LIB or
+                        the distribution's path, shipped as /lib/ld-musl-x86_64.so.1), and writes
                         AetherionFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust,
                         optionally with the `SOVLOGS` log partition (preallocated record files), and reads
                         its records back (`log_records`) (host-tested, including an independent FAT reader);
@@ -1001,9 +1007,10 @@ cargo xtask run --selftest ud  # one self-test build interactively (adds isa-deb
 cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland: boots /sbin/init
                                # (namespace 2 = a 16 MiB lane.img served to /dev/nvme-lane, namespace 3 =
                                # a 16 MiB kv.img, the KV cold tier: with a GPU attached, kv + accel start)
-cargo xtask disk [PATH]        # build user/linux-test + user/nt-test, write target/aetherion/linux.img
+cargo xtask disk [PATH]        # build user/linux-test + user/nt-test + user/musl-dyn, write target/aetherion/linux.img
                                # (AetherionFS: /bin/lxtest = /sbin/init = /bin/sh, /bin/nt-test, /bin/ntbig
-                               # (128 MiB, a few deduplicated extents), /etc/rc, /etc/motd, /tmp, /var)
+                               # (128 MiB, a few deduplicated extents), /bin/musl-dyn + /lib/ld-musl-x86_64.so.1
+                               # (the host's musl libc.so), /etc/rc, /etc/motd, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
                                # AetherionFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
@@ -1089,7 +1096,10 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # snapshot or bus state left; `nt-test faults` 3 runs (10 fault signals
                                # handled each, two children killed by SIGSEGV: a fault inside the handler
                                # and an rt_sigreturn to 2^47 (never entered), the top user page refused
-                               # to mmap, the third leaving every count as the second); `ntbig big`
+                               # to mmap, the third leaving every count as the second); `/bin/musl-dyn`
+                               # 3 runs through the real ld-musl (load addresses, TLS in 9 threads,
+                               # catch_unwind, files, a dynamic child, ld-musl as the program mapping it
+                               # itself; the third leaving every count as the second); `ntbig big`
                                # 3 runs: a 128 MiB program paged in on demand (marker + samples, write(2)
                                # from unfilled pages, VmRSS far below its size, a forked child refilling,
                                # ETXTBSY, an exec of itself; fewer than 512 fills, at least half on pooled
@@ -1339,8 +1349,15 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   (the interpreter's base, 0 without one), AT_ENTRY (the program's entry; execution starts at the
   interpreter's), AT_PAGESZ and AT_RANDOM. Relocation is the interpreter's job: the kernel never
   writes into a loaded image. The image ships `/bin/pie` + `/lib/ld-aetherion-x86_64.so.1`
-  (hand-assembled in `xtask/src/dynelf.rs`; the same pair runs on a host Linux kernel); real
-  ld-musl is not tested yet.
+  (hand-assembled in `xtask/src/dynelf.rs`; the same pair runs on a host Linux kernel) and a **real
+  musl dynamic program**: `/bin/musl-dyn` (`user/musl-dyn`, safe std Rust linked against the host's
+  musl `libc.so`, `DT_NEEDED libc.so`) with that `libc.so` as `/lib/ld-musl-x86_64.so.1`. The
+  linux self-test runs it three times: loaded at `DYN_BASE` / `INTERP_BASE`, TLS in nine threads, a
+  `catch_unwind` (LLVM libunwind through ld-musl's `dl_iterate_phdr`), files, a dynamic child, and
+  **ld-musl run as the program** (`/lib/ld-musl-x86_64.so.1 /bin/musl-dyn child`: the kernel maps
+  only the loader, which `mmap`s the program's segments itself, as it loads every shared library).
+  ld-musl's startup `membarrier(REGISTER_PRIVATE_EXPEDITED)` gets `ENOSYS` (logged; musl ignores
+  it and would emulate `PRIVATE_EXPEDITED` with signals for `dlopen`'s dynamic TLS).
   The personality's user half ends at `elf::USER_TOP` = 2^47 - 4096 (Linux's `TASK_SIZE_MAX`, the
   frame's reserved top page; the stack top `mm::STACK_TOP` is the same): a fixed `mmap` or an
   `mprotect` reaching it -> `ENOMEM`, a hint there lands below, `ARCH_SET_FS/GS` at or above it ->
@@ -1932,6 +1949,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
 
 ## Dev environment (current)
 Ubuntu 26.04 on WSL2 · QEMU 10.2 · OVMF at `/usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd`
-· xorriso 1.5.6 · Limine 8.7.0. If `/dev/kvm` is not accessible xtask falls back to
+· xorriso 1.5.6 · Limine 8.7.0 · musl-dev 1.2.5 (`/usr/lib/x86_64-linux-musl/libc.so`: every Linux
+image ships it as ld-musl for `/bin/musl-dyn`; `sudo apt install musl-dev`, or point `MUSL_LIB` at a
+directory holding a musl `libc.so`). If `/dev/kvm` is not accessible xtask falls back to
 TCG (`-cpu max`); fix with `sudo usermod -aG kvm $USER` then `wsl --shutdown`.
-Overrides: `LIMINE_DIR`, `OVMF_CODE`, `OVMF_VARS`, `QEMU`.
+Overrides: `LIMINE_DIR`, `OVMF_CODE`, `OVMF_VARS`, `QEMU`, `MUSL_LIB`.

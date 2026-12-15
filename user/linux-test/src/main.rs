@@ -763,7 +763,10 @@ fn t_wake_op() -> Outcome {
     }
     let want = (hammered + ADDS) ^ if XORS % 2 == 1 { 1 << 31 } else { 0 };
     let got = WORD.load(Ordering::Relaxed);
-    check!(got == want, "word {got:#x}, want {want:#x}: an update was lost ({hammered} increments, {ADDS} adds, {XORS} xors)");
+    check!(
+        got == want,
+        "word {got:#x}, want {want:#x}: an update was lost ({hammered} increments, {ADDS} adds, {XORS} xors)"
+    );
     check!(seen_moving > 0, "the other threads never ran during the wake-ops");
     // The comparison decides whether the second word's waiter is woken.
     static FLAG: AtomicU32 = AtomicU32::new(0);
