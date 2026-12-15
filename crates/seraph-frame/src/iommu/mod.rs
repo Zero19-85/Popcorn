@@ -23,7 +23,14 @@
 //! released while a device can still reach them; the handle is dropped only
 //! after the unmap's IOTLB invalidation completed.
 //!
-//! Interrupt remapping is not enabled: MSIs pass through untranslated.
+//! **Interrupt remapping (AMD-Vi).** When the IVRS lists an I/O APIC for a
+//! unit (Linux's condition), every device's interrupts are target-aborted by
+//! default, and an MSI / MSI-X message is valid only through an entry the
+//! frame wrote into that device's own remapping table ([`remap_irq`], called
+//! by `pci::enable_msi` / `enable_msix`): a device cannot raise another
+//! vector, CPU or delivery mode (NMI, INIT, ExtINT) by writing into the MSI
+//! window. Legacy 32-bit entries, xAPIC destinations (APIC IDs up to 255).
+//! VT-d interrupt remapping is not enabled: MSIs pass through untranslated.
 
 mod amdvi;
 mod vtd;
@@ -90,6 +97,9 @@ pub enum IommuError {
     /// another attached device's alias is this device: requests with one
     /// ID cannot be told apart, so they cannot be in different domains.
     AliasInUse,
+    /// The interrupt source has no entry in a remapping table (MSI-X
+    /// entries beyond the table's 511th).
+    BadIrqIndex,
 }
 
 /// One remapping unit as the frame sees it.
@@ -112,6 +122,8 @@ pub struct UnitInfo {
     pub ecap: u64,
     /// Default-deny translation is active.
     pub enforcing: bool,
+    /// Interrupts are remapped (AMD-Vi: every other device's aborted).
+    pub interrupt_remap: bool,
     /// Why enabling failed, if it did.
     pub error: Option<IommuError>,
 }
@@ -144,6 +156,8 @@ struct Slot {
     scopes: Vec<u16>,
     /// AMD-Vi: IVRS DMA aliases (requests of these devices carry `to`).
     aliases: Vec<Alias>,
+    /// AMD-Vi: I/O APICs the IVRS lists for the unit (special entries).
+    ioapics: usize,
     engine: Option<Engine>,
 }
 
@@ -189,7 +203,18 @@ fn le64(b: &[u8], o: usize) -> Option<u64> {
 }
 
 fn unit(kind: Kind, base: u64, segment: u16, covers_all: bool) -> UnitInfo {
-    UnitInfo { kind, base, segment, covers_all, version: 0, cap: 0, ecap: 0, enforcing: false, error: None }
+    UnitInfo {
+        kind,
+        base,
+        segment,
+        covers_all,
+        version: 0,
+        cap: 0,
+        ecap: 0,
+        enforcing: false,
+        interrupt_remap: false,
+        error: None,
+    }
 }
 
 /// DRHD units from the DMAR copy: (info, single-hop scope BDFs).
@@ -220,6 +245,7 @@ fn discover_vtd(b: &[u8]) -> Vec<Slot> {
                 info: unit(Kind::IntelVtd, base, segment, b[off + 4] & 1 != 0),
                 scopes,
                 aliases: Vec::new(),
+                ioapics: 0,
                 engine: None,
             });
         }
@@ -246,6 +272,7 @@ fn discover_amd(b: &[u8]) -> Vec<Slot> {
                         info: unit(Kind::AmdVi, base, segment, true),
                         scopes: Vec::new(),
                         aliases: Vec::new(),
+                        ioapics: 0,
                         engine: None,
                     });
                     out.len() - 1
@@ -255,11 +282,14 @@ fn discover_amd(b: &[u8]) -> Vec<Slot> {
             // header. Several IVHD types describe one unit: merge.
             let head = if typ == 0x10 { 24 } else { 40 };
             if len > head {
-                for a in ivhd_aliases(&b[off + head..off + len]) {
+                let (aliases, ioapics) = ivhd_entries(&b[off + head..off + len]);
+                for a in aliases {
                     if !out[i].aliases.contains(&a) {
                         out[i].aliases.push(a);
                     }
                 }
+                // The unit's IVHD types repeat the same entries: keep the most.
+                out[i].ioapics = out[i].ioapics.max(ioapics);
             }
         }
         off += len;
@@ -267,12 +297,14 @@ fn discover_amd(b: &[u8]) -> Vec<Slot> {
     out
 }
 
-/// The alias entries of one IVHD block's device entries (the walk of
+/// The alias entries and the number of I/O APIC special entries (type 0x48,
+/// variety 1) of one IVHD block's device entries (the walk of
 /// `seraph_hal::acpi`'s IVRS parser: 4- and 8-byte entries, the variable
 /// ACPI-HID entry; a reserved variable-length entry or a truncated one ends
 /// it).
-fn ivhd_aliases(mut e: &[u8]) -> Vec<Alias> {
+fn ivhd_entries(mut e: &[u8]) -> (Vec<Alias>, usize) {
     let mut out = Vec::new();
+    let mut ioapics = 0;
     // Range start: (first device, alias for alias ranges).
     let mut start: Option<(u16, Option<u16>)> = None;
     while let Some(&kind) = e.first() {
@@ -293,6 +325,7 @@ fn ivhd_aliases(mut e: &[u8]) -> Vec<Alias> {
             }
             3 | 0x47 => start = Some((id, None)),
             0x43 => start = Some((id, le16(e, 5))),
+            0x48 if e[7] == 1 => ioapics += 1,
             4 => {
                 if let Some((first, Some(to))) = start.take()
                     && id >= first
@@ -304,7 +337,7 @@ fn ivhd_aliases(mut e: &[u8]) -> Vec<Alias> {
         }
         e = &e[len..];
     }
-    out
+    (out, ioapics)
 }
 
 /// The DMA alias of `addr` on the units that serve it (AMD-Vi only; never
@@ -365,9 +398,10 @@ pub fn enable() -> Result<Vec<UnitInfo>, IommuError> {
                     max_id = max_id.min(((1u32 << (4 + 2 * (cap & 7))) - 1).min(u32::from(u16::MAX)) as u16);
                     Engine::Vtd(u)
                 }),
-                Kind::AmdVi => amdvi::Unit::enable(slot.info.base).map(|u| {
+                Kind::AmdVi => amdvi::Unit::enable(slot.info.base, slot.ioapics > 0).map(|u| {
                     slot.info.version = 0;
                     slot.info.cap = u.efr();
+                    slot.info.interrupt_remap = u.remaps_interrupts();
                     Engine::Amd(u)
                 }),
             };
@@ -435,6 +469,124 @@ pub fn drain_faults() -> Vec<Fault> {
 /// Faults drained so far.
 pub fn faults_seen() -> u64 {
     STATE.lock().faults
+}
+
+/// What raises an interrupt: a function's MSI, or one of its MSI-X entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IrqSource {
+    Msi,
+    Msix(u16),
+}
+
+impl IrqSource {
+    /// The remapping-table entry: MSI uses 0, MSI-X entry `n` uses `n + 1`.
+    fn index(self) -> Result<u16, IommuError> {
+        match self {
+            IrqSource::Msi => Ok(0),
+            IrqSource::Msix(n) if n < amdvi::IRTE_COUNT - 1 => Ok(n + 1),
+            IrqSource::Msix(_) => Err(IommuError::BadIrqIndex),
+        }
+    }
+}
+
+/// The MSI address every remapped message carries (destination 0, physical:
+/// the remapping entry decides; the address's own destination is ignored).
+const MSI_REMAPPED_ADDRESS: u64 = 0xfee0_0000;
+
+/// Units remapping `addr`'s interrupts.
+fn remapping(st: &State, addr: PciAddress) -> Vec<usize> {
+    covering(st, addr)
+        .into_iter()
+        .filter(|&i| matches!(&st.units[i].engine, Some(Engine::Amd(u)) if u.remaps_interrupts()))
+        .collect()
+}
+
+/// Point `source` of `addr` at `vector` on the CPU with xAPIC ID `apic_id`
+/// in the device's remapping table(s), and return the MSI message (address,
+/// data) the device must send for it; `Ok(None)` when no unit remaps the
+/// device's interrupts (compose a plain message). The entry is live, and
+/// every cached copy dropped, before this returns.
+pub(crate) fn remap_irq(
+    addr: PciAddress,
+    source: IrqSource,
+    apic_id: u32,
+    vector: u8,
+) -> Result<Option<(u64, u32)>, IommuError> {
+    let index = source.index()?;
+    let apic = u8::try_from(apic_id).map_err(|_| IommuError::Unsupported("x2APIC destination (XTSup = 0)"))?;
+    let mut st = STATE.lock();
+    let units = remapping(&st, addr);
+    if units.is_empty() {
+        return Ok(None);
+    }
+    let requester = alias_of(&st, addr).unwrap_or(addr.bdf());
+    for &i in &units {
+        if let Some(Engine::Amd(u)) = &mut st.units[i].engine {
+            u.set_irte(addr.bdf(), requester, index, amdvi::irte(apic, vector))?;
+        }
+    }
+    // Data bits 10:0 index the table (512 entries: bits 10:9 stay clear, so
+    // the delivery mode reads fixed or lowest priority, the two remapped).
+    Ok(Some((MSI_REMAPPED_ADDRESS, u32::from(index))))
+}
+
+/// Invalidate `source`'s remapping entry (the device must no longer send
+/// it: MSI disabled or the MSI-X entry masked). A device's last entry takes
+/// its table away: its interrupts are aborted again.
+pub(crate) fn unmap_irq(addr: PciAddress, source: IrqSource) -> Result<(), IommuError> {
+    let index = source.index()?;
+    let mut st = STATE.lock();
+    let requester = alias_of(&st, addr).unwrap_or(addr.bdf());
+    for i in remapping(&st, addr) {
+        if let Some(Engine::Amd(u)) = &mut st.units[i].engine {
+            u.clear_irte(addr.bdf(), requester, index)?;
+        }
+    }
+    Ok(())
+}
+
+/// Interrupt-remapping state, summed over the units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemapStats {
+    /// Units remapping interrupts.
+    pub units: usize,
+    /// Remapping tables (one per device with a live MSI / MSI-X entry).
+    pub tables: usize,
+    /// Live remapping entries.
+    pub entries: usize,
+    /// Interrupt-table invalidations completed.
+    pub invalidations: u64,
+}
+
+/// Interrupt-remapping state.
+pub fn remap_stats() -> RemapStats {
+    let st = STATE.lock();
+    let mut out = RemapStats::default();
+    for slot in &st.units {
+        if let Some(Engine::Amd(u)) = &slot.engine
+            && u.remaps_interrupts()
+        {
+            let c = u.ir_counts();
+            out.units += 1;
+            out.tables += c.tables;
+            out.entries += c.entries;
+            out.invalidations += c.invalidations;
+        }
+    }
+    out
+}
+
+/// Live remapping entries of `addr` (0 when its interrupts are aborted or
+/// not remapped).
+pub fn remap_entries(addr: PciAddress) -> usize {
+    let st = STATE.lock();
+    remapping(&st, addr)
+        .into_iter()
+        .map(|i| match &st.units[i].engine {
+            Some(Engine::Amd(u)) => u.ir_entries_of(addr.bdf()),
+            _ => 0,
+        })
+        .sum()
 }
 
 fn alloc_zeroed(size: PageSize) -> Result<PhysFrame, IommuError> {
@@ -972,7 +1124,7 @@ mod tests {
             3, 0x00, 0x05, 0, 4, 0xff, 0x05, 0, // plain range (no alias)
             0xf0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0xaa,
             0xbb, // ACPI HID, 2 bytes UID
-            0x48, 0, 0, 0, 0xa0, 0, 0, 0, // special (IOAPIC)
+            0x48, 0, 0, 0, 0xa0, 0, 0, 0, // special (variety 0: neither IOAPIC nor HPET)
             0x42, 0x10, 0x06, 0, 0, 0x10, 0x06, 0, // aliased to itself: ignored by lookups
             0xff, 0, 0, 0, // reserved variable-length entry: the walk ends
             0x42, 0x08, 0x07, 0, 0, 0x00, 0x08, 0,
@@ -991,6 +1143,7 @@ mod tests {
             ],
             "merged across the unit's IVHD types, the walk stopping at a reserved entry"
         );
+        assert_eq!(units[0].ioapics, 0, "no I/O APIC special entry: interrupts stay untranslated");
         // The lookup the attach path uses.
         let st = State {
             units: units
@@ -1016,6 +1169,17 @@ mod tests {
         assert_eq!(alias_of(&st, a(6, 2, 0)), None, "self-alias");
         assert_eq!(alias_of(&st, a(7, 1, 0)), None, "after the reserved entry");
         assert_eq!(alias_of(&st, PciAddress::new(1, 1, 1, 0).unwrap()), None, "other segment");
+    }
+
+    #[test]
+    fn interrupt_remapping_encodings() {
+        // Legacy IRTE: RemapEn | dest 15:8 | vector 23:16, fixed + physical.
+        assert_eq!(amdvi::irte(0x03, 0x41), 0x0041_0301);
+        assert_eq!(amdvi::irte(0xff, 0xef), 0x00ef_ff01);
+        assert_eq!(IrqSource::Msi.index(), Ok(0));
+        assert_eq!(IrqSource::Msix(0).index(), Ok(1));
+        assert_eq!(IrqSource::Msix(510).index(), Ok(511));
+        assert_eq!(IrqSource::Msix(511).index(), Err(IommuError::BadIrqIndex));
     }
 
     #[test]
@@ -1047,6 +1211,7 @@ mod tests {
         let units = discover_amd(&b);
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].aliases, [Alias { start: 0xff00, end: 0xffff, to: 0x00a5 }]);
+        assert_eq!(units[0].ioapics, 2, "IOAPICs 32 and 33 (the HPET entry is not one): interrupts get remapped");
         let mut st = State {
             units,
             attached: Vec::new(),

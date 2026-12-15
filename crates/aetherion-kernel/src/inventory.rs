@@ -240,11 +240,16 @@ fn fault_lines() {
     }
 }
 
+/// `, interrupts remapped` when an IOMMU remaps MSIs (AMD-Vi).
+fn remap_note() -> &'static str {
+    if seraph_frame::iommu::remap_stats().units > 0 { ", interrupts remapped" } else { "" }
+}
+
 fn security_lines() {
     let iommu = match platform::firewall() {
         Firewall::Unavailable => "\x1b[91munavailable\x1b[0m (no DMAR/IVRS: no device may master the bus)".into(),
-        f @ Firewall::Enforcing { .. } => alloc::format!("\x1b[92m{}\x1b[0m", f),
-        f => alloc::format!("\x1b[93m{}\x1b[0m", f),
+        f @ Firewall::Enforcing { .. } => alloc::format!("\x1b[92m{}\x1b[0m{}", f, remap_note()),
+        f => alloc::format!("\x1b[93m{}\x1b[0m{}", f, remap_note()),
     };
     let tpm = match attest::tpm_status() {
         TpmStatus::Active(i) => alloc::format!("\x1b[92mTPM 2.0 ({:?}) active\x1b[0m, PCRs mirrored", i),

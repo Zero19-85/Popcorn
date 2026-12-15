@@ -389,7 +389,11 @@ pub fn init_iommu() {
                         u.ecap
                     )
                 }
-                None => alloc::format!(", efr {:#x}", u.cap),
+                None if u.interrupt_remap => alloc::format!(
+                    ", efr {:#x}, interrupt remapping on (32-bit xAPIC entries; every other device's interrupts aborted)",
+                    u.cap
+                ),
+                None => alloc::format!(", efr {:#x}, interrupt remapping off (no I/O APIC in the IVRS)", u.cap),
             }
         );
     }

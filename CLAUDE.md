@@ -217,7 +217,23 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   invalidation (every IOVA checked first; unmap clears every entry, invalidates once, and only
   then drops the handles, all of them kept if the invalidation fails). `DmaSpace::map_shared` /
   `unmap_shared` use them: per-page invalidation made a 1 MiB window cost 256 invalidations.
-  Interrupt remapping is not enabled yet (MSIs pass through untranslated).
+  **Interrupt remapping (AMD-Vi; VT-d not yet):** on when the unit's IVRS IVHD lists an I/O APIC
+  (special entry 0x48, variety 1: Linux's test; QEMU emits one only with `intremap=on`, and a
+  DTE with IV set on a QEMU unit without it blocks every MSI). Then every DTE's interrupt
+  quadword starts as **abort** (IV, IntCtl 00; INIT/EINT/NMI/LINT0/LINT1 pass bits clear), so a
+  device without a table interrupts nothing, whatever it writes to `0xFEE00000..0xFEF00000`.
+  A device that enables MSI / MSI-X gets one 4 KiB table (512 legacy 32-bit IRTEs: the target's
+  IOMMU has no XTSup, so the destination is an 8-bit xAPIC ID; a larger one is refused) keyed by
+  its requester ID (the IVRS alias when it has one, whose DTE is switched too; a requester another
+  device's table holds -> `AliasInUse`). Index 0 = MSI, MSI-X entry n = n + 1 (n <= 510); the
+  frame composes the remapped message (`pci::message`: address `0xFEE00000`, data = index, so
+  delivery mode stays fixed) only *after* the IRTE was written and `INVALIDATE_INTERRUPT_TABLE`
+  + `COMPLETION_WAIT` completed. `disable_msi` / `mask_msix` clear the entry (invalidated); the
+  last one puts the DTEs back to abort, invalidates, and only then frees the table (kept,
+  never released, if an invalidation fails). `iommu::remap_stats()` / `remap_entries(addr)`
+  report tables and live entries (0 between self-test runs). QEMU logs no event for a blocked
+  interrupt (`amdvi_mem_ir_write`: "TODO: log the event"); hardware logs `IO_PAGE_FAULT` /
+  `INVALID_DEVICE_REQUEST`.
   **DMA aliases (AMD-Vi):** the IVRS alias entries (0x42 alias select, 0x43 + 0x04 alias range)
   are parsed per unit; `Domain::attach` programs the device's DTE *and* its alias's (the
   requester ID a bridge puts on its DMA, as Linux's `clone_aliases`), refuses an alias already
@@ -607,7 +623,7 @@ crates/seraph-frame     unsafe TCB: Limine requests (+ the boot medium's GPT GUI
                         GDT/TSS/IST + GS (smp, AP entry, cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, local APIC
                         (x2APIC or the xAPIC MMIO fallback: timer, IPIs), I/O APIC masking, PM timer,
                         ACPI table walker (+ the DSDT), MMIO claims (+ the frame-internal xAPIC page claim),
-                        PCI ECAM + MSI/MSI-X/BAR mapping + ASPM off, IOMMU engine (VT-d, AMD-Vi, IVRS DMA aliases), guard-paged
+                        PCI ECAM + MSI/MSI-X/BAR mapping + ASPM off, IOMMU engine (VT-d, AMD-Vi, IVRS DMA aliases, AMD-Vi interrupt remapping), guard-paged
                         stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
                         context switch (task), Ring 3 entry/exit + SYSCALL/SYSRET (user), shared
                         memory (shm), machine power (power: reset register / 0xCF9 / 8042 / triple
@@ -1026,7 +1042,13 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), xapic (-smp 4 with
                                # -cpu ...,-x2apic: xAPIC MMIO page claimed, xAPIC timer on every CPU, IPIs +
                                # TLB shootdowns 3 runs with zero leaks, no ICR timeouts), iommu (intel-iommu + edu),
-                               # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
+                               # iommu-amd (amd-iommu,dma-remap=on + edu), irq-remap-amd (amd-iommu
+                               # intremap=on + edu with a 64-bit DMA mask: 5 forged MSIs (fixed, lowest
+                               # priority, NMI, INIT, ExtINT) DMA'd to 0xfee0x000 aborted, no CPU
+                               # interrupted; edu's MSI remapped (0xfee00000, index 0) and delivered on
+                               # three CPUs, a forged index aborted, table freed with the last entry;
+                               # e1000e MSI-X entry 0 remapped; 3 runs, zero frames leaked),
+                               # ring (cross-CPU SPSC/MPSC),
                                # bus (two scoped agents), user/user-4level (Ring 3 round trips on
                                # SYSRETQ, a rewritten RCX/R11/RFLAGS back exactly via IRETQ, SS
                                # reloaded after Ring-3 traps, the top user page refused, RIP =
@@ -1201,6 +1223,12 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   a per-device INVALIDATE_DEVTAB_ENTRY; its IO_PAGE_FAULT events carry devfn (not BDF)
   and put the access direction in non-spec bits. VT-d serves cached translations without
   logging permission faults. Same-vector IPIs coalesce while pending (one IRR bit).
+  amd-iommu remaps interrupts only with `intremap=on`, which under KVM needs `-machine
+  kernel-irqchip=split` (xtask adds it whenever an `intremap=on` IOMMU is on the command line; every
+  AMD self-test uses it, so the drivers run on remapped MSI / MSI-X as on the target board). Its
+  remapping is per DTE (no control-register enable), unchecked against IntTabLen, logs nothing for
+  a blocked interrupt, and attributes a DMA write into the MSI window to the I/O APIC's requester
+  ID (00:14.0), not the device's. `edu` clamps DMA addresses to its `dma_mask` (28 bits by default).
   amd-iommu also reports every IO_PAGE_FAULT address as 0 (its event encoder masks bits
   64..127 away): attribute AMD faults by source and time, not address. QEMU's virtio-gpu,
   like its NVMe, answers OK when the IOMMU blocked a backing (the failed translation is

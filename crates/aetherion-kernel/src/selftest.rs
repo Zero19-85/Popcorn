@@ -108,6 +108,9 @@ pub fn run() {
     #[cfg(feature = "selftest-iommu")]
     crate::hwtest::iommu();
 
+    #[cfg(feature = "selftest-irq-remap")]
+    crate::hwtest::irq_remap();
+
     #[cfg(feature = "selftest-ring")]
     crate::ipctest::ring();
 

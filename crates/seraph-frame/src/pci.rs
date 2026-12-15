@@ -18,13 +18,24 @@
 //! * **BARs** are sized by the frame and mapped as claimed [`MmioRegion`]s;
 //!   the MSI-X table and PBA are holes in them. I/O-port BARs are refused.
 //!
-//! Interrupt remapping is not enabled yet, so a device that *is* allowed to
-//! master can still forge an MSI write on its own; drivers are trusted not to
-//! program such DMA targets (and IOVA ranges never include the MSI window).
+//!   Behind an AMD-Vi unit that remaps interrupts, the message is a remapped
+//!   one (address `0xFEE00000`, data = the device's remapping-table index)
+//!   and the frame writes the table entry first
+//!   ([`crate::iommu`]); disabling MSI or masking an MSI-X entry invalidates
+//!   it again.
+//!
+//! With interrupt remapping (AMD-Vi), a bus master cannot forge an MSI: a
+//! write into the MSI window is an interrupt request checked against its own
+//! remapping table, and every device without one is aborted. Without it
+//! (VT-d, or a unit firmware gives no I/O APIC), a device that *is* allowed
+//! to master can still forge an MSI write on its own; drivers are trusted not
+//! to program such DMA targets (and IOVA ranges never include the MSI
+//! window).
 
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::iommu::IrqSource;
 use crate::mmio::{MmioError, MmioRegion, Owner};
 use crate::sync::SpinLock;
 
@@ -117,6 +128,8 @@ pub enum PciError {
     BadEntry,
     /// Mapping refused.
     Mmio(MmioError),
+    /// The IOMMU refused or failed to program the interrupt remapping entry.
+    Remap(crate::iommu::IommuError),
 }
 
 struct Window {
@@ -394,26 +407,31 @@ pub fn find_capability(addr: PciAddress, id: u8) -> Option<u16> {
     None
 }
 
-/// The MSI message (address, data) for `vector` on CPU `cpu`, if both are
-/// legal targets.
-fn message(cpu: usize, vector: u8) -> Result<(u64, u32), PciError> {
+/// The MSI message (address, data) for `vector` on CPU `cpu` from `source`
+/// of `addr`, if both are legal targets. When an IOMMU remaps the device's
+/// interrupts, its remapping entry is written (and invalidated) here, before
+/// the device is told the message.
+fn message(addr: PciAddress, source: IrqSource, cpu: usize, vector: u8) -> Result<(u64, u32), PciError> {
     if !crate::irq::is_allocated(vector) {
         return Err(PciError::BadVector);
     }
     let info = crate::smp::cpu_info(cpu).filter(|c| c.online).ok_or(PciError::BadCpu)?;
     if info.apic_id > 0xff {
-        return Err(PciError::BadCpu); // needs interrupt remapping
+        return Err(PciError::BadCpu); // 8-bit destinations only (no x2APIC remapping)
     }
-    // Physical destination, fixed delivery, edge triggered.
-    Ok((MSI_ADDRESS_BASE | (u64::from(info.apic_id) << 12), u32::from(vector)))
+    match crate::iommu::remap_irq(addr, source, info.apic_id, vector).map_err(PciError::Remap)? {
+        Some(remapped) => Ok(remapped),
+        // Physical destination, fixed delivery, edge triggered.
+        None => Ok((MSI_ADDRESS_BASE | (u64::from(info.apic_id) << 12), u32::from(vector))),
+    }
 }
 
 /// Route the device's (single) MSI to `vector` on CPU `cpu`, and disable
 /// INTx. The vector must be allocated and the CPU online.
 pub fn enable_msi(addr: PciAddress, cpu: usize, vector: u8) -> Result<(), PciError> {
     present(addr)?;
-    let (address, data) = message(cpu, vector)?;
     let cap = find_capability(addr, CAP_MSI).ok_or(PciError::NoCapability)?;
+    let (address, data) = message(addr, IrqSource::Msi, cpu, vector)?;
     let head = read32(addr, cap).ok_or(PciError::NoEcam)?;
     let control = (head >> 16) as u16;
     let is64 = control & (1 << 7) != 0;
@@ -437,13 +455,13 @@ pub fn enable_msi(addr: PciAddress, cpu: usize, vector: u8) -> Result<(), PciErr
     Ok(())
 }
 
-/// Turn MSI off.
+/// Turn MSI off (and, with interrupt remapping, invalidate its entry).
 pub fn disable_msi(addr: PciAddress) -> Result<(), PciError> {
     present(addr)?;
     let cap = find_capability(addr, CAP_MSI).ok_or(PciError::NoCapability)?;
     let head = read32(addr, cap).ok_or(PciError::NoEcam)?;
     write32(addr, cap, head & !(1 << 16));
-    Ok(())
+    crate::iommu::unmap_irq(addr, IrqSource::Msi).map_err(PciError::Remap)
 }
 
 /// Sizing result for one BAR.
@@ -544,11 +562,11 @@ pub fn map_bar(addr: PciAddress, index: u8) -> Result<MmioRegion, PciError> {
 /// INTx). Other entries keep their state (masked after reset).
 pub fn enable_msix(addr: PciAddress, entry: u16, cpu: usize, vector: u8) -> Result<(), PciError> {
     present(addr)?;
-    let (address, data) = message(cpu, vector)?;
     let (cap, bir, toff, n, _, _) = msix_layout(addr).ok_or(PciError::NoCapability)?;
     if entry >= n {
         return Err(PciError::BadEntry);
     }
+    let (address, data) = message(addr, IrqSource::Msix(entry), cpu, vector)?;
     let mut tables = MSIX.lock();
     if !tables.iter().any(|(a, _)| *a == addr) {
         let bar = bar_info(addr, bir)?;
@@ -576,13 +594,15 @@ pub fn enable_msix(addr: PciAddress, entry: u16, cpu: usize, vector: u8) -> Resu
     Ok(())
 }
 
-/// Mask MSI-X `entry`.
+/// Mask MSI-X `entry` (and, with interrupt remapping, invalidate its entry).
 pub fn mask_msix(addr: PciAddress, entry: u16) -> Result<(), PciError> {
-    let tables = MSIX.lock();
-    let table = &tables.iter().find(|(a, _)| *a == addr).ok_or(PciError::NoCapability)?.1;
-    if u64::from(entry) * 16 >= table.len() {
-        return Err(PciError::BadEntry);
+    {
+        let tables = MSIX.lock();
+        let table = &tables.iter().find(|(a, _)| *a == addr).ok_or(PciError::NoCapability)?.1;
+        if u64::from(entry) * 16 >= table.len() {
+            return Err(PciError::BadEntry);
+        }
+        table.write32(u64::from(entry) * 16 + 12, 1);
     }
-    table.write32(u64::from(entry) * 16 + 12, 1);
-    Ok(())
+    crate::iommu::unmap_irq(addr, IrqSource::Msix(entry)).map_err(PciError::Remap)
 }

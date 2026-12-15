@@ -363,6 +363,7 @@ mod tests {
             cap: 0,
             ecap: 0,
             enforcing,
+            interrupt_remap: false,
             error: (!enforcing).then_some(IommuError::Timeout),
         }
     }
