@@ -550,6 +550,12 @@ const USB_IMAGE_MIB: u64 = 64;
 /// UEFI removable-media path), `/boot/limine/limine.conf` and
 /// `/boot/aetherion-kernel`. UEFI-only: no BIOS stage is installed.
 fn usb_image(opts: &Opts, img: &Path) -> Result {
+    usb_image_with(opts, img, &[])
+}
+
+/// [`usb_image`] with `extra` files on the ESP (another GPT disk GUID: the
+/// GUIDs are derived from the contents).
+fn usb_image_with(opts: &Opts, img: &Path, extra: &[(&'static str, Vec<u8>)]) -> Result {
     let elf = build(opts)?;
     let limine = limine_dir().join("BOOTX64.EFI");
     let read = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
@@ -565,6 +571,7 @@ fn usb_image(opts: &Opts, img: &Path) -> Result {
     if let Some(img) = &rootfs {
         files.push((ROOTFS_MODULE, read(img)?));
     }
+    files.extend(extra.iter().cloned());
     let bytes = usb::build_image(&files, USB_IMAGE_MIB)?;
     if let Some(parent) = img.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -651,11 +658,14 @@ fn qemu_command(opts: &Opts, media: &Media<'_>) -> Result<Command> {
                 .args(["-device", "ide-cd,drive=boot-cd,bootindex=0"]);
         }
         Media::Usb(img) => {
+            // On port 2: port 1 is left for a second stick (the usb
+            // self-test's decoy), so the boot stick is not the first one
+            // enumerated.
             cmd.arg("-drive").arg(format!("if=none,id=stick,format=raw,file={}", img.display())).args([
                 "-device",
                 "qemu-xhci,id=xhci",
                 "-device",
-                "usb-storage,bus=xhci.0,drive=stick,bootindex=0",
+                "usb-storage,bus=xhci.0,port=2,drive=stick,bootindex=0",
             ]);
         }
     }
@@ -789,6 +799,11 @@ struct SelfTest {
     /// both boots must report its BLAKE3 unchanged, and the boot medium must
     /// hash the same after them.
     ramroot: bool,
+    /// (USB boots) Attach a second, bootable stick on the port before the
+    /// boot stick: the same files plus one, so another GPT disk GUID. The
+    /// kernel must pick the boot stick by GUID, and both images must hash
+    /// the same after the run.
+    decoy_stick: bool,
 }
 
 const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
@@ -811,6 +826,7 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -956,6 +972,7 @@ const fn smp_case(
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1090,6 +1107,7 @@ const fn ramroot_case(name: &'static str, qemu: &'static [&'static str], usb: bo
         memory: "1G",
         usb,
         ramroot: true,
+        decoy_stick: false,
         reboot_expect: RAMROOT_EXPECT,
         ..case(name, EXIT_FINISHED, RAMROOT_EXPECT)
     }
@@ -1115,6 +1133,7 @@ const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: 
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1163,6 +1182,7 @@ const fn attest_case(name: &'static str, qemu: &'static [&'static str]) -> SelfT
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1416,6 +1436,7 @@ const fn mesh_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1485,6 +1506,7 @@ const fn hv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest 
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1510,6 +1532,7 @@ const fn ext_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1550,6 +1573,7 @@ const fn snap_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1595,6 +1619,7 @@ const fn adapt_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTe
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1648,6 +1673,7 @@ const fn gpu_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1701,6 +1727,7 @@ const fn win_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1749,6 +1776,7 @@ const fn kv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest 
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1773,6 +1801,7 @@ const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     }
 }
 
@@ -1783,11 +1812,18 @@ const USB_EXPECT: &[&str] = &[
     "selftest: wall clock follows the CMOS RTC",
     "selftest: HPET",
     "selftest: xHCI USB controller 1b36:000d",
+    "  usb         disk ",
+    " [not the boot disk]",
+    " [boot disk]",
+    "boot disk: ",
+    "selftest: boot disk found by GPT GUIDs",
     "selftest: usb OK",
     "== hardware inventory",
     "  time        ",
     "  cores       ",
     "  iommu       AMD-Vi default-deny on 1 unit(s)",
+    "  boot        USB ",
+    " found by GUID; read-only; 1 other USB disk(s) never written",
     "  tpm         no TPM 2.0 table",
     "  virt        AMD-V (SVM)",
     "    USB   ",
@@ -1796,7 +1832,12 @@ const USB_EXPECT: &[&str] = &[
 ];
 
 const SELFTESTS: &[SelfTest] = &[
-    SelfTest { qemu: &["-device", "amd-iommu,dma-remap=on"], usb: true, ..case("usb", EXIT_FINISHED, USB_EXPECT) },
+    SelfTest {
+        qemu: &["-device", "amd-iommu,dma-remap=on"],
+        usb: true,
+        decoy_stick: true,
+        ..case("usb", EXIT_FINISHED, USB_EXPECT)
+    },
     case(
         "bp",
         EXIT_FINISHED,
@@ -1857,6 +1898,7 @@ const SELFTESTS: &[SelfTest] = &[
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     },
     SelfTest {
         name: "paging-4level",
@@ -1877,6 +1919,7 @@ const SELFTESTS: &[SelfTest] = &[
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     },
     case(
         "wx-rodata",
@@ -1925,6 +1968,7 @@ const SELFTESTS: &[SelfTest] = &[
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     },
     case(
         "thread-stack-overflow",
@@ -1950,6 +1994,7 @@ const SELFTESTS: &[SelfTest] = &[
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     },
     SelfTest {
         name: "smp-4level",
@@ -1970,6 +2015,7 @@ const SELFTESTS: &[SelfTest] = &[
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     },
     SelfTest {
         name: "smp-topology",
@@ -1997,6 +2043,7 @@ const SELFTESTS: &[SelfTest] = &[
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     },
     SelfTest {
         name: "xapic",
@@ -2017,6 +2064,7 @@ const SELFTESTS: &[SelfTest] = &[
         no_x2apic: true,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     },
     SelfTest {
         name: "iommu",
@@ -2037,6 +2085,7 @@ const SELFTESTS: &[SelfTest] = &[
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     },
     SelfTest {
         name: "iommu-amd",
@@ -2057,6 +2106,7 @@ const SELFTESTS: &[SelfTest] = &[
         no_x2apic: false,
         hid_input: false,
         ramroot: false,
+        decoy_stick: false,
     },
     nvme_case("nvme", &["-device", "intel-iommu"]),
     nvme_case("nvme-amd", &["-device", "amd-iommu,dma-remap=on"]),
@@ -2535,6 +2585,13 @@ fn selftest(opts: &Opts) -> Result {
     let mut failed = Vec::new();
     for case in &cases {
         let mut qemu_extra: Vec<OsString> = case.qemu.iter().map(OsString::from).collect();
+        let decoy = (case.usb && case.decoy_stick).then(|| logs.join(format!("{}-decoy.img", case.name)));
+        if let Some(d) = &decoy {
+            qemu_extra.push("-drive".into());
+            qemu_extra.push(format!("if=none,id=decoy,format=raw,file={}", d.display()).into());
+            qemu_extra.push("-device".into());
+            qemu_extra.push("usb-storage,bus=xhci.0,port=1,drive=decoy".into());
+        }
         if case.hid_input {
             let devices: &[&str] = if case.feature == "hub" { &HUB_DEVICES } else { &XHCI_DEVICES };
             qemu_extra.extend(devices.iter().map(OsString::from));
@@ -2597,6 +2654,10 @@ fn selftest(opts: &Opts) -> Result {
         let media = if case.usb {
             img = logs.join(format!("{}.img", case.name));
             usb_image(&case_opts, &img)?;
+            if let Some(d) = &decoy {
+                let note = b"A bootable copy of the self-test stick with another GPT disk GUID: never the boot disk.\n";
+                usb_image_with(&case_opts, d, &[("DECOY.TXT", note.to_vec())])?;
+            }
             Media::Usb(&img)
         } else {
             iso = self::iso(&case_opts)?;
@@ -2608,7 +2669,10 @@ fn selftest(opts: &Opts) -> Result {
             };
             fs::read(path).map(|b| hex(cherub_fs::blake3::hash(&b).as_bytes())).map_err(|e| e.to_string())
         };
-        let medium_before = if case.ramroot { Some(medium_digest(&media)?) } else { None };
+        let medium_before = if case.ramroot || case.usb { Some(medium_digest(&media)?) } else { None };
+        let file_digest =
+            |p: &Path| fs::read(p).map(|b| hex(cherub_fs::blake3::hash(&b).as_bytes())).map_err(|e| e.to_string());
+        let decoy_before = decoy.as_deref().map(file_digest).transpose()?;
         let started = Instant::now();
         let shot = case.screenshot.then_some((qmp.as_path(), ppm.as_path()));
         let input = case.hid_input.then_some(qmp.as_path());
@@ -2655,10 +2719,21 @@ fn selftest(opts: &Opts) -> Result {
             && problems.is_empty()
         {
             let after = medium_digest(&media)?;
+            let boots = if case.reboot_expect.is_empty() { "the boot" } else { "both boots" };
             if &after == before {
-                notes.push(format!("boot medium unchanged after both boots (BLAKE3 {}...)", &after[..16]));
+                notes.push(format!("boot medium unchanged after {boots} (BLAKE3 {}...)", &after[..16]));
             } else {
                 problems.push(format!("the boot medium changed: BLAKE3 {before} -> {after}"));
+            }
+        }
+        if let (Some(d), Some(before)) = (&decoy, &decoy_before)
+            && problems.is_empty()
+        {
+            let after = file_digest(d)?;
+            if &after == before {
+                notes.push(format!("second stick never written (BLAKE3 {}...)", &after[..16]));
+            } else {
+                problems.push(format!("the second stick changed: BLAKE3 {before} -> {after}"));
             }
         }
         let secs = started.elapsed().as_secs_f32();

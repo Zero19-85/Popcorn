@@ -322,7 +322,12 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   entry 0 or MSI on CPU 0), BIOS handoff, reset, root ports and the USB 2.0 hubs behind them
   enumerated (up to five hub tiers; USB3 hubs listed only); HID boot keyboards and mice (and
   Consumer-page media / assistant keys) are read by the `usb-keeper` thread, which also follows hot plug
-  on root ports and hub ports.
+  on root ports and hub ports. Bulk-Only mass-storage sticks are set up **for reading only** (the
+  driver has no write command) and every one's GPT is read and validated (`seraph_hal::gpt`); the
+  **boot disk** is the USB disk whose GPT disk GUID *and* boot partition GUID are the ones Limine
+  reported for the kernel file (`boot::BootMedium`, from the Executable File request), never "the
+  first stick"; two disks with that GUID (a cloned stick) make neither the boot disk. Logged per
+  disk (`[boot disk]` / `[not the boot disk]`) and on the inventory's `boot` line (`usb::boot_disk`).
   Then `attest::init` (before storage: the volume key derives from the machine key): TPM probe,
   entropy (RDRAND, TSC jitter, TPM `GetRandom`), the **machine key** (TPM NV index
   `attest::NV_MACHINE_SEED`, created once; without persistent NV a per-boot key), the ML-DSA-65
@@ -436,13 +441,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   - CPU vendor and brand.
   - Online cores vs. the MADT, packages, SMT, L3 domains with V-Cache, and 4/5-level paging.
   - Usable RAM and the GOP mode, format and stride.
+  - The root volume, and the boot medium: for a USB boot, the disk found by its GPT GUIDs, its boot
+    partition and how many other USB disks there are (all read-only).
   - IOMMU state, TPM 2.0 status (`attest::tpm_status`), and AMD-V/VT-x with SME/SEV/SEV-SNP.
     When any DMA was blocked since boot, a `dma faults` line (the total; the fault logs are drained
     here, nothing else drains them in a normal boot) and up to two faults (source, direction,
     address, cause), **`IVMD-covered`** ones first: an AMD-Vi fault whose device and address fall
     in an IVRS IVMD block (`Ivrs::ivmd_for`), the evidence an identity map would be needed.
   - One `usb` line per attached xHCI (its HID keyboards / mice, its hubs and the devices behind
-    them, a count of other devices) and
+    them, its disks, a count of other devices) and
     one `ethernet` line per attached NIC (driver, chip, MAC, live link: up/down + speed); an
     RTL8125 adds the `bring-up:` facts and its rx/tx/bad/refused counters on a second line, cut
     to the screen width.
@@ -495,8 +502,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
     dropping its mutex, then wakes). `adapt.rs`'s `EVENTS` spinlock is a leaf (`with_linux`
-    hands the personality's soft-start events over after `LINUX` drops). `usb.rs`'s `HID_QUEUE`
-    and `TAP` spinlocks are leaves (`usb-keeper` pushes with nothing held; `attest-keeper` drains `HID_QUEUE`
+    hands the personality's soft-start events over after `LINUX` drops). `usb.rs`'s `HID_QUEUE`,
+    `TAP` and `DISKS` spinlocks are leaves (`usb-keeper` pushes with nothing held; `attest-keeper` drains `HID_QUEUE`
     under `ATTEST`).
   - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
     `STORAGE` before `RINGS` / `BUS` before the registry. `SCHED` is a leaf (the tick and the
@@ -555,8 +562,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 
 ## Layout
 ```
-crates/seraph-frame     unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IST + GS (smp, AP entry,
-                        cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, local APIC
+crates/seraph-frame     unsafe TCB: Limine requests (+ the boot medium's GPT GUIDs) + _start, per-CPU
+                        GDT/TSS/IST + GS (smp, AP entry, cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, local APIC
                         (x2APIC or the xAPIC MMIO fallback: timer, IPIs), I/O APIC masking, PM timer,
                         ACPI table walker (+ the DSDT), MMIO claims (+ the frame-internal xAPIC page claim),
                         PCI ECAM + MSI/MSI-X/BAR mapping + ASPM off, IOMMU engine (VT-d, AMD-Vi, IVRS DMA aliases), guard-paged
@@ -576,6 +583,9 @@ crates/seraph-hal       safe device services: framebuffer console + font (intege
                         cache domains (cache_sharers: Linux's shared_cpu_list), timer calibration (RefClock: PM timer, HPET), rtc.rs (CMOS
                         decode: BCD/binary, 12/24 h, century, DateTime <-> Unix seconds), hpet.rs,
                         inventory.rs (device kinds, vendor names, compact PCI lines, bridge checks),
+                        gpt.rs (GUID Partition Table, read-only: protective MBR, header + entry CRC32,
+                        geometry, overlaps, backup header checked / used when the primary is bad;
+                        `find_boot_disk` by GPT disk + partition GUID, refusing clones),
                         PCI enumeration, hid.rs (HidSource trait, monotonic TSC Stamper (`tick` is the
                         shared clamp: HID stamps and mesh frame timestamps), `poll_timed` (sources that
                         queue input report each event's arrival TSC: USB), SimulatedHid:
@@ -780,11 +790,14 @@ crates/power-net-mesh   safe streaming mesh (host-tested against sim.rs: a simul
                         router, HwNic = either driver)
 crates/seraph-usb       safe USB stack (host-tested against sim.rs: a simulated xHCI with keyboards, mice,
                         full/high/super-speed hubs (nested, Single-/Multi-TT, each port's status, power, reset
-                        and changes), a combo receiver and mass storage behind an IOMMU model that refuses a
+                        and changes), a combo receiver and Bulk-Only SCSI disks (stalled data stages, bad /
+                        mismatched / phase-error CSWs, stalled status, short reads, a silent disk, spurious
+                        completions after a short packet) behind an IOMMU model that refuses a
                         slot context whose route string, speed or TT does not match the tree): spec.rs = xHCI
                         registers, TRBs, contexts (32/64-byte; ctx::Slot = every slot-context field), USB
                         descriptors (config walk -> HID boot interfaces + HID report interfaces with their
-                        report descriptor length, SS companions, the hub interface + its Multi-TT alternate),
+                        report descriptor length, SS companions, the hub interface + its Multi-TT alternate,
+                        the first Bulk-Only storage interface's bulk IN + OUT),
                         hub class (hub descriptor 0x29, port status/change bits, features);
                         report.rs = bounded HID report-descriptor parser (short items, report IDs, array
                         and variable fields; only the Consumer keys below and a mouse's pointer report are
@@ -802,7 +815,12 @@ crates/seraph-usb       safe USB stack (host-tested against sim.rs: a simulated 
                         deepest-first teardown); hid.rs = boot keyboard diff -> Linux key codes (Linux's
                         full hid_keyboard table: F13..F24, Menu, keypad extras, LANG keys) + US ASCII echo,
                         Consumer reports -> the six media keys + KEY_ASSISTANT, mouse (boot layout or its
-                        report descriptor's `MouseMap`) -> buttons / REL_X / REL_Y / wheel; hw.rs = frame binding
+                        report descriptor's `MouseMap`) -> buttons / REL_X / REL_Y / wheel; msc.rs = Bulk-Only
+                        Transport + SCSI encodings (CBW/CSW, INQUIRY, TEST UNIT READY, REQUEST SENSE, READ
+                        CAPACITY(10/16), READ(10/16); no write command); xhci.rs `Config::storage` sets disks up
+                        (bulk endpoints, Get Max LUN, LUN 0 readiness + capacity) and `read_blocks` reads them
+                        through 16 fixed buffer pages, one chained TD per data stage (a stall is cleared,
+                        anything worse gives the disk up: endpoints stopped); hw.rs = frame binding
                         (BAR 0, IOMMU DmaSpace below 4 GiB, MSI-X entry 0 or MSI)
 crates/seraph-console   safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
@@ -924,6 +942,10 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # wraps, RX errors/runts/IOMMU faults, copy-once TX, a mesh on an RTL8125), UDP
                                # parsing, blackhole policy + Ring-3 block rules, raw-frame classification + raw lanes (ARP/UDP/TCP
                                # between two NICs, beside a PCM1 stream), stream sessions/tamper/replay, mesh + net.* intents,
+                               # GPT parsing (CRCs, geometry, overlaps, backup fallback, 4 KiB sectors) + boot
+                               # disk by GUID (clones refused), Bulk-Only mass storage vs. simulated disks
+                               # (reads, 4 KiB blocks, READ(16), behind a hub, readiness, stalls cleared,
+                               # protocol violations give the disk up, replug = new disk, never a write),
                                # xHCI driver vs. a simulated controller + IOMMU model (handoff incl. forced,
                                # enumeration of keyboard/mouse/hub/combo/storage, EP0 size fix-up, stall
                                # recovery, ring wraps, hot plug, rogue DMA, wedged controller, shutdown; USB2
@@ -1066,7 +1088,10 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # usb (the USB image booted by OVMF from a qemu-xhci usb-storage stick under
                                # AMD-Vi: wall clock from the CMOS RTC, which must show the host's UTC date and
                                # agree with a re-read within 2 s, HPET rate vs. the TSC within 5%, xHCI
-                               # enumerated (the driver lists the stick as mass storage), hardware inventory
+                               # enumerated, a second bootable stick (the same files plus one, so another GPT
+                               # disk GUID) on the port before the boot stick: the boot disk is found by
+                               # Limine's GPT disk + partition GUIDs, not by position, its ESP boot sector and
+                               # last block read; both images byte-identical afterwards; hardware inventory
                                # lines checked)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
@@ -1709,6 +1734,19 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     keys on event0. A malformed, oversized or key-less report descriptor releases that interface
     only. Other devices are listed and their slots released. Unplugging releases held
     keys and buttons first.
+  - **Mass storage (read-only):** with `Config::storage` (the kernel sets it), a Bulk-Only SCSI
+    interface (class 8 / 6 / 0x50, alternate 0) of a device without HID interfaces gets bulk IN + OUT
+    rings, a command page and 16 buffer pages, then Get Max LUN, INQUIRY (direct-access only),
+    TEST UNIT READY (retried up to 10x with REQUEST SENSE: sticks come up with a UNIT ATTENTION),
+    READ CAPACITY(10), (16) past 2^32 blocks; block sizes 512..=4096. `read_blocks(id, lba, buf)`
+    bounds-checks the range before sending anything and uses READ(10), READ(16) past 32-bit LBAs.
+    A stalled data or status stage is cleared on both sides (Reset Endpoint + Set TR Dequeue, then
+    CLEAR_FEATURE(ENDPOINT_HALT): both reset the toggle) and the status read; a bad or mismatched
+    CSW, a phase error, a residue on a read, a stalled CBW or a timeout gives the disk up (both bulk
+    endpoints stopped, nothing more sent; no Bulk-Only reset recovery yet). A disk id is never
+    reused, so a stick pulled and plugged in again is a new disk. **There is no write command
+    anywhere in `seraph-usb`**: the SOVLOGS writer (#27b) adds one, bounded to ranges of the verified
+    boot disk.
   - **Hubs (USB 2.0 class 9):** a device is keyed by `Topo` (root port + 20-bit route string, 4 bits
     per tier, at most five tiers; hub ports 1..=15 only: a hub with more powers and uses 1..=15 and
     logs the rest unpowered; a sixth tier is `TooDeep`). Bring-up order (real hubs stall class

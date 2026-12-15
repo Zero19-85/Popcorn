@@ -4,7 +4,7 @@
 use core::cell::UnsafeCell;
 use core::ptr;
 
-use super::{BootInfo, MAX_MEMORY_REGIONS, MAX_MODULES, MemoryKind, MemoryRegion, Module};
+use super::{BootInfo, BootMedium, MAX_MEMORY_REGIONS, MAX_MODULES, MediaKind, MemoryKind, MemoryRegion, Module};
 use crate::framebuffer::{Framebuffer, PixelFormat};
 
 const BASE_REVISION: u64 = 3;
@@ -273,6 +273,19 @@ struct ModuleResponse {
 static MODULE_REQUEST: Bootloader<Request<ModuleResponse>> =
     Request::new(request_id(0x3e7e_2797_02be_32af, 0xca1c_4f3b_d128_0cee));
 
+#[repr(C)]
+struct ExecutableFileResponse {
+    revision: u64,
+    executable_file: *const LimineFile,
+}
+
+/// The kernel file itself: where Limine loaded it from (media type,
+/// partition, GPT disk and partition GUIDs).
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static EXECUTABLE_FILE_REQUEST: Bootloader<Request<ExecutableFileResponse>> =
+    Request::new(request_id(0xad97_e90e_83f1_ed67, 0x31eb_5d1c_5ff2_3b69));
+
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END_MARKER: Bootloader<[u64; 2]> = Bootloader::new([0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62]);
@@ -479,6 +492,29 @@ fn parse_modules(info: &mut BootInfo) {
     }
 }
 
+/// Where the kernel file came from (copied: the response lives in
+/// bootloader-reclaimable memory).
+fn parse_boot_medium() -> Option<BootMedium> {
+    let resp = response(&EXECUTABLE_FILE_REQUEST)?;
+    // SAFETY: a non-null `executable_file` points to a valid, initialised
+    // `limine_file` in bootloader-reclaimable memory that stays mapped and
+    // unmodified while `collect` runs (as for every response).
+    let f = unsafe { resp.executable_file.as_ref() }?;
+    Some(BootMedium {
+        kind: match f.media_type {
+            0 => MediaKind::Generic,
+            1 => MediaKind::Optical,
+            2 => MediaKind::Tftp,
+            other => MediaKind::Unknown(other),
+        },
+        partition: f.partition_index,
+        mbr_disk_id: f.mbr_disk_id,
+        gpt_disk: f.gpt_disk_uuid,
+        gpt_part: f.gpt_part_uuid,
+        fs_uuid: f.part_uuid,
+    })
+}
+
 /// Parse all Limine responses into a frame-owned [`BootInfo`] and publish it.
 pub(crate) fn collect() -> Result<&'static BootInfo, &'static str> {
     // Touch the markers so they are clearly part of the request block even if a
@@ -486,6 +522,7 @@ pub(crate) fn collect() -> Result<&'static BootInfo, &'static str> {
     let _ = (REQUESTS_START_MARKER.read(), REQUESTS_END_MARKER.read(), PAGING_MODE_REQUEST.read().mode);
     let _ = MP_REQUEST.read().flags;
     let _ = MODULE_REQUEST.read().revision;
+    let _ = EXECUTABLE_FILE_REQUEST.read().revision;
 
     if BASE_REVISION_TAG.read()[2] != 0 {
         return Err("bootloader does not support Limine base revision 3");
@@ -517,6 +554,7 @@ pub(crate) fn collect() -> Result<&'static BootInfo, &'static str> {
 
     info.framebuffer = parse_framebuffer();
     parse_modules(&mut info);
+    info.boot_medium = parse_boot_medium();
 
     super::publish(info)
 }

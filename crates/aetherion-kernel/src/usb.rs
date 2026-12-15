@@ -16,6 +16,16 @@
 //! ([`serve_console`]), never while a sealed session has the input focus
 //! (`attest::input_sealed`).
 //!
+//! **USB disks, read-only (issue #27a).** Bulk-Only mass-storage sticks are
+//! set up for reading (`Config::storage`; the driver has no write command)
+//! and each one's GPT is read and validated (`seraph_hal::gpt`). The **boot
+//! disk** is the one whose GPT disk GUID is the one Limine reported for the
+//! kernel file (`BootMedium`), holding the partition whose GUID Limine
+//! reported too; never "the first stick". Two disks with that GUID (a
+//! cloned stick) make neither the boot disk. Every disk, the boot disk
+//! included, is only ever read here; [`boot_disk`] is what a later writer
+//! may build on.
+//!
 //! Lock order: `USB` (sleeping mutex) is never held with another sleeping
 //! mutex and never taken under a spinlock; `HID_QUEUE` and `TAP` are
 //! leaves (never held across anything else; `attest_keeper` drains `HID_QUEUE`
@@ -29,14 +39,16 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use ophanim_agent::sched::{self, Placement, Process, Tid};
 use ophanim_agent::sync::Mutex;
+use seraph_frame::boot::{BootMedium, MediaKind};
 use seraph_frame::cpu;
 use seraph_frame::pci::PciAddress;
 use seraph_frame::sync::SpinLock;
+use seraph_hal::gpt::{self, BootMatch, Gpt, GptError, Guid};
 use seraph_hal::hid::{HidSource, RawInput};
 use seraph_usb::hid::Input;
 use seraph_usb::hw::{self, Binding, HwXhci};
 use seraph_usb::spec::speed;
-use seraph_usb::xhci::{Config, DeviceInfo};
+use seraph_usb::xhci::{Config, DeviceInfo, DiskInfo, Topo};
 
 use crate::{attest, kprint, kprintln, platform};
 
@@ -66,6 +78,47 @@ pub struct Usb {
     /// Controllers, address order.
     pub ctrls: Vec<Ctrl>,
 }
+
+/// A USB disk seen at boot.
+#[derive(Clone, Debug)]
+pub struct Disk {
+    /// Its controller.
+    pub ctrl: PciAddress,
+    /// Where it sits.
+    pub topo: Topo,
+    /// What it said about itself.
+    pub info: DiskInfo,
+    /// Its partition table, or why there is none.
+    pub gpt: Result<Gpt, GptError>,
+    /// The boot disk (see [`boot_disk`]).
+    pub boot: bool,
+}
+
+impl Disk {
+    /// The partition Limine loaded the kernel from (the boot disk only).
+    pub fn boot_partition(&self) -> Option<&gpt::Partition> {
+        let m = boot_medium()?;
+        self.gpt.as_ref().ok()?.partition(&Guid(m.gpt_part)).filter(|_| self.boot)
+    }
+}
+
+/// How the boot disk search ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootSearch {
+    /// Not searched (no controller, or not booted from a disk).
+    NotDisk(Option<MediaKind>),
+    /// The boot disk is the USB disk at this index of [`disks`].
+    Found(usize),
+    /// No USB disk carries the boot disk's GPT GUID (an NVMe or SATA boot).
+    NotUsb,
+    /// This many USB disks carry it: none is used.
+    Ambiguous(usize),
+    /// The USB disk at this index carries the disk GUID, not the partition.
+    PartitionMissing(usize),
+}
+
+/// Disks seen at boot and the boot disk search (written once by [`init`]).
+static DISKS: SpinLock<(Vec<Disk>, Option<BootSearch>)> = SpinLock::new((Vec::new(), None));
 
 impl Usb {
     fn hid_devices(&self) -> usize {
@@ -158,7 +211,8 @@ pub fn describe(d: &DeviceInfo) -> alloc::string::String {
 
 fn attach(addr: PciAddress, log: bool) -> Option<Ctrl> {
     let frames = cherub_mm::frames()?;
-    let (mut x, binding) = match hw::attach(addr, frames, on_irq, IRQ_CPU, clock, Config::default()) {
+    let cfg = Config { storage: true, ..Config::default() };
+    let (mut x, binding) = match hw::attach(addr, frames, on_irq, IRQ_CPU, clock, cfg) {
         Ok(v) => v,
         Err(e) => {
             if log {
@@ -206,7 +260,8 @@ pub fn init() {
         return;
     }
     CONTROLLERS.store(ctrls.len(), Ordering::Release);
-    let usb = Usb { ctrls };
+    let mut usb = Usb { ctrls };
+    find_boot_disk(&mut usb);
     let (kbd, mice) = usb
         .ctrls
         .iter()
@@ -223,6 +278,149 @@ pub fn init() {
         kbd,
         mice
     );
+}
+
+/// Where Limine loaded the kernel from.
+pub fn boot_medium() -> Option<BootMedium> {
+    seraph_frame::boot::info().and_then(|b| b.boot_medium())
+}
+
+/// Read every USB disk's GPT (reads only) and pick the boot disk by the
+/// GUIDs Limine reported. Logs one line per disk and the verdict.
+fn find_boot_disk(usb: &mut Usb) {
+    let mut disks = Vec::new();
+    for c in &mut usb.ctrls {
+        let found: Vec<(Topo, DiskInfo)> = c.x.disks().filter_map(|d| Some((d.topo(), d.disk?))).collect();
+        for (topo, info) in found {
+            let x = &mut c.x;
+            let gpt = gpt::read(info.block_size, info.blocks, &mut |lba, buf| x.read_blocks(info.id, lba, buf).is_ok());
+            disks.push(Disk { ctrl: c.binding.addr(), topo, info, gpt, boot: false });
+        }
+    }
+    let medium = boot_medium();
+    let search = match medium {
+        Some(m) if m.kind == MediaKind::Generic && m.gpt_disk != [0; 16] => {
+            let part = Guid(m.gpt_part);
+            match gpt::find_boot_disk(disks.iter().map(|d| d.gpt.as_ref().ok()), &Guid(m.gpt_disk), Some(&part)) {
+                BootMatch::Found(i) => BootSearch::Found(i),
+                BootMatch::NotFound => BootSearch::NotUsb,
+                BootMatch::Ambiguous(n) => BootSearch::Ambiguous(n),
+                BootMatch::PartitionMissing(i) => BootSearch::PartitionMissing(i),
+            }
+        }
+        _ => BootSearch::NotDisk(medium.map(|m| m.kind)),
+    };
+    if let BootSearch::Found(i) = search {
+        disks[i].boot = true;
+    }
+    for d in &disks {
+        kprintln!("  usb         {}", describe_disk(d));
+    }
+    match (search, medium) {
+        (BootSearch::Found(i), Some(m)) => {
+            let d = &disks[i];
+            let p = d.boot_partition();
+            kprintln!(
+                "  usb         \x1b[92mboot disk\x1b[0m: {} port {} (GPT disk {} and partition {} GUIDs match Limine's{}); read-only, {} other USB disk(s) never written",
+                d.ctrl,
+                d.topo,
+                Guid(m.gpt_disk),
+                p.map_or(0, |p| p.index),
+                if p.is_some_and(|p| p.index == m.partition) {
+                    ""
+                } else {
+                    ", \x1b[93mpartition number differs\x1b[0m"
+                },
+                disks.len() - 1
+            );
+        }
+        (BootSearch::Ambiguous(n), Some(m)) => kprintln!(
+            "  usb         \x1b[93m{} USB disks carry the boot disk's GPT GUID {} (cloned media?): none is treated as the boot disk\x1b[0m",
+            n,
+            Guid(m.gpt_disk)
+        ),
+        (BootSearch::PartitionMissing(i), Some(m)) => kprintln!(
+            "  usb         \x1b[93mport {} carries the boot disk's GPT GUID {} but not its partition {}: not treated as the boot disk\x1b[0m",
+            disks[i].topo,
+            Guid(m.gpt_disk),
+            Guid(m.gpt_part)
+        ),
+        (BootSearch::NotUsb, Some(m)) if !disks.is_empty() => {
+            kprintln!(
+                "  usb         boot disk (GPT {}) is not a USB disk: every USB disk is read-only",
+                Guid(m.gpt_disk)
+            );
+        }
+        _ => {}
+    }
+    *DISKS.lock() = (disks, Some(search));
+}
+
+/// One disk: where, what, its table and whether it is the boot disk.
+pub fn describe_disk(d: &Disk) -> alloc::string::String {
+    let mut s = alloc::format!(
+        "disk {} port {} \"{}\" {} ({} x {} B): ",
+        d.ctrl,
+        d.topo,
+        d.info.model(),
+        cherub_mm::Bytes(d.info.bytes()),
+        d.info.blocks,
+        d.info.block_size
+    );
+    match &d.gpt {
+        Ok(g) => {
+            s.push_str(&alloc::format!("GPT {}", g.header.disk_guid));
+            match g.backup {
+                gpt::Backup::Agrees => {}
+                gpt::Backup::Differs => s.push_str(" (backup header differs)"),
+                gpt::Backup::Bad(e) => s.push_str(&alloc::format!(" (backup header: {})", e)),
+                gpt::Backup::InUse(e) => s.push_str(&alloc::format!(" (primary header: {}; backup used)", e)),
+            }
+            for p in g.partitions.iter().take(4) {
+                s.push_str(&alloc::format!(
+                    ", #{} {} {}",
+                    p.index,
+                    p.kind(),
+                    cherub_mm::Bytes(p.blocks() * u64::from(d.info.block_size))
+                ));
+                let name = p.name();
+                if !name.is_empty() {
+                    s.push_str(&alloc::format!(" \"{}\"", name));
+                }
+            }
+            if g.partitions.len() > 4 {
+                s.push_str(&alloc::format!(", +{} more", g.partitions.len() - 4));
+            }
+        }
+        Err(e) => s.push_str(&alloc::format!("no GPT ({})", e)),
+    }
+    s.push_str(if d.boot { " [boot disk]" } else { " [not the boot disk]" });
+    s
+}
+
+/// USB disks seen at boot.
+pub fn disks() -> Vec<Disk> {
+    DISKS.lock().0.clone()
+}
+
+/// The boot disk search's outcome (`None` before [`init`] ran or without a
+/// controller).
+pub fn boot_search() -> Option<BootSearch> {
+    DISKS.lock().1
+}
+
+/// The USB disk Limine booted from, identified by its GPT disk and
+/// partition GUIDs (see the module docs).
+pub fn boot_disk() -> Option<Disk> {
+    DISKS.lock().0.iter().find(|d| d.boot).cloned()
+}
+
+/// Read blocks of USB disk `d` (self-tests and inspection; read-only).
+pub fn read_disk(d: &Disk, lba: u64, out: &mut [u8]) -> Result<(), seraph_usb::UsbError> {
+    let mut g = USB.lock();
+    let usb = g.as_mut().ok_or(seraph_usb::UsbError::NoDevice)?;
+    let c = usb.ctrls.iter_mut().find(|c| c.binding.addr() == d.ctrl).ok_or(seraph_usb::UsbError::NoDevice)?;
+    c.x.read_blocks(d.info.id, lba, out)
 }
 
 /// Detach every controller (self-test): reverse of [`attach_all`].

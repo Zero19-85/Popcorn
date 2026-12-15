@@ -74,7 +74,8 @@ impl Producer {
 
     /// Append `t` (its cycle bit set by the ring); returns its IOVA. When
     /// the last usable slot is filled, the Link TRB is handed to the
-    /// controller with the current cycle and the cycle flips.
+    /// controller with the current cycle and the cycle flips; it carries
+    /// `t`'s chain bit, so a TD that wraps stays one TD (xHCI 4.11.5.1).
     pub fn push(&mut self, dma: &mut impl Dma, mut t: Trb) -> Result<u64, UsbError> {
         t.control = (t.control & !trb::CYCLE) | u32::from(self.cycle);
         let at = self.page + 16 * self.enqueue as u64;
@@ -87,7 +88,7 @@ impl Producer {
             let link = Trb {
                 param: self.page,
                 status: 0,
-                control: trb::with_kind(trb::LINK) | trb::TOGGLE | u32::from(self.cycle),
+                control: trb::with_kind(trb::LINK) | trb::TOGGLE | (t.control & trb::CHAIN) | u32::from(self.cycle),
             };
             if !write_trb(dma, self.page, TRBS - 1, link) {
                 return Err(UsbError::Dma);

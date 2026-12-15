@@ -17,7 +17,7 @@ use core::fmt::Write;
 
 use cherub_mm::{Bytes, MemoryStats};
 use power_iommu::Firewall;
-use seraph_frame::boot::BootInfo;
+use seraph_frame::boot::{BootInfo, MediaKind};
 use seraph_frame::iommu::{self, Fault};
 use seraph_frame::{cpu, paging, pci, smp, svm};
 use seraph_hal::fbcon::FbConsole;
@@ -51,6 +51,7 @@ pub fn print(boot: &BootInfo) {
     cpu_lines();
     memory_line(boot);
     root_line();
+    boot_line();
     security_lines();
     device_lines(cols);
     pci_lines(cols);
@@ -126,6 +127,58 @@ fn root_line() {
         Some(src) => kprintln!("  root        AetherionFS on {}", src),
         None => kprintln!("  root        \x1b[93mno AetherionFS volume (no /sbin/init)\x1b[0m"),
     }
+}
+
+/// What Limine booted from. A USB boot names the disk identified by its
+/// GPT disk and partition GUIDs (never by position) and counts the other
+/// USB disks, which nothing writes.
+fn boot_line() {
+    let Some(m) = usb::boot_medium() else {
+        kprintln!("  boot        \x1b[93mmedium not reported by the bootloader\x1b[0m");
+        return;
+    };
+    let disks = usb::disks();
+    let others = disks.iter().filter(|d| !d.boot).count();
+    let guid = seraph_hal::gpt::Guid(m.gpt_disk);
+    let line = match usb::boot_search() {
+        Some(usb::BootSearch::Found(_)) => match usb::boot_disk() {
+            Some(d) => {
+                let part = d.boot_partition();
+                alloc::format!(
+                    "USB {} port {} \"{}\" {}, GPT {}, partition {} ({}) found by GUID; read-only; {} other USB disk(s) never written",
+                    d.ctrl,
+                    d.topo,
+                    d.info.model(),
+                    Bytes(d.info.bytes()),
+                    guid,
+                    part.map_or(0, |p| p.index),
+                    part.map_or("?", |p| p.kind()),
+                    others
+                )
+            }
+            None => alloc::format!("USB disk GPT {}", guid),
+        },
+        Some(usb::BootSearch::Ambiguous(n)) => {
+            alloc::format!("\x1b[93m{} USB disks carry GPT {} (cloned?): none is the boot disk\x1b[0m", n, guid)
+        }
+        Some(usb::BootSearch::PartitionMissing(_)) => {
+            alloc::format!("\x1b[93ma USB disk carries GPT {} without the boot partition: not used\x1b[0m", guid)
+        }
+        _ => match m.kind {
+            MediaKind::Generic => alloc::format!(
+                "disk GPT {} partition {} (not a USB disk){}",
+                guid,
+                m.partition,
+                if disks.is_empty() {
+                    String::new()
+                } else {
+                    alloc::format!("; {} USB disk(s) never written", disks.len())
+                }
+            ),
+            other => alloc::format!("{} medium", other.name()),
+        },
+    };
+    kprintln!("  boot        {}", line);
 }
 
 /// Fault detail lines at most (the rest are counted).
@@ -280,11 +333,15 @@ fn device_lines(cols: usize) {
             })
             .collect();
         let hubs = c.devices.iter().filter(|d| d.hub).count();
-        let others = c.devices.len() - hid.len() - hubs;
+        let disks = c.devices.iter().filter(|d| d.disk.is_some()).count();
+        let others = c.devices.len() - hid.len() - hubs - disks;
         let behind = c.devices.iter().filter(|d| d.depth > 0).count();
         let mut extra = alloc::string::String::new();
         if hubs > 0 {
             extra.push_str(&alloc::format!(" ({} hub(s), {} device(s) behind them)", hubs, behind));
+        }
+        if disks > 0 {
+            extra.push_str(&alloc::format!(" (+{} disk(s), read-only)", disks));
         }
         if others > 0 {
             extra.push_str(&alloc::format!(" (+{} other)", others));

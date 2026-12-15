@@ -6,7 +6,12 @@
 //! scratchpads, and devices: boot keyboards and mice (one stalls
 //! SET_IDLE, one needs its EP0 packet size fixed), a keyboard with a
 //! consumer-control interface (report descriptor answered per interface),
-//! hubs, a combo receiver and a mass-storage stick. Every device access to
+//! hubs, a combo receiver and Bulk-Only mass-storage disks (SCSI: INQUIRY,
+//! TEST UNIT READY, REQUEST SENSE, READ CAPACITY(10)/(16), READ(10)/(16);
+//! failed commands stall the data stage; fault injection for bad, mismatched
+//! and phase-error CSWs, stalled status stages, short reads, a disk that
+//! never answers, and the spurious second completion some controllers post
+//! after a short packet). Every device access to
 //! memory goes through the IOMMU model: an IOVA the driver did not map is a
 //! fault, never a read or write.
 //!
@@ -69,6 +74,199 @@ pub struct SimDevice {
     pub hub: Option<SimHub>,
     /// Class requests received (bmRequestType type 1).
     pub class_requests: u32,
+    /// A Bulk-Only disk's state.
+    pub msc: Option<SimMsc>,
+}
+
+/// A Bulk-Only SCSI disk behind a mass-storage interface (bulk IN 0x81,
+/// bulk OUT 0x02).
+#[derive(Clone, Debug, Default)]
+pub struct SimMsc {
+    /// The medium (blocks past its end read as zeros up to `blocks`).
+    pub disk: Vec<u8>,
+    pub block: u32,
+    /// Blocks reported (READ CAPACITY).
+    pub blocks: u64,
+    pub max_lun: u8,
+    pub stall_max_lun: bool,
+    pub device_type: u8,
+    /// TEST UNIT READYs answered UNIT ATTENTION first.
+    pub not_ready: u32,
+    /// Never becomes ready (NOT READY, medium not present).
+    pub no_medium: bool,
+    sense: (u8, u8, u8),
+    /// Device-side halts (cleared by CLEAR_FEATURE(ENDPOINT_HALT)).
+    pub halt_in: bool,
+    pub halt_out: bool,
+    state: Bot,
+    /// Opcodes received, in order.
+    pub opcodes: Vec<u8>,
+    /// Write-class opcodes received (must stay 0: the driver has none).
+    pub writes: u32,
+    /// Fault injection, each for the next N commands.
+    pub bad_csw: u32,
+    pub wrong_tag: u32,
+    pub phase_error: u32,
+    pub short_read: u32,
+    pub stall_csw: u32,
+    /// Never answers on bulk IN.
+    pub hang: bool,
+    pub clear_halts: u32,
+    pub resets: u32,
+}
+
+/// Bulk-Only state.
+#[derive(Clone, Debug, Default)]
+enum Bot {
+    /// Waiting for a CBW.
+    #[default]
+    Idle,
+    /// Data for the host, then the CSW.
+    DataIn { data: Vec<u8>, at: usize, csw: [u8; 13] },
+    /// The CSW.
+    Status([u8; 13]),
+}
+
+impl SimMsc {
+    pub fn new(disk: Vec<u8>, block: u32) -> Self {
+        let blocks = (disk.len() / block as usize) as u64;
+        Self { disk, block, blocks, ..Default::default() }
+    }
+
+    fn csw(tag: u32, residue: u32, status: u8) -> [u8; 13] {
+        let mut c = [0u8; 13];
+        c[0..4].copy_from_slice(&crate::msc::CSW_SIGNATURE.to_le_bytes());
+        c[4..8].copy_from_slice(&tag.to_le_bytes());
+        c[8..12].copy_from_slice(&residue.to_le_bytes());
+        c[12] = status;
+        c
+    }
+
+    fn read(&self, lba: u64, count: u64) -> Option<Vec<u8>> {
+        if lba.checked_add(count)? > self.blocks {
+            return None;
+        }
+        let bs = self.block as u64;
+        let mut out = vec![0u8; (count * bs) as usize];
+        let start = (lba * bs) as usize;
+        if start < self.disk.len() {
+            let n = (self.disk.len() - start).min(out.len());
+            out[..n].copy_from_slice(&self.disk[start..start + n]);
+        }
+        Some(out)
+    }
+
+    /// A CBW arrived: run it and set up the data and status stages.
+    fn command(&mut self, cbw: &[u8]) {
+        let tag = u32::from_le_bytes([cbw[4], cbw[5], cbw[6], cbw[7]]);
+        let expected = u32::from_le_bytes([cbw[8], cbw[9], cbw[10], cbw[11]]);
+        let inbound = cbw[12] & 0x80 != 0;
+        let n = usize::from(cbw[14].min(16));
+        let cdb = &cbw[15..15 + n];
+        let op = cdb.first().copied().unwrap_or(0xff);
+        self.opcodes.push(op);
+        let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        let fail = |m: &mut Self, sense: (u8, u8, u8)| {
+            m.sense = sense;
+            (Vec::new(), 1u8)
+        };
+        let (mut data, status) = match op {
+            0x00 if self.no_medium => fail(self, (2, 0x3a, 0)),
+            0x00 if self.not_ready > 0 => {
+                self.not_ready -= 1;
+                fail(self, (6, 0x28, 0))
+            }
+            0x00 => (Vec::new(), 0),
+            0x03 => {
+                let mut d = vec![0u8; 18];
+                d[0] = 0x70;
+                d[2] = self.sense.0;
+                d[7] = 10;
+                d[12] = self.sense.1;
+                d[13] = self.sense.2;
+                self.sense = (0, 0, 0);
+                (d, 0)
+            }
+            0x12 => {
+                let mut d = vec![0u8; 36];
+                d[0] = self.device_type;
+                d[1] = 0x80;
+                d[2] = 6;
+                d[3] = 2;
+                d[4] = 31;
+                d[8..16].copy_from_slice(b"QEMU    ");
+                d[16..32].copy_from_slice(b"QEMU HARDDISK   ");
+                d[32..36].copy_from_slice(b"2.5+");
+                (d, 0)
+            }
+            0x25 => {
+                let last = self.blocks.saturating_sub(1).min(u64::from(u32::MAX)) as u32;
+                let mut d = last.to_be_bytes().to_vec();
+                d.extend_from_slice(&self.block.to_be_bytes());
+                (d, 0)
+            }
+            0x9e if cdb.get(1) == Some(&0x10) => {
+                let mut d = vec![0u8; 32];
+                d[..8].copy_from_slice(&self.blocks.saturating_sub(1).to_be_bytes());
+                d[8..12].copy_from_slice(&self.block.to_be_bytes());
+                (d, 0)
+            }
+            0x28 | 0x88 => {
+                let (lba, count) = if op == 0x28 {
+                    (u64::from(be32(&cdb[2..6])), u64::from(u16::from_be_bytes([cdb[7], cdb[8]])))
+                } else {
+                    let mut l = [0u8; 8];
+                    l.copy_from_slice(&cdb[2..10]);
+                    (u64::from_be_bytes(l), u64::from(be32(&cdb[10..14])))
+                };
+                match self.read(lba, count) {
+                    Some(d) => (d, 0),
+                    None => fail(self, (5, 0x21, 0)),
+                }
+            }
+            // WRITE(6/10/12/16), WRITE AND VERIFY, WRITE SAME, SYNCHRONIZE
+            // CACHE, FORMAT UNIT, ... : recorded, refused.
+            0x04 | 0x0a | 0x2a | 0x2e | 0x35 | 0x41 | 0x8a | 0x8e | 0x91 | 0x93 | 0xaa | 0xae => {
+                self.writes += 1;
+                fail(self, (7, 0x27, 0))
+            }
+            _ => fail(self, (5, 0x20, 0)),
+        };
+        data.truncate(expected as usize);
+        if self.short_read > 0 && matches!(op, 0x28 | 0x88) && data.len() >= self.block as usize {
+            self.short_read -= 1;
+            // Half the data: a multi-TRB TD ends short in the middle.
+            let keep = data.len() / 2;
+            data.truncate(keep);
+        }
+        let mut status = status;
+        if self.phase_error > 0 {
+            self.phase_error -= 1;
+            status = 2;
+        }
+        let residue = if inbound { expected - data.len() as u32 } else { expected };
+        let mut csw = Self::csw(tag, residue, status);
+        if self.bad_csw > 0 {
+            self.bad_csw -= 1;
+            csw[0] = b'X';
+        }
+        if self.wrong_tag > 0 {
+            self.wrong_tag -= 1;
+            csw[4] ^= 1;
+        }
+        if status == 1 && expected > 0 && inbound {
+            // A failed command that owed data stalls its data stage.
+            self.halt_in = true;
+            self.state = Bot::Status(csw);
+        } else if inbound && expected > 0 {
+            self.state = Bot::DataIn { data, at: 0, csw };
+        } else {
+            if !inbound && expected > 0 {
+                self.halt_out = true;
+            }
+            self.state = Bot::Status(csw);
+        }
+    }
 }
 
 /// A hub's downstream side.
@@ -277,8 +475,17 @@ impl SimDevice {
         h.hub = Some(SimHub { ports: vec![HubPort::default(); ports], ..Default::default() });
         h
     }
+    /// A SuperSpeed stick (1 MiB of zeros).
     pub fn storage() -> Self {
-        Self::new(4, 9, 0x46f4, 0x0001, 0, "QEMU USB HARDDRIVE", vec![(8, 6, 0x50, 0x81, 1024, 0)])
+        let mut d = Self::new(4, 9, 0x46f4, 0x0001, 0, "QEMU USB HARDDRIVE", vec![(8, 6, 0x50, 0x81, 1024, 0)]);
+        d.msc = Some(SimMsc::new(vec![0; 1 << 20], 512));
+        d
+    }
+    /// A high-speed stick holding `disk` in blocks of `block` bytes.
+    pub fn disk(disk: Vec<u8>, block: u32) -> Self {
+        let mut d = Self::new(3, 64, 0x46f4, 0x0001, 0, "QEMU USB HARDDRIVE", vec![(8, 6, 0x50, 0x81, 512, 0)]);
+        d.msc = Some(SimMsc::new(disk, block));
+        d
     }
     fn new(
         speed: u8,
@@ -308,6 +515,7 @@ impl SimDevice {
             protocol: 0,
             hub: None,
             class_requests: 0,
+            msc: None,
         }
     }
 
@@ -346,7 +554,8 @@ impl SimDevice {
     fn config_descriptor(&self) -> Vec<u8> {
         let mut body = Vec::new();
         for (i, &(class, sub, proto, ep, mp, interval)) in self.interfaces.iter().enumerate() {
-            body.extend_from_slice(&[9, usb::INTERFACE, i as u8, 0, 1, class, sub, proto, 0]);
+            let eps = if class == 8 { 2 } else { 1 };
+            body.extend_from_slice(&[9, usb::INTERFACE, i as u8, 0, eps, class, sub, proto, 0]);
             if class == 3 {
                 let len = self.report_descs.get(&(i as u8)).map_or(63, |d| d.len() as u16).to_le_bytes();
                 body.extend_from_slice(&[9, 0x21, 0x11, 0x01, 0, 1, 0x22, len[0], len[1]]); // HID descriptor
@@ -361,6 +570,15 @@ impl SimDevice {
                 }
             };
             endpoint(&mut body);
+            if class == 8 {
+                // Bulk OUT, the next endpoint number.
+                body.extend_from_slice(&[7, usb::ENDPOINT, (ep & 0x0f) + 1, 2]);
+                body.extend_from_slice(&mp.to_le_bytes());
+                body.push(0);
+                if self.speed >= 4 {
+                    body.extend_from_slice(&[6, usb::SS_COMPANION, 0, 0, 0, 0]);
+                }
+            }
             if class == 9 && self.hub.as_ref().is_some_and(|h| h.mtt_alt) {
                 body.extend_from_slice(&[9, usb::INTERFACE, i as u8, 1, 1, 9, 0, 2, 0]);
                 endpoint(&mut body);
@@ -406,6 +624,8 @@ struct Ep {
     halted: bool,
     stopped: bool,
     interrupt_in: bool,
+    /// Endpoint type (2 bulk OUT, 6 bulk IN, 7 interrupt IN).
+    kind: u8,
     max_packet: u16,
 }
 
@@ -476,6 +696,11 @@ pub struct Hc {
     /// Address Device refusals for a slot context that does not match the
     /// device's place (speed, TT, MTT).
     pub tt_refusals: u32,
+    /// Post a second (success) event for the last TRB of a TD that ended
+    /// in a short packet, as some controllers do.
+    pub spurious_success: bool,
+    /// Stop Endpoint commands that stopped a running endpoint.
+    pub stops: u32,
 }
 
 /// Route-string bits of the first `depth` tiers.
@@ -1076,6 +1301,18 @@ impl Hc {
                         None => (12, slot),
                     }
                 }
+                trb::STOP_ENDPOINT => {
+                    let dci = trb::endpoint(control);
+                    match self.ep(slot, dci) {
+                        Some(e) if !e.halted && !e.stopped => {
+                            e.stopped = true;
+                            self.stops += 1;
+                            (cc::SUCCESS, slot)
+                        }
+                        Some(_) => (19, slot),
+                        None => (12, slot),
+                    }
+                }
                 trb::SET_TR_DEQUEUE => {
                     let dci = trb::endpoint(control);
                     match self.ep(slot, dci) {
@@ -1107,6 +1344,7 @@ impl Hc {
             deq: deq & !0xf,
             cycle: deq & 1 != 0,
             interrupt_in: (dw1 >> 3) & 7 == 7,
+            kind: ((dw1 >> 3) & 7) as u8,
             max_packet: (dw1 >> 16) as u16,
             ..Default::default()
         }
@@ -1214,7 +1452,7 @@ impl Hc {
         for dci in 2..32u8 {
             if add & (1 << dci) != 0 {
                 let e = self.read_ep_ctx(input, dci);
-                if !e.interrupt_in || e.deq == 0 || e.max_packet == 0 {
+                if !matches!(e.kind, 2 | 6 | 7) || e.deq == 0 || e.max_packet == 0 {
                     return 17;
                 }
                 eps.push((dci, e));
@@ -1284,8 +1522,149 @@ impl Hc {
     fn transfers(&mut self, slot: u8, dci: u8) {
         if dci == 1 {
             self.control(slot);
+        } else if self.ep(slot, dci).is_some_and(|e| matches!(e.kind, 2 | 6)) {
+            self.bulk(slot);
         } else {
             self.pump();
+        }
+    }
+
+    /// The next whole TD (TRBs chained with CH) queued on an endpoint, or
+    /// nothing (the endpoint left where it was) if none is complete.
+    fn take_td(&mut self, slot: u8, dci: u8) -> Option<Vec<(u64, u64, u32, u32)>> {
+        let saved = *self.ep(slot, dci)?;
+        let mut td = Vec::new();
+        loop {
+            let Some((at, param, status, control)) = self.next_trb(slot, dci) else {
+                if let Some(e) = self.ep(slot, dci) {
+                    *e = saved;
+                }
+                return None;
+            };
+            self.advance(slot, dci);
+            td.push((at, param, status & 0x1ffff, control));
+            if control & trb::CHAIN == 0 {
+                return Some(td);
+            }
+        }
+    }
+
+    /// Complete an IN TD with `data` (fewer bytes: a short packet).
+    fn complete_in(&mut self, slot: u8, dci: u8, td: &[(u64, u64, u32, u32)], data: &[u8]) {
+        let mut at = 0usize;
+        for (i, &(ptr, buf, len, control)) in td.iter().enumerate() {
+            let n = (len as usize).min(data.len() - at);
+            self.dev_write(buf, &data[at..at + n]);
+            at += n;
+            let last = i + 1 == td.len();
+            if n < len as usize {
+                if control & (trb::ISP | trb::IOC) != 0 {
+                    self.transfer_event(ptr, cc::SHORT_PACKET, len - n as u32, slot, dci);
+                }
+                if self.spurious_success && !last {
+                    let (end, _, _, c) = td[td.len() - 1];
+                    if c & trb::IOC != 0 {
+                        self.transfer_event(end, cc::SUCCESS, 0, slot, dci);
+                    }
+                }
+                return;
+            }
+            if last && control & trb::IOC != 0 {
+                self.transfer_event(ptr, cc::SUCCESS, 0, slot, dci);
+            }
+        }
+    }
+
+    /// Halt an endpoint with a STALL on its next TD's first TRB.
+    fn stall(&mut self, slot: u8, dci: u8, td: &[(u64, u64, u32, u32)]) {
+        self.transfer_event(td[0].0, cc::STALL, 0, slot, dci);
+        if let Some(e) = self.ep(slot, dci) {
+            e.halted = true;
+        }
+    }
+
+    /// Run a Bulk-Only disk as far as the queued TDs allow: CBWs on bulk
+    /// OUT (DCI 4), data and CSWs on bulk IN (DCI 3).
+    fn bulk(&mut self, slot: u8) {
+        const IN: u8 = 3;
+        const OUT: u8 = 4;
+        for _ in 0..64 {
+            let Some(m) = self.device_of(slot).and_then(|d| d.msc.as_ref()) else { return };
+            let (state, halt_in, halt_out, hang) = (m.state.clone(), m.halt_in, m.halt_out, m.hang);
+            match state {
+                Bot::Idle => {
+                    let Some(td) = self.take_td(slot, OUT) else { return };
+                    let mut cbw = Vec::new();
+                    for &(_, buf, len, _) in &td {
+                        let mut b = vec![0u8; len as usize];
+                        self.dev_read(buf, &mut b);
+                        cbw.extend_from_slice(&b);
+                    }
+                    let ok = !halt_out
+                        && cbw.len() == crate::msc::CBW_LEN
+                        && cbw[0..4] == crate::msc::CBW_SIGNATURE.to_le_bytes();
+                    if !ok {
+                        // Invalid CBW: stall both (a reset recovery is due).
+                        if let Some(m) = self.device_of(slot).and_then(|d| d.msc.as_mut()) {
+                            m.halt_in = true;
+                            m.halt_out = true;
+                        }
+                        self.stall(slot, OUT, &td);
+                        return;
+                    }
+                    let (end, _, _, c) = td[td.len() - 1];
+                    if c & trb::IOC != 0 {
+                        self.transfer_event(end, cc::SUCCESS, 0, slot, OUT);
+                    }
+                    if let Some(m) = self.device_of(slot).and_then(|d| d.msc.as_mut()) {
+                        m.command(&cbw);
+                    }
+                }
+                Bot::DataIn { data, at, csw } => {
+                    if hang {
+                        return;
+                    }
+                    let Some(td) = self.take_td(slot, IN) else { return };
+                    if halt_in {
+                        self.stall(slot, IN, &td);
+                        return;
+                    }
+                    let room: usize = td.iter().map(|t| t.2 as usize).sum();
+                    let n = room.min(data.len() - at);
+                    self.complete_in(slot, IN, &td, &data[at..at + n]);
+                    let next = if at + n >= data.len() || n < room {
+                        Bot::Status(csw)
+                    } else {
+                        Bot::DataIn { data, at: at + n, csw }
+                    };
+                    if let Some(m) = self.device_of(slot).and_then(|d| d.msc.as_mut()) {
+                        m.state = next;
+                    }
+                }
+                Bot::Status(csw) => {
+                    if hang {
+                        return;
+                    }
+                    let Some(td) = self.take_td(slot, IN) else { return };
+                    let stall_now = halt_in
+                        || self.device_of(slot).and_then(|d| d.msc.as_mut()).is_some_and(|m| {
+                            let s = m.stall_csw > 0;
+                            if s {
+                                m.stall_csw -= 1;
+                                m.halt_in = true;
+                            }
+                            s
+                        });
+                    if stall_now {
+                        self.stall(slot, IN, &td);
+                        return;
+                    }
+                    self.complete_in(slot, IN, &td, &csw);
+                    if let Some(m) = self.device_of(slot).and_then(|d| d.msc.as_mut()) {
+                        m.state = Bot::Idle;
+                    }
+                }
+            }
         }
     }
 
@@ -1359,6 +1738,30 @@ impl Hc {
                     if value == 0 { &mut dev.boot_protocol } else { &mut dev.report_protocol }.push(index as u8);
                     Ok(Vec::new())
                 }
+                (0x02, usb::CLEAR_FEATURE) if value == 0 => match dev.msc.as_mut() {
+                    Some(m) => {
+                        if index as u8 & 0x80 != 0 {
+                            m.halt_in = false;
+                        } else {
+                            m.halt_out = false;
+                        }
+                        m.clear_halts += 1;
+                        Ok(Vec::new())
+                    }
+                    None => Err(cc::STALL),
+                },
+                (0xa1, 0xfe) if configured => match dev.msc.as_ref() {
+                    Some(m) if !m.stall_max_lun => Ok(vec![m.max_lun]),
+                    _ => Err(cc::STALL),
+                },
+                (0x21, 0xff) if configured => match dev.msc.as_mut() {
+                    Some(m) => {
+                        m.state = Bot::Idle;
+                        m.resets += 1;
+                        Ok(Vec::new())
+                    }
+                    None => Err(cc::STALL),
+                },
                 (0x21, usb::SET_IDLE) if dev.stall_set_idle => Err(cc::STALL),
                 (0x21, usb::SET_IDLE) => {
                     dev.idle_set.push(index as u8);

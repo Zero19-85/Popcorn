@@ -13,6 +13,10 @@
 //!   into Linux key codes + an ASCII echo) and mice (buttons, relative
 //!   motion, wheel), read from interrupt-IN endpoints. The kernel stamps
 //!   each event with the TSC on arrival and feeds it to the attestor.
+//! * [`msc`]: USB mass storage over Bulk-Only Transport with SCSI
+//!   commands, **read-only**: the driver reads disks (INQUIRY, READ
+//!   CAPACITY, READ) when [`xhci::Config::storage`] asks for it, and has no
+//!   write command at all.
 //! * [`report`]: a bounded HID report-descriptor parser that finds the
 //!   Consumer page keys of report-protocol interfaces (the assistant key and
 //!   media keys), which [`hid::Consumer`] decodes.
@@ -25,7 +29,7 @@
 //!
 //! The driver is generic over [`Regs`], [`Dma`], [`Platform`] and
 //! [`InterruptRouter`], and host-tested against `sim`, a simulated xHCI
-//! with keyboards, mice, a mass-storage stick and full-, high- and
+//! with keyboards, mice, Bulk-Only mass-storage sticks and full-, high- and
 //! super-speed hubs (nested, Single- and Multi-TT) behind an IOMMU model
 //! that enforces route strings and TT fields. Every wait is bounded by the platform clock; a controller that
 //! misbehaves is reported and left alone, never a panic.
@@ -37,6 +41,7 @@ extern crate alloc;
 
 pub mod hid;
 pub mod hw;
+pub mod msc;
 pub mod report;
 pub mod ring;
 #[cfg(test)]
@@ -48,6 +53,8 @@ mod tests;
 mod tests_hub;
 #[cfg(test)]
 mod tests_mouse;
+#[cfg(test)]
+mod tests_msc;
 pub mod xhci;
 
 use core::fmt;
@@ -150,6 +157,14 @@ pub enum UsbError {
     /// A hub at the last tier a route string can describe: nothing behind
     /// it can be addressed.
     TooDeep,
+    /// A disk command failed; the sense data says why.
+    Scsi(msc::Sense),
+    /// A disk broke the Bulk-Only protocol (bad CSW, phase error, short
+    /// data): it is given up.
+    Storage(&'static str),
+    /// A block range outside the disk, or a buffer that is not a whole
+    /// number of blocks.
+    OutOfRange,
 }
 
 impl fmt::Display for UsbError {
@@ -167,6 +182,9 @@ impl fmt::Display for UsbError {
             UsbError::Exhausted => write!(f, "out of slots"),
             UsbError::NoDevice => write!(f, "no such device"),
             UsbError::TooDeep => write!(f, "hub beyond the 5-tier route string"),
+            UsbError::Scsi(s) => write!(f, "SCSI sense {:x}/{:02x}/{:02x}", s.key, s.asc, s.ascq),
+            UsbError::Storage(w) => write!(f, "mass storage: {w}"),
+            UsbError::OutOfRange => write!(f, "block range outside the disk"),
         }
     }
 }

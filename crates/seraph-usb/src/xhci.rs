@@ -44,6 +44,20 @@
 //! is listed only (its USB2 half is enumerated on the companion port).
 //! Other devices are listed and their slots released.
 //!
+//! Bulk-Only mass-storage disks (class 8, SCSI transparent, BOT) are set
+//! up only when [`Config::storage`] asks for it: Configure Endpoint (bulk
+//! IN + OUT), SET_CONFIGURATION, Get Max LUN, then on LUN 0 INQUIRY (a
+//! direct-access device), TEST UNIT READY (retried with REQUEST SENSE while
+//! the medium comes up) and READ CAPACITY(10), or (16) past 2^32 blocks.
+//! [`Xhci::read_blocks`] reads them through a fixed set of
+//! [`DISK_BUFFER_PAGES`] buffer pages (READ(10), READ(16) past 32-bit
+//! LBAs; one chained TD per data stage). A stall in the data or status
+//! stage clears the halt (Reset Endpoint + Set TR Dequeue on the
+//! controller, CLEAR_FEATURE(ENDPOINT_HALT) on the device) and reads the
+//! status; anything worse (a bad or mismatched CSW, a phase error, a
+//! timeout, a stalled command block) gives the disk up: both endpoints
+//! are stopped and nothing more is sent to it. There is no write command.
+//!
 //! [`Xhci::service`] consumes the event ring: HID reports become
 //! [`Input`]s (and the TRB is re-queued); root port status changes and
 //! hub status-change reports attach or detach devices (hot plug; a hub
@@ -58,10 +72,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::hid::{Consumer, Input, Keyboard, Mouse};
+use crate::msc::{self, Inquiry, Sense, scsi};
 use crate::ring::{EventRing, Producer};
 use crate::spec::{
-    BootInterface, Configuration, DeviceDescriptor, Trb, cap, cc, ctx, ep_type, ext, hub, op, port, rt, speed,
-    string_ascii, trb, usb,
+    BootInterface, BulkEndpoint, Configuration, DeviceDescriptor, StorageInterface, Trb, cap, cc, ctx, ep_type, ext,
+    hub, op, port, rt, speed, string_ascii, trb, usb,
 };
 use crate::{Dma, InterruptRouter, PAGE, Platform, Regs, UsbError};
 
@@ -103,6 +118,18 @@ const HUB_RESET_MS: u64 = 500;
 const HUB_POLL_MS: u64 = 10;
 /// Bytes of a hub descriptor read at most (255 ports).
 const MAX_HUB_DESC: u16 = 71;
+/// A Command Block Wrapper on bulk OUT.
+const CBW_MS: u64 = 1000;
+/// A data or status stage of a disk command.
+const BOT_MS: u64 = 5000;
+/// TEST UNIT READY attempts while a disk's medium comes up.
+const READY_TRIES: u32 = 10;
+/// Between them.
+const READY_WAIT_MS: u64 = 100;
+/// Where the CSW lands in a disk's command page (the CBW is at 0).
+const CSW_AT: u64 = 512;
+/// Data buffer pages per disk: the largest data stage (64 KiB).
+pub const DISK_BUFFER_PAGES: usize = 16;
 
 /// Driver options.
 #[derive(Clone, Copy, Debug)]
@@ -113,11 +140,14 @@ pub struct Config {
     pub transfers: usize,
     /// Interrupt moderation interval (250 ns units).
     pub imod: u16,
+    /// Set up Bulk-Only mass-storage disks for reading (off: they are
+    /// listed and their slots released, like any other unused device).
+    pub storage: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { max_slots: 32, transfers: 4, imod: 4000 }
+        Self { max_slots: 32, transfers: 4, imod: 4000, storage: false }
     }
 }
 
@@ -321,8 +351,48 @@ pub struct DeviceInfo {
     pub hub_ports: u8,
     /// A high-speed hub running Multi-TT.
     pub multi_tt: bool,
-    /// Why enumeration stopped, if it did.
+    /// A mass-storage disk set up for reading.
+    pub disk: Option<DiskInfo>,
+    /// Why enumeration stopped (or a disk was given up), if it did.
     pub error: Option<UsbError>,
+}
+
+/// A Bulk-Only SCSI disk (LUN 0) ready for [`Xhci::read_blocks`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskInfo {
+    /// Driver-assigned, never reused on this controller: a stick pulled
+    /// and plugged in again is a new disk.
+    pub id: u32,
+    /// Highest LUN (Get Max LUN; only LUN 0 is used).
+    pub max_lun: u8,
+    /// INQUIRY data.
+    pub inquiry: Inquiry,
+    /// Bytes per block.
+    pub block_size: u32,
+    /// Blocks.
+    pub blocks: u64,
+}
+
+impl DiskInfo {
+    /// Bytes.
+    pub fn bytes(&self) -> u64 {
+        self.blocks.saturating_mul(u64::from(self.block_size))
+    }
+
+    /// `vendor product revision`, trailing spaces trimmed.
+    pub fn model(&self) -> String {
+        let t = |b: &[u8]| String::from(core::str::from_utf8(b).unwrap_or("?").trim_end());
+        let mut s = t(&self.inquiry.vendor);
+        for part in [t(&self.inquiry.product), t(&self.inquiry.revision)] {
+            if !part.is_empty() {
+                if !s.is_empty() {
+                    s.push(' ');
+                }
+                s.push_str(&part);
+            }
+        }
+        s
+    }
 }
 
 impl DeviceInfo {
@@ -341,6 +411,7 @@ impl DeviceInfo {
             _ if self.hub && speed::is_super(self.speed) => "USB3 hub (listed only)",
             _ if self.hub => "hub (not enumerated)",
             _ if self.consumer > 0 => "consumer keys",
+            _ if self.disk.is_some() => "disk",
             _ => usb::class_name(self.class),
         }
     }
@@ -379,6 +450,14 @@ pub struct Stats {
     pub hub_changes: u64,
     /// Over-current changes reported by hubs (logged only).
     pub over_current: u64,
+    /// Disk commands completed (any status).
+    pub disk_commands: u64,
+    /// Blocks read from disks.
+    pub blocks_read: u64,
+    /// Disk stalls cleared.
+    pub disk_stalls: u64,
+    /// Disks given up (protocol errors, timeouts).
+    pub disks_failed: u64,
 }
 
 /// A HID boot endpoint.
@@ -400,6 +479,53 @@ struct HidEp {
     dead: bool,
 }
 
+/// A bulk endpoint in use.
+#[derive(Debug)]
+struct Bulk {
+    ep: BulkEndpoint,
+    dci: u8,
+    ring: Producer,
+}
+
+/// A Bulk-Only disk: its endpoints, a command page (CBW at 0, CSW at
+/// [`CSW_AT`]) and its data buffer pages.
+#[derive(Debug)]
+struct Msc {
+    bulk_in: Bulk,
+    bulk_out: Bulk,
+    cmd: u64,
+    buf: Vec<u64>,
+    tag: u32,
+    dead: bool,
+}
+
+/// A data stage of a disk command (bytes in the buffer pages from 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    None,
+    In(u32),
+}
+
+/// A command the disk completed: data bytes moved, residue, status.
+#[derive(Clone, Copy, Debug)]
+struct Done {
+    moved: u32,
+    residue: u32,
+    passed: bool,
+}
+
+/// An endpoint for Configure Endpoint.
+#[derive(Clone, Copy, Debug)]
+struct EpCfg {
+    dci: u8,
+    kind: u32,
+    max_packet: u16,
+    burst: u8,
+    interval: u8,
+    ring: u64,
+    avg_trb: u16,
+}
+
 /// A device on a root port or behind a hub.
 #[derive(Debug, Default)]
 struct Dev {
@@ -413,6 +539,8 @@ struct Dev {
     hid: Vec<HidEp>,
     /// A hub's status-change endpoint (one transfer queued at a time).
     hub_ep: Option<HidEp>,
+    /// A mass-storage disk.
+    msc: Option<Msc>,
 }
 
 impl Dev {
@@ -446,6 +574,8 @@ pub struct Xhci<R: Regs, D: Dma, P: Platform> {
     stats: Stats,
     running: bool,
     broken: bool,
+    /// The next [`DiskInfo::id`].
+    next_disk: u32,
 }
 
 impl<R: Regs, D: Dma, P: Platform> core::fmt::Debug for Xhci<R, D, P> {
@@ -526,6 +656,7 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             stats: Stats::default(),
             running: false,
             broken: false,
+            next_disk: 1,
         };
         match x.bring_up(u64::from(hcc1 >> 16) << 2, router) {
             Ok(()) => Ok(x),
@@ -939,7 +1070,12 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         let deq = if dci == 1 {
             dev.ep0.as_ref().map(Producer::dequeue_pointer)
         } else {
-            dev.hid.iter().chain(dev.hub_ep.as_ref()).find(|h| h.dci == dci).map(|h| h.ring.dequeue_pointer())
+            dev.hid.iter().chain(dev.hub_ep.as_ref()).find(|h| h.dci == dci).map(|h| h.ring.dequeue_pointer()).or_else(
+                || {
+                    let m = dev.msc.as_ref()?;
+                    [&m.bulk_in, &m.bulk_out].into_iter().find(|b| b.dci == dci).map(|b| b.ring.dequeue_pointer())
+                },
+            )
         }
         .ok_or(UsbError::NoDevice)?;
         self.command(Trb { param: deq, status: 0, control: ctl(trb::SET_TR_DEQUEUE) }, "set dequeue pointer")?;
@@ -1080,7 +1216,7 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             let Some(d) = self.dev_at(at) else { return };
             self.devices[d].info.error = Some(e);
             self.release_slot(d);
-        } else if self.devices[d].hid.is_empty() && self.devices[d].hub_ep.is_none() {
+        } else if self.devices[d].hid.is_empty() && self.devices[d].hub_ep.is_none() && self.devices[d].msc.is_none() {
             // Nothing this driver uses: give the slot back.
             self.release_slot(d);
         }
@@ -1200,6 +1336,11 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             return self.configure_hub(d, &desc, &config);
         }
         if config.boot.is_empty() && config.report.is_empty() {
+            if self.cfg.storage
+                && let Some(st) = config.storage
+            {
+                return self.configure_storage(d, &config, st);
+            }
             return Ok(());
         }
         self.configure_hid(d, &config)
@@ -1244,31 +1385,57 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         })
     }
 
+    /// The Configure Endpoint entry of an interrupt-IN endpoint.
+    fn interrupt_cfg(spd: u8, h: &HidEp) -> EpCfg {
+        EpCfg {
+            dci: h.dci,
+            kind: ep_type::INTERRUPT_IN,
+            max_packet: h.iface.max_packet,
+            burst: if speed::is_super(spd) { h.iface.burst } else { 0 },
+            interval: ctx::interval(spd, h.iface.interval),
+            ring: h.ring.base(),
+            avg_trb: h.iface.max_packet,
+        }
+    }
+
+    /// The Configure Endpoint entry of a bulk endpoint (xHCI's suggested
+    /// average TRB length for bulk: 3 KiB).
+    fn bulk_cfg(spd: u8, b: &Bulk) -> EpCfg {
+        EpCfg {
+            dci: b.dci,
+            kind: if b.ep.address & 0x80 != 0 { ep_type::BULK_IN } else { ep_type::BULK_OUT },
+            max_packet: b.ep.max_packet,
+            burst: if speed::is_super(spd) { b.ep.burst } else { 0 },
+            interval: 0,
+            ring: b.ring.base(),
+            avg_trb: 3072,
+        }
+    }
+
     /// Configure Endpoint adding device `d`'s HID endpoints from index
     /// `from` on (the slot context names every one it has).
     fn add_endpoints(&mut self, d: usize, from: usize) -> Result<(), UsbError> {
-        let eps: Vec<(u8, BootInterface, u64)> =
-            self.devices[d].hid[from..].iter().map(|h| (h.dci, h.iface, h.ring.base())).collect();
+        let spd = self.devices[d].info.speed;
+        let eps: Vec<EpCfg> = self.devices[d].hid[from..].iter().map(|h| Self::interrupt_cfg(spd, h)).collect();
         self.configure_endpoints(d, &eps)
     }
 
     /// Configure Endpoint with the slot context (A0: context entries, the
-    /// hub fields) and the interrupt-IN endpoints `eps`.
-    fn configure_endpoints(&mut self, d: usize, eps: &[(u8, BootInterface, u64)]) -> Result<(), UsbError> {
-        let (slot, spd, input) = (self.devices[d].info.slot, self.devices[d].info.speed, self.devices[d].input);
+    /// hub fields) and the endpoints `eps`.
+    fn configure_endpoints(&mut self, d: usize, eps: &[EpCfg]) -> Result<(), UsbError> {
+        let (slot, input) = (self.devices[d].info.slot, self.devices[d].input);
         let dev = &self.devices[d];
-        let max_dci = dev.hid.iter().chain(dev.hub_ep.as_ref()).map(|h| h.dci).max().unwrap_or(1);
+        let bulk = dev.msc.as_ref().map_or(0, |m| m.bulk_in.dci.max(m.bulk_out.dci));
+        let max_dci = dev.hid.iter().chain(dev.hub_ep.as_ref()).map(|h| h.dci).max().unwrap_or(1).max(bulk);
         let mut slot_ctx = dev.slot_ctx;
         slot_ctx.entries = max_dci;
-        let add = eps.iter().fold(1u32, |a, e| a | (1 << e.0));
+        let add = eps.iter().fold(1u32, |a, e| a | (1 << e.dci));
         self.zero_page(input)?;
         self.write_ctx(input, 0, &[0, add])?;
         self.write_ctx(input, 1, &slot_ctx.dwords())?;
-        for (dci, b, ring) in eps {
-            let interval = ctx::interval(spd, b.interval);
-            let burst = if speed::is_super(spd) { b.burst } else { 0 };
-            let e = ctx::endpoint(ep_type::INTERRUPT_IN, b.max_packet, burst, interval, *ring, b.max_packet);
-            self.write_ctx(input, 1 + u64::from(*dci), &e)?;
+        for c in eps {
+            let e = ctx::endpoint(c.kind, c.max_packet, c.burst, c.interval, c.ring, c.avg_trb);
+            self.write_ctx(input, 1 + u64::from(c.dci), &e)?;
         }
         self.command(
             Trb { param: input, status: 0, control: trb::with_kind(trb::CONFIGURE_ENDPOINT) | (u32::from(slot) << 24) },
@@ -1404,6 +1571,344 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         Ok(())
     }
 
+    // ---- mass storage (Bulk-Only Transport, read-only) ----
+
+    /// Set up Bulk-Only disk `d` on interface `st`: endpoints, command page
+    /// and data buffers (all recorded at once, so a failure frees them with
+    /// the slot), Configure Endpoint, SET_CONFIGURATION, Get Max LUN, then
+    /// LUN 0's INQUIRY, readiness and capacity.
+    fn configure_storage(&mut self, d: usize, config: &Configuration, st: StorageInterface) -> Result<(), UsbError> {
+        let bulk_in = Bulk { ep: st.bulk_in, dci: ctx::dci(st.bulk_in.address), ring: Producer::new(&mut self.dma)? };
+        let bulk_out = match Producer::new(&mut self.dma) {
+            Ok(ring) => Bulk { ep: st.bulk_out, dci: ctx::dci(st.bulk_out.address), ring },
+            Err(e) => {
+                bulk_in.ring.free(&mut self.dma);
+                return Err(e);
+            }
+        };
+        let Some(cmd) = self.dma.alloc_page() else {
+            bulk_in.ring.free(&mut self.dma);
+            bulk_out.ring.free(&mut self.dma);
+            return Err(UsbError::Dma);
+        };
+        self.devices[d].msc = Some(Msc { bulk_in, bulk_out, cmd, buf: Vec::new(), tag: 0, dead: false });
+        for _ in 0..DISK_BUFFER_PAGES {
+            let page = self.dma.alloc_page().ok_or(UsbError::Dma)?;
+            if let Some(m) = self.devices[d].msc.as_mut() {
+                m.buf.push(page);
+            }
+        }
+        let spd = self.devices[d].info.speed;
+        let eps: Vec<EpCfg> = {
+            let m = self.devices[d].msc.as_ref().ok_or(UsbError::NoDevice)?;
+            alloc::vec![Self::bulk_cfg(spd, &m.bulk_in), Self::bulk_cfg(spd, &m.bulk_out)]
+        };
+        self.configure_endpoints(d, &eps)?;
+        self.control(d, usb::setup(0x00, usb::SET_CONFIGURATION, u16::from(config.value), 0, 0), None)?;
+        // Get Max LUN: a stall means one LUN (BOT 3.2).
+        let max_lun = match self.control_in(d, usb::setup(0xa1, msc::GET_MAX_LUN, 0, u16::from(st.interface), 1)) {
+            Ok(b) => b.first().copied().filter(|&l| l <= 15).unwrap_or(0),
+            Err(e) if self.broken => return Err(e),
+            Err(_) => 0,
+        };
+
+        let inquiry = {
+            let done = self.bot(d, &scsi::inquiry(), Stage::In(u32::from(scsi::INQUIRY_LEN)))?;
+            let b = self.buffer(d, done.moved as usize)?;
+            if !done.passed {
+                return Err(UsbError::Storage("INQUIRY failed"));
+            }
+            msc::parse_inquiry(&b).ok_or(UsbError::Storage("INQUIRY data"))?
+        };
+        if inquiry.device_type != 0 {
+            return Err(UsbError::NotSupported("not a direct-access block device"));
+        }
+        let mut ready = false;
+        let mut sense = Sense::default();
+        for i in 0..READY_TRIES {
+            if self.bot(d, &scsi::test_unit_ready(), Stage::None)?.passed {
+                ready = true;
+                break;
+            }
+            sense = self.sense(d)?;
+            if i + 1 < READY_TRIES && sense.key != Sense::UNIT_ATTENTION {
+                self.delay_ms(READY_WAIT_MS);
+            }
+        }
+        if !ready {
+            return Err(UsbError::Scsi(sense));
+        }
+        let (last, block_size) = self.capacity(d)?;
+        if !msc::block_size_ok(block_size) || last == u64::MAX {
+            return Err(UsbError::Storage("capacity"));
+        }
+        let id = self.next_disk;
+        self.next_disk = self.next_disk.wrapping_add(1).max(1);
+        self.devices[d].info.disk = Some(DiskInfo { id, max_lun, inquiry, block_size, blocks: last + 1 });
+        Ok(())
+    }
+
+    /// READ CAPACITY(10), then (16) when the disk has 2^32 blocks or more:
+    /// (last LBA, block size).
+    fn capacity(&mut self, d: usize) -> Result<(u64, u32), UsbError> {
+        let done = self.bot(d, &scsi::read_capacity_10(), Stage::In(8))?;
+        let b = self.buffer(d, done.moved as usize)?;
+        if !done.passed {
+            return Err(UsbError::Scsi(self.sense(d)?));
+        }
+        let (last, bs) = msc::parse_capacity_10(&b).ok_or(UsbError::Storage("READ CAPACITY data"))?;
+        if last != u64::from(u32::MAX) {
+            return Ok((last, bs));
+        }
+        let done = self.bot(d, &scsi::read_capacity_16(), Stage::In(u32::from(scsi::CAPACITY_16_LEN)))?;
+        let b = self.buffer(d, done.moved as usize)?;
+        if !done.passed {
+            return Err(UsbError::Scsi(self.sense(d)?));
+        }
+        msc::parse_capacity_16(&b).ok_or(UsbError::Storage("READ CAPACITY(16) data"))
+    }
+
+    /// REQUEST SENSE.
+    fn sense(&mut self, d: usize) -> Result<Sense, UsbError> {
+        let done = self.bot(d, &scsi::request_sense(), Stage::In(u32::from(scsi::SENSE_LEN)))?;
+        let b = self.buffer(d, done.moved as usize)?;
+        Ok(msc::parse_sense(&b).filter(|_| done.passed).unwrap_or_default())
+    }
+
+    /// The first `n` bytes of disk `d`'s data buffers.
+    fn buffer(&self, d: usize, n: usize) -> Result<Vec<u8>, UsbError> {
+        let m = self.devices[d].msc.as_ref().ok_or(UsbError::NoDevice)?;
+        let mut out = alloc::vec![0u8; n];
+        for (chunk, page) in out.chunks_mut(PAGE as usize).zip(&m.buf) {
+            if !self.dma.read_bytes(*page, 0, chunk) {
+                return Err(UsbError::Dma);
+            }
+        }
+        Ok(out)
+    }
+
+    /// One Bulk-Only command: CBW, the data stage into the buffer pages,
+    /// CSW. A stalled data or status stage is cleared and the status read
+    /// (once more for the status); a bad, mismatched or phase-error CSW, a
+    /// residue past the data stage, a stalled CBW or any other transfer
+    /// failure gives the disk up.
+    fn bot(&mut self, d: usize, cdb: &[u8], stage: Stage) -> Result<Done, UsbError> {
+        let r = self.bot_once(d, cdb, stage);
+        match r {
+            Ok(done) => {
+                self.stats.disk_commands += 1;
+                Ok(done)
+            }
+            Err(e) => {
+                if !matches!(e, UsbError::NoDevice) {
+                    self.fail_disk(d, e);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn bot_once(&mut self, d: usize, cdb: &[u8], stage: Stage) -> Result<Done, UsbError> {
+        if self.broken {
+            return Err(UsbError::HostError);
+        }
+        let m = self.devices.get_mut(d).and_then(|x| x.msc.as_mut()).ok_or(UsbError::NoDevice)?;
+        if m.dead {
+            return Err(UsbError::Storage("disk given up"));
+        }
+        let len = match stage {
+            Stage::None => 0,
+            Stage::In(n) => n,
+        };
+        if u64::from(len) > m.buf.len() as u64 * PAGE {
+            return Err(UsbError::OutOfRange);
+        }
+        m.tag = m.tag.wrapping_add(1);
+        let (tag, cmd) = (m.tag, m.cmd);
+        let cbw = msc::cbw(tag, len, true, 0, cdb);
+        if !self.dma.write_bytes(cmd, 0, &cbw) {
+            return Err(UsbError::Dma);
+        }
+        let n = self.bulk(d, false, &[(cmd, msc::CBW_LEN as u32)], CBW_MS)?;
+        if n != msc::CBW_LEN as u32 {
+            return Err(UsbError::Storage("short CBW"));
+        }
+        let mut moved = 0;
+        if len > 0 {
+            let segs: Vec<(u64, u32)> = {
+                let m = self.devices[d].msc.as_ref().ok_or(UsbError::NoDevice)?;
+                let mut left = len;
+                m.buf
+                    .iter()
+                    .map_while(|&p| {
+                        let n = left.min(PAGE as u32);
+                        left -= n;
+                        (n > 0).then_some((p, n))
+                    })
+                    .collect()
+            };
+            match self.bulk(d, true, &segs, BOT_MS) {
+                Ok(n) => moved = n,
+                Err(UsbError::Transfer(cc::STALL)) => self.clear_halt(d, true)?,
+                Err(e) => return Err(e),
+            }
+        }
+        let mut got = None;
+        for attempt in 0..2 {
+            match self.bulk(d, true, &[(cmd + CSW_AT, msc::CSW_LEN as u32)], BOT_MS) {
+                Ok(n) => {
+                    got = Some(n);
+                    break;
+                }
+                Err(UsbError::Transfer(cc::STALL)) if attempt == 0 => self.clear_halt(d, true)?,
+                Err(e) => return Err(e),
+            }
+        }
+        let n = got.ok_or(UsbError::Storage("no CSW"))? as usize;
+        let mut raw = [0u8; msc::CSW_LEN];
+        if !self.dma.read_bytes(cmd, CSW_AT, &mut raw[..n.min(msc::CSW_LEN)]) {
+            return Err(UsbError::Dma);
+        }
+        let csw = msc::parse_csw(&raw[..n.min(msc::CSW_LEN)])
+            .filter(|c| n == msc::CSW_LEN && c.tag == tag)
+            .ok_or(UsbError::Storage("bad CSW"))?;
+        if csw.status == msc::Status::Phase {
+            return Err(UsbError::Storage("phase error"));
+        }
+        if csw.residue > len {
+            return Err(UsbError::Storage("residue past the data stage"));
+        }
+        Ok(Done { moved, residue: csw.residue, passed: csw.status == msc::Status::Passed })
+    }
+
+    /// One TD on disk `d`'s bulk IN (`inbound`) or OUT endpoint over the
+    /// `(IOVA, length)` segments, chained, interrupt on the last TRB (and on
+    /// a short packet); returns the bytes transferred. A stall leaves the
+    /// endpoint halted (`Transfer(STALL)`).
+    fn bulk(&mut self, d: usize, inbound: bool, segs: &[(u64, u32)], ms: u64) -> Result<u32, UsbError> {
+        let slot = self.devices[d].info.slot;
+        let m = self.devices[d].msc.as_mut().ok_or(UsbError::NoDevice)?;
+        let b = if inbound { &mut m.bulk_in } else { &mut m.bulk_out };
+        let dci = b.dci;
+        let mp = u32::from(b.ep.max_packet.max(1));
+        let total: u32 = segs.iter().map(|s| s.1).sum();
+        let mut trbs: Vec<(u64, u32)> = Vec::with_capacity(segs.len());
+        let mut sent = 0u32;
+        for (i, &(iova, len)) in segs.iter().enumerate() {
+            sent += len;
+            let last = i + 1 == segs.len();
+            // TD Size: packets still to come after this TRB (xHCI 4.11.2.4).
+            let td_size = if last { 0 } else { (total - sent).div_ceil(mp).min(31) };
+            let control = trb::with_kind(trb::NORMAL) | trb::ISP | if last { trb::IOC } else { trb::CHAIN };
+            let at = b.ring.push(&mut self.dma, Trb { param: iova, status: len | (td_size << 17), control })?;
+            trbs.push((at, len));
+        }
+        self.doorbell(slot, dci)?;
+        let what = if inbound { "bulk IN transfer" } else { "bulk OUT transfer" };
+        let ev = self.wait_event(ms, what, |e| {
+            e.kind() == trb::TRANSFER_EVENT
+                && trb::slot(e.control) == slot
+                && trb::endpoint(e.control) == dci
+                && trbs.iter().any(|t| t.0 == e.param & !0xf)
+        })?;
+        let code = trb::code(ev.status);
+        let at = trbs.iter().position(|t| t.0 == ev.param & !0xf).unwrap_or(0);
+        match code {
+            cc::SUCCESS | cc::SHORT_PACKET => {
+                let before: u32 = trbs[..at].iter().map(|t| t.1).sum();
+                let residual = ev.status & 0xff_ffff;
+                Ok(before + trbs[at].1.saturating_sub(residual))
+            }
+            _ => {
+                self.stats.transfer_errors += 1;
+                Err(UsbError::Transfer(code))
+            }
+        }
+    }
+
+    /// Clear a stalled bulk endpoint: the controller side (Reset Endpoint,
+    /// dequeue past what was queued) and the device side
+    /// (CLEAR_FEATURE(ENDPOINT_HALT)); both reset the data toggle.
+    fn clear_halt(&mut self, d: usize, inbound: bool) -> Result<(), UsbError> {
+        let (dci, addr) = {
+            let m = self.devices[d].msc.as_ref().ok_or(UsbError::NoDevice)?;
+            let b = if inbound { &m.bulk_in } else { &m.bulk_out };
+            (b.dci, b.ep.address)
+        };
+        self.recover_endpoint(d, dci)?;
+        self.control(d, usb::setup(0x02, usb::CLEAR_FEATURE, usb::ENDPOINT_HALT, u16::from(addr), 0), None)?;
+        self.stats.disk_stalls += 1;
+        Ok(())
+    }
+
+    /// Give disk `d` up after `why`: both bulk endpoints are stopped (so
+    /// nothing queued on them ever runs) and nothing more is sent to it.
+    fn fail_disk(&mut self, d: usize, why: UsbError) {
+        let slot = self.devices[d].info.slot;
+        let Some(m) = self.devices[d].msc.as_mut() else { return };
+        if m.dead {
+            return;
+        }
+        m.dead = true;
+        let dcis = [m.bulk_in.dci, m.bulk_out.dci];
+        self.stats.disks_failed += 1;
+        self.devices[d].info.error = Some(why);
+        if !self.broken && slot != 0 {
+            for dci in dcis {
+                let control = trb::with_kind(trb::STOP_ENDPOINT) | (u32::from(dci) << 16) | (u32::from(slot) << 24);
+                let _ = self.command(Trb { control, ..Default::default() }, "stop endpoint");
+            }
+        }
+    }
+
+    /// Read `out.len()` bytes (a whole number of blocks) of disk `disk` from
+    /// block `lba` on. Refused for a range outside the disk, a disk that is
+    /// gone or was given up, and a buffer that is not a whole number of
+    /// blocks. Nothing is written to the disk: this driver has no write
+    /// command.
+    pub fn read_blocks(&mut self, disk: u32, lba: u64, out: &mut [u8]) -> Result<(), UsbError> {
+        let d = self
+            .devices
+            .iter()
+            .position(|x| x.info.disk.is_some_and(|k| k.id == disk) && x.msc.as_ref().is_some_and(|m| !m.dead))
+            .ok_or(UsbError::NoDevice)?;
+        let info = self.devices[d].info.disk.ok_or(UsbError::NoDevice)?;
+        let bs = info.block_size as usize;
+        let count = (out.len() / bs) as u64;
+        if out.is_empty() || !out.len().is_multiple_of(bs) || lba.checked_add(count).is_none_or(|end| end > info.blocks)
+        {
+            return Err(UsbError::OutOfRange);
+        }
+        let per = (DISK_BUFFER_PAGES * PAGE as usize / bs).max(1);
+        for (i, chunk) in out.chunks_mut(per * bs).enumerate() {
+            let at = lba + (i * per) as u64;
+            let n = (chunk.len() / bs) as u32;
+            let (cdb, len) = scsi::read(at, n);
+            let done = self.bot(d, &cdb[..len], Stage::In(chunk.len() as u32))?;
+            if !done.passed {
+                return Err(UsbError::Scsi(self.sense(d)?));
+            }
+            if done.moved as usize != chunk.len() || done.residue != 0 {
+                let e = UsbError::Storage("short read");
+                self.fail_disk(d, e);
+                return Err(e);
+            }
+            let data = self.buffer(d, chunk.len())?;
+            chunk.copy_from_slice(&data);
+            self.stats.blocks_read += u64::from(n);
+        }
+        Ok(())
+    }
+
+    /// Disks ready for [`read_blocks`](Self::read_blocks) (given-up ones
+    /// excluded).
+    pub fn disks(&self) -> impl Iterator<Item = &DeviceInfo> {
+        self.devices
+            .iter()
+            .filter(|x| x.info.disk.is_some() && x.msc.as_ref().is_some_and(|m| !m.dead))
+            .map(|x| &x.info)
+    }
+
     // ---- hubs (USB 2.0 chapter 11) ----
 
     /// Set up hub `d`: SET_CONFIGURATION (class requests before it are
@@ -1449,7 +1954,7 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             ..Default::default()
         };
         let ep = self.new_hid_ep(iface, Consumer::default())?;
-        let eps = [(ep.dci, ep.iface, ep.ring.base())];
+        let eps = [Self::interrupt_cfg(self.devices[d].info.speed, &ep)];
         self.devices[d].hub_ep = Some(ep);
         {
             let sc = &mut self.devices[d].slot_ctx;
@@ -1705,6 +2210,14 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         let ep0 = dev.ep0.take();
         let mut hid: Vec<HidEp> = core::mem::take(&mut dev.hid);
         hid.extend(dev.hub_ep.take());
+        if let Some(m) = dev.msc.take() {
+            m.bulk_in.ring.free(&mut self.dma);
+            m.bulk_out.ring.free(&mut self.dma);
+            self.dma.free_page(m.cmd);
+            for p in m.buf {
+                self.dma.free_page(p);
+            }
+        }
         for p in pages {
             if p != 0 {
                 self.dma.free_page(p);
@@ -1915,6 +2428,7 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             n += [d.input, d.output, d.data].iter().filter(|&&p| p != 0).count();
             n += usize::from(d.ep0.is_some());
             n += 2 * (d.hid.len() + usize::from(d.hub_ep.is_some()));
+            n += d.msc.as_ref().map_or(0, |m| 3 + m.buf.len());
         }
         n
     }

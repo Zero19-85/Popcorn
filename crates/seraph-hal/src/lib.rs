@@ -10,6 +10,8 @@
 //! * `inventory`: compact hardware-summary formatting (vendor names, PCI
 //!   device kinds, pixel-format names);
 //! * `pci`: PCI bus enumeration over the frame's ECAM access;
+//! * `gpt`: GUID Partition Table validation (read-only) and boot-disk
+//!   identification by GPT GUIDs;
 //! * `hid`: hardware input sources (simulated under QEMU) and their TSC
 //!   timestamping for signed input provenance.
 
@@ -22,6 +24,7 @@ pub mod acpi;
 pub mod fbcon;
 #[rustfmt::skip]
 pub mod font;
+pub mod gpt;
 pub mod hid;
 pub mod hpet;
 pub mod inventory;

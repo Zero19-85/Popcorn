@@ -197,6 +197,54 @@ impl fmt::Debug for Module {
     }
 }
 
+/// The kind of medium the bootloader read the kernel from (Limine's
+/// `media_type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    /// A disk (USB stick, NVMe, SATA): partition and GPT GUIDs are given.
+    Generic,
+    /// A CD/DVD (the ISO).
+    Optical,
+    /// Network boot.
+    Tftp,
+    /// A value this frame does not know.
+    Unknown(u32),
+}
+
+impl MediaKind {
+    /// Short name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Generic => "disk",
+            Self::Optical => "optical",
+            Self::Tftp => "tftp",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+/// Where the bootloader found the kernel file: the medium, the partition
+/// and, on a GPT disk, its disk and partition GUIDs (GPT on-disk byte
+/// order, all zero when unknown). Copied out of bootloader memory.
+///
+/// These name the boot disk, so policy can tell it apart from every other
+/// disk by its partition table alone (`seraph_hal::gpt::find_boot_disk`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootMedium {
+    /// The medium.
+    pub kind: MediaKind,
+    /// 1-based partition number; 0 = the whole medium (no partition).
+    pub partition: u32,
+    /// MBR disk signature (0 if none or a GPT disk).
+    pub mbr_disk_id: u32,
+    /// GPT disk GUID.
+    pub gpt_disk: [u8; 16],
+    /// GPT unique partition GUID of the partition holding the kernel.
+    pub gpt_part: [u8; 16],
+    /// Filesystem UUID of that partition, if its filesystem has one.
+    pub fs_uuid: [u8; 16],
+}
+
 /// Everything the frame learned from the bootloader.
 pub struct BootInfo {
     pub(crate) hhdm_offset: u64,
@@ -211,6 +259,7 @@ pub struct BootInfo {
     /// Modules the bootloader reported but the frame refused (outside
     /// KernelAndModules memory, empty, or beyond [`MAX_MODULES`]).
     pub(crate) modules_refused: usize,
+    pub(crate) boot_medium: Option<BootMedium>,
 }
 
 impl BootInfo {
@@ -227,6 +276,7 @@ impl BootInfo {
             modules: [Module::EMPTY; MAX_MODULES],
             module_count: 0,
             modules_refused: 0,
+            boot_medium: None,
         }
     }
 
@@ -262,6 +312,11 @@ impl BootInfo {
         self.modules_refused
     }
 
+    /// Where the kernel file was loaded from, if the bootloader said.
+    pub fn boot_medium(&self) -> Option<BootMedium> {
+        self.boot_medium
+    }
+
     /// Bootloader name and version, e.g. `"Limine 8.7.0"`.
     pub fn bootloader(&self) -> &str {
         core::str::from_utf8(&self.bootloader[..self.bootloader_len]).unwrap_or("?")
@@ -288,6 +343,7 @@ impl fmt::Debug for BootInfo {
             .field("regions", &self.region_count)
             .field("framebuffer", &self.framebuffer)
             .field("modules", &self.modules())
+            .field("boot_medium", &self.boot_medium)
             .finish()
     }
 }

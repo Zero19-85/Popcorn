@@ -2,20 +2,25 @@
 //! image on QEMU's xHCI stick. Checks what a real desktop depends on and
 //! a serial-less boot cannot show otherwise: the wall clock comes from the
 //! CMOS RTC (and still agrees with it), the HPET counts at its advertised
-//! rate against the calibrated TSC, and the xHCI the image booted from is
-//! enumerated.
+//! rate against the calibrated TSC, the xHCI the image booted from is
+//! enumerated, and the boot stick is told apart from a second, bootable
+//! stick by its GPT GUIDs alone (issue #27a: read-only; xtask checks that
+//! both images are unchanged afterwards).
 
+use seraph_frame::boot::MediaKind;
 use seraph_frame::{cpu, rtc};
+use seraph_hal::gpt::{self, Guid};
 use seraph_hal::hpet::Hpet;
 use seraph_hal::rtc as wall;
 
-use crate::kprintln;
 use crate::platform::{self, WallSource};
+use crate::{kprintln, usb};
 
 pub fn run() {
     rtc_clock();
     hpet_rate();
     xhci();
+    boot_disk();
     kprintln!("selftest: usb OK");
 }
 
@@ -76,5 +81,48 @@ fn xhci() {
         d.vendor,
         d.device,
         seraph_hal::inventory::Compact(&d)
+    );
+}
+
+/// Two sticks, both bootable, with the same files but for one: the boot
+/// disk is the one whose GPT disk and partition GUIDs are Limine's, the
+/// other one (enumerated first) is not. Both are read here, never written.
+fn boot_disk() {
+    let m = usb::boot_medium().expect("selftest: Limine reported no executable file");
+    assert_eq!(m.kind, MediaKind::Generic, "selftest: booted from {:?}, not a disk", m.kind);
+    assert_ne!(m.gpt_disk, [0; 16], "selftest: Limine reported no GPT disk GUID");
+    let disks = usb::disks();
+    assert_eq!(disks.len(), 2, "selftest: {} USB disk(s), expected the boot stick and the decoy", disks.len());
+    let boot = usb::boot_disk().expect("selftest: no boot disk identified");
+    let at = disks.iter().position(|d| d.boot).unwrap_or(0);
+    assert_ne!(at, 0, "selftest: the boot stick was enumerated first; the decoy must come first");
+    let other = &disks[0];
+    assert!(!other.boot);
+    let (bg, og) = (boot.gpt.as_ref().expect("boot GPT"), other.gpt.as_ref().expect("decoy GPT"));
+    assert_eq!(bg.header.disk_guid, Guid(m.gpt_disk));
+    assert_ne!(og.header.disk_guid, bg.header.disk_guid, "selftest: the decoy carries the boot disk's GUID");
+    assert_eq!(bg.backup, gpt::Backup::Agrees, "selftest: backup GPT header");
+    let part = boot.boot_partition().expect("selftest: boot partition not on the boot disk");
+    assert_eq!((part.index, part.index == m.partition, part.type_guid), (1, true, gpt::types::ESP));
+
+    // The ESP's boot sector through the driver: FAT32, signed.
+    let bs = boot.info.block_size as usize;
+    let mut sector = alloc::vec![0u8; bs];
+    usb::read_disk(&boot, part.first_lba, &mut sector).expect("selftest: ESP boot sector");
+    assert_eq!((&sector[82..90], sector[510], sector[511]), (&b"FAT32   "[..], 0x55, 0xAA));
+    // The last block (the backup GPT header), read again directly.
+    usb::read_disk(&boot, boot.info.blocks - 1, &mut sector).expect("selftest: last block");
+    assert_eq!(&sector[..8], b"EFI PART");
+    assert!(usb::read_disk(&boot, boot.info.blocks, &mut sector).is_err(), "selftest: read past the end");
+    kprintln!(
+        "selftest: boot disk found by GPT GUIDs: port {} (GPT {}, partition {} = ESP, FAT32 boot sector read), not the decoy on port {} (GPT {}) enumerated first; {} + {} blocks of {} B, no write command",
+        boot.topo,
+        bg.header.disk_guid,
+        part.index,
+        other.topo,
+        og.header.disk_guid,
+        boot.info.blocks,
+        other.info.blocks,
+        bs
     );
 }

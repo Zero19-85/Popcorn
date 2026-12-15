@@ -190,6 +190,8 @@ pub mod trb {
     pub const EVALUATE_CONTEXT: u8 = 13;
     /// Reset Endpoint command.
     pub const RESET_ENDPOINT: u8 = 14;
+    /// Stop Endpoint command.
+    pub const STOP_ENDPOINT: u8 = 15;
     /// Set TR Dequeue Pointer command.
     pub const SET_TR_DEQUEUE: u8 = 16;
     /// No Op command.
@@ -209,6 +211,8 @@ pub mod trb {
     pub const TOGGLE: u32 = 1 << 1;
     /// Interrupt on short packet.
     pub const ISP: u32 = 1 << 2;
+    /// Chain: the next TRB belongs to the same TD.
+    pub const CHAIN: u32 = 1 << 4;
     /// Interrupt on completion.
     pub const IOC: u32 = 1 << 5;
     /// Immediate data (setup stage).
@@ -346,6 +350,10 @@ pub mod speed {
 pub mod ep_type {
     /// Interrupt IN.
     pub const INTERRUPT_IN: u32 = 7;
+    /// Bulk OUT.
+    pub const BULK_OUT: u32 = 2;
+    /// Bulk IN.
+    pub const BULK_IN: u32 = 6;
     /// Control (bidirectional).
     pub const CONTROL: u32 = 4;
 }
@@ -353,8 +361,6 @@ pub mod ep_type {
 /// Device contexts: slot context, endpoint contexts, input control
 /// context. `size` is the context size (32 or 64 bytes, HCCPARAMS1.CSZ).
 pub mod ctx {
-    use super::ep_type;
-
     /// A slot context: where the device is (root port, route string),
     /// its speed, its transaction translator (a low- or full-speed device
     /// behind a high-speed hub) and, for a hub, its hub fields.
@@ -420,7 +426,8 @@ pub mod ctx {
     /// `interval` is already in xHCI units (125 us * 2^interval).
     pub fn endpoint(kind: u32, max_packet: u16, burst: u8, interval: u8, dequeue: u64, avg_trb: u16) -> [u32; 8] {
         let esit = u32::from(max_packet) * (u32::from(burst) + 1);
-        let periodic = kind != ep_type::CONTROL;
+        // Isochronous and interrupt endpoints (odd types) are periodic.
+        let periodic = kind & 1 == 1;
         [
             if periodic { (u32::from(interval) << 16) | ((esit >> 16) << 24) } else { 0 },
             (3 << 1) | (kind << 3) | (u32::from(burst) << 8) | (u32::from(max_packet) << 16),
@@ -496,6 +503,10 @@ pub mod usb {
     pub const CLASS_HUB: u8 = 9;
     /// HID class.
     pub const CLASS_HID: u8 = 3;
+    /// Mass storage class.
+    pub const CLASS_STORAGE: u8 = 8;
+    /// Feature selector ENDPOINT_HALT (CLEAR_FEATURE to an endpoint).
+    pub const ENDPOINT_HALT: u16 = 0;
 
     /// A setup packet as the Setup TRB's immediate parameter.
     pub const fn setup(request_type: u8, request: u8, value: u16, index: u16, length: u16) -> u64 {
@@ -623,6 +634,32 @@ pub struct Configuration {
     /// A hub's interface: its status-change endpoint (alternate setting
     /// 0) and the alternate setting that selects Multi-TT, if it has one.
     pub hub: Option<HubInterface>,
+    /// The first Bulk-Only SCSI mass-storage interface (alternate setting
+    /// 0) with a bulk-IN and a bulk-OUT endpoint.
+    pub storage: Option<StorageInterface>,
+}
+
+/// A bulk endpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BulkEndpoint {
+    /// Endpoint address (0x8N IN, 0x0N OUT).
+    pub address: u8,
+    /// wMaxPacketSize (bits 10:0).
+    pub max_packet: u16,
+    /// SuperSpeed companion bMaxBurst.
+    pub burst: u8,
+}
+
+/// A mass-storage interface: class 8, SCSI transparent (6), Bulk-Only
+/// Transport (0x50).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageInterface {
+    /// Interface number.
+    pub interface: u8,
+    /// Bulk IN.
+    pub bulk_in: BulkEndpoint,
+    /// Bulk OUT.
+    pub bulk_out: BulkEndpoint,
 }
 
 /// A hub's interface (class 9).
@@ -660,6 +697,10 @@ impl Configuration {
         let mut taken_for_iface = false;
         // Its HID class descriptor's report descriptor length.
         let mut report_len = 0u16;
+        // A Bulk-Only storage interface being read, and which of its bulk
+        // endpoints came last (true: IN) for a SuperSpeed companion.
+        let mut storage: Option<StorageInterface> = None;
+        let mut last_bulk: Option<bool> = None;
         while at + 2 <= total {
             let len = usize::from(b[at]);
             if len < 2 || at + len > total {
@@ -677,6 +718,18 @@ impl Configuration {
                     iface = Some((d[2], d[3], d[5], d[6], d[7]));
                     taken_for_iface = false;
                     report_len = 0;
+                    last_bulk = None;
+                    if c.storage.is_none() && storage.is_none_or(|s| s.interface != d[2]) {
+                        storage = None;
+                    }
+                    if c.storage.is_none()
+                        && storage.is_none()
+                        && d[3] == 0
+                        && (d[5], d[6], d[7])
+                            == (crate::msc::CLASS, crate::msc::SUBCLASS_SCSI, crate::msc::PROTOCOL_BOT)
+                    {
+                        storage = Some(StorageInterface { interface: d[2], ..Default::default() });
+                    }
                     if d[5] == usb::CLASS_HUB {
                         let h = c.hub.get_or_insert(HubInterface { interface: d[2], ..Default::default() });
                         if h.interface == d[2] && d[3] != 0 && d[7] == 2 && h.mtt_alternate.is_none() {
@@ -694,6 +747,23 @@ impl Configuration {
                     }
                 }
                 usb::ENDPOINT if len >= 7 => {
+                    if let Some(s) = storage.as_mut()
+                        && iface.is_some_and(|i| i.0 == s.interface && i.1 == 0)
+                        && d[3] & 3 == 2
+                    {
+                        let max_packet = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
+                        let inbound = d[2] & 0x80 != 0;
+                        let slot = if inbound { &mut s.bulk_in } else { &mut s.bulk_out };
+                        if slot.address == 0 && max_packet != 0 {
+                            *slot = BulkEndpoint { address: d[2], max_packet, burst: 0 };
+                            last_bulk = Some(inbound);
+                        } else {
+                            last_bulk = None;
+                        }
+                        if s.bulk_in.address != 0 && s.bulk_out.address != 0 {
+                            c.storage = Some(*s);
+                        }
+                    }
                     if let Some((num, 0, usb::CLASS_HUB, _, _)) = iface
                         && let Some(h) = c.hub.as_mut()
                         && h.interface == num
@@ -735,6 +805,17 @@ impl Configuration {
                     }
                 }
                 usb::SS_COMPANION if len >= 6 => {
+                    if let (Some(s), Some(inbound)) = (storage.as_mut(), last_bulk) {
+                        let burst = d[2].min(15);
+                        if inbound {
+                            s.bulk_in.burst = burst
+                        } else {
+                            s.bulk_out.burst = burst
+                        }
+                        if c.storage.is_some_and(|c| c.interface == s.interface) {
+                            c.storage = Some(*s);
+                        }
+                    }
                     let current = iface.map(|i| i.0);
                     let last = match (c.boot.last(), c.report.last()) {
                         (_, Some(r)) if Some(r.interface) == current => c.report.last_mut(),
