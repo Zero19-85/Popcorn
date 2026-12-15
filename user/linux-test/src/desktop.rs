@@ -136,8 +136,9 @@ fn t_pie() -> Outcome {
 // ---- AF_UNIX -------------------------------------------------------------------------
 
 /// `lxtest unix-peer`: stdin is one end of a socketpair. Receive a sealed
-/// memfd and a pipe's write end with `SCM_RIGHTS`, read the memfd, answer
-/// through the pipe (its uppercased contents) and through the socket.
+/// memfd, a pipe's write end and one end of another socketpair with
+/// `SCM_RIGHTS`, read the memfd, answer through the pipe (its uppercased
+/// contents), through the passed socket and through stdin's socket.
 pub fn peer() -> i32 {
     let sock = std::io::stdin();
     let mut data = [0u8; 64];
@@ -161,12 +162,13 @@ pub fn peer() -> i32 {
             fds.extend(r);
         }
     }
-    if &data[..got] != b"take these" || fds.len() != 2 {
+    if &data[..got] != b"take these" || fds.len() != 3 {
         eprintln!("unix-peer: got {:?} with {} descriptor(s)", String::from_utf8_lossy(&data[..got]), fds.len());
         return 1;
     }
-    let mut pipe = File::from(fds.pop().expect("2"));
-    let memfd = File::from(fds.pop().expect("2"));
+    let mut passed = UnixStream::from(fds.pop().expect("3"));
+    let mut pipe = File::from(fds.pop().expect("3"));
+    let memfd = File::from(fds.pop().expect("3"));
     let mut text = vec![0u8; 26];
     if memfd.read_exact_at(&mut text, 0).is_err() {
         eprintln!("unix-peer: cannot read the memfd");
@@ -180,6 +182,11 @@ pub fn peer() -> i32 {
         return 1;
     }
     drop(pipe);
+    if passed.write_all(b"via a passed socket").is_err() {
+        eprintln!("unix-peer: the passed socket does not write");
+        return 1;
+    }
+    drop(passed);
     let _ = rustix::net::send(sock.as_fd(), b"done", SendFlags::empty());
     0
 }
@@ -229,10 +236,21 @@ fn t_unix() -> Outcome {
     check!(seals.contains(SealFlags::GROW | SealFlags::SHRINK), "seals {seals:?}");
     check!(memfd.set_len(4).is_err(), "a sealed memfd shrank");
     let (pipe_r, pipe_w) = io("pipe", rustix::pipe::pipe())?;
+    // An AF_UNIX socket travels too, under the cycle-free rule: never into
+    // its own receive queue.
+    let (mut side, side_theirs) = io("socketpair", UnixStream::pair())?;
     {
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut control = SendAncillaryBuffer::new(&mut space);
-        let fds = [memfd.as_fd(), pipe_w.as_fd()];
+        let fds = [side.as_fd()];
+        check!(control.push(SendAncillaryMessage::ScmRights(&fds)), "SCM_RIGHTS does not fit");
+        let r = rustix::net::sendmsg(&side_theirs, &[IoSlice::new(b"x")], &mut control, SendFlags::empty());
+        check!(r == Err(rustix::io::Errno::TOOMANYREFS), "a socket into its own queue: {r:?}");
+    }
+    {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let fds = [memfd.as_fd(), pipe_w.as_fd(), side_theirs.as_fd()];
         check!(control.push(SendAncillaryMessage::ScmRights(&fds)), "SCM_RIGHTS does not fit");
         let n = io(
             "sendmsg",
@@ -241,9 +259,13 @@ fn t_unix() -> Outcome {
         check!(n == 10, "sendmsg sent {n}");
     }
     drop(pipe_w); // the child holds the only write end now
+    drop(side_theirs); // and the only reference to the passed socket
     let mut answer = String::new();
     io("pipe read", File::from(pipe_r).read_to_string(&mut answer))?;
     check!(answer == "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "the child answered {answer:?}");
+    let mut via = String::new();
+    io("passed socket read", side.read_to_string(&mut via))?;
+    check!(via == "via a passed socket", "through the passed socket: {via:?}");
     check!(readable(mine.as_fd(), 5000)?, "epoll: the socket never became readable");
     let mut done = [0u8; 8];
     let n = io("recv", (&mine).read(&mut done))?;
@@ -275,7 +297,7 @@ fn t_unix() -> Outcome {
     drop((listener, dgram, conn));
     io("unlink socket", fs::remove_file(path))?;
     io("unlink datagram socket", fs::remove_file(&dpath))?;
-    Ok("socketpair + SCM_RIGHTS (sealed memfd, pipe) to a child, named stream + datagram, epoll".into())
+    Ok("socketpair + SCM_RIGHTS (sealed memfd, pipe, a socket) to a child, named stream + datagram, epoll".into())
 }
 
 // ---- rename ----------------------------------------------------------------------------

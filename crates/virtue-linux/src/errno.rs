@@ -59,6 +59,8 @@ pub const EOPNOTSUPP: Errno = 95;
 pub const EAFNOSUPPORT: Errno = 97;
 pub const EADDRINUSE: Errno = 98;
 pub const ENOBUFS: Errno = 105;
+/// Too many references (a socket carried in flight would hold another).
+pub const ETOOMANYREFS: Errno = 109;
 pub const EISCONN: Errno = 106;
 pub const ENOTCONN: Errno = 107;
 pub const ECONNREFUSED: Errno = 111;

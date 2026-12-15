@@ -1356,7 +1356,7 @@ const DESKTOP_EXPECT: &[&str] = &[
     "as simpledrm (/dev/dri/card0, one fixed mode, CPU blits)",
     "selftest: desktop: /dev/dri/card0 = GOP simpledrm, /dev/input from qemu-xhci, terminal on the USB keyboard",
     "desktop: pie     ok   ld-aetherion: auxv ok (AT_BASE, AT_ENTRY, AT_PHDR, AT_PHENT, AT_PAGESZ, AT_RANDOM); entering the program -> pie: hello from a dynamic PIE",
-    "desktop: unix    ok   socketpair + SCM_RIGHTS (sealed memfd, pipe) to a child, named stream + datagram, epoll",
+    "desktop: unix    ok   socketpair + SCM_RIGHTS (sealed memfd, pipe, a socket) to a child, named stream + datagram, epoll",
     "desktop: rename  ok",
     "desktop: drm     ok   simpledrm ",
     "flip event frame ",

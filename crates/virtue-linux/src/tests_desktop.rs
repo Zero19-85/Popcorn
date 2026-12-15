@@ -203,9 +203,6 @@ fn socketpairs_pass_descriptors_and_memfd_pages_between_processes() {
     let link = w.cstr(pid, &std::format!("/proc/self/fd/{m}"));
     let n = w.call(pid, nr::READLINK, &[link, buf, 64]);
     assert_eq!(w.peek(pid, buf, n as usize), b"/memfd:wl_shm (deleted)");
-    // An AF_UNIX socket cannot be passed (no cycles to collect).
-    let (msg, _) = w.msghdr(pid, buf, 1, &[a as i32], 24);
-    assert_eq!(w.call(pid, nr::SENDMSG, &[a, msg, 0]), -EOPNOTSUPP);
     // Two descriptors, room for one: the second is closed, MSG_CTRUNC.
     let (msg, _) = w.msghdr(pid, buf, 1, &[m as i32, 0], 24);
     assert_eq!(w.call(pid, nr::SENDMSG, &[a, msg, 0]), 1);
@@ -218,6 +215,109 @@ fn socketpairs_pass_descriptors_and_memfd_pages_between_processes() {
     assert_eq!(w.write_str(pid, a as i64, b"anyone?"), -EPIPE);
     w.exit(pid, 0);
     w.l.reap(child);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+impl World {
+    /// `sendmsg` of one byte on `sock` carrying `fds`.
+    fn send_fds(&mut self, pid: Id, sock: u64, fds: &[u64]) -> i64 {
+        let buf = self.scratch(pid, 4096);
+        self.poke(pid, buf, b"!");
+        let fds: Vec<i32> = fds.iter().map(|&f| f as i32).collect();
+        let (msg, _) = self.msghdr(pid, buf, 1, &fds, 16 + 4 * fds.len() as u64);
+        self.call(pid, nr::SENDMSG, &[sock, msg, 0])
+    }
+
+    /// `recvmsg` of one message on `sock`: the descriptor it carried.
+    fn recv_fd(&mut self, pid: Id, sock: u64) -> u64 {
+        let buf = self.scratch(pid, 4096);
+        let (msg, ctl) = self.msghdr(pid, buf, 1, &[], 24);
+        assert_eq!(self.call(pid, nr::RECVMSG, &[sock, msg, 0]), 1);
+        let c = self.peek(pid, ctl, 20);
+        assert_eq!((g64(&c, 0), g32(&c, 8), g32(&c, 12)), (20, 1, 1), "one descriptor");
+        u64::from(g32(&c, 16))
+    }
+
+    /// The socket inode behind descriptor `fd` (`fstat`).
+    fn sock_ino(&mut self, pid: Id, fd: u64) -> u64 {
+        let st = self.scratch(pid, 4096);
+        assert_eq!(self.call(pid, nr::FSTAT, &[fd, st]), 0);
+        let b = self.peek(pid, st, 32);
+        assert_eq!(g32(&b, 24) & 0o170000, 0o140000, "S_IFSOCK");
+        g64(&b, 8)
+    }
+}
+
+#[test]
+fn unix_sockets_pass_over_scm_rights_without_cycles() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let (a, b) = w.socketpair(pid, SOCK_STREAM);
+    // A connected socket travels and still talks to its peer.
+    let (x, y) = w.socketpair(pid, SOCK_STREAM);
+    let ino = w.sock_ino(pid, x);
+    assert_eq!(w.send_fds(pid, a, &[x]), 1);
+    assert_eq!(w.call(pid, nr::CLOSE, &[x]), 0, "only the queued reference keeps it");
+    let x2 = w.recv_fd(pid, b);
+    assert_eq!(w.sock_ino(pid, x2), ino, "the same socket");
+    assert_eq!(w.write_str(pid, x2 as i64, b"through"), 7);
+    let buf = w.scratch(pid, 4096);
+    assert_eq!(w.call(pid, nr::READ, &[y, buf, 64]), 7);
+    assert_eq!(w.peek(pid, buf, 7), b"through");
+    // A listener travels too (socket activation): the copy accepts.
+    let l = w.call(pid, nr::SOCKET, &[AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0]) as u64;
+    let (sa, sl) = w.addr(pid, b"/tmp/svc");
+    assert_eq!(w.call(pid, nr::BIND, &[l, sa, sl]), 0);
+    assert_eq!(w.call(pid, nr::LISTEN, &[l, 4]), 0);
+    assert_eq!(w.send_fds(pid, a, &[l]), 1);
+    let l2 = w.recv_fd(pid, b);
+    let c = w.call(pid, nr::SOCKET, &[AF_UNIX, SOCK_STREAM, 0]) as u64;
+    assert_eq!(w.call(pid, nr::CONNECT, &[c, sa, sl]), 0);
+    let conn = w.call(pid, nr::ACCEPT4, &[l2, 0, 0, 0]);
+    assert!(conn > 0, "accepted through the passed listener: {conn}");
+    assert_eq!(w.call(pid, nr::CLOSE, &[conn as u64]), 0);
+    assert_eq!(w.call(pid, nr::CLOSE, &[c]), 0);
+    let pool = w.cstr(pid, "pool");
+    let m = w.call(pid, nr::MEMFD_CREATE, &[pool, 0]) as u64;
+
+    // The cycle-free rule.
+    // 1. Never into its own receive queue (`b` over `a` lands in `b`).
+    assert_eq!(w.send_fds(pid, a, &[b]), -ETOOMANYREFS);
+    // 2. Nothing socket-shaped into a socket that is in flight ...
+    assert_eq!(w.send_fds(pid, a, &[x2]), 1, "x2 waits in b's queue");
+    let (z, z2) = w.socketpair(pid, SOCK_STREAM);
+    assert_eq!(w.send_fds(pid, y, &[z]), -ETOOMANYREFS, "y writes into x2's queue");
+    assert_eq!(w.send_fds(pid, y, &[m]), 1, "other descriptions may still go there");
+    // ... and back out of flight, it may hold one.
+    let x3 = w.recv_fd(pid, b);
+    assert_eq!(w.send_fds(pid, y, &[z]), 1, "x3 now holds z");
+    // 3. A socket that holds one never goes into flight.
+    assert_eq!(w.send_fds(pid, a, &[x3]), -ETOOMANYREFS);
+    // 4. A listener whose waiting connection holds one never goes either.
+    let c = w.call(pid, nr::SOCKET, &[AF_UNIX, SOCK_STREAM, 0]) as u64;
+    assert_eq!(w.call(pid, nr::CONNECT, &[c, sa, sl]), 0);
+    assert_eq!(w.send_fds(pid, c, &[z2]), 1, "into the unaccepted server end");
+    assert_eq!(w.send_fds(pid, a, &[l2]), -ETOOMANYREFS);
+    // 5. A waiting connection may not carry its own listener (the backlog
+    //    would hold it in flight).
+    let c2 = w.call(pid, nr::SOCKET, &[AF_UNIX, SOCK_STREAM, 0]) as u64;
+    assert_eq!(w.call(pid, nr::CONNECT, &[c2, sa, sl]), 0);
+    assert_eq!(w.send_fds(pid, c2, &[l2]), -ETOOMANYREFS);
+    // Accepting and closing the first connection releases z2 ...
+    let first = w.call(pid, nr::ACCEPT4, &[l2, 0, 0, 0]);
+    assert!(first > 0);
+    assert_eq!(w.call(pid, nr::CLOSE, &[first as u64]), 0);
+    assert_eq!(w.call(pid, nr::CLOSE, &[c]), 0);
+    // 6. ... so the listener may travel, and while it is in flight its
+    //    waiting connection takes no socket (other descriptions it does).
+    assert_eq!(w.send_fds(pid, a, &[l2]), 1);
+    assert_eq!(w.send_fds(pid, c2, &[z2]), -ETOOMANYREFS);
+    assert_eq!(w.send_fds(pid, c2, &[m]), 1);
+    // Teardown with sockets, a listener and a memfd still in flight: every
+    // queued reference goes with its holder, nothing is left.
+    assert_eq!(w.call(pid, nr::UNLINK, &[sa + 2]), 0, "the path outlives the socket");
+    w.exit(pid, 0);
     w.l.reap(pid);
     w.assert_no_leaks();
 }

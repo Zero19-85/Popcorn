@@ -29,10 +29,22 @@
 //!   (`MSG_CMSG_CLOEXEC` honoured, `MSG_CTRUNC` and the excess closed if its
 //!   control buffer is short). A stream read never merges data across a
 //!   message that carries descriptors. Descriptors still queued when a
-//!   socket closes are released. **An `AF_UNIX` socket itself cannot be
-//!   passed** (`EOPNOTSUPP`): without a cycle collector a socket queued in
-//!   its own receive queue would never be freed, so the personality never
-//!   lets such a cycle form.
+//!   socket closes are released.
+//! * **Passing sockets, without a collector.** An `AF_UNIX` socket may be
+//!   passed too, under one rule that keeps every reference graph acyclic:
+//!   **a socket in flight never holds a socket in flight**. A message
+//!   carrying sockets is refused with `ETOOMANYREFS` (Linux's errno for
+//!   in-flight limits) when a socket it carries already holds one (in its
+//!   receive queue, or in the queue of a connection waiting in its backlog),
+//!   or when the socket that would hold them (the receiving socket, or the
+//!   listener an unaccepted receiving connection waits on) is itself in
+//!   flight or one of the sockets carried. In-flight sockets thus hold only
+//!   other kinds of descriptions, so closing a holder releases everything
+//!   queued in at most one more step and no socket can keep itself alive:
+//!   Linux's garbage collector for in-flight sockets has nothing to do here.
+//!   Linux accepts the refused shapes (a socket sent into its own queue,
+//!   chains of sockets inside sockets); nothing that passes a connection or
+//!   a listener to another process needs them.
 //! * **Readiness.** `poll`/`epoll`: `IN` for queued data, a pending
 //!   connection or end of file, `OUT` while the peer's queue has room,
 //!   `RDHUP` once the peer shut its write side, `HUP` once it is gone.
@@ -152,6 +164,8 @@ pub(crate) struct Sock {
     /// A connected datagram socket's destination.
     dgram_peer: Option<u64>,
     passcred: bool,
+    /// An unaccepted server end: the listener whose backlog holds it.
+    acceptor: Option<u64>,
 }
 
 impl Sock {
@@ -176,6 +190,7 @@ impl Sock {
             peer_pid: 0,
             dgram_peer: None,
             passcred: false,
+            acceptor: None,
         }
     }
 
@@ -196,6 +211,8 @@ pub(crate) struct Sockets {
     /// Linux leaves the socket node on the filesystem).
     pub(crate) names: BTreeMap<Vec<u8>, u64>,
     autobind: u32,
+    /// Sockets whose description is in flight -> queued references to it.
+    inflight: BTreeMap<u64, u32>,
 }
 
 impl Sockets {
@@ -272,6 +289,67 @@ impl<S: UserSpace> Linux<S> {
         if let Some(s) = self.unix.socks.get_mut(&id) {
             let w = s.wq.wake(edge);
             self.wake_all(w);
+        }
+    }
+
+    /// The socket a description is, if it is one.
+    fn sock_file(&self, file: u64) -> Option<u64> {
+        match self.files.get(&file).map(|f| &f.obj) {
+            Some(Obj::Unix(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Socket `id`'s description is queued in some receive queue.
+    fn in_flight(&self, id: u64) -> bool {
+        self.unix.inflight.contains_key(&id)
+    }
+
+    /// Socket `id` holds a socket in flight: in its receive queue, or (a
+    /// listener) in the queue of a connection waiting in its backlog.
+    fn holds_socket(&self, id: u64) -> bool {
+        let Some(s) = self.unix.socks.get(&id) else { return false };
+        let queued = |s: &Sock| s.rx.iter().any(|m| m.fds.iter().any(|&f| self.sock_file(f).is_some()));
+        queued(s)
+            || match &s.state {
+                State::Listening { queue, .. } => queue.iter().any(|q| self.unix.socks.get(q).is_some_and(queued)),
+                _ => false,
+            }
+    }
+
+    /// The cycle-free rule: may a message carrying `fds` be queued on
+    /// `target`? (See the module documentation.)
+    fn may_carry(&self, target: u64, fds: &[u64]) -> Result<(), Errno> {
+        let sent: Vec<u64> = fds.iter().filter_map(|&f| self.sock_file(f)).collect();
+        if sent.is_empty() {
+            return Ok(());
+        }
+        if sent.iter().any(|&s| self.holds_socket(s)) {
+            return Err(ETOOMANYREFS);
+        }
+        let acceptor = self.unix.socks.get(&target).and_then(|t| t.acceptor);
+        for h in core::iter::once(target).chain(acceptor) {
+            if self.in_flight(h) || sent.contains(&h) {
+                return Err(ETOOMANYREFS);
+            }
+        }
+        Ok(())
+    }
+
+    /// Queued references to socket descriptions among `fds` change by `+1`
+    /// (queued) or `-1` (taken out of a queue).
+    fn note_flight(&mut self, fds: &[u64], queued: bool) {
+        for &f in fds {
+            let Some(id) = self.sock_file(f) else { continue };
+            let n = self.unix.inflight.entry(id).or_insert(0);
+            if queued {
+                *n += 1;
+            } else {
+                *n -= 1;
+                if *n == 0 {
+                    self.unix.inflight.remove(&id);
+                }
+            }
         }
     }
 
@@ -510,6 +588,7 @@ impl<S: UserSpace> Linux<S> {
         s.name = tname;
         s.peer_pid = pid;
         s.state = State::Connected { peer: id };
+        s.acceptor = Some(target);
         self.unix.socks.insert(server, s);
         let me = self.sock_mut(id)?;
         me.state = State::Connected { peer: server };
@@ -561,6 +640,9 @@ impl<S: UserSpace> Linux<S> {
         };
         if let Some(Sock { state: State::Listening { queue, .. }, .. }) = self.unix.socks.get_mut(&id) {
             queue.pop_front();
+        }
+        if let Some(s) = self.unix.socks.get_mut(&server) {
+            s.acceptor = None;
         }
         Ok(Ret::Val(i64::from(fd)))
     }
@@ -760,11 +842,7 @@ impl<S: UserSpace> Linux<S> {
                     }
                     for c in data.as_chunks::<4>().0 {
                         let fd = i32::from_le_bytes(*c);
-                        let file = self.fd(pid, fd)?;
-                        if matches!(self.files.get(&file).map(|f| &f.obj), Some(Obj::Unix(_))) {
-                            return Err(EOPNOTSUPP);
-                        }
-                        files.push(file);
+                        files.push(self.fd(pid, fd)?);
                     }
                     if files.len() > SCM_MAX_FD {
                         return Err(EINVAL);
@@ -857,6 +935,7 @@ impl<S: UserSpace> Linux<S> {
             }
             (target, len)
         };
+        self.may_carry(target, &fds)?;
         let data = if take == 0 { Vec::new() } else { self.gather(tid, iov, take)? };
         let from = if kind == Kind::Dgram { self.sock(id)?.name.clone() } else { None };
         for &f in &fds {
@@ -864,6 +943,7 @@ impl<S: UserSpace> Linux<S> {
                 of.refs += 1;
             }
         }
+        self.note_flight(&fds, true);
         let n = data.len();
         let t = self.sock_mut(target)?;
         t.rx_bytes += n;
@@ -962,6 +1042,7 @@ impl<S: UserSpace> Linux<S> {
             s.rx_bytes -= m.data.len();
             fds.append(&mut m.fds);
         }
+        self.note_flight(&fds, false);
         // Writers blocked on this queue may go on.
         self.wake_sock(id, Edge::Write);
         Ok(Some(Received { n, full: if stream { n } else { consumed_bytes }, flags: out_flags, from, fds }))
@@ -1072,7 +1153,10 @@ impl<S: UserSpace> Linux<S> {
             State::Idle => {}
         }
         // Datagram sockets connected to this one now get ECONNREFUSED.
+        // In-flight descriptions go back (by the cycle-free rule, a socket
+        // among them holds no socket itself: this recursion is one level).
         for m in s.rx {
+            self.note_flight(&m.fds, false);
             for f in m.fds {
                 self.put_file(host, f);
             }
@@ -1147,9 +1231,10 @@ impl<S: UserSpace> Linux<S> {
         self.unix.names.remove(path.as_bytes()).is_some()
     }
 
-    /// Sockets and names (leak accounting): `(0, 0)` once every process is gone.
+    /// Sockets (and in-flight socket counts) and names (leak accounting):
+    /// `(0, 0)` once every process is gone.
     pub fn socket_residue(&self) -> (usize, usize) {
-        (self.unix.socks.len(), self.unix.names.len())
+        (self.unix.socks.len() + self.unix.inflight.len(), self.unix.names.len())
     }
 
     /// `/proc/<pid>/fd` link text of socket `id`.

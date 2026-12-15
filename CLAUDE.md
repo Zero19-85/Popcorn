@@ -1165,7 +1165,8 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # desktop/desktop-amd (Linux image under VT-d/AMD-Vi, no VirtIO-GPU: /dev/dri/card0
                                # is the GOP simpledrm fallback; qemu-xhci keyboard + mouse fed over QMP:
                                # `lxtest desktop` = /bin/pie through /lib/ld-aetherion-x86_64.so.1, AF_UNIX
-                               # socketpair + SCM_RIGHTS (sealed memfd, pipe) to a child, named stream +
+                               # socketpair + SCM_RIGHTS (sealed memfd, pipe, a socket; a socket into its own queue
+                               # -> ETOOMANYREFS) to a child, named stream +
                                # datagram sockets, rename/renameat2, GOP page flip + vblank events read via
                                # epoll, evdev keys/motion + the same keys as a tty line, TIOCGWINSZ = the console
                                # grid, Ctrl+C ends a foreground child with SIGINT (^C echoed) and Ctrl+D gives
@@ -1400,8 +1401,13 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   path needs WRITE on the volume and an existing parent; a path outlives its socket as a stale
   name (connect -> `ECONNREFUSED`, bind -> `EADDRINUSE`) until unlinked, as on Linux; abstract
   names go with the socket. Opening a socket name -> `ENXIO`; unlink/rename move the name.
-  `SCM_RIGHTS` passes open file descriptions (refcounts) and refuses an `AF_UNIX` socket
-  (`EOPNOTSUPP`: no in-flight cycles to collect); a stream never merges bytes across a later
+  `SCM_RIGHTS` passes open file descriptions (refcounts), `AF_UNIX` sockets (connected ones and
+  listeners) included, under the **cycle-free rule**: a socket in flight never holds a socket in
+  flight. A message carrying sockets is refused with `ETOOMANYREFS` when one of them already holds
+  a socket (its receive queue, or that of a connection waiting in its backlog) or when the holder
+  (the receiving socket, or the listener its unaccepted connection waits on) is in flight or one
+  of those carried, so no GC is needed and closing a holder releases its queue in one step
+  (`Sockets::inflight` counts queued references per socket); a stream never merges bytes across a later
   segment that carries descriptors. `Linux::socket_residue()` must be `(0, 0)` once every
   process is gone and every name unlinked.
 - **eventfd / timerfd** (`linux-abi/eventfd.rs`): open file descriptions like any other (shared by
