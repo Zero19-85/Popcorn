@@ -76,6 +76,11 @@ pub(crate) struct PerCpu {
     /// Ring-3 entries that wrote the base MSRs / skipped them.
     pub(crate) seg_writes: AtomicU64,
     pub(crate) seg_skips: AtomicU64,
+    /// Ring-3 resumes by SYSRETQ / IRETQ, and entries that found SS not
+    /// holding the kernel data selector (see `user::run`).
+    pub(crate) ret_sysret: AtomicU64,
+    pub(crate) ret_iret: AtomicU64,
+    pub(crate) ss_reloads: AtomicU64,
     /// AP stacks: idle, #DF, NMI, #MC (never freed).
     _stacks: Option<[KernelStack; 4]>,
 }
@@ -132,6 +137,9 @@ impl PerCpu {
             seg_gs: AtomicU64::new(0),
             seg_writes: AtomicU64::new(0),
             seg_skips: AtomicU64::new(0),
+            ret_sysret: AtomicU64::new(0),
+            ret_iret: AtomicU64::new(0),
+            ss_reloads: AtomicU64::new(0),
             _stacks: None,
         }
     }
@@ -317,6 +325,28 @@ pub fn cpu_count() -> usize {
 pub fn segment_base_stats() -> (u64, u64) {
     registered()
         .fold((0, 0), |(w, s), c| (w + c.seg_writes.load(Ordering::Relaxed), s + c.seg_skips.load(Ordering::Relaxed)))
+}
+
+/// How Ring 3 was entered, summed over every CPU (see `user::run`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReturnStats {
+    /// Resumes after a SYSCALL whose RCX/R11 still held RIP/RFLAGS.
+    pub sysret: u64,
+    /// Every other entry: first entries, resumes after a trap, and contexts
+    /// whose RCX, R11, RIP or RFLAGS changed since the SYSCALL.
+    pub iret: u64,
+    /// Entries that found SS not holding the kernel data selector (a
+    /// Ring-3 trap leaves it null) and reloaded it first.
+    pub ss_reloads: u64,
+}
+
+/// Ring-3 entry statistics.
+pub fn return_stats() -> ReturnStats {
+    registered().fold(ReturnStats::default(), |r, c| ReturnStats {
+        sysret: r.sysret + c.ret_sysret.load(Ordering::Relaxed),
+        iret: r.iret + c.ret_iret.load(Ordering::Relaxed),
+        ss_reloads: r.ss_reloads + c.ss_reloads.load(Ordering::Relaxed),
+    })
 }
 
 /// CPUs currently online.

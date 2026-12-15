@@ -118,8 +118,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   on online CPUs (a device raising an exception vector would corrupt the trap frame);
   the frame composes every MSI message, and MSI-X tables are holes in driver BAR views.
 - **Ring 3 (`frame::user`): user code runs inside a call.** `user::run(&mut UserContext,
-  &AddressSpace) -> Exit` enters Ring 3 (IRETQ first / after a trap, SYSRETQ after a syscall)
-  and returns on SYSCALL, a user exception (`Exit::Fault`, never routed to trap handlers) or
+  &AddressSpace) -> Exit` enters Ring 3 (SYSRETQ only after a syscall whose RCX/R11 still hold
+  RIP/RFLAGS, `user::sysret_ok`; IRETQ for every other entry, so a context the kernel rewrote gets
+  every register back exactly) and returns on SYSCALL, a user exception (`Exit::Fault`, never routed to trap handlers) or
   the timer (`Exit::Interrupted`; the IRQ was handled first). It refuses kernel-half RIP/RSP
   and the kernel space, sanitises RFLAGS (only CF/PF/AF/ZF/SF/DF/OF from the context; IF on;
   IOPL/NT/AC/TF/RF never), writes the per-CPU TSS.RSP0 and switches
@@ -130,7 +131,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `KERNEL_GS_BASE`, which `swapgs` makes live in Ring 3), refusing kernel-half values, and restores / saves
   its SSE state with FXRSTOR64 / FXSAVE64 (per-`UserContext` `FpuState`; `init_cpu` sets
   CR4.OSFXSR|OSXMMEXCPT, CR0.MP, clears CR0.EM|TS, keeps CR4.FSGSBASE off so Ring 3 cannot
-  write its own bases). The timer *and* the wake IPI (0xF1) end a Ring-3 run as
+  write its own bases). Before every entry `run` reloads SS with the kernel data selector when a Ring-3 trap left it
+  null (AMD's SYSRETQ would keep the null descriptor's unusable attributes: Linux's
+  `X86_BUG_SYSRET_SS_ATTRS`). Counters: `smp::return_stats()` (sysret, iret, ss_reloads). The timer *and* the wake IPI (0xF1) end a Ring-3 run as
   `Exit::Interrupted`. The kernel stays IRQ-off between `swapgs` points: `common_entry` decides
   `swapgs` from the sign of the current GS base (kernel bases are higher-half, user ones
   never are), so it is right from user, kernel, and the SYSCALL/SYSRET windows. Keep all of
@@ -939,7 +942,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # -cpu ...,-x2apic: xAPIC MMIO page claimed, xAPIC timer on every CPU, IPIs +
                                # TLB shootdowns 3 runs with zero leaks, no ICR timeouts), iommu (intel-iommu + edu),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
-                               # bus (two scoped agents), user/user-4level (Ring 3 round trips),
+                               # bus (two scoped agents), user/user-4level (Ring 3 round trips on
+                               # SYSRETQ, a rewritten RCX/R11/RFLAGS back exactly via IRETQ, SS
+                               # reloaded after Ring-3 traps),
                                # nvme/nvme-amd (64 MiB NVMe image under VT-d/AMD-Vi, booted twice:
                                # queues + MSI-X, AetherionFS snapshot/corrupt/rollback/remount, persistence;
                                # boot 2 sees boot 1's xattr as Tampered: no TPM, per-boot volume key),

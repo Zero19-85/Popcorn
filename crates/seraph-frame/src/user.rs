@@ -6,7 +6,8 @@
 //!
 //! * `SYSCALL` -> [`Exit::Syscall`] (the kernel reads the arguments from the
 //!   context, writes the result into `rax` and calls [`run`] again, which
-//!   resumes with `SYSRET`);
+//!   resumes with `SYSRET` if RCX/R11 still hold RIP/RFLAGS, see
+//!   [`sysret_ok`], and with `IRETQ` otherwise);
 //! * a CPU exception raised by user code -> [`Exit::Fault`] (the kernel is
 //!   never harmed by what user code does: its exceptions become values);
 //! * the LAPIC timer firing while user code runs -> [`Exit::Interrupted`]
@@ -119,6 +120,22 @@ pub const STAR_VALUE: u64 = ((selector::KERNEL_DATA as u64 | 3) << 48) | ((selec
 /// Force a user RFLAGS value into the allowed set (IF on, bit 1 set).
 pub const fn sanitize_rflags(rflags: u64) -> u64 {
     (rflags & USER_FLAGS) | flags::IF | flags::RESERVED1
+}
+
+/// Whether a context that left Ring 3 by SYSCALL may resume with SYSRETQ:
+/// only when RCX still holds RIP and R11 still holds the (sanitised) RFLAGS,
+/// i.e. when SYSRETQ restores exactly the registers IRETQ would. Anything
+/// the kernel rewrote since the SYSCALL (a signal frame, a restarted call,
+/// a checkpoint, a debugger-style register edit) resumes with IRETQ and
+/// gets every register back as written. Linux's `do_syscall_64` decides the
+/// same way (its other conditions hold by construction here: CS/SS are
+/// always the user selectors and RF/TF are never in a sanitised RFLAGS).
+///
+/// RIP itself needs no test here: [`run`] refuses any RIP at or above
+/// `paging::user_limit()`, so it is canonical and the Intel SYSRET #GP on a
+/// non-canonical RCX (taken in Ring 0 with the user's RSP) cannot happen.
+pub const fn sysret_ok(regs: &UserRegs) -> bool {
+    regs.rcx == regs.rip && regs.r11 == regs.rflags
 }
 
 /// User-mode general-purpose registers plus RIP/RSP/RFLAGS. Field order is
@@ -356,6 +373,8 @@ impl UserContext {
 
     /// Resume with `IRETQ` (every register restored, RCX/R11 included):
     /// for contexts the kernel rewrote wholesale (signal delivery / return).
+    /// [`sysret_ok`] would pick IRETQ for them anyway unless RCX/R11 happen
+    /// to equal RIP/RFLAGS, when both instructions restore the same state.
     pub(crate) fn resume_with_iret(&mut self) {
         self.after_syscall = false;
     }
@@ -678,7 +697,30 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
         unsafe { cpu::write_cr3(root) };
     }
     let old_rsp0 = me.rsp0();
-    let sysret = u64::from(ctx.after_syscall);
+    let sysret = ctx.after_syscall && sysret_ok(&ctx.regs);
+    let counter = if sysret { &me.ret_sysret } else { &me.ret_iret };
+    counter.fetch_add(1, Ordering::Relaxed);
+    // SS: a trap from Ring 3 loads a null SS (long mode does that on every
+    // CPL change through the IDT) and the kernel carries on with it. AMD's
+    // SYSRETQ then loads the user selector but keeps the null descriptor's
+    // "unusable" attributes, so Ring 3 would run with an unusable SS: fatal
+    // for compatibility-mode code and for anything that reads SS's
+    // attributes (Linux's X86_BUG_SYSRET_SS_ATTRS, fixed the same way). Put
+    // the kernel data selector back before any way into Ring 3.
+    let ss: u16;
+    // SAFETY: reading a segment selector has no side effects.
+    unsafe { core::arch::asm!("mov {:x}, ss", out(reg) ss, options(nomem, nostack, preserves_flags)) };
+    if ss != selector::KERNEL_DATA {
+        // SAFETY: KERNEL_DATA is a present, writable DPL-0 data descriptor
+        // in this CPU's GDT and we run at CPL 0, so loading it into SS cannot
+        // fault; in long mode its base and limit are ignored, so the current
+        // stack stays as it is. Interrupts are off (the one-instruction
+        // interrupt shadow of `mov ss` changes nothing).
+        unsafe {
+            core::arch::asm!("mov ss, {:x}", in(reg) selector::KERNEL_DATA, options(nomem, nostack, preserves_flags))
+        };
+        me.ss_reloads.fetch_add(1, Ordering::Relaxed);
+    }
     ctx.entries += 1;
     // FS/GS bases: skip both WRMSRs when this CPU last loaded exactly these
     // values for this very context (see the module docs).
@@ -722,7 +764,7 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
     // are off; CR3 holds a root whose user half only maps pages the user may
     // touch. Every way out of Ring 3 returns here through `return_to_kernel`
     // with the callee-saved registers restored.
-    let code = unsafe { enter_user(ptr, sysret) };
+    let code = unsafe { enter_user(ptr, u64::from(sysret)) };
     // SAFETY: as above; FXSAVE64 stores this CPU's x87/SSE state (what user
     // code left) into the context's area. `ptr` is not used any more.
     unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) ctx.fpu.0.as_mut_ptr(), options(nostack, preserves_flags)) };
@@ -951,6 +993,23 @@ mod tests {
         assert_eq!((base + 8) | 3, u64::from(selector::USER_DATA), "SYSRET SS (Intel)");
         // AMD: CS = (base + 16) | 3, SS = base + 8 unmodified: RPL 3 must be in the base.
         assert_eq!(base + 8, u64::from(selector::USER_DATA), "SYSRET SS (AMD)");
+    }
+
+    #[test]
+    fn sysret_only_when_rcx_r11_match() {
+        let mut r = UserRegs { rip: 0x40_1002, rcx: 0x40_1002, rflags: 0x246, r11: 0x246, ..UserRegs::default() };
+        assert!(sysret_ok(&r), "a plain SYSCALL return");
+        r.rip -= 2; // rewound to re-issue the call
+        assert!(!sysret_ok(&r));
+        r.rip += 2;
+        r.rcx = 7; // the kernel wrote RCX (a signal frame, a checkpoint)
+        assert!(!sysret_ok(&r));
+        r.rcx = r.rip;
+        r.r11 = 0x246 | flags::TF | flags::AC; // what SYSCALL saved
+        r.rflags = sanitize_rflags(r.r11); // what `run` loads
+        assert!(!sysret_ok(&r), "R11 must equal the RFLAGS actually loaded");
+        r.r11 = r.rflags;
+        assert!(sysret_ok(&r));
     }
 
     #[test]

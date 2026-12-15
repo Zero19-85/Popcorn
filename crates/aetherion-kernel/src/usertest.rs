@@ -12,7 +12,7 @@ use dominion_ring::{Cqe, Entry, RingConfig, Server, Sqe};
 use ophanim_agent::{Budget, with_registry};
 use seraph_frame::addr::PageSize;
 use seraph_frame::paging::{self, AddressSpace, UserAccess};
-use seraph_frame::selftest::{user_mode, user_sys, user_test_program};
+use seraph_frame::selftest::{sentinel, user_mode, user_sys, user_test_program};
 use seraph_frame::shm::SharedMemory;
 use seraph_frame::sync::SpinLock;
 use seraph_frame::user::{self, Exit, Refusal, UserContext};
@@ -100,6 +100,12 @@ fn drive(
                 let ret = match sc.nr {
                     user_sys::EXIT => return (Outcome::Exited([sc.args[0], sc.args[1], sc.args[2]]), st),
                     user_sys::ECHO => sc.args[0].wrapping_add(1),
+                    user_sys::REWRITE => {
+                        ctx.regs.rcx = sentinel(1);
+                        ctx.regs.r11 = sentinel(11);
+                        ctx.regs.rflags |= 1; // CF
+                        0
+                    }
                     user_sys::RING_ENTER => match ring.as_deref_mut() {
                         Some(s) => match s.serve(usize::MAX, |sqe| {
                             if sqe.opcode == 1 { sqe.addr.wrapping_add(sqe.arg) as i64 } else { -22 }
@@ -191,13 +197,33 @@ pub fn user() {
 
     // ---- SYSCALL/SYSRET round trips: BSP, then an AP ----
     let gs = smp::read_gs_base();
-    check_echo(0, echo(&space));
+    let r0 = smp::return_stats();
+    let bsp = echo(&space);
+    let r1 = smp::return_stats();
+    // Every echo (and the unknown call) resumes with SYSRETQ; only the first
+    // entry and the preemptions take IRETQ (no other CPU runs Ring 3 now).
+    assert_eq!(r1.sysret - r0.sysret, ECHOES + 1, "selftest: SYSCALL returns not on SYSRETQ");
+    assert_eq!(r1.iret - r0.iret, 1 + bsp.1.preemptions, "selftest: IRETQ entries");
+    check_echo(0, bsp);
     assert_eq!(smp::read_gs_base(), gs, "selftest: GS base not restored after Ring 3 (user loaded a null GS)");
     *AP_SPACE.lock() = Some(space.clone());
     smp::run_on(1, echo_on_ap, 0).expect("run_on cpu1");
     check_echo(1, AP_RESULT.lock().take().expect("AP result"));
     assert_eq!(AP_GS.load(Ordering::Relaxed), smp::cpu_info(1).expect("cpu1").gs_base, "selftest: AP GS base");
     drop(AP_SPACE.lock().take());
+
+    // ---- Resume hygiene: SYSRETQ only when RCX/R11 still hold RIP/RFLAGS ----
+    let r0 = smp::return_stats();
+    let mut ctx = context(user_mode::RESUME);
+    let (out, st) = drive(&mut ctx, &space, None, 100);
+    let r1 = smp::return_stats();
+    assert_eq!(out, Outcome::Exited([0, 2, out_extra(out)]), "selftest: resume hygiene (6 + step = failed step)");
+    // First entry + the REWRITE return (+ preemptions) on IRETQ, the echo on SYSRETQ.
+    assert_eq!(r1.sysret - r0.sysret, 1, "selftest: plain return not on SYSRETQ");
+    assert_eq!(r1.iret - r0.iret, 2 + st.preemptions, "selftest: rewritten context not resumed with IRETQ");
+    kprintln!(
+        "selftest: a rewritten RCX/R11/RFLAGS came back exactly via IRETQ, a plain return via SYSRETQ (RCX = next RIP, R11 = RFLAGS), SS 0x1b"
+    );
 
     // ---- User-space producer on a shared-memory dominion-ring ----
     assert_eq!((HEAD, HEADER_WORDS, Sqe::WORDS, Cqe::WORDS), (8, 16, 4, 2), "selftest: ring ABI used by the program");
@@ -294,6 +320,7 @@ pub fn user() {
 
     // ---- Preemption: the timer takes the CPU back; resuming continues exactly ----
     let mut ctx = context(user_mode::SPIN);
+    let ss0 = smp::return_stats().ss_reloads;
     let mut last = 0;
     let code_len = user_test_program().len() as u64;
     for round in 0..5 {
@@ -305,10 +332,14 @@ pub fn user() {
         assert!((CODE_VA..CODE_VA + code_len).contains(&ctx.regs.rip), "selftest: preempted outside the program");
         last = ctx.regs.rbx;
     }
+    // Each preemption left SS null in the kernel; the next entry reloaded it.
+    let ss = smp::return_stats().ss_reloads - ss0;
+    assert!(ss >= 4, "selftest: SS not reloaded after Ring-3 traps ({ss})");
     kprintln!(
-        "selftest: Ring 3 spin loop preempted 5x by the {} timer and resumed (counter {})",
+        "selftest: Ring 3 spin loop preempted 5x by the {} timer and resumed (counter {}); SS reloaded on {} entries after a Ring-3 trap",
         seraph_frame::apic::mode().map_or("LAPIC", |m| m.name()),
-        last
+        last,
+        ss
     );
 
     // ---- Refusals ----

@@ -198,6 +198,12 @@ pub mod user_mode {
     pub const SPIN: u64 = 5;
     /// Jump onto its (no-execute) stack (must fault).
     pub const EXEC_STACK: u64 = 6;
+    /// Resume hygiene: a `REWRITE` syscall (the kernel sets RCX = sentinel 1,
+    /// R11 = sentinel 11 and CF in RFLAGS) must come back with exactly those
+    /// registers and CF set (IRETQ); then a plain echo must come back with
+    /// RCX = the address after its `syscall` and R11 = RFLAGS (SYSRETQ); SS
+    /// reads 0x1b both times. Exits (0, 2) or (6 + failed step, step).
+    pub const RESUME: u64 = 7;
 }
 
 /// Syscall numbers used by the test program.
@@ -208,6 +214,8 @@ pub mod user_sys {
     pub const ECHO: u64 = 1;
     /// ring doorbell -> entries processed (negative = error).
     pub const RING_ENTER: u64 = 2;
+    /// -> 0, with RCX, R11 and RFLAGS.CF rewritten (see `user_mode::RESUME`).
+    pub const REWRITE: u64 = 3;
 }
 
 core::arch::global_asm!(
@@ -223,6 +231,7 @@ core::arch::global_asm!(
     "cmp rdi, 4", "je 50f",
     "cmp rdi, 5", "je 60f",
     "cmp rdi, 6", "je 70f",
+    "cmp rdi, 7", "je 80f",
     "mov edi, 0xdead",
     "jmp 99f",
     // ---- echo ----
@@ -351,6 +360,32 @@ core::arch::global_asm!(
     "mov rax, rsp",
     "sub rax, 64",
     "jmp rax",
+    // ---- resume hygiene ----
+    "80:",
+    "mov esi, 1",
+    "mov eax, 3",
+    "clc",
+    "syscall",
+    "jnc 88f",
+    "mov rdx, {s1}", "cmp rcx, rdx", "jne 88f",
+    "mov rdx, {s11}", "cmp r11, rdx", "jne 88f",
+    "mov edx, ss", "cmp edx, 0x1b", "jne 88f",
+    "mov esi, 2",
+    "mov eax, 1",
+    "xor edi, edi",
+    "syscall",
+    "81:",
+    "pushfq",
+    "pop rdx",
+    "cmp r11, rdx", "jne 88f",
+    "lea rdx, [rip + 81b]", "cmp rcx, rdx", "jne 88f",
+    "cmp rax, 1", "jne 88f",
+    "mov edx, ss", "cmp edx, 0x1b", "jne 88f",
+    "xor edi, edi",
+    "jmp 99f",
+    "88:",
+    "lea edi, [rsi + 6]",
+    "jmp 99f",
     // ---- exit(rdi, rsi, rdx) ----
     "99:",
     "xor eax, eax",
@@ -360,9 +395,9 @@ core::arch::global_asm!(
     ".hidden __aetherion_user_test_end",
     "__aetherion_user_test_end:",
     ".popsection",
-    s2 = const sentinel(2), s3 = const sentinel(3), s5 = const sentinel(5), s6 = const sentinel(6),
-    s8 = const sentinel(8), s9 = const sentinel(9), s10 = const sentinel(10),
-    s12 = const sentinel(12), s13 = const sentinel(13),
+    s1 = const sentinel(1), s2 = const sentinel(2), s3 = const sentinel(3), s5 = const sentinel(5),
+    s6 = const sentinel(6), s8 = const sentinel(8), s9 = const sentinel(9), s10 = const sentinel(10),
+    s11 = const sentinel(11), s12 = const sentinel(12), s13 = const sentinel(13),
 );
 
 unsafe extern "C" {
