@@ -50,10 +50,10 @@ use power_net_mesh::policy::{PolicyTable, Rule};
 use power_net_mesh::service::{self, Entry, Grant, Request, Table};
 use power_net_mesh::stream::Auth;
 use power_net_mesh::{Link, NicDriver, lane, rtl8125, virtio_net};
-use seraph_frame::cpu;
-use seraph_frame::pci::PciAddress;
+use seraph_frame::pci::{AspmWas, PciAddress};
 use seraph_frame::shm::SharedMemory;
 use seraph_frame::sync::SpinLock;
+use seraph_frame::{cpu, iommu};
 
 use crate::{ext, ipc, kprintln, platform};
 
@@ -87,6 +87,17 @@ pub struct Net {
 /// The mesh (sleeping mutex; see the module docs).
 pub static NET: Mutex<Option<Net>> = Mutex::new(None);
 static NETD: AtomicU64 = AtomicU64::new(0);
+/// The RTL8125 bring-up clock without a calibrated TSC (see [`clock`]).
+static FALLBACK_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The NIC drivers' clock: calibrated TSC time, or (no calibration) a
+/// counter that advances 1 us per reading, so every wait stays bounded.
+fn clock() -> u64 {
+    match platform::now_ns() {
+        0 => FALLBACK_NS.fetch_add(1_000, Ordering::Relaxed),
+        t => t,
+    }
+}
 static IRQS: AtomicU64 = AtomicU64::new(0);
 
 /// The service's agent, `init`'s capability naming it, and its intents.
@@ -123,6 +134,114 @@ pub struct NicSummary {
     pub mac: [u8; 6],
     /// Physical link, read now.
     pub link: Link,
+    /// RTL8125: bring-up and data-path diagnostics.
+    pub diag: Option<RtlDiag>,
+}
+
+/// What an RTL8125's attach found and did, and how its data path is doing
+/// (the inventory screen is the only diagnostic on a desktop).
+#[derive(Clone, Copy, Debug)]
+pub struct RtlDiag {
+    /// Firmware leftovers cleared, PHY state, timeouts.
+    pub bring_up: rtl8125::BringUp,
+    /// Interrupt status bits seen so far.
+    pub seen: u32,
+    /// ASPM found enabled on the link and turned off (`None`: no PCIe
+    /// capability).
+    pub aspm: Option<AspmWas>,
+    /// The requester ID the IOMMU sees for it, when IVRS says it is not its own.
+    pub alias: Option<PciAddress>,
+    /// Interrupt vector; `msi`: a single MSI rather than MSI-X.
+    pub irq: Option<u8>,
+    /// See [`RtlDiag::irq`].
+    pub msi: bool,
+    /// Frames received / sent, completions refused, raw-lane frames refused.
+    pub rx: u64,
+    /// See [`RtlDiag::rx`].
+    pub tx: u64,
+    /// See [`RtlDiag::rx`].
+    pub bad: u64,
+    /// See [`RtlDiag::rx`].
+    pub refused: u64,
+}
+
+impl core::fmt::Display for RtlDiag {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let b = &self.bring_up;
+        let aspm = |bits: u8| match bits {
+            1 => "L0s",
+            2 => "L1",
+            _ => "L0s+L1",
+        };
+        let mut items: Vec<alloc::string::String> = Vec::new();
+        let mut say = |on: bool, what: &str| {
+            if on {
+                items.push(what.into());
+            }
+        };
+        say(b.oob_was_on, "out-of-band firmware evicted");
+        say(b.rss_was_on, "RSS off");
+        say(b.new_desc_was_on, "legacy TX descriptors");
+        say(b.chip_aspm_was_on, "chip ASPM off");
+        say(!b.phy_answered, "PHY silent");
+        say(b.phy_was_down, "PHY woken");
+        say(b.autoneg_was_off, "autoneg was off");
+        say(b.adv_changed, "advertisement fixed");
+        say(b.phy_answered && !b.adv_2500, "no 2.5G ability");
+        say(b.autoneg_restarted, "autoneg restarted");
+        if let Some(a) = self.aspm {
+            if a.link != 0 {
+                items.push(alloc::format!("link ASPM {} off", aspm(a.link)));
+            }
+            if let Some(p) = a.port.filter(|&p| p != 0) {
+                items.push(alloc::format!("port ASPM {} off", aspm(p)));
+            }
+        }
+        if b.timeouts > 0 {
+            items.push(alloc::format!("{} timeouts", b.timeouts));
+        }
+        if let Some(a) = self.alias {
+            items.push(alloc::format!("DMA alias {}", a));
+        }
+        if items.is_empty() {
+            items.push("clean".into());
+        }
+        let irq = match (self.irq, self.msi) {
+            (Some(v), false) => alloc::format!("MSI-X {:#x}", v),
+            (Some(v), true) => alloc::format!("MSI {:#x}", v),
+            (None, _) => "polled".into(),
+        };
+        write!(
+            f,
+            "{}; irq {} seen {:#x}; rx {} tx {} bad {} refused {}",
+            items.join(", "),
+            irq,
+            self.seen,
+            self.rx,
+            self.tx,
+            self.bad,
+            self.refused
+        )
+    }
+}
+
+/// The diagnostics of NIC `i` (RTL8125 only).
+fn rtl_diag(n: &Net, i: usize) -> Option<RtlDiag> {
+    let b = n.bindings.get(i)?;
+    let (bring_up, seen) = n.mesh.nic(i)?.driver().rtl_report()?;
+    let info = n.mesh.nic_info(i)?;
+    Some(RtlDiag {
+        bring_up,
+        seen,
+        aspm: b.aspm_was(),
+        alias: iommu::dma_alias(b.addr()),
+        irq: info.msix[0],
+        msi: b.uses_msi(),
+        rx: info.driver.rx_frames,
+        tx: info.driver.tx_frames,
+        bad: info.driver.bad,
+        refused: info.stats.raw_refused,
+    })
 }
 
 /// Every attached NIC (link state read from the device now).
@@ -134,7 +253,14 @@ pub fn summaries() -> Vec<NicSummary> {
         .enumerate()
         .filter_map(|(i, b)| {
             let nic = n.mesh.nic(i)?.driver();
-            Some(NicSummary { addr: b.addr(), kind: nic.kind(), chip: nic.chip(), mac: nic.mac(), link: nic.link() })
+            Some(NicSummary {
+                addr: b.addr(),
+                kind: nic.kind(),
+                chip: nic.chip(),
+                mac: nic.mac(),
+                link: nic.link(),
+                diag: rtl_diag(n, i),
+            })
         })
         .collect()
 }
@@ -160,7 +286,7 @@ pub fn init() {
     let mut bindings = Vec::new();
     for (i, addr) in addrs.iter().enumerate() {
         let attached = if hw::is_rtl8125(*addr) {
-            let cfg = rtl8125::Config { fallback_mac: [0x02, 0x50, 0x43, 0x52, 0x54, i as u8 + 1] };
+            let cfg = rtl8125::Config { fallback_mac: [0x02, 0x50, 0x43, 0x52, 0x54, i as u8 + 1], clock };
             hw::attach_rtl8125(*addr, frames, on_irq, IRQ_CPU, cfg).map(|(n, b)| (HwNic::Rtl8125(n), b))
         } else {
             let cfg =
@@ -269,6 +395,12 @@ pub fn init() {
                 },
                 lane::RX_SLOTS
             ),
+        }
+        if chip.is_some() {
+            let diag = NET.lock().as_ref().and_then(|n| rtl_diag(n, i));
+            if let Some(d) = diag {
+                kprintln!("  net         {} bring-up: {}", addr, d);
+            }
         }
     }
     kprintln!(

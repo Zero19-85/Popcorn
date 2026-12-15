@@ -50,7 +50,7 @@ pub fn print(boot: &BootInfo) {
     memory_line(boot);
     root_line();
     security_lines();
-    device_lines();
+    device_lines(cols);
     pci_lines(cols);
     kprintln!("\x1b[96m{}\x1b[0m", rule);
 }
@@ -203,8 +203,9 @@ fn security_lines() {
 }
 
 /// Bound drivers: USB input devices, every attached NIC with its MAC and
-/// live link.
-fn device_lines() {
+/// live link (an RTL8125 adds one line: what its bring-up found and did,
+/// interrupts and counters, cut to the screen width).
+fn device_lines(cols: usize) {
     for c in usb::summaries() {
         let hid: Vec<alloc::string::String> = c
             .devices
@@ -262,6 +263,16 @@ fn device_lines() {
             m[5],
             link
         );
+        if let Some(d) = &n.diag {
+            // "              " is 14 columns.
+            let mut text = alloc::format!("{}", d);
+            let room = cols.saturating_sub(15).max(20);
+            if text.len() > room {
+                text.truncate(room - 3);
+                text.push_str("...");
+            }
+            kprintln!("              {}", text);
+        }
     }
 }
 

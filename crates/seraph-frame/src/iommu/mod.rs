@@ -86,6 +86,10 @@ pub enum IommuError {
     NotMapped,
     /// The mapping is of the other kind (owned frame vs shared page).
     WrongKind,
+    /// The device's DMA alias (IVRS) is another attached device's ID, or
+    /// another attached device's alias is this device: requests with one
+    /// ID cannot be told apart, so they cannot be in different domains.
+    AliasInUse,
 }
 
 /// One remapping unit as the frame sees it.
@@ -138,7 +142,18 @@ struct Slot {
     info: UnitInfo,
     /// VT-d explicit device scopes (single-hop endpoints), as BDFs.
     scopes: Vec<u16>,
+    /// AMD-Vi: IVRS DMA aliases (requests of these devices carry `to`).
+    aliases: Vec<Alias>,
     engine: Option<Engine>,
+}
+
+/// An IVHD alias entry: requests from devices `start..=end` reach the IOMMU
+/// with requester ID `to` (a PCIe-to-PCI bridge, or firmware's say-so).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Alias {
+    start: u16,
+    end: u16,
+    to: u16,
 }
 
 struct State {
@@ -201,7 +216,12 @@ fn discover_vtd(b: &[u8]) -> Vec<Slot> {
                 }
                 s += slen;
             }
-            out.push(Slot { info: unit(Kind::IntelVtd, base, segment, b[off + 4] & 1 != 0), scopes, engine: None });
+            out.push(Slot {
+                info: unit(Kind::IntelVtd, base, segment, b[off + 4] & 1 != 0),
+                scopes,
+                aliases: Vec::new(),
+                engine: None,
+            });
         }
         off += len;
     }
@@ -219,13 +239,88 @@ fn discover_amd(b: &[u8]) -> Vec<Slot> {
         }
         if matches!(typ, 0x10 | 0x11 | 0x40) && len >= 24 {
             let (Some(base), Some(segment)) = (le64(b, off + 8), le16(b, off + 16)) else { break };
-            if !out.iter().any(|s| s.info.base == base) {
-                out.push(Slot { info: unit(Kind::AmdVi, base, segment, true), scopes: Vec::new(), engine: None });
+            let i = match out.iter().position(|s| s.info.base == base) {
+                Some(i) => i,
+                None => {
+                    out.push(Slot {
+                        info: unit(Kind::AmdVi, base, segment, true),
+                        scopes: Vec::new(),
+                        aliases: Vec::new(),
+                        engine: None,
+                    });
+                    out.len() - 1
+                }
+            };
+            // Device entries follow the 24-byte (type 0x10) or 40-byte
+            // header. Several IVHD types describe one unit: merge.
+            let head = if typ == 0x10 { 24 } else { 40 };
+            if len > head {
+                for a in ivhd_aliases(&b[off + head..off + len]) {
+                    if !out[i].aliases.contains(&a) {
+                        out[i].aliases.push(a);
+                    }
+                }
             }
         }
         off += len;
     }
     out
+}
+
+/// The alias entries of one IVHD block's device entries (the walk of
+/// `seraph_hal::acpi`'s IVRS parser: 4- and 8-byte entries, the variable
+/// ACPI-HID entry; a reserved variable-length entry or a truncated one ends
+/// it).
+fn ivhd_aliases(mut e: &[u8]) -> Vec<Alias> {
+    let mut out = Vec::new();
+    // Range start: (first device, alias for alias ranges).
+    let mut start: Option<(u16, Option<u16>)> = None;
+    while let Some(&kind) = e.first() {
+        let len = match kind {
+            0..=63 => 4,
+            64..=127 => 8,
+            0xf0 => 22 + usize::from(*e.get(21).unwrap_or(&0)),
+            _ => break,
+        };
+        if e.len() < len {
+            break;
+        }
+        let id = le16(e, 1).unwrap_or(0);
+        match kind {
+            0x42 => {
+                let to = le16(e, 5).unwrap_or(id);
+                out.push(Alias { start: id, end: id, to });
+            }
+            3 | 0x47 => start = Some((id, None)),
+            0x43 => start = Some((id, le16(e, 5))),
+            4 => {
+                if let Some((first, Some(to))) = start.take()
+                    && id >= first
+                {
+                    out.push(Alias { start: first, end: id, to });
+                }
+            }
+            _ => {}
+        }
+        e = &e[len..];
+    }
+    out
+}
+
+/// The DMA alias of `addr` on the units that serve it (AMD-Vi only; never
+/// the device's own ID).
+fn alias_of(st: &State, addr: PciAddress) -> Option<u16> {
+    let bdf = addr.bdf();
+    covering(st, addr)
+        .into_iter()
+        .find_map(|i| st.units[i].aliases.iter().find(|a| a.start <= bdf && bdf <= a.end && a.to != bdf).map(|a| a.to))
+}
+
+/// The requester ID `addr`'s DMA carries when firmware (IVRS) says it is not
+/// its own: its device-table entry is programmed along with the device's.
+pub fn dma_alias(addr: PciAddress) -> Option<PciAddress> {
+    let st = STATE.lock();
+    alias_of(&st, addr).map(|bdf| PciAddress::from_bdf(addr.segment(), bdf))
 }
 
 /// Remapping units described by firmware (without touching hardware).
@@ -691,15 +786,28 @@ impl Domain {
         if targets.is_empty() || targets.iter().any(|&i| !st.units[i].info.enforcing) {
             return Err(IommuError::NotCovered);
         }
+        let alias = alias_of(&st, addr);
+        let clash = st.attached.iter().any(|&(a, _)| {
+            a.segment() == addr.segment() && {
+                let other = alias_of(&st, a);
+                alias.is_some_and(|x| x == a.bdf() || other == Some(x)) || other == Some(addr.bdf())
+            }
+        });
+        if clash {
+            return Err(IommuError::AliasInUse);
+        }
         for &i in &targets {
             let r = match &mut st.units[i].engine {
                 Some(Engine::Vtd(u)) => u.attach(addr.bdf(), root, self.levels, self.id),
-                Some(Engine::Amd(u)) => u.attach(addr.bdf(), root, self.levels, self.id),
+                Some(Engine::Amd(u)) => u.attach(addr.bdf(), root, self.levels, self.id).and_then(|()| match alias {
+                    Some(to) => u.attach(to, root, self.levels, self.id),
+                    None => Ok(()),
+                }),
                 None => Err(IommuError::NotEnforcing),
             };
             if let Err(e) = r {
                 for &j in &targets {
-                    deny(&mut st, j, addr.bdf(), self.id);
+                    deny_with_alias(&mut st, j, addr, self.id);
                 }
                 return Err(e);
             }
@@ -714,7 +822,7 @@ impl Domain {
         let pos = self.attached.iter().position(|a| *a == addr).ok_or(IommuError::NotAttached)?;
         let mut st = STATE.lock();
         for i in covering(&st, addr) {
-            deny(&mut st, i, addr.bdf(), self.id);
+            deny_with_alias(&mut st, i, addr, self.id);
         }
         st.attached.retain(|(a, _)| *a != addr);
         self.attached.swap_remove(pos);
@@ -736,12 +844,22 @@ fn deny(st: &mut State, i: usize, bdf: u16, id: u16) {
     }
 }
 
+/// [`deny`] for `addr` and, on AMD-Vi, its DMA alias.
+fn deny_with_alias(st: &mut State, i: usize, addr: PciAddress, id: u16) {
+    deny(st, i, addr.bdf(), id);
+    if let Some(to) = alias_of(st, addr)
+        && matches!(st.units[i].engine, Some(Engine::Amd(_)))
+    {
+        deny(st, i, to, id);
+    }
+}
+
 impl Drop for Domain {
     fn drop(&mut self) {
         for addr in core::mem::take(&mut self.attached) {
             let mut st = STATE.lock();
             for i in covering(&st, addr) {
-                deny(&mut st, i, addr.bdf(), self.id);
+                deny_with_alias(&mut st, i, addr, self.id);
             }
             st.attached.retain(|(a, _)| *a != addr);
         }
@@ -831,11 +949,119 @@ mod tests {
         assert!(units[0].info.covers_all);
     }
 
+    /// One IVHD block (type `typ`) at `base` with `entries`.
+    fn ivhd(typ: u8, base: u64, entries: &[u8]) -> Vec<u8> {
+        let mut h = alloc::vec![typ, 0, 0, 0, 0x10, 0, 0x40, 0];
+        h.extend_from_slice(&base.to_le_bytes());
+        h.extend_from_slice(&[0; 8]);
+        if typ != 0x10 {
+            h.extend_from_slice(&[0; 16]);
+        }
+        h.extend_from_slice(entries);
+        let len = h.len() as u16;
+        h[2..4].copy_from_slice(&len.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn ivrs_aliases() {
+        let entries: &[u8] = &[
+            1, 0, 0, 0, // all devices
+            0x42, 0x08, 0x01, 0, 0, 0x00, 0x02, 0, // alias select 01:01.0 -> 02:00.0
+            0x43, 0x00, 0x03, 0, 0, 0x10, 0x03, 0, // alias range 03:00.0 ..
+            4, 0xff, 0x03, 0, //                      .. 03:1f.7 -> 03:02.0
+            3, 0x00, 0x05, 0, 4, 0xff, 0x05, 0, // plain range (no alias)
+            0xf0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0xaa,
+            0xbb, // ACPI HID, 2 bytes UID
+            0x48, 0, 0, 0, 0xa0, 0, 0, 0, // special (IOAPIC)
+            0x42, 0x10, 0x06, 0, 0, 0x10, 0x06, 0, // aliased to itself: ignored by lookups
+            0xff, 0, 0, 0, // reserved variable-length entry: the walk ends
+            0x42, 0x08, 0x07, 0, 0, 0x00, 0x08, 0,
+        ];
+        let mut b = alloc::vec![0u8; 48];
+        b.extend_from_slice(&ivhd(0x10, 0xfed8_0000, entries));
+        b.extend_from_slice(&ivhd(0x40, 0xfed8_0000, entries)); // same unit again
+        let units = discover_amd(&b);
+        assert_eq!(units.len(), 1);
+        assert_eq!(
+            units[0].aliases,
+            [
+                Alias { start: 0x0108, end: 0x0108, to: 0x0200 },
+                Alias { start: 0x0300, end: 0x03ff, to: 0x0310 },
+                Alias { start: 0x0610, end: 0x0610, to: 0x0610 },
+            ],
+            "merged across the unit's IVHD types, the walk stopping at a reserved entry"
+        );
+        // The lookup the attach path uses.
+        let st = State {
+            units: units
+                .into_iter()
+                .map(|mut s| {
+                    s.info.enforcing = true;
+                    s
+                })
+                .collect(),
+            attached: Vec::new(),
+            free_ids: Vec::new(),
+            next_id: 1,
+            max_id: 0,
+            levels: 3,
+            flush: false,
+            faults: 0,
+        };
+        let a = |bus, dev, f| PciAddress::new(0, bus, dev, f).unwrap();
+        assert_eq!(alias_of(&st, a(1, 1, 0)), Some(0x0200));
+        assert_eq!(alias_of(&st, a(3, 4, 1)), Some(0x0310));
+        assert_eq!(alias_of(&st, a(3, 2, 0)), None, "the alias target itself");
+        assert_eq!(alias_of(&st, a(5, 0, 0)), None, "plain range");
+        assert_eq!(alias_of(&st, a(6, 2, 0)), None, "self-alias");
+        assert_eq!(alias_of(&st, a(7, 1, 0)), None, "after the reserved entry");
+        assert_eq!(alias_of(&st, PciAddress::new(1, 1, 1, 0).unwrap()), None, "other segment");
+    }
+
     #[test]
     fn truncated_tables_are_ignored() {
         let mut b = alloc::vec![0u8; 48];
         b.extend_from_slice(&[0, 0, 200, 0, 0, 0]);
         assert!(discover_vtd(&b).is_empty());
         assert!(discover_amd(&b).is_empty());
+    }
+
+    /// The device entries of a Ryzen 9800X3D / B850 board's IVRS (AGESA, BIOS
+    /// F5; the same in its IVHD types 0x10, 0x11 and 0x40): a select range
+    /// over every device, then an alias range for bus 0xff behind the FCH's
+    /// 00:14.5, then IOAPIC/HPET special entries.
+    #[test]
+    fn ivrs_aliases_of_an_am5_board() {
+        let entries: &[u8] = &[
+            0x03, 0x03, 0x00, 0, 0x04, 0xfe, 0xff, 0, // 00:00.3 ..= ff:1f.6
+            0x43, 0x00, 0xff, 0, 0, 0xa5, 0x00, 0, // ff:00.0 .. alias 00:14.5
+            0x04, 0xff, 0xff, 0, //                   .. ff:1f.7
+            0x48, 0, 0, 0, 0, 0xa0, 0, 2, // HPET 0 at 00:14.0
+            0x48, 0, 0, 0xd7, 32, 0xa0, 0, 1, // IOAPIC 32 at 00:14.0
+            0x48, 0, 0, 0, 33, 0x01, 0, 1, // IOAPIC 33 at 00:00.1
+        ];
+        let mut b = alloc::vec![0u8; 48];
+        for typ in [0x10, 0x11, 0x40] {
+            b.extend_from_slice(&ivhd(typ, 0xf760_0000, entries));
+        }
+        let units = discover_amd(&b);
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].aliases, [Alias { start: 0xff00, end: 0xffff, to: 0x00a5 }]);
+        let mut st = State {
+            units,
+            attached: Vec::new(),
+            free_ids: Vec::new(),
+            next_id: 1,
+            max_id: 0,
+            levels: 3,
+            flush: false,
+            faults: 0,
+        };
+        st.units[0].info.enforcing = true;
+        let a = |bus, dev, f| PciAddress::new(0, bus, dev, f).unwrap();
+        assert_eq!(alias_of(&st, a(7, 0, 0)), None, "the RTL8125 at 07:00.0 is its own requester");
+        assert_eq!(alias_of(&st, a(0xff, 3, 1)), Some(0x00a5));
+        assert_eq!(alias_of(&st, a(0, 0x14, 5)), None);
     }
 }

@@ -187,6 +187,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   then drops the handles, all of them kept if the invalidation fails). `DmaSpace::map_shared` /
   `unmap_shared` use them: per-page invalidation made a 1 MiB window cost 256 invalidations.
   Interrupt remapping is not enabled yet (MSIs pass through untranslated).
+  **DMA aliases (AMD-Vi):** the IVRS alias entries (0x42 alias select, 0x43 + 0x04 alias range)
+  are parsed per unit; `Domain::attach` programs the device's DTE *and* its alias's (the
+  requester ID a bridge puts on its DMA, as Linux's `clone_aliases`), refuses an alias already
+  attached elsewhere (`AliasInUse`), and detach / drop deny both. `iommu::dma_alias(addr)` reports
+  it. A device is never its own alias.
+  **ASPM:** `pci::disable_aspm(addr) -> AspmWas` clears Link Control ASPM (L0s/L1) on every
+  function of the device's bus, then on its upstream port (r8169's
+  `pci_disable_link_state`: the RTL8125 drops packets and wedges in L1 on many boards), and
+  reports what was on. It writes nothing when ASPM was already off.
   Drivers follow the order in `seraph_nvme::hw::attach`: refuse unless `iommu::guards`,
   attach to a fresh domain, *then* bus mastering on, *then* show the device queue memory;
   detach in reverse (device shut down, MSI-X masked + vectors freed, bus mastering off,
@@ -409,7 +418,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (1AF4:1041) and Realtek RTL8125 (10EC:8125 / 10EC:3000), up to 4 together in address order,
   attached behind its own IOMMU domain (`power_net_mesh::hw::attach` / `attach_rtl8125`, same
   order as the GPU; the RTL8125 on MSI-X entry 0, else MSI) with address `10.77.0.(i + 1)` and
-  its receive area posted; the boot log shows each RTL8125's chip, MAC and live link. Agent `net`
+  its receive area posted (the RTL8125 after `pci::disable_aspm`); the boot log shows each
+  RTL8125's chip, MAC and live link, then a `bring-up:` line (what its firmware left on and was
+  cleared, PHY wake / autoneg restart, ASPM turned off, timeouts, DMA alias, MSI-X or MSI vector,
+  status bits seen, counters). Agent `net`
   (child of `init`) with a top-level `net` namespace serving `net.status` / `net.policy` /
   `net.stream`, thread `net-keeper`; `init` holds the originals `Object::Net(1)` and
   `Object::NetPolicy(1)`. Without a NIC nothing starts (`net         no VirtIO-Net or RTL8125`).
@@ -424,7 +436,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   - IOMMU state, TPM 2.0 status (`attest::tpm_status`), and AMD-V/VT-x with SME/SEV/SEV-SNP.
   - One `usb` line per attached xHCI (its HID keyboards / mice, its hubs and the devices behind
     them, a count of other devices) and
-    one `ethernet` line per attached NIC (driver, chip, MAC, live link: up/down + speed).
+    one `ethernet` line per attached NIC (driver, chip, MAC, live link: up/down + speed); an
+    RTL8125 adds the `bring-up:` facts and its rx/tx/bad/refused counters on a second line, cut
+    to the screen width.
   - PCIe: GPU, NVMe, USB (0C:03) and network (02:00/02:80) functions highlighted, the rest
     packed, then bridges whose secondary bus is unassigned or outside ECAM.
 
@@ -537,7 +551,7 @@ crates/seraph-frame     unsafe TCB: Limine requests + _start, per-CPU GDT/TSS/IS
                         cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, local APIC
                         (x2APIC or the xAPIC MMIO fallback: timer, IPIs), I/O APIC masking, PM timer,
                         ACPI table walker (+ the DSDT), MMIO claims (+ the frame-internal xAPIC page claim),
-                        PCI ECAM + MSI/MSI-X/BAR mapping, IOMMU engine (VT-d, AMD-Vi), guard-paged
+                        PCI ECAM + MSI/MSI-X/BAR mapping + ASPM off, IOMMU engine (VT-d, AMD-Vi, IVRS DMA aliases), guard-paged
                         stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
                         context switch (task), Ring 3 entry/exit + SYSCALL/SYSRET (user), shared
                         memory (shm), machine power (power: reset register / 0xCF9 / 8042 / triple
@@ -728,15 +742,23 @@ crates/seraph-hv        safe Type-1 hypervisor (host-tested): mem.rs = GuestMemo
                         PCIe function; service.rs = hv.create/hv.run/hv.destroy + the VM Table; guest.rs =
                         tiny guest assembler + sample guests
 crates/power-net-mesh   safe streaming mesh (host-tested against sim.rs: a simulated VirtIO-Net + IOMMU model,
-                        and rtl_tests.rs: a mock RTL8125 register file over the same DMA model):
+                        and rtl_tests.rs: a mock RTL8125 register file with MAC-OCP / PHY-OCP spaces over the
+                        same DMA model, incl. a dirty-firmware 8125D: OOB on, RSS on, PHY powered down,
+                        autoneg off, a dead PHY, stuck FIFOs):
                         nic.rs = NicDriver (the mesh is generic over it: MAC, IRQ vectors, post_slot /
                         poll_rx / poll_tx / send, Link, quiesce) + DriverStats/RxDone/Link;
                         virtio_net.rs = VirtIO-Net 1.x driver (VERSION_1 + ACCESS_PLATFORM required, rxq 0 /
                         txq 1, one MSI-X entry each, fixed per-head tables); rtl8125.rs = Realtek RTL8125
-                        2.5GbE driver over `Regs` (chip id from TxConfig, soft reset, MAC from the backup
-                        register / IDR / fallback, 256-entry 64-bit RX/TX descriptor rings with EOR, fixed
-                        per-slot tables, zero-copy RX into receive-area slots, copy-once TX padded to 60
-                        bytes, PHYstatus link 10/100/1000/2500, MSI-X or MSI); virtqueue.rs; proto.rs = Ethernet/
+                        2.5GbE driver over `Regs`, bring-up transcribed from Linux r8169 per `Variant`
+                        (8125A/B/D/CP/BP; unknown XIDs driven as the 8125D): firmware take-over (OOB/DASH
+                        cleared, RSS + multi-queue off, legacy TX descriptors, chip ASPM/CLKREQ off), RXDV
+                        gate + FIFO drain, clock-bounded soft reset, MAC-OCP (0xB0) and PHY-OCP (0xB8)
+                        access, PHY woken from power-down with 10/100/1000/2.5G + pause advertised and
+                        autoneg restarted only when needed (`BringUp` reports each step and every timeout:
+                        nothing a dirty firmware leaves behind is fatal), MAC from the backup register /
+                        IDR / fallback, 256-entry 64-bit RX/TX descriptor rings with EOR, fixed per-slot
+                        tables, zero-copy RX into receive-area slots, copy-once TX padded to 60 bytes,
+                        PHYstatus link 10/100/1000/2500, MSI-X or MSI); virtqueue.rs; proto.rs = Ethernet/
                         IPv4/UDP build + strict parse, `classify` (raw frames: ARP, unfragmented IPv4
                         TCP/UDP/ICMP; everything else Refused); policy.rs = telemetry blackhole rule table
                         (first match, 5 built-in rules; `add_user`/`remove_user`: Ring-3 block rules, <= 32);

@@ -293,6 +293,68 @@ pub fn set_bus_master(addr: PciAddress, on: bool) -> Result<(), PciError> {
     Ok(())
 }
 
+/// PCI Express capability.
+const CAP_PCIE: u8 = 0x10;
+/// Link Control's offset in the PCI Express capability (the low half of the
+/// dword; Link Status, with write-1-to-clear bits, is the high half).
+const PCIE_LNKCTL: u16 = 0x10;
+/// Link Control: ASPM Control (bit 0 = L0s, bit 1 = L1).
+const LNKCTL_ASPM: u32 = 0b11;
+
+/// What [`disable_aspm`] found enabled (bit 0 = L0s, bit 1 = L1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AspmWas {
+    /// ORed over every function on the device's link.
+    pub link: u8,
+    /// The downstream port above the link; `None` if there is none (a
+    /// root-complex integrated endpoint) or it has no PCIe capability.
+    pub port: Option<u8>,
+}
+
+/// Clear ASPM Control in one function's Link Control; what was set.
+fn clear_aspm(addr: PciAddress) -> Option<u8> {
+    let cap = find_capability(addr, CAP_PCIE)?;
+    let v = read32(addr, cap + PCIE_LNKCTL)?;
+    let was = (v & LNKCTL_ASPM) as u8;
+    if was != 0 {
+        // Only Link Control is written; zeros in the Link Status half leave
+        // its write-1-to-clear bits alone.
+        write32(addr, cap + PCIE_LNKCTL, v & 0xffff & !LNKCTL_ASPM);
+    }
+    Some(was)
+}
+
+/// The bridge whose secondary bus is `addr`'s bus.
+fn upstream_port(addr: PciAddress) -> Option<PciAddress> {
+    functions().into_iter().find(|&f| {
+        f.segment() == addr.segment()
+            && f.bus() < addr.bus()
+            && read32(f, 0xc).is_some_and(|v| (v >> 16) & 0x7f == 1)
+            && read32(f, 0x18).is_some_and(|v| (v >> 8) as u8 == addr.bus())
+    })
+}
+
+/// Turn Active State Power Management (L0s and L1, so the L1 substates
+/// too) off on `addr`'s PCIe link: first on every function of the link's
+/// bus, then on the downstream port above it (PCIe's order for disabling
+/// L1, as Linux's `pcie_config_aspm_link`). Only the two ASPM Control bits
+/// change; nothing is turned on. Mechanism only: the driver binding decides
+/// (some NICs drop packets or stall with ASPM, e.g. the RTL8125).
+pub fn disable_aspm(addr: PciAddress) -> Result<AspmWas, PciError> {
+    present(addr)?;
+    find_capability(addr, CAP_PCIE).ok_or(PciError::NoCapability)?;
+    let port = upstream_port(addr);
+    let mut link = 0;
+    let siblings: Vec<PciAddress> = match port {
+        Some(_) => functions().into_iter().filter(|f| f.segment() == addr.segment() && f.bus() == addr.bus()).collect(),
+        None => alloc::vec![addr],
+    };
+    for f in siblings {
+        link |= clear_aspm(f).unwrap_or(0);
+    }
+    Ok(AspmWas { link, port: port.and_then(clear_aspm) })
+}
+
 /// Every capability in the function's list, as `(id, offset)` in list
 /// order (at most 48; a malformed list ends the walk).
 pub fn capabilities(addr: PciAddress) -> Vec<(u8, u16)> {

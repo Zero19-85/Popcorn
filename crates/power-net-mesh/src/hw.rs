@@ -220,6 +220,8 @@ pub struct Binding {
     addr: PciAddress,
     domain: u16,
     router: MsixRouter,
+    /// ASPM found enabled and turned off at attach (RTL8125 only).
+    aspm: Option<pci::AspmWas>,
 }
 
 impl Binding {
@@ -231,6 +233,17 @@ impl Binding {
     /// IOMMU domain the function is confined to.
     pub fn domain(&self) -> u16 {
         self.domain
+    }
+
+    /// ASPM the attach found enabled and turned off (RTL8125: `None` when
+    /// the function has no PCIe capability; VirtIO: never touched).
+    pub fn aspm_was(&self) -> Option<pci::AspmWas> {
+        self.aspm
+    }
+
+    /// The interrupt is a single MSI (no MSI-X table).
+    pub fn uses_msi(&self) -> bool {
+        self.router.msi().is_some()
     }
 
     /// MSI-X `(entry, vector)` routes.
@@ -297,7 +310,7 @@ pub fn attach(
     pci::set_bus_master(addr, true).map_err(|_| NetError::NoIommu)?;
     let mut router = MsixRouter::new(addr, cpu, handler, false);
     match VirtioNet::init(transport, HwDma { space, frames }, &mut router, cfg) {
-        Ok(net) => Ok((net, Binding { addr, domain, router })),
+        Ok(net) => Ok((net, Binding { addr, domain, router, aspm: None })),
         Err((e, transport, dma)) => {
             router.release();
             // Device reset by init; stop mastering before the domain goes.
@@ -371,6 +384,10 @@ pub fn attach_rtl8125(
         return Err(NetError::NotSupported);
     }
     let bar = register_bar(addr).ok_or(NetError::NotSupported)?;
+    // ASPM off on the link before the chip is touched (Linux disables L1 on
+    // the RTL8125 unless the board vendor tuned the chip for it; with it,
+    // RTL8125s stall or drop frames). Never turned back on.
+    let aspm = pci::disable_aspm(addr).ok();
     let regs = MmioRegs(pci::map_bar(addr, bar).map_err(|_| NetError::Mmio)?);
     let mut space = DmaSpace::new(IOVA_BASE, IOVA_LIMIT).map_err(|_| NetError::NoIommu)?;
     space.attach(addr).map_err(|_| NetError::NoIommu)?;
@@ -378,7 +395,7 @@ pub fn attach_rtl8125(
     pci::set_bus_master(addr, true).map_err(|_| NetError::NoIommu)?;
     let mut router = MsixRouter::new(addr, cpu, handler, true);
     match Rtl8125::init(regs, HwDma { space, frames }, &mut router, cfg) {
-        Ok(n) => Ok((n, Binding { addr, domain, router })),
+        Ok(n) => Ok((n, Binding { addr, domain, router, aspm })),
         Err((e, regs, dma)) => {
             router.release();
             let _ = pci::set_bus_master(addr, false);
@@ -413,6 +430,15 @@ impl HwNic {
         match self {
             HwNic::Virtio(_) => None,
             HwNic::Rtl8125(n) => Some(n.chip()),
+        }
+    }
+
+    /// RTL8125: what bring-up found and did, and the interrupt status bits
+    /// seen so far.
+    pub fn rtl_report(&self) -> Option<(rtl8125::BringUp, u32)> {
+        match self {
+            HwNic::Virtio(_) => None,
+            HwNic::Rtl8125(n) => Some((n.bring_up_report(), n.status_seen())),
         }
     }
 }
