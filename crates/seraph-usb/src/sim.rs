@@ -101,8 +101,19 @@ pub struct SimMsc {
     state: Bot,
     /// Opcodes received, in order.
     pub opcodes: Vec<u8>,
-    /// Write-class opcodes received (must stay 0: the driver has none).
+    /// Write-class commands received (WRITE(10)/(16) included, whether
+    /// they succeeded or not).
     pub writes: u32,
+    /// Blocks written: `(LBA, count)` of every WRITE that completed.
+    pub written: Vec<(u64, u64)>,
+    /// Write protected: WRITE fails with DATA PROTECT (its data stalled).
+    pub write_protect: bool,
+    /// SYNCHRONIZE CACHE is unknown (ILLEGAL REQUEST).
+    pub no_sync: bool,
+    /// SYNCHRONIZE CACHEs that succeeded.
+    pub syncs: u32,
+    /// Take only half of a WRITE's data (the next N writes).
+    pub short_write: u32,
     /// Fault injection, each for the next N commands.
     pub bad_csw: u32,
     pub wrong_tag: u32,
@@ -123,6 +134,8 @@ enum Bot {
     Idle,
     /// Data for the host, then the CSW.
     DataIn { data: Vec<u8>, at: usize, csw: [u8; 13] },
+    /// Data from the host for blocks `lba..`, then the CSW.
+    DataOut { lba: u64, expected: usize, got: Vec<u8>, tag: u32 },
     /// The CSW.
     Status([u8; 13]),
 }
@@ -224,9 +237,37 @@ impl SimMsc {
                     None => fail(self, (5, 0x21, 0)),
                 }
             }
-            // WRITE(6/10/12/16), WRITE AND VERIFY, WRITE SAME, SYNCHRONIZE
-            // CACHE, FORMAT UNIT, ... : recorded, refused.
-            0x04 | 0x0a | 0x2a | 0x2e | 0x35 | 0x41 | 0x8a | 0x8e | 0x91 | 0x93 | 0xaa | 0xae => {
+            0x2a | 0x8a => {
+                self.writes += 1;
+                let (lba, count) = if op == 0x2a {
+                    (u64::from(be32(&cdb[2..6])), u64::from(u16::from_be_bytes([cdb[7], cdb[8]])))
+                } else {
+                    let mut l = [0u8; 8];
+                    l.copy_from_slice(&cdb[2..10]);
+                    (u64::from_be_bytes(l), u64::from(be32(&cdb[10..14])))
+                };
+                let bytes = count * u64::from(self.block);
+                let in_range = lba.checked_add(count).is_some_and(|e| e <= self.blocks);
+                if self.write_protect || !in_range || inbound || bytes != u64::from(expected) {
+                    let sense = if self.write_protect { (7, 0x27, 0) } else { (5, 0x21, 0) };
+                    self.sense = sense;
+                    if expected > 0 && !inbound {
+                        self.halt_out = true;
+                    }
+                    self.state = Bot::Status(Self::csw(tag, expected, 1));
+                    return;
+                }
+                self.state = Bot::DataOut { lba, expected: expected as usize, got: Vec::new(), tag };
+                return;
+            }
+            0x35 if self.no_sync => fail(self, (5, 0x20, 0)),
+            0x35 => {
+                self.syncs += 1;
+                (Vec::new(), 0)
+            }
+            // WRITE(6/12), WRITE AND VERIFY, WRITE SAME, FORMAT UNIT, ... :
+            // recorded, refused.
+            0x04 | 0x0a | 0x2e | 0x41 | 0x8e | 0x91 | 0x93 | 0xaa | 0xae => {
                 self.writes += 1;
                 fail(self, (7, 0x27, 0))
             }
@@ -1620,6 +1661,51 @@ impl Hc {
                         m.command(&cbw);
                     }
                 }
+                Bot::DataOut { lba, expected, mut got, tag } => {
+                    let Some(td) = self.take_td(slot, OUT) else { return };
+                    if halt_out {
+                        self.stall(slot, OUT, &td);
+                        return;
+                    }
+                    let short = self.device_of(slot).and_then(|d| d.msc.as_mut()).is_some_and(|m| {
+                        let s = m.short_write > 0;
+                        if s {
+                            m.short_write -= 1;
+                        }
+                        s
+                    });
+                    let room: usize = td.iter().map(|t| t.2 as usize).sum();
+                    let take = if short { room / 2 } else { room.min(expected - got.len()) };
+                    let mut left = take;
+                    for &(_, buf, len, _) in &td {
+                        let n = (len as usize).min(left);
+                        let mut b = vec![0u8; n];
+                        self.dev_read(buf, &mut b);
+                        got.extend_from_slice(&b);
+                        left -= n;
+                    }
+                    let (end, _, _, c) = td[td.len() - 1];
+                    if c & trb::IOC != 0 {
+                        // OUT transfers complete whole (no short packet from the host).
+                        self.transfer_event(end, cc::SUCCESS, 0, slot, OUT);
+                    }
+                    let Some(m) = self.device_of(slot).and_then(|d| d.msc.as_mut()) else { return };
+                    if short || got.len() >= expected {
+                        // A short write took less: the residue says so.
+                        let residue = (expected - got.len()) as u32;
+                        if !short {
+                            let at = (lba * u64::from(m.block)) as usize;
+                            if m.disk.len() < at + got.len() {
+                                m.disk.resize(at + got.len(), 0);
+                            }
+                            m.disk[at..at + got.len()].copy_from_slice(&got);
+                            m.written.push((lba, (got.len() / m.block as usize) as u64));
+                        }
+                        m.state = Bot::Status(SimMsc::csw(tag, residue, 0));
+                    } else {
+                        m.state = Bot::DataOut { lba, expected, got, tag };
+                    }
+                }
                 Bot::DataIn { data, at, csw } => {
                     if hang {
                         return;
@@ -1644,6 +1730,12 @@ impl Hc {
                 Bot::Status(csw) => {
                     if hang {
                         return;
+                    }
+                    // A data stage the device refused (a failed WRITE): its
+                    // halted bulk OUT stalls it; the CSW waits on bulk IN.
+                    if halt_out && let Some(td) = self.take_td(slot, OUT) {
+                        self.stall(slot, OUT, &td);
+                        continue;
                     }
                     let Some(td) = self.take_td(slot, IN) else { return };
                     let stall_now = halt_in

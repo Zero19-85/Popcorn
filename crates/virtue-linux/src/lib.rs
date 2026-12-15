@@ -60,6 +60,7 @@ pub mod input;
 pub mod jobs;
 pub mod lanes;
 mod linux;
+pub mod logs;
 pub mod mm;
 pub mod netdev;
 pub mod ntsync;

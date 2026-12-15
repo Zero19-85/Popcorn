@@ -8,8 +8,9 @@
 //! signature; the driver also checks its tag and residue.
 //!
 //! Commands used: TEST UNIT READY, REQUEST SENSE, INQUIRY, READ
-//! CAPACITY(10) and (16), READ(10) and READ(16). This module has no write
-//! command: nothing in this crate can write to a disk.
+//! CAPACITY(10) and (16), READ(10) and READ(16); WRITE(10), WRITE(16) and
+//! SYNCHRONIZE CACHE(10) for the one write path, which the driver opens only
+//! inside a [`crate::xhci::WriteWindow`] (block ranges of one disk).
 
 /// Bytes of a Command Block Wrapper.
 pub const CBW_LEN: usize = 31;
@@ -101,6 +102,12 @@ pub mod scsi {
     pub const SERVICE_ACTION_IN_16: u8 = 0x9E;
     /// READ CAPACITY(16)'s service action.
     pub const SA_READ_CAPACITY_16: u8 = 0x10;
+    /// WRITE(10).
+    pub const WRITE_10: u8 = 0x2A;
+    /// WRITE(16).
+    pub const WRITE_16: u8 = 0x8A;
+    /// SYNCHRONIZE CACHE(10).
+    pub const SYNCHRONIZE_CACHE_10: u8 = 0x35;
     /// Bytes of standard INQUIRY data read.
     pub const INQUIRY_LEN: u8 = 36;
     /// Bytes of fixed-format sense data read.
@@ -158,14 +165,38 @@ pub mod scsi {
     /// The READ command for `count` blocks at `lba`: READ(10) while the
     /// whole range fits 32-bit LBAs and a 16-bit count, else READ(16).
     pub fn read(lba: u64, count: u32) -> ([u8; 16], usize) {
+        rw(READ_10, READ_16, lba, count)
+    }
+
+    /// The WRITE command for `count` blocks at `lba` (no FUA: the writer
+    /// follows a batch with SYNCHRONIZE CACHE), WRITE(10) or WRITE(16) as
+    /// [`read`] chooses.
+    pub fn write(lba: u64, count: u32) -> ([u8; 16], usize) {
+        rw(WRITE_10, WRITE_16, lba, count)
+    }
+
+    fn rw(op10: u8, op16: u8, lba: u64, count: u32) -> ([u8; 16], usize) {
         let mut c = [0u8; 16];
         let end = lba.saturating_add(u64::from(count));
         if end <= 1 << 32 && count <= u32::from(u16::MAX) {
-            c[..10].copy_from_slice(&read_10(lba as u32, count as u16));
+            c[0] = op10;
+            c[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
+            c[7..9].copy_from_slice(&(count as u16).to_be_bytes());
             (c, 10)
         } else {
-            (read_16(lba, count), 16)
+            c[0] = op16;
+            c[2..10].copy_from_slice(&lba.to_be_bytes());
+            c[10..14].copy_from_slice(&count.to_be_bytes());
+            (c, 16)
         }
+    }
+
+    /// SYNCHRONIZE CACHE(10) of the whole medium (LBA 0, 0 blocks = to the
+    /// end): the disk's volatile cache reaches the medium.
+    pub const fn synchronize_cache() -> [u8; 10] {
+        let mut c = [0u8; 10];
+        c[0] = SYNCHRONIZE_CACHE_10;
+        c
     }
 }
 
@@ -221,6 +252,8 @@ impl Sense {
     pub const UNIT_ATTENTION: u8 = 0x06;
     /// ILLEGAL REQUEST.
     pub const ILLEGAL_REQUEST: u8 = 0x05;
+    /// DATA PROTECT (a write-protected medium).
+    pub const DATA_PROTECT: u8 = 0x07;
 }
 
 /// Fixed (0x70/0x71) or descriptor (0x72/0x73) format sense data.
@@ -311,6 +344,11 @@ mod tests {
         let r16 = scsi::read_16(0x0102_0304_0506_0708, 0x0a0b_0c0d);
         assert_eq!(&r16[..14], &[0x88, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0x0a, 0x0b, 0x0c, 0x0d]);
         assert_eq!(scsi::read_capacity_16()[..2], [0x9e, 0x10]);
+        let (w, n) = scsi::write(0x0102_0304, 0x0506);
+        assert_eq!((n, &w[..10]), (10, &[0x2a, 0, 1, 2, 3, 4, 0, 5, 6, 0][..]));
+        let (w, n) = scsi::write(1 << 32, 1);
+        assert_eq!((n, &w[..14]), (16, &[0x8a, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1][..]));
+        assert_eq!(scsi::synchronize_cache(), [0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(scsi::read_capacity_16()[13], 32);
 
         let mut q = [0u8; 36];

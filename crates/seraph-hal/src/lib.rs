@@ -21,6 +21,7 @@
 extern crate alloc;
 
 pub mod acpi;
+pub mod fat;
 pub mod fbcon;
 #[rustfmt::skip]
 pub mod font;
@@ -28,6 +29,7 @@ pub mod gpt;
 pub mod hid;
 pub mod hpet;
 pub mod inventory;
+pub mod logpart;
 pub mod pci;
 pub mod rtc;
 pub mod time;

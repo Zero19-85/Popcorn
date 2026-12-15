@@ -142,6 +142,10 @@ pub enum Route {
     PtsDir,
     /// `/dev/pts/N` (whether pair `N` exists is the personality's to say).
     Pts(u32),
+    /// `/dev/aetherion-logs` (whether it exists is the personality's to say).
+    LogsDir,
+    /// `/dev/aetherion-logs/<name>`.
+    Log(String),
 }
 
 /// Route a normalised path.
@@ -171,6 +175,12 @@ pub fn route(path: &str) -> Result<Route, Errno> {
         }
         if r == "pts" {
             return Ok(Route::PtsDir);
+        }
+        if r == "aetherion-logs" {
+            return Ok(Route::LogsDir);
+        }
+        if let Some(name) = r.strip_prefix("aetherion-logs/") {
+            return Ok(Route::Log(name.into()));
         }
         if let Some(name) = r.strip_prefix("pts/") {
             return name

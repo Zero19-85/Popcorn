@@ -145,7 +145,7 @@ fn boot_line() {
             Some(d) => {
                 let part = d.boot_partition();
                 alloc::format!(
-                    "USB {} port {} \"{}\" {}, GPT {}, partition {} ({}) found by GUID; read-only; {} other USB disk(s) never written",
+                    "USB {} port {} \"{}\" {}, GPT {}, partition {} ({}) found by GUID; {}; {} other USB disk(s) never written",
                     d.ctrl,
                     d.topo,
                     d.info.model(),
@@ -153,6 +153,10 @@ fn boot_line() {
                     guid,
                     part.map_or(0, |p| p.index),
                     part.map_or("?", |p| p.kind()),
+                    match usb::logs() {
+                        Some(l) => alloc::format!("writes: SOVLOGS #{} records only", l.plan.index),
+                        None => String::from("read-only"),
+                    },
                     others
                 )
             }

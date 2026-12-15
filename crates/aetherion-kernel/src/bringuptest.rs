@@ -4,23 +4,45 @@
 //! CMOS RTC (and still agrees with it), the HPET counts at its advertised
 //! rate against the calibrated TSC, the xHCI the image booted from is
 //! enumerated, and the boot stick is told apart from a second, bootable
-//! stick by its GPT GUIDs alone (issue #27a: read-only; xtask checks that
-//! both images are unchanged afterwards).
+//! stick by its GPT GUIDs alone (issue #27a).
+//!
+//! Issue #27b: both sticks carry a `SOVLOGS` partition, and the root is the
+//! Linux image in RAM. Only the boot disk's record files are ever written:
+//! the write window is checked here against the GPT and the log volume's
+//! own boot sector, writes to the GPT, the ESP, the log volume's FATs and
+//! root directory are refused by the driver before any command, and `lxtest
+//! logs` writes a record from Ring 3 through `/dev/aetherion-logs`. xtask
+//! boots twice and then checks the images byte for byte: every changed
+//! byte lies inside the boot stick's record files, the decoy stick and the
+//! foreign NVMe drive are unchanged.
 
+use alloc::vec::Vec;
+
+use cherub_cap::Rights;
 use seraph_frame::boot::MediaKind;
 use seraph_frame::{cpu, rtc};
 use seraph_hal::gpt::{self, Guid};
 use seraph_hal::hpet::Hpet;
 use seraph_hal::rtc as wall;
+use seraph_usb::UsbError;
+use virtue_linux::ExitStatus;
 
 use crate::platform::{self, WallSource};
-use crate::{kprintln, usb};
+use crate::{kprintln, linux, usb};
+
+const ENV: &[&str] = &["HOME=/", "PATH=/bin:/sbin", "TERM=linux"];
+/// Record files xtask's `--logs` image carries, and their size.
+const RECORDS: usize = 8;
+const RECORD_BYTES: u64 = 256 << 10;
+/// The header `lxtest logs` writes at the start of `RECORD00.LOG`.
+const HEADER: &[u8] = b"aetherion-log v1 boot ";
 
 pub fn run() {
     rtc_clock();
     hpet_rate();
     xhci();
     boot_disk();
+    logs();
     kprintln!("selftest: usb OK");
 }
 
@@ -115,7 +137,7 @@ fn boot_disk() {
     assert_eq!(&sector[..8], b"EFI PART");
     assert!(usb::read_disk(&boot, boot.info.blocks, &mut sector).is_err(), "selftest: read past the end");
     kprintln!(
-        "selftest: boot disk found by GPT GUIDs: port {} (GPT {}, partition {} = ESP, FAT32 boot sector read), not the decoy on port {} (GPT {}) enumerated first; {} + {} blocks of {} B, no write command",
+        "selftest: boot disk found by GPT GUIDs: port {} (GPT {}, partition {} = ESP, FAT32 boot sector read), not the decoy on port {} (GPT {}) enumerated first; {} + {} blocks of {} B",
         boot.topo,
         bg.header.disk_guid,
         part.index,
@@ -124,5 +146,110 @@ fn boot_disk() {
         boot.info.blocks,
         other.info.blocks,
         bs
+    );
+}
+
+/// The boot disk's `SOVLOGS` partition: the write window is exactly its
+/// record files' clusters (checked against the GPT and the log volume's
+/// boot sector read here, not against the planner's numbers), the driver
+/// refuses every block outside it before sending anything, and Ring 3
+/// writes a record that reads back through the driver.
+fn logs() {
+    assert_eq!(usb::log_state(), Some(Ok(())), "selftest: no log partition served");
+    let l = usb::logs().expect("selftest: no log partition");
+    let boot = usb::boot_disk().expect("boot disk");
+    assert_eq!(l.disk(), boot.info.id, "selftest: the write window is not the boot disk's");
+    let g = boot.gpt.as_ref().expect("boot GPT");
+    let esp = boot.boot_partition().expect("ESP");
+    let part = g.partitions.iter().find(|p| p.index == l.plan.index).expect("selftest: SOVLOGS not in the GPT");
+    assert_eq!(part.type_guid, gpt::types::MS_BASIC_DATA);
+    assert_eq!((part.first_lba, part.last_lba), (l.plan.first_lba, l.plan.last_lba));
+    let names: Vec<&str> = l.plan.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names.len(), RECORDS, "selftest: record files {:?}", names);
+    for (i, f) in l.plan.files.iter().enumerate() {
+        assert_eq!((f.name.as_str(), f.size), (alloc::format!("RECORD{:02}.LOG", i).as_str(), RECORD_BYTES));
+    }
+
+    // The log volume's geometry from its own boot sector.
+    let bs = boot.info.block_size as usize;
+    let mut sector = alloc::vec![0u8; bs];
+    usb::read_disk(&boot, part.first_lba, &mut sector).expect("selftest: SOVLOGS boot sector");
+    assert_eq!((&sector[82..90], &sector[71..78]), (&b"FAT32   "[..], &b"SOVLOGS"[..]));
+    let le16 = |o: usize| u64::from(u16::from_le_bytes([sector[o], sector[o + 1]]));
+    let le32 = |o: usize| u64::from(u32::from_le_bytes([sector[o], sector[o + 1], sector[o + 2], sector[o + 3]]));
+    let (reserved, fats, fat_blocks) = (le16(14), u64::from(sector[16]), le32(36));
+    let fat_lba = part.first_lba + reserved;
+    let data_lba = fat_lba + fats * fat_blocks;
+    assert_eq!(data_lba, l.plan.data_lba);
+    let window = l.window_extents();
+    let blocks: u64 = window.iter().map(|&(_, n)| n).sum();
+    assert_eq!(blocks, RECORDS as u64 * RECORD_BYTES / bs as u64, "selftest: window != the record files");
+    for &(lba, n) in window {
+        let end = lba + n;
+        assert!(lba >= g.header.first_usable && end <= g.header.last_usable + 1, "selftest: extent outside GPT");
+        assert!(lba > data_lba, "selftest: extent {} reaches the FATs or the root directory", lba);
+        assert!(end <= part.last_lba + 1, "selftest: extent past SOVLOGS");
+        assert!(end <= esp.first_lba || lba > esp.last_lba, "selftest: extent inside the ESP");
+    }
+
+    // Every metadata block is refused by the driver, before any command.
+    let last = window.last().map(|&(lba, n)| lba + n).expect("extents");
+    let probes = [
+        ("protective MBR", 0),
+        ("primary GPT header", 1),
+        ("GPT entries", g.header.entries_lba),
+        ("ESP boot sector", esp.first_lba),
+        ("ESP last block", esp.last_lba),
+        ("SOVLOGS boot sector", part.first_lba),
+        ("SOVLOGS FSInfo", part.first_lba + 1),
+        ("SOVLOGS FAT 1", fat_lba),
+        ("SOVLOGS FAT 2", fat_lba + fat_blocks),
+        ("SOVLOGS root directory", data_lba),
+        ("past the last record", last),
+        ("backup GPT header", boot.info.blocks - 1),
+    ];
+    let (mut written, mut refused) = (u64::MAX, 0);
+    for (i, &(what, lba)) in probes.iter().enumerate() {
+        let (r, w, f) = usb::window_probe(lba);
+        assert_eq!(r, Err(UsbError::NotWritable), "selftest: write to the {} (LBA {}) not refused", what, lba);
+        if i == 0 {
+            (written, refused) = (w, f);
+        }
+        assert_eq!((w, f), (written, refused + i as u64), "selftest: counters after the {} probe", what);
+    }
+    assert_eq!(written, 0, "selftest: blocks written before any log write");
+    kprintln!(
+        "selftest: SOVLOGS write window = {} record files, {} blocks in {} extent(s) from LBA {} (data area at {}, FATs at {}); {} writes to the GPT, ESP, FATs and root directory refused before any command",
+        RECORDS,
+        blocks,
+        window.len(),
+        window[0].0,
+        data_lba,
+        fat_lba,
+        probes.len()
+    );
+
+    // Ring 3: a writer and a reader.
+    let pid = linux::spawn("/bin/lxtest", &["lxtest", "logs"], ENV, Rights::READ | Rights::WRITE)
+        .expect("selftest: spawn lxtest logs");
+    assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: lxtest logs failed");
+    let pid = linux::spawn("/bin/lxtest", &["lxtest", "logs", "ro"], ENV, Rights::READ)
+        .expect("selftest: spawn lxtest logs ro");
+    assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: lxtest logs ro failed");
+    crate::selftest::wait_threads_gone();
+
+    // The record through the driver, from the disk.
+    let mut head = [0u8; 64];
+    usb::log_read(0, 0, &mut head).expect("selftest: read RECORD00.LOG");
+    let line = head.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    assert!(line.starts_with(HEADER), "selftest: RECORD00.LOG starts {:?}", line);
+    let (r, w, f) = usb::window_probe(0);
+    assert_eq!(r, Err(UsbError::NotWritable));
+    assert!(w > 0, "selftest: lxtest logs wrote nothing");
+    kprintln!(
+        "selftest: SOVLOGS RECORD00.LOG reads back \"{}\" through the driver; {} blocks written, all inside the window; {} writes outside it refused",
+        core::str::from_utf8(line).unwrap_or("?"),
+        w,
+        f
     );
 }

@@ -67,6 +67,10 @@ options:
   --rootfs-image IMG
                  (iso/usb-image/run) like --rootfs, with an existing AetherionFS
                  image
+  --logs         (usb-image, run --usb) add a `SOVLOGS` partition after the
+                 ESP: FAT32 with 8 preallocated 256 KiB record files
+                 (RECORD00.LOG..RECORD07.LOG) that the kernel writes in place
+                 and Ring 3 reaches as /dev/aetherion-logs/<name>
   -- <args>      (run) extra arguments passed straight to QEMU
 
 environment overrides:
@@ -91,6 +95,8 @@ struct Opts {
     rootfs: bool,
     /// Ship this AetherionFS image as the root module.
     rootfs_image: Option<PathBuf>,
+    /// (USB image) Add the `SOVLOGS` log partition after the ESP.
+    logs: bool,
     positional: Vec<String>,
     qemu_extra: Vec<OsString>,
 }
@@ -113,6 +119,7 @@ fn main() -> ExitCode {
             Some("--linux") => opts.linux = true,
             Some("--usb") => opts.usb = true,
             Some("--rootfs") => opts.rootfs = true,
+            Some("--logs") => opts.logs = true,
             Some("--rootfs-image") => match args.next() {
                 Some(p) => opts.rootfs_image = Some(PathBuf::from(p)),
                 None => {
@@ -544,6 +551,10 @@ fn iso(opts: &Opts) -> Result<PathBuf> {
 const USB_IMAGE: &str = "aetherion-usb.img";
 /// Smallest USB image (grown if the kernel needs more room).
 const USB_IMAGE_MIB: u64 = 64;
+/// The `--logs` partition: size, record files and their size (issue #27).
+const LOG_PART_MIB: u64 = 40;
+const LOG_RECORDS: usize = 8;
+const LOG_RECORD_BYTES: u64 = 256 << 10;
 
 /// Build the kernel and write a raw GPT + FAT32 ESP disk image to `img`
 /// with the same layout as the ISO: `/EFI/BOOT/BOOTX64.EFI` (Limine, the
@@ -572,12 +583,22 @@ fn usb_image_with(opts: &Opts, img: &Path, extra: &[(&'static str, Vec<u8>)]) ->
         files.push((ROOTFS_MODULE, read(img)?));
     }
     files.extend(extra.iter().cloned());
-    let bytes = usb::build_image(&files, USB_IMAGE_MIB)?;
+    let logs = opts.logs.then(|| usb::LogSpec::records(LOG_PART_MIB, LOG_RECORDS, LOG_RECORD_BYTES));
+    let bytes = usb::build_image(&files, USB_IMAGE_MIB, logs.as_ref())?;
     if let Some(parent) = img.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     fs::write(img, &bytes).map_err(|e| format!("{}: {e}", img.display()))?;
-    println!("xtask: image  {} ({} MiB, GPT + FAT32 ESP, UEFI only)", img.display(), bytes.len() >> 20);
+    let parts = if opts.logs {
+        format!(
+            "GPT + FAT32 ESP + {} ({LOG_RECORDS} x {} KiB record files)",
+            usb::LOG_PART_NAME,
+            LOG_RECORD_BYTES >> 10
+        )
+    } else {
+        "GPT + FAT32 ESP".to_owned()
+    };
+    println!("xtask: image  {} ({} MiB, {parts}, UEFI only)", img.display(), bytes.len() >> 20);
     Ok(())
 }
 
@@ -804,6 +825,13 @@ struct SelfTest {
     /// kernel must pick the boot stick by GUID, and both images must hash
     /// the same after the run.
     decoy_stick: bool,
+    /// (USB boots, issue #27b) Both sticks carry the `SOVLOGS` partition
+    /// (`--logs`), the Linux image is the RAM root and the NVMe image
+    /// (`disk_mib`) is a foreign drive filled with a pattern. Instead of
+    /// whole-medium digests: every byte that changed on the boot stick lies
+    /// inside its record files and `RECORD00.LOG` holds what `lxtest logs`
+    /// wrote on the last boot; the decoy and the NVMe drive are unchanged.
+    logs: bool,
 }
 
 const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) -> SelfTest {
@@ -827,6 +855,7 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -973,6 +1002,7 @@ const fn smp_case(
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1108,6 +1138,7 @@ const fn ramroot_case(name: &'static str, qemu: &'static [&'static str], usb: bo
         usb,
         ramroot: true,
         decoy_stick: false,
+        logs: false,
         reboot_expect: RAMROOT_EXPECT,
         ..case(name, EXIT_FINISHED, RAMROOT_EXPECT)
     }
@@ -1134,6 +1165,7 @@ const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: 
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1183,6 +1215,7 @@ const fn attest_case(name: &'static str, qemu: &'static [&'static str]) -> SelfT
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1437,6 +1470,7 @@ const fn mesh_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1507,6 +1541,7 @@ const fn hv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest 
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1533,6 +1568,7 @@ const fn ext_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1574,6 +1610,7 @@ const fn snap_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1620,6 +1657,7 @@ const fn adapt_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTe
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1674,6 +1712,7 @@ const fn gpu_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1728,6 +1767,7 @@ const fn win_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1777,6 +1817,7 @@ const fn kv_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest 
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
@@ -1802,40 +1843,68 @@ const fn nvme_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTes
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     }
 }
 
+/// The foreign NVMe drive of the `usb` case (a pattern, no AetherionFS).
+const FOREIGN_NVME_MIB: u64 = 16;
+
 /// Booted from the raw USB image on an xHCI stick, under AMD-Vi: the
-/// bare-metal bring-up path (RTC wall clock, HPET reference, inventory).
-const USB_EXPECT: &[&str] = &[
-    "selftest: rtc ",
-    "selftest: wall clock follows the CMOS RTC",
-    "selftest: HPET",
-    "selftest: xHCI USB controller 1b36:000d",
-    "  usb         disk ",
-    " [not the boot disk]",
-    " [boot disk]",
-    "boot disk: ",
-    "selftest: boot disk found by GPT GUIDs",
-    "selftest: usb OK",
-    "== hardware inventory",
-    "  time        ",
-    "  cores       ",
-    "  iommu       AMD-Vi default-deny on 1 unit(s)",
-    "  boot        USB ",
-    " found by GUID; read-only; 1 other USB disk(s) never written",
-    "  tpm         no TPM 2.0 table",
-    "  virt        AMD-V (SVM)",
-    "    USB   ",
-    " 0c:03 1b36:000d Red Hat (QEMU) xHCI",
-    BOOT_COMPLETE,
-];
+/// bare-metal bring-up path (RTC wall clock, HPET reference, inventory),
+/// the boot disk by GUID beside a decoy stick, and the `SOVLOGS` record
+/// files written from Ring 3 (boot `$n`).
+macro_rules! usb_expect {
+    ($n:literal, $found:literal) => {
+        &[
+            "selftest: rtc ",
+            "selftest: wall clock follows the CMOS RTC",
+            "selftest: HPET",
+            "selftest: xHCI USB controller 1b36:000d",
+            "  usb         disk ",
+            " [not the boot disk]",
+            " [boot disk]",
+            "boot disk: ",
+            "only its SOVLOGS record files are ever written, 1 other USB disk(s) never written",
+            "  usb         logs SOVLOGS (partition #2, FAT32, 512 B clusters): 8 record file(s), 2.0 MiB writable in place (4096 blocks); GPT, ESP, FAT metadata and other disks never written",
+            "RECORD00.LOG 256.0 KiB in 1 extent(s) from LBA ",
+            "ns1 holds no AetherionFS volume (not formatting): not an Aetherion disk, left untouched (never written)",
+            "rootfs.img in RAM (volatile, ",
+            ", logs cap -> /dev/aetherion-logs",
+            "selftest: boot disk found by GPT GUIDs",
+            "selftest: SOVLOGS write window = 8 record files, 4096 blocks in ",
+            "12 writes to the GPT, ESP, FATs and root directory refused before any command",
+            concat!("lxtest-logs: boot ", $n, ": 8 record files; RECORD00.LOG header \"aetherion-log v1 boot ", $n, "\" + 600 bytes at 4000 written in place and read back", $found, "; ENOSPC past the end, short write at the end, ftruncate/O_TRUNC EPERM, create EROFS"),
+            concat!("lxtest-logs: reader: RECORD00.LOG reads boot ", $n, "; a write open is EACCES"),
+            concat!("selftest: SOVLOGS RECORD00.LOG reads back \"aetherion-log v1 boot ", $n, "\" through the driver; "),
+            "all inside the window; 13 writes outside it refused",
+            "selftest: usb OK",
+            "== hardware inventory",
+            "  time        ",
+            "  cores       ",
+            "  iommu       AMD-Vi default-deny on 1 unit(s)",
+            "  boot        USB ",
+            " found by GUID; writes: SOVLOGS #2 records only; 1 other USB disk(s) never written",
+            "  tpm         no TPM 2.0 table",
+            "  virt        AMD-V (SVM)",
+            "    USB   ",
+            " 0c:03 1b36:000d Red Hat (QEMU) xHCI",
+            BOOT_COMPLETE,
+        ]
+    };
+}
+const USB_EXPECT: &[&str] = usb_expect!("1", "");
+const USB_REBOOT_EXPECT: &[&str] = usb_expect!("2", ", boot 1's record found");
 
 const SELFTESTS: &[SelfTest] = &[
     SelfTest {
         qemu: &["-device", "amd-iommu,dma-remap=on"],
+        memory: "1G",
         usb: true,
         decoy_stick: true,
+        logs: true,
+        disk_mib: FOREIGN_NVME_MIB,
+        reboot_expect: USB_REBOOT_EXPECT,
         ..case("usb", EXIT_FINISHED, USB_EXPECT)
     },
     case(
@@ -1899,6 +1968,7 @@ const SELFTESTS: &[SelfTest] = &[
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     },
     SelfTest {
         name: "paging-4level",
@@ -1920,6 +1990,7 @@ const SELFTESTS: &[SelfTest] = &[
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     },
     case(
         "wx-rodata",
@@ -1969,6 +2040,7 @@ const SELFTESTS: &[SelfTest] = &[
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     },
     case(
         "thread-stack-overflow",
@@ -1995,6 +2067,7 @@ const SELFTESTS: &[SelfTest] = &[
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     },
     SelfTest {
         name: "smp-4level",
@@ -2016,6 +2089,7 @@ const SELFTESTS: &[SelfTest] = &[
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     },
     SelfTest {
         name: "smp-topology",
@@ -2044,6 +2118,7 @@ const SELFTESTS: &[SelfTest] = &[
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     },
     SelfTest {
         name: "xapic",
@@ -2065,6 +2140,7 @@ const SELFTESTS: &[SelfTest] = &[
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     },
     SelfTest {
         name: "iommu",
@@ -2086,6 +2162,7 @@ const SELFTESTS: &[SelfTest] = &[
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     },
     SelfTest {
         name: "iommu-amd",
@@ -2107,6 +2184,7 @@ const SELFTESTS: &[SelfTest] = &[
         hid_input: false,
         ramroot: false,
         decoy_stick: false,
+        logs: false,
     },
     nvme_case("nvme", &["-device", "intel-iommu"]),
     nvme_case("nvme-amd", &["-device", "amd-iommu,dma-remap=on"]),
@@ -2558,6 +2636,80 @@ fn check_winsize(log: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// A foreign drive's image: every 512-byte block names itself, the rest is
+/// a pattern (no AetherionFS superblock: the kernel must leave it alone).
+fn foreign_disk(mib: u64) -> Vec<u8> {
+    let mut img = vec![0u8; (mib << 20) as usize];
+    for (lba, block) in img.chunks_mut(512).enumerate() {
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = (lba * 7 + i) as u8 ^ 0x5A;
+        }
+        let tag = format!("FOREIGN DRIVE, NOT AETHERION: LBA {lba}\n");
+        block[..tag.len()].copy_from_slice(tag.as_bytes());
+    }
+    img
+}
+
+/// What `lxtest logs` leaves in `RECORD00.LOG` after boot `n`: its header
+/// line, its payload across a block boundary, the short write's 16 bytes at
+/// the end; zero elsewhere (the image ships the files zeroed).
+fn expected_record(n: u64, size: usize) -> Vec<u8> {
+    let mut r = vec![0u8; size];
+    let head = format!("aetherion-log v1 boot {n}\n");
+    r[..head.len()].copy_from_slice(head.as_bytes());
+    for (i, b) in r[4000..4600].iter_mut().enumerate() {
+        *b = (n as usize * 31 + i) as u8;
+    }
+    r[size - 16..].fill(0xEE);
+    r
+}
+
+/// The boot stick after `boots` boots of a log case: every changed byte
+/// lies inside a record file of its `SOVLOGS` partition (so the GPT, the
+/// ESP and the log volume's boot sector, FATs and directory are
+/// byte-identical), `RECORD00.LOG` reads back (through the host's own FAT
+/// reader) what the last boot wrote, and every other record is untouched.
+fn check_log_writes(before: &[u8], after: &[u8], boots: u64) -> std::result::Result<String, String> {
+    if before.len() != after.len() {
+        return Err(format!("{} bytes became {}", before.len(), after.len()));
+    }
+    let records = usb::log_records(before)?;
+    if usb::log_records(after)? != records {
+        return Err("the SOVLOGS directory or a cluster chain changed".into());
+    }
+    let (mut changed, mut first) = (0u64, None);
+    for (c, (a, b)) in before.chunks(4096).zip(after.chunks(4096)).enumerate() {
+        if a == b {
+            continue;
+        }
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            if x != y {
+                let off = (c * 4096 + i) as u64;
+                if !records.iter().any(|r| r.covers(off, 1)) {
+                    return Err(format!("byte {off} (LBA {}) changed outside every SOVLOGS record file", off / 512));
+                }
+                changed += 1;
+                first.get_or_insert(off);
+            }
+        }
+    }
+    let rec = records.iter().find(|r| r.name == "RECORD00.LOG").ok_or("no RECORD00.LOG")?;
+    let got = rec.read(after);
+    if got != expected_record(boots, got.len()) {
+        let head = String::from_utf8_lossy(&got[..got.len().min(40)]).into_owned();
+        return Err(format!("RECORD00.LOG is not boot {boots}'s record (starts {head:?})"));
+    }
+    for r in records.iter().filter(|r| r.name != "RECORD00.LOG") {
+        if r.read(after) != r.read(before) {
+            return Err(format!("{} changed", r.name));
+        }
+    }
+    Ok(format!(
+        "boot stick: {changed} bytes changed, all inside RECORD00.LOG (from LBA {}), which reads \"aetherion-log v1 boot {boots}\" on the host; GPT, ESP and FAT metadata byte-identical",
+        first.map_or(0, |o| o / 512)
+    ))
+}
+
 fn selftest(opts: &Opts) -> Result {
     if opts.list {
         for c in SELFTESTS {
@@ -2596,11 +2748,15 @@ fn selftest(opts: &Opts) -> Result {
             let devices: &[&str] = if case.feature == "hub" { &HUB_DEVICES } else { &XHCI_DEVICES };
             qemu_extra.extend(devices.iter().map(OsString::from));
         }
+        // A USB case's `<case>.img` is its boot stick.
+        let nvme_img = logs.join(format!("{}{}.img", case.name, if case.usb { "-nvme" } else { "" }));
         if case.disk_mib > 0 {
             // A fresh sparse image every run; the IOMMU device (if any) comes first.
-            let img = logs.join(format!("{}.img", case.name));
+            let img = nvme_img.clone();
             if case.linux {
                 disk::make_linux_disk(&img, case.disk_mib)?;
+            } else if case.logs {
+                fs::write(&img, foreign_disk(case.disk_mib)).map_err(|e| format!("{}: {e}", img.display()))?;
             } else {
                 let file = fs::File::create(&img).map_err(|e| format!("{}: {e}", img.display()))?;
                 file.set_len(case.disk_mib << 20).map_err(|e| e.to_string())?;
@@ -2630,7 +2786,7 @@ fn selftest(opts: &Opts) -> Result {
             qemu_extra.push("-qmp".into());
             qemu_extra.push(format!("unix:{},server=on,wait=off", qmp.display()).into());
         }
-        let rootfs = if case.ramroot {
+        let rootfs = if case.ramroot || case.logs {
             let img = logs.join(format!("{}-rootfs.img", case.name));
             disk::make_linux_disk(&img, LINUX_DISK_MIB)?;
             Some(img)
@@ -2639,6 +2795,7 @@ fn selftest(opts: &Opts) -> Result {
         };
         let case_opts = Opts {
             rootfs_image: rootfs.clone(),
+            logs: case.logs,
             release: opts.release,
             headless: true,
             no_kvm: opts.no_kvm,
@@ -2669,10 +2826,17 @@ fn selftest(opts: &Opts) -> Result {
             };
             fs::read(path).map(|b| hex(cherub_fs::blake3::hash(&b).as_bytes())).map_err(|e| e.to_string())
         };
-        let medium_before = if case.ramroot || case.usb { Some(medium_digest(&media)?) } else { None };
+        let medium_before = if (case.ramroot || case.usb) && !case.logs { Some(medium_digest(&media)?) } else { None };
         let file_digest =
             |p: &Path| fs::read(p).map(|b| hex(cherub_fs::blake3::hash(&b).as_bytes())).map_err(|e| e.to_string());
         let decoy_before = decoy.as_deref().map(file_digest).transpose()?;
+        // The boot stick's bytes (log cases compare them byte for byte) and
+        // the foreign NVMe drive's digest.
+        let stick_before = match (&media, case.logs) {
+            (Media::Usb(p), true) => Some(fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
+            _ => None,
+        };
+        let nvme_before = (case.logs && case.disk_mib > 0).then(|| file_digest(&nvme_img)).transpose()?;
         let started = Instant::now();
         let shot = case.screenshot.then_some((qmp.as_path(), ppm.as_path()));
         let input = case.hid_input.then_some(qmp.as_path());
@@ -2707,7 +2871,9 @@ fn selftest(opts: &Opts) -> Result {
             problems.extend(
                 check_selftest(&again, code, &log, guest_la57(opts)).into_iter().map(|p| format!("second boot: {p}")),
             );
-            if let Some(img) = &rootfs {
+            if case.ramroot
+                && let Some(img) = &rootfs
+            {
                 let first = fs::read_to_string(&log_path).unwrap_or_default();
                 match check_ramroot(img, &[&first, &log]) {
                     Ok(note) => notes.push(note),
@@ -2724,6 +2890,25 @@ fn selftest(opts: &Opts) -> Result {
                 notes.push(format!("boot medium unchanged after {boots} (BLAKE3 {}...)", &after[..16]));
             } else {
                 problems.push(format!("the boot medium changed: BLAKE3 {before} -> {after}"));
+            }
+        }
+        if let (Media::Usb(p), Some(before)) = (&media, &stick_before)
+            && problems.is_empty()
+        {
+            let boots = if case.reboot_expect.is_empty() { 1 } else { 2 };
+            match fs::read(p).map_err(|e| e.to_string()).and_then(|after| check_log_writes(before, &after, boots)) {
+                Ok(note) => notes.push(note),
+                Err(e) => problems.push(format!("boot stick: {e}")),
+            }
+        }
+        if let Some(before) = &nvme_before
+            && problems.is_empty()
+        {
+            let after = file_digest(&nvme_img)?;
+            if &after == before {
+                notes.push(format!("foreign NVMe drive never written (BLAKE3 {}...)", &after[..16]));
+            } else {
+                problems.push(format!("the NVMe drive changed: BLAKE3 {before} -> {after}"));
             }
         }
         if let (Some(d), Some(before)) = (&decoy, &decoy_before)
@@ -2892,5 +3077,40 @@ mod winsize_tests {
         assert!(check_winsize(&format!("{boot}desktop: winsize FAILED: TIOCGWINSZ: x\n")).is_err());
         assert!(check_winsize(ok).is_err(), "no framebuffer line");
         assert!(check_winsize(boot).is_err(), "no winsize line");
+    }
+}
+
+#[cfg(test)]
+mod log_check_tests {
+    use super::*;
+
+    #[test]
+    fn only_record_bytes_may_change() {
+        let spec = usb::LogSpec::records(LOG_PART_MIB, LOG_RECORDS, LOG_RECORD_BYTES);
+        let before = usb::build_image(&[("boot/aetherion-kernel", vec![9; 4096])], 64, Some(&spec)).unwrap();
+        let rec = usb::log_records(&before).unwrap().into_iter().find(|r| r.name == "RECORD00.LOG").unwrap();
+        let (at, len) = rec.ranges[0];
+        let write = |img: &mut Vec<u8>, n: u64| {
+            img[at as usize..(at + len) as usize].copy_from_slice(&expected_record(n, len as usize));
+        };
+        let mut after = before.clone();
+        write(&mut after, 2);
+        let note = check_log_writes(&before, &after, 2).unwrap();
+        assert!(note.contains("inside RECORD00.LOG") && note.contains("boot 2"), "{note}");
+        assert!(check_log_writes(&before, &after, 1).is_err(), "boot 1's record expected");
+        assert!(check_log_writes(&before, &before, 1).is_err(), "nothing written");
+        // A byte anywhere else is caught: the ESP, the GPT, a FAT, another record.
+        for off in [600u64, 2048 * 512 + 100, at - 1, at + len] {
+            let mut bad = after.clone();
+            bad[off as usize] ^= 1;
+            assert!(check_log_writes(&before, &bad, 2).is_err(), "byte {off}");
+        }
+        let fat = usb::log_records(&before).unwrap()[0].ranges[0].0 - 1;
+        let mut bad = after.clone();
+        bad[fat as usize] ^= 0x80;
+        assert!(check_log_writes(&before, &bad, 2).is_err(), "byte before the data area");
+        // The foreign drive names its blocks.
+        let d = foreign_disk(1);
+        assert!(d.starts_with(b"FOREIGN DRIVE, NOT AETHERION: LBA 0\n") && d.len() == 1 << 20);
     }
 }

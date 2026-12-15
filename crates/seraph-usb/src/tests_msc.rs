@@ -1,6 +1,6 @@
-//! Host tests: Bulk-Only mass storage against the simulated xHCI. Reads
-//! only: every test also checks that no write-class command ever reached a
-//! disk.
+//! Host tests: Bulk-Only mass storage against the simulated xHCI. The read
+//! tests also check that no write-class command ever reached a disk; the
+//! write tests that writes land only inside a [`WriteWindow`].
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use crate::msc::Sense;
 use crate::sim::{Sim, SimClock, SimDevice, SimDma, SimRegs, SimRouter};
 use crate::spec::{Configuration, speed};
-use crate::xhci::{Config, DISK_BUFFER_PAGES, Topo, Xhci};
+use crate::xhci::{Config, DISK_BUFFER_PAGES, Topo, WriteWindow, Xhci};
 use crate::{Dma, PAGE, UsbError};
 
 type X = Xhci<SimRegs, SimDma, SimClock>;
@@ -364,4 +364,149 @@ fn configuration_walk_finds_bulk_only_interfaces() {
     let total = one.len() as u16;
     one[2..4].copy_from_slice(&total.to_le_bytes());
     assert_eq!(Configuration::parse(&one).and_then(|c| c.storage), None);
+}
+
+fn sent(sim: &Sim, port: usize) -> usize {
+    sim.device(port).and_then(|d| d.msc).expect("msc").opcodes.len()
+}
+
+#[test]
+fn write_windows_are_checked() {
+    assert_eq!(WriteWindow::new(1, vec![]), None, "no extent");
+    assert_eq!(WriteWindow::new(1, vec![(5, 0)]), None, "empty extent");
+    assert_eq!(WriteWindow::new(1, vec![(u64::MAX, 2)]), None, "wraps");
+    assert_eq!(WriteWindow::new(1, vec![(10, 5), (14, 2)]), None, "overlap");
+    let w = WriteWindow::new(7, vec![(20, 4), (10, 5), (15, 2)]).expect("window");
+    assert_eq!((w.disk(), w.extents(), w.blocks()), (7, &[(10, 5), (15, 2), (20, 4)][..], 11));
+    assert!(w.allows(10, 5) && w.allows(15, 2) && w.allows(23, 1) && w.allows(12, 1));
+    assert!(!w.allows(14, 2), "adjacent extents are never spanned");
+    assert!(!w.allows(9, 1) && !w.allows(17, 1) && !w.allows(24, 1) && !w.allows(19, 2));
+    assert!(!w.allows(10, 0), "empty");
+    assert!(!w.allows(u64::MAX, 2), "overflow");
+}
+
+#[test]
+fn writes_land_only_inside_the_window() {
+    let sim = bare();
+    let a = pattern(4096, 512);
+    let b = pattern(4096, 512);
+    sim.plug(1, SimDevice::disk(a.clone(), 512));
+    sim.plug(2, SimDevice::disk(b.clone(), 512));
+    let mut x = bring_up(&sim, true);
+    assert_eq!(x.enumerate(), 2);
+    let ids: Vec<(u32, usize)> = x.disks().map(|d| (d.disk.expect("disk").id, usize::from(d.topo().root))).collect();
+    let (id_a, _) = *ids.iter().find(|i| i.1 == 1).expect("disk on port 1");
+    let before = x.dma().mapped_pages();
+    let w = WriteWindow::new(id_a, vec![(100, 8), (300, 256)]).expect("window");
+
+    let rec: Vec<u8> = (0..8 * 512).map(|i| (i * 7 + 3) as u8).collect();
+    x.write_blocks(&w, 100, &rec).expect("write 100..108");
+    // 200 blocks: two data stages (128 + 72 blocks), each one chained TD.
+    let big: Vec<u8> = (0..200 * 512).map(|i| (i % 251) as u8).collect();
+    x.write_blocks(&w, 300, &big).expect("write 300..500");
+    x.sync_cache(&w).expect("sync");
+    let mut back = vec![0u8; 8 * 512];
+    x.read_blocks(id_a, 100, &mut back).expect("read back");
+    assert_eq!(back, rec);
+    let mut back = vec![0u8; 200 * 512];
+    x.read_blocks(id_a, 300, &mut back).expect("read back");
+    assert_eq!(back, big);
+    assert_eq!(x.stats().blocks_written, 208);
+
+    // Refused before anything is sent: across the extent's ends, the gap,
+    // past the disk, partial blocks.
+    let n = sent(&sim, 1);
+    let one = vec![0xEEu8; 512];
+    for (lba, len, err) in [
+        (99, 512, UsbError::NotWritable),
+        (107, 1024, UsbError::NotWritable),
+        (108, 512, UsbError::NotWritable),
+        (0, 512, UsbError::NotWritable),
+        (556, 512, UsbError::NotWritable),
+        (4095, 1024, UsbError::OutOfRange),
+        (100, 511, UsbError::OutOfRange),
+        (100, 0, UsbError::OutOfRange),
+    ] {
+        assert_eq!(x.write_blocks(&w, lba, &one.repeat(2)[..len]), Err(err), "LBA {lba}, {len} bytes");
+    }
+    assert_eq!(sent(&sim, 1), n, "nothing sent for a refused write");
+    assert_eq!(x.stats().writes_refused, 5);
+
+    let ma = sim.device(1).and_then(|d| d.msc).expect("msc");
+    assert_eq!(ma.written, vec![(100, 8), (300, 128), (428, 72)]);
+    assert_eq!(ma.syncs, 1);
+    let mut want = a.clone();
+    want[100 * 512..108 * 512].copy_from_slice(&rec);
+    want[300 * 512..500 * 512].copy_from_slice(&big);
+    assert_eq!(ma.disk, want, "only the window's blocks changed");
+    // The other disk: never a write-class command, bytes unchanged.
+    let mb = sim.device(2).and_then(|d| d.msc).expect("msc");
+    assert_eq!((mb.writes, mb.syncs), (0, 0));
+    assert_eq!(mb.disk, b);
+    assert_eq!(x.dma().mapped_pages(), before, "writes allocate nothing");
+    assert_eq!(x.pages(), x.dma().mapped_pages());
+
+    // Unplugged and plugged in again: a new disk; the old window reaches
+    // nothing.
+    sim.unplug(1);
+    let mut out = Vec::new();
+    x.service(&mut out);
+    sim.plug(1, SimDevice::disk(a.clone(), 512));
+    x.service(&mut out);
+    assert_eq!(x.write_blocks(&w, 100, &one), Err(UsbError::NoDevice));
+    assert_eq!(x.sync_cache(&w), Err(UsbError::NoDevice));
+    let m = sim.device(1).and_then(|d| d.msc).expect("msc");
+    assert_eq!(m.writes, 0, "the new disk was never written");
+}
+
+#[test]
+fn write_failures() {
+    // Write protected: DATA PROTECT, its data stage stalled and cleared;
+    // the disk is kept and still reads.
+    let sim = bare();
+    sim.plug(1, SimDevice::disk(pattern(256, 512), 512));
+    let mut x = bring_up(&sim, true);
+    x.enumerate();
+    let id = disk_id(&x);
+    with_msc(&sim, 1, |m| m.write_protect = true);
+    let w = WriteWindow::new(id, vec![(16, 16)]).expect("window");
+    let e = x.write_blocks(&w, 16, &vec![1u8; 1024]);
+    assert!(matches!(e, Err(UsbError::Scsi(s)) if s.key == Sense::DATA_PROTECT), "{e:?}");
+    let mut one = vec![0u8; 512];
+    x.read_blocks(id, 16, &mut one).expect("still reads");
+    assert_eq!(one, pattern(256, 512)[16 * 512..17 * 512]);
+    let m = sim.device(1).and_then(|d| d.msc).expect("msc");
+    assert!(m.clear_halts >= 1 && m.written.is_empty(), "{m:?}");
+    assert!(x.stats().disk_stalls >= 1);
+    // No SYNCHRONIZE CACHE: taken as synchronized.
+    with_msc(&sim, 1, |m| {
+        m.write_protect = false;
+        m.no_sync = true;
+    });
+    x.write_blocks(&w, 16, &vec![2u8; 512]).expect("write");
+    x.sync_cache(&w).expect("no cache to synchronize");
+    // A disk that takes less than it was sent: given up.
+    with_msc(&sim, 1, |m| m.short_write = 1);
+    assert_eq!(x.write_blocks(&w, 17, &vec![3u8; 1024]), Err(UsbError::Storage("short write")));
+    assert_eq!(x.disks().count(), 0);
+    assert_eq!(x.write_blocks(&w, 16, &vec![3u8; 512]), Err(UsbError::NoDevice));
+    assert_eq!(x.stats().disks_failed, 1);
+    let m = sim.device(1).and_then(|d| d.msc).expect("msc");
+    assert_eq!(m.written, vec![(16, 1)]);
+    assert_eq!(m.disk[16 * 512..17 * 512], [2u8; 512]);
+    assert_eq!(m.disk[17 * 512..18 * 512], pattern(256, 512)[17 * 512..18 * 512]);
+    clean_faults(&sim, &x);
+}
+
+fn clean_faults(sim: &Sim, x: &X) {
+    assert_eq!(x.pages(), x.dma().mapped_pages());
+    assert!(sim.0.borrow().faults.is_empty());
+}
+
+fn with_msc(sim: &Sim, port: u8, f: impl FnOnce(&mut crate::sim::SimMsc)) {
+    sim.with_device(&[port], |d| {
+        if let Some(m) = d.msc.as_mut() {
+            f(m);
+        }
+    });
 }

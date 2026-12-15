@@ -45,6 +45,10 @@ struct TestHost {
     /// and gateway as raw lanes set them.
     net_rules: Vec<crate::netdev::NetRule>,
     net_ipv4: ([u8; 4], Option<[u8; 6]>),
+    /// Log record files (`/dev/aetherion-logs`) as the host's disk holds
+    /// them, and the jobs that reached it.
+    log_disk: Vec<(String, Vec<u8>)>,
+    log_jobs: u32,
     /// CPU time per host thread, per CPU, and the scheduler's load (what
     /// a test sets is what the personality reports).
     thread_time: BTreeMap<u64, crate::CpuTime>,
@@ -180,6 +184,25 @@ impl Host for TestHost {
     }
     fn power(&mut self, cmd: crate::power::PowerCmd) -> Result<(), Errno> {
         self.power.push(cmd);
+        Ok(())
+    }
+    /// The kernel re-checks the process's capability as `usb.rs` does.
+    fn log_read(&mut self, agent: AgentId, cap: CapId, file: u32, off: u64, len: usize) -> Result<Vec<u8>, Errno> {
+        if !matches!(self.reg.lookup(agent, cap, Rights::READ), Ok(Object::Logs(_))) {
+            return Err(EACCES);
+        }
+        self.log_jobs += 1;
+        let f = &self.log_disk.get(file as usize).ok_or(ENODEV)?.1;
+        let (s, e) = (off as usize, off as usize + len);
+        f.get(s..e).map(<[u8]>::to_vec).ok_or(EIO)
+    }
+    fn log_write(&mut self, agent: AgentId, cap: CapId, file: u32, off: u64, data: &[u8]) -> Result<(), Errno> {
+        if !matches!(self.reg.lookup(agent, cap, Rights::WRITE), Ok(Object::Logs(_))) {
+            return Err(EACCES);
+        }
+        self.log_jobs += 1;
+        let f = &mut self.log_disk.get_mut(file as usize).ok_or(ENODEV)?.1;
+        f.get_mut(off as usize..off as usize + data.len()).ok_or(EIO)?.copy_from_slice(data);
         Ok(())
     }
     /// A mesh with one NIC: the stream's capability must be the process's
@@ -421,6 +444,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         power: Some(power_cap),
         net: Some(net_cap),
         netpolicy: Some(pol_cap),
+        logs: None,
         app: Some(app_ns),
         kintents: [Some(status_cap), None, None, None],
     });
@@ -458,6 +482,8 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         thread_time: BTreeMap::new(),
         cpu_times: Vec::new(),
         load: ([0; 3], 0),
+        log_disk: Vec::new(),
+        log_jobs: 0,
         bus,
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
@@ -3578,6 +3604,9 @@ mod pgrp;
 
 #[path = "tests_modes.rs"]
 mod modes;
+
+#[path = "tests_logs.rs"]
+mod logs;
 
 #[path = "tests_scope.rs"]
 mod scope;

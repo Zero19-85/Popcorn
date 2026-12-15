@@ -165,6 +165,9 @@ pub enum UsbError {
     /// A block range outside the disk, or a buffer that is not a whole
     /// number of blocks.
     OutOfRange,
+    /// A write outside the [`xhci::WriteWindow`] given (or for another
+    /// disk): refused before anything was sent.
+    NotWritable,
 }
 
 impl fmt::Display for UsbError {
@@ -185,6 +188,7 @@ impl fmt::Display for UsbError {
             UsbError::Scsi(s) => write!(f, "SCSI sense {:x}/{:02x}/{:02x}", s.key, s.asc, s.ascq),
             UsbError::Storage(w) => write!(f, "mass storage: {w}"),
             UsbError::OutOfRange => write!(f, "block range outside the disk"),
+            UsbError::NotWritable => write!(f, "write outside the write window refused"),
         }
     }
 }

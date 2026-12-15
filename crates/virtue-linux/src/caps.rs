@@ -2,7 +2,8 @@
 //!
 //! Every process is an agent holding attenuated copies of the personality's
 //! capabilities (volume, GPU, NT sync, block lane, attestation, input,
-//! power, mesh, mesh policy, the `app` intent namespace) plus EXECUTE on
+//! power, mesh, mesh policy, the `app` intent namespace, log record files)
+//! plus EXECUTE on
 //! intents. Through this `prctl` a process can
 //!
 //! * `LIST` them: kind, rights (READ 1, WRITE 2, EXECUTE 4) and the
@@ -67,6 +68,10 @@ pub mod kind {
     pub const NET_POLICY: u32 = 9;
     /// The `app` intent namespace (WRITE registers intents).
     pub const APP_NAMESPACE: u32 = 10;
+    /// The boot disk's log record files (`/dev/aetherion-logs`).
+    pub const LOGS: u32 = 11;
+    /// The last capability kind (kinds are `VOLUME..=LAST`).
+    pub const LAST: u32 = LOGS;
     /// An intent (EXECUTE invokes it).
     pub const INTENT: u32 = 16;
 }
@@ -76,7 +81,7 @@ pub const ENTRY: usize = 16;
 /// The rights the ABI names.
 const MASK: u8 = 0b111;
 
-/// Per-kind rights masks (index = kind; 0 and 11..=15 unused).
+/// Per-kind rights masks (index = kind; 0 and 12..=15 unused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scope(pub [Rights; 17]);
 
@@ -94,7 +99,7 @@ impl Scope {
 }
 
 fn valid(kind: u32) -> bool {
-    (kind::VOLUME..=kind::APP_NAMESPACE).contains(&kind)
+    (kind::VOLUME..=kind::LAST).contains(&kind)
 }
 
 fn abi_rights(bits: u64) -> Result<Rights, Errno> {
@@ -105,7 +110,7 @@ fn abi_rights(bits: u64) -> Result<Rights, Errno> {
 }
 
 impl Proc {
-    /// The capability of `kind` (1..=10).
+    /// The capability of `kind` (1..=11).
     pub(crate) fn cap_of(&self, kind: u32) -> Option<CapId> {
         match kind {
             kind::VOLUME => self.vol,
@@ -118,6 +123,7 @@ impl Proc {
             kind::NET => self.net,
             kind::NET_POLICY => self.netpolicy,
             kind::APP_NAMESPACE => self.app,
+            kind::LOGS => self.logs,
             _ => None,
         }
     }
@@ -134,6 +140,7 @@ impl Proc {
             kind::NET => &mut self.net,
             kind::NET_POLICY => &mut self.netpolicy,
             kind::APP_NAMESPACE => &mut self.app,
+            kind::LOGS => &mut self.logs,
             _ => return None,
         })
     }
@@ -142,7 +149,7 @@ impl Proc {
     /// current rights masked by its child scope.
     pub(crate) fn child_limits(&self) -> Scope {
         let mut s = Scope([Rights::NONE; 17]);
-        for k in kind::VOLUME..=kind::APP_NAMESPACE {
+        for k in kind::VOLUME..=kind::LAST {
             s.0[k as usize] = self.cap_of(k).map_or(Rights::NONE, |c| c.rights()) & self.scope.get(k);
         }
         let intents = if self.intents.is_empty() { Rights::NONE } else { Rights::EXECUTE };
@@ -190,7 +197,7 @@ impl<S: UserSpace> Linux<S> {
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
         let agent = p.agent;
         let mut held: alloc::vec::Vec<(u32, CapId)> =
-            (kind::VOLUME..=kind::APP_NAMESPACE).filter_map(|k| p.cap_of(k).map(|c| (k, c))).collect();
+            (kind::VOLUME..=kind::LAST).filter_map(|k| p.cap_of(k).map(|c| (k, c))).collect();
         held.extend(p.intents.iter().map(|&c| (kind::INTENT, c)));
         // Only live capabilities (an intent its handler retired is gone).
         let live: alloc::vec::Vec<(u32, CapId)> =
@@ -225,6 +232,7 @@ impl<S: UserSpace> Linux<S> {
             kind::POWER => cfg.power,
             kind::NET => cfg.net,
             kind::NET_POLICY => cfg.netpolicy,
+            kind::LOGS => cfg.logs,
             _ => cfg.app,
         };
         let p = self.procs.get(&pid).ok_or(ESRCH)?;

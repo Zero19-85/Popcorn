@@ -125,6 +125,7 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
         | Obj::NtSyncDev { .. }
         | Obj::NtObject { .. }
         | Obj::AttestDev { .. }
+        | Obj::LogFile { .. }
         | Obj::Unix(_)
         | Obj::Memfd(_)
         | Obj::Input(_)
@@ -749,6 +750,7 @@ impl<S: UserSpace> Linux<S> {
             net,
             netpolicy,
             app,
+            logs,
             intents,
             rights: _,
         } = match self.new_agent(host, &inst.proc.comm, inst.proc.rights, &crate::caps::Scope::default()) {
@@ -784,6 +786,7 @@ impl<S: UserSpace> Linux<S> {
             net,
             netpolicy,
             app,
+            logs,
             intents,
             scope: crate::caps::Scope::default(),
             narrowed: false,

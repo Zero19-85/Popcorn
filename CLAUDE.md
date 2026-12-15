@@ -322,12 +322,21 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   entry 0 or MSI on CPU 0), BIOS handoff, reset, root ports and the USB 2.0 hubs behind them
   enumerated (up to five hub tiers; USB3 hubs listed only); HID boot keyboards and mice (and
   Consumer-page media / assistant keys) are read by the `usb-keeper` thread, which also follows hot plug
-  on root ports and hub ports. Bulk-Only mass-storage sticks are set up **for reading only** (the
-  driver has no write command) and every one's GPT is read and validated (`seraph_hal::gpt`); the
+  on root ports and hub ports. Bulk-Only mass-storage sticks are set up and every one's GPT is read
+  and validated (`seraph_hal::gpt`); the
   **boot disk** is the USB disk whose GPT disk GUID *and* boot partition GUID are the ones Limine
   reported for the kernel file (`boot::BootMedium`, from the Executable File request), never "the
   first stick"; two disks with that GUID (a cloned stick) make neither the boot disk. Logged per
   disk (`[boot disk]` / `[not the boot disk]`) and on the inventory's `boot` line (`usb::boot_disk`).
+  **USB writes (#27b):** only when the boot disk was found uniquely (`BootSearch::Found`), its
+  `SOVLOGS` partition is planned (`seraph_hal::logpart::plan`: exact GPT name, basic data type,
+  FAT32 with preallocated root-directory record files) and the kernel builds the one
+  `seraph_usb::xhci::WriteWindow` from the record files' extents, after checking every extent lies
+  inside the GPT usable range and outside the ESP (`usb::LogDisk`, `usb::logs()`). `log_write`
+  writes in place (read-modify-write of partial blocks, one WRITE per run, SYNCHRONIZE CACHE). The
+  GPT, the ESP, the log volume's boot sector / FSInfo / FATs / directories and every other disk are
+  never written: no window names them. Logged as `usb         logs SOVLOGS (...)` and on the
+  inventory's `boot` line (`writes: SOVLOGS #N records only`); every other USB disk stays read-only.
   Then `attest::init` (before storage: the volume key derives from the machine key): TPM probe,
   entropy (RDRAND, TSC jitter, TPM `GetRandom`), the **machine key** (TPM NV index
   `attest::NV_MACHINE_SEED`, created once; without persistent NV a per-boot key), the ML-DSA-65
@@ -390,7 +399,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   READ|WRITE|GRANT block-lane capability, and if attestation runs a READ|EXECUTE|GRANT
   `Object::Attest` capability (`/dev/aetherion-attest`). It also gets READ|GRANT on `Object::Input(1)`
   (`/dev/input/event*`, minted when an xHCI is up) and EXECUTE|GRANT on `Object::Power(1)`
-  (`reboot`); `init` keeps both originals. The mesh starts later, so `linux::attach_net` (right
+  (`reboot`); `init` keeps both originals. When the boot disk's log partition is served
+  (`usb::logs()`) it gets READ|WRITE|GRANT on `Object::Logs(1)` (`/dev/aetherion-logs`, the record
+  files from `usb::log_files`; `init` keeps the original). The mesh starts later, so `linux::attach_net` (right
   after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` and
   READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/aetherion-net`, `Linux::set_net`) and
   hands it the NIC list (`Linux::set_nics`). `linux::init` also hands over the hardware inventory
@@ -398,8 +409,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   from `platform::cpu_records`, the PCI functions with their subsystem IDs, the NVMe controller
   holding the volume from `storage::served_nvme`, `gpu::card`), taking `GPU` before `LINUX`.
   Processes get attenuated copies at spawn: Input READ; Power EXECUTE, Net READ|WRITE|EXECUTE,
-  NetPolicy READ|WRITE, volume READ|WRITE|EXECUTE and `app` WRITE only for processes that may write
-  the volume (Net READ and NetPolicy READ otherwise); EXECUTE on the kernel intents for every
+  NetPolicy READ|WRITE, Logs READ|WRITE, volume READ|WRITE|EXECUTE and `app` WRITE only for
+  processes that may write the volume (Net READ, NetPolicy READ and Logs READ otherwise); EXECUTE on the kernel intents for every
   process. A forked child gets at most its parent's rights masked by the parent's child scope
   (`PR_AETHERION_CAPS`, see the scopes bullet). Only the
   volume capability is required: a device capability that `init` has revoked is skipped, not
@@ -442,7 +453,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   - Online cores vs. the MADT, packages, SMT, L3 domains with V-Cache, and 4/5-level paging.
   - Usable RAM and the GOP mode, format and stride.
   - The root volume, and the boot medium: for a USB boot, the disk found by its GPT GUIDs, its boot
-    partition and how many other USB disks there are (all read-only).
+    partition, whether its `SOVLOGS` record files are writable (nothing else on it is) and how many
+    other USB disks there are (read-only).
   - IOMMU state, TPM 2.0 status (`attest::tpm_status`), and AMD-V/VT-x with SME/SEV/SEV-SNP.
     When any DMA was blocked since boot, a `dma faults` line (the total; the fault logs are drained
     here, nothing else drains them in a normal boot) and up to two faults (source, direction,
@@ -503,7 +515,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
     dropping its mutex, then wakes). `adapt.rs`'s `EVENTS` spinlock is a leaf (`with_linux`
     hands the personality's soft-start events over after `LINUX` drops). `usb.rs`'s `HID_QUEUE`,
-    `TAP` and `DISKS` spinlocks are leaves (`usb-keeper` pushes with nothing held; `attest-keeper` drains `HID_QUEUE`
+    `TAP`, `DISKS`, `LOGS` and `LOG_STATE` spinlocks are leaves (log reads and writes clone the
+    `Arc<LogDisk>` out of `LOGS` and then take `USB` with no spinlock held; `usb-keeper` pushes with nothing held; `attest-keeper` drains `HID_QUEUE`
     under `ATTEST`).
   - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
     `STORAGE` before `RINGS` / `BUS` before the registry. `SCHED` is a leaf (the tick and the
@@ -548,7 +561,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `snap-keeper`, `adapt-keeper`, `hv-keeper`, `net-keeper`, `usb-keeper`) or a role name
   (`kv-governor`, `accel`). A Ring-3 network program is a "user-space network service".
 - Ring-3 interfaces of our own carry the project name: `/dev/aetherion-bus`, `/dev/aetherion-net`,
-  `/dev/aetherion-attest`, `PR_AETHERION_CAPS`, `docs/abi/aetherion-*.md`. Standard Linux
+  `/dev/aetherion-attest`, `/dev/aetherion-logs`, `PR_AETHERION_CAPS`, `docs/abi/aetherion-*.md`. Standard Linux
   interfaces (`/dev/dri`, `/dev/ntsync`, `/dev/input`, `/proc`, `/sys`, `/sbin/init`, syscall
   numbers) keep their Linux names.
 - Format identifiers follow the same names and are part of the on-disk / wire / crypto format:
@@ -585,7 +598,11 @@ crates/seraph-hal       safe device services: framebuffer console + font (intege
                         inventory.rs (device kinds, vendor names, compact PCI lines, bridge checks),
                         gpt.rs (GUID Partition Table, read-only: protective MBR, header + entry CRC32,
                         geometry, overlaps, backup header checked / used when the primary is bad;
-                        `find_boot_disk` by GPT disk + partition GUID, refusing clones),
+                        `find_boot_disk` by GPT disk + partition GUID, refusing clones), fat.rs (FAT32
+                        reader: spec cluster-count rule, mirrored FATs, root-directory record files that are
+                        preallocated (exact chains, block-multiple sizes), cross-links refuse the volume),
+                        logpart.rs (`plan`: the `SOVLOGS` partition's record files as disk-LBA extents,
+                        checked inside its data area and outside every other partition),
                         PCI enumeration, hid.rs (HidSource trait, monotonic TSC Stamper (`tick` is the
                         shared clamp: HID stamps and mesh frame timestamps), `poll_timed` (sources that
                         queue input report each event's arrival TSC: USB), SimulatedHid:
@@ -687,7 +704,8 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         bus.rs (/dev/aetherion-bus: record wire format, BusJob/BusHost = the kernel
                         side, BusState = descriptors, served intents, calls), caps.rs (PR_AETHERION_CAPS:
                         LIST/RESTRICT/child scopes), dirsnap.rs ('P' directory-snapshot ioctls),
-                        power.rs (reboot), sysfs.rs (/sys hardware inventory + /proc/cpuinfo: Inventory,
+                        power.rs (reboot), logs.rs (/dev/aetherion-logs: the boot stick's record files,
+                        in place only, Object::Logs-gated jobs), sysfs.rs (/sys hardware inventory + /proc/cpuinfo: Inventory,
                         CPUID decoding with Ring-3-unusable flags masked); Linux<S>::syscall is the
                         dispatcher, Host is the kernel side
 crates/dominion-npu     safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
@@ -817,10 +835,13 @@ crates/seraph-usb       safe USB stack (host-tested against sim.rs: a simulated 
                         Consumer reports -> the six media keys + KEY_ASSISTANT, mouse (boot layout or its
                         report descriptor's `MouseMap`) -> buttons / REL_X / REL_Y / wheel; msc.rs = Bulk-Only
                         Transport + SCSI encodings (CBW/CSW, INQUIRY, TEST UNIT READY, REQUEST SENSE, READ
-                        CAPACITY(10/16), READ(10/16); no write command); xhci.rs `Config::storage` sets disks up
-                        (bulk endpoints, Get Max LUN, LUN 0 readiness + capacity) and `read_blocks` reads them
-                        through 16 fixed buffer pages, one chained TD per data stage (a stall is cleared,
-                        anything worse gives the disk up: endpoints stopped); hw.rs = frame binding
+                        CAPACITY(10/16), READ(10/16), WRITE(10/16), SYNCHRONIZE CACHE(10)); xhci.rs
+                        `Config::storage` sets disks up (bulk endpoints, Get Max LUN, LUN 0 readiness +
+                        capacity) and `read_blocks` reads them through 16 fixed buffer pages, one chained TD
+                        per data stage (a stall is cleared, anything worse gives the disk up: endpoints
+                        stopped); `WriteWindow` (one disk + sorted disjoint extents) is the only way to
+                        write: `write_blocks` / `sync_cache` refuse anything outside one extent before a
+                        command (`NotWritable`, counted); hw.rs = frame binding
                         (BAR 0, IOMMU DmaSpace below 4 GiB, MSI-X entry 0 or MSI)
 crates/seraph-console   safe lock-free MPSC crash ring buffer + non-blocking drain pipe
 crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
@@ -852,7 +873,7 @@ crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock
                         sleeping mutex: xHCI attach, usb-keeper thread, HID_QUEUE for attest's UsbHid source,
                         console echo / live key test; selftests usbtest.rs, hubtest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, setsid, family, suite, cputime, drm, game, enclave, intruder,
-                        desktop, hub, sysinfo, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
+                        desktop, hub, sysinfo, logs, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
                         workspace's ophanim-attest (no `service`) + cherub-crypto by path for `lxtest
@@ -882,8 +903,9 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
 xtask                   host build runner (std + workspace cherub-fs, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test (and nt-test `--features big` with its 128 MiB
                         periodic blob, target/user-big) for x86_64-unknown-linux-musl and writes
-                        AetherionFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust
-                        (host-tested, including an independent FAT reader)
+                        AetherionFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust,
+                        optionally with the `SOVLOGS` log partition (preallocated record files), and reads
+                        its records back (`log_records`) (host-tested, including an independent FAT reader)
 boot/limine.conf        Limine config (copied into the ISO and the USB image)
 scripts/hw-probe-*      read-only ground-truth collectors for bare-metal bring-up (Windows PowerShell: raw ACPI via
                         GetSystemFirmwareTable, PnP + adapter settings; Linux live USB: tables, config space, lspci,
@@ -903,7 +925,9 @@ cargo xtask usb-image [PATH]   # target/aetherion/aetherion-usb.img: raw 64 MiB 
                                # --rootfs: also ship the Linux userland image as /boot/rootfs.img (Limine
                                # module_path; grows the image): with no NVMe volume it is the root, in RAM
                                # (volatile). --rootfs-image IMG: ship an existing AetherionFS image instead.
-                               # `iso` and `run` take both options too.
+                               # `iso` and `run` take both options too. --logs (also `run --usb`): add the
+                               # 40 MiB `SOVLOGS` partition after the ESP (FAT32, RECORD00..07.LOG, 256 KiB
+                               # each, zeroed): Ring 3 writes them in place via /dev/aetherion-logs.
 cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--no-x2apic] [--smp 4] [--usb] [-- <qemu args>]
                                # QEMU q35 + OVMF pflash, serial on stdio (--usb: boot the USB image
                                # from a usb-storage stick on qemu-xhci instead of the ISO; --no-x2apic:
@@ -945,7 +969,12 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # GPT parsing (CRCs, geometry, overlaps, backup fallback, 4 KiB sectors) + boot
                                # disk by GUID (clones refused), Bulk-Only mass storage vs. simulated disks
                                # (reads, 4 KiB blocks, READ(16), behind a hub, readiness, stalls cleared,
-                               # protocol violations give the disk up, replug = new disk, never a write),
+                               # protocol violations give the disk up, replug = new disk), USB write windows
+                               # (writes only inside the window, before any command; write-protected sticks,
+                               # short writes, missing SYNCHRONIZE CACHE), FAT32 record files + `SOVLOGS`
+                               # planning (cross-links, chains, wrong type/name, extents outside),
+                               # /dev/aetherion-logs (in place, ENOSPC/EPERM/EROFS, capability decides),
+                               # the SOVLOGS image builder + the self-test's byte-diff check,
                                # xHCI driver vs. a simulated controller + IOMMU model (handoff incl. forced,
                                # enumeration of keyboard/mouse/hub/combo/storage, EP0 size fix-up, stall
                                # recovery, ring wraps, hot plug, rogue DMA, wedged controller, shutdown; USB2
@@ -1091,8 +1120,15 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # enumerated, a second bootable stick (the same files plus one, so another GPT
                                # disk GUID) on the port before the boot stick: the boot disk is found by
                                # Limine's GPT disk + partition GUIDs, not by position, its ESP boot sector and
-                               # last block read; both images byte-identical afterwards; hardware inventory
-                               # lines checked)
+                               # last block read; both sticks carry `SOVLOGS` (--logs), the root is the Linux
+                               # image in RAM and a 16 MiB foreign NVMe drive (a pattern) is attached: the
+                               # write window is checked against the GPT and the log volume's own boot
+                               # sector, 12 writes to the MBR/GPT/ESP/FATs/root directory are refused before
+                               # any command, `lxtest logs` writes boot N's record from Ring 3 (`ro`: EACCES);
+                               # booted twice: boot 2 finds boot 1's record; afterwards every changed byte of
+                               # the boot stick lies in RECORD00.LOG, which the host's FAT reader reads as
+                               # boot 2, and the decoy stick + NVMe drive are byte-identical; hardware
+                               # inventory lines checked)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=aetherion0,drive=nvm   # NVMe (mounts an AetherionFS volume, e.g. a selftest image)
@@ -1388,6 +1424,14 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `HUP`, writes `EIO`. A pair is freed when both sides are closed; a session leader's exit
   detaches its session's pty. `Linux::pty_residue()` must be 0 once every process is gone (the
   kernel desktop self-test checks it per run). Not checkpointable (`snap.rs` refuses pty fds).
+- **`/dev/aetherion-logs`** (`linux-abi/logs.rs`; the complete Ring-3 ABI is
+  `docs/abi/aetherion-logs.md`, self-contained: keep it in step with every change): the boot
+  stick's `SOVLOGS` record files (`Linux::set_log_files`), each a fixed-size regular file (0644).
+  Gated by the process's `Object::Logs` (READ to open/read, READ|WRITE to open for writing),
+  re-checked in every job (`HostJob::LogRead` / `LogWrite`, the kernel's `usb::log_read` /
+  `log_write`). In place only: short at the end, `ENOSPC` past it (and on `O_APPEND`), `O_TRUNC` /
+  `ftruncate` -> `EPERM`, creating -> `EROFS`; a write is on the medium when it returns. Not
+  checkpointable. Absent (no directory) without a served log partition.
 - **`/dev/aetherion-net`** (`linux-abi/netdev.rs`, misc 10:242; the complete Ring-3 ABI is
   `docs/abi/aetherion-net.md`, self-contained: keep it in step with every change): Ring-3 lanes of
   the mesh for a user-space network service. The NIC drivers stay in the kernel (`net-keeper`); Ring 3
@@ -1734,7 +1778,7 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     keys on event0. A malformed, oversized or key-less report descriptor releases that interface
     only. Other devices are listed and their slots released. Unplugging releases held
     keys and buttons first.
-  - **Mass storage (read-only):** with `Config::storage` (the kernel sets it), a Bulk-Only SCSI
+  - **Mass storage:** with `Config::storage` (the kernel sets it), a Bulk-Only SCSI
     interface (class 8 / 6 / 0x50, alternate 0) of a device without HID interfaces gets bulk IN + OUT
     rings, a command page and 16 buffer pages, then Get Max LUN, INQUIRY (direct-access only),
     TEST UNIT READY (retried up to 10x with REQUEST SENSE: sticks come up with a UNIT ATTENTION),
@@ -1744,9 +1788,12 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     CLEAR_FEATURE(ENDPOINT_HALT): both reset the toggle) and the status read; a bad or mismatched
     CSW, a phase error, a residue on a read, a stalled CBW or a timeout gives the disk up (both bulk
     endpoints stopped, nothing more sent; no Bulk-Only reset recovery yet). A disk id is never
-    reused, so a stick pulled and plugged in again is a new disk. **There is no write command
-    anywhere in `seraph-usb`**: the SOVLOGS writer (#27b) adds one, bounded to ranges of the verified
-    boot disk.
+    reused, so a stick pulled and plugged in again is a new disk (and an old `WriteWindow` gets
+    `NoDevice`). **Writes go only through a `WriteWindow`** (`write_blocks` WRITE(10)/(16),
+    `sync_cache` SYNCHRONIZE CACHE(10), ILLEGAL REQUEST there counts as synchronized; no FUA): the
+    range must lie inside one extent before anything is sent, a short write or residue gives the
+    disk up. The kernel builds exactly one window, for the uniquely identified boot disk's `SOVLOGS`
+    record files (see `usb::init` above); never widen it to metadata, another partition or disk.
   - **Hubs (USB 2.0 class 9):** a device is keyed by `Topo` (root port + 20-bit route string, 4 bits
     per tier, at most five tiers; hub ports 1..=15 only: a hub with more powers and uses 1..=15 and
     logs the rest unpowered; a sixth tier is `TooDeep`). Bring-up order (real hubs stall class

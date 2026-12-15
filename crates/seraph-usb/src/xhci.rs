@@ -56,7 +56,16 @@
 //! controller, CLEAR_FEATURE(ENDPOINT_HALT) on the device) and reads the
 //! status; anything worse (a bad or mismatched CSW, a phase error, a
 //! timeout, a stalled command block) gives the disk up: both endpoints
-//! are stopped and nothing more is sent to it. There is no write command.
+//! are stopped and nothing more is sent to it.
+//!
+//! The one write path is [`Xhci::write_blocks`] (WRITE(10), WRITE(16) past
+//! 32-bit LBAs) and [`Xhci::sync_cache`] (SYNCHRONIZE CACHE). Both take a
+//! [`WriteWindow`]: one disk id and the block extents writes may touch. A
+//! write is refused (nothing sent) unless its whole range lies inside one
+//! extent of the window *and* the window names this very disk; a disk that
+//! was unplugged and plugged in again has a new id, so an old window never
+//! reaches it. What goes into a window is the caller's policy (the kernel
+//! builds it only for the verified boot disk's log record files).
 //!
 //! [`Xhci::service`] consumes the event ring: HID reports become
 //! [`Input`]s (and the TRB is re-queued); root port status changes and
@@ -454,6 +463,10 @@ pub struct Stats {
     pub disk_commands: u64,
     /// Blocks read from disks.
     pub blocks_read: u64,
+    /// Blocks written to disks (inside a [`WriteWindow`]).
+    pub blocks_written: u64,
+    /// Writes refused before anything was sent (outside the window).
+    pub writes_refused: u64,
     /// Disk stalls cleared.
     pub disk_stalls: u64,
     /// Disks given up (protocol errors, timeouts).
@@ -504,6 +517,55 @@ struct Msc {
 enum Stage {
     None,
     In(u32),
+    /// Host to device: the buffer pages hold the bytes.
+    Out(u32),
+}
+
+/// Where writes to one disk may go: its id and sorted, disjoint block
+/// extents `(first LBA, blocks)`. The only way to write a disk
+/// ([`Xhci::write_blocks`]); a range that leaves the extent it starts in is
+/// refused whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteWindow {
+    disk: u32,
+    extents: Vec<(u64, u64)>,
+}
+
+impl WriteWindow {
+    /// A window on disk `disk` over `extents`. Refused (`None`) when there
+    /// are none, one is empty or wraps, or two overlap; adjacent extents are
+    /// kept apart (a write never spans two).
+    pub fn new(disk: u32, mut extents: Vec<(u64, u64)>) -> Option<Self> {
+        if extents.is_empty() || extents.iter().any(|&(a, n)| n == 0 || a.checked_add(n).is_none()) {
+            return None;
+        }
+        extents.sort_unstable();
+        if extents.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+            return None;
+        }
+        Some(Self { disk, extents })
+    }
+
+    /// The disk.
+    pub fn disk(&self) -> u32 {
+        self.disk
+    }
+
+    /// The extents, sorted.
+    pub fn extents(&self) -> &[(u64, u64)] {
+        &self.extents
+    }
+
+    /// Blocks writable in all.
+    pub fn blocks(&self) -> u64 {
+        self.extents.iter().map(|e| e.1).sum()
+    }
+
+    /// Whether blocks `lba..lba + count` (count > 0) lie inside one extent.
+    pub fn allows(&self, lba: u64, count: u64) -> bool {
+        let Some(end) = lba.checked_add(count) else { return false };
+        count > 0 && self.extents.iter().any(|&(a, n)| lba >= a && end <= a + n)
+    }
 }
 
 /// A command the disk completed: data bytes moved, residue, status.
@@ -1716,16 +1778,17 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         if m.dead {
             return Err(UsbError::Storage("disk given up"));
         }
-        let len = match stage {
-            Stage::None => 0,
-            Stage::In(n) => n,
+        let (len, inbound) = match stage {
+            Stage::None => (0, true),
+            Stage::In(n) => (n, true),
+            Stage::Out(n) => (n, false),
         };
         if u64::from(len) > m.buf.len() as u64 * PAGE {
             return Err(UsbError::OutOfRange);
         }
         m.tag = m.tag.wrapping_add(1);
         let (tag, cmd) = (m.tag, m.cmd);
-        let cbw = msc::cbw(tag, len, true, 0, cdb);
+        let cbw = msc::cbw(tag, len, inbound, 0, cdb);
         if !self.dma.write_bytes(cmd, 0, &cbw) {
             return Err(UsbError::Dma);
         }
@@ -1747,9 +1810,9 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
                     })
                     .collect()
             };
-            match self.bulk(d, true, &segs, BOT_MS) {
+            match self.bulk(d, inbound, &segs, BOT_MS) {
                 Ok(n) => moved = n,
-                Err(UsbError::Transfer(cc::STALL)) => self.clear_halt(d, true)?,
+                Err(UsbError::Transfer(cc::STALL)) => self.clear_halt(d, inbound)?,
                 Err(e) => return Err(e),
             }
         }
@@ -1864,14 +1927,9 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
     /// Read `out.len()` bytes (a whole number of blocks) of disk `disk` from
     /// block `lba` on. Refused for a range outside the disk, a disk that is
     /// gone or was given up, and a buffer that is not a whole number of
-    /// blocks. Nothing is written to the disk: this driver has no write
-    /// command.
+    /// blocks. Nothing is written to the disk.
     pub fn read_blocks(&mut self, disk: u32, lba: u64, out: &mut [u8]) -> Result<(), UsbError> {
-        let d = self
-            .devices
-            .iter()
-            .position(|x| x.info.disk.is_some_and(|k| k.id == disk) && x.msc.as_ref().is_some_and(|m| !m.dead))
-            .ok_or(UsbError::NoDevice)?;
+        let d = self.live_disk(disk)?;
         let info = self.devices[d].info.disk.ok_or(UsbError::NoDevice)?;
         let bs = info.block_size as usize;
         let count = (out.len() / bs) as u64;
@@ -1898,6 +1956,77 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             self.stats.blocks_read += u64::from(n);
         }
         Ok(())
+    }
+
+    /// Write `data` (a whole number of blocks) to blocks `lba..` of the
+    /// window's disk. Refused before anything is sent (`NotWritable`) unless
+    /// the whole range lies inside one extent of `window`; `OutOfRange`
+    /// past the disk's end or for a partial block. A failed command answers
+    /// its sense (`Scsi`: e.g. DATA PROTECT on a write-protected stick); a
+    /// protocol violation or a short transfer gives the disk up. No FUA:
+    /// follow a batch with [`sync_cache`](Self::sync_cache).
+    pub fn write_blocks(&mut self, window: &WriteWindow, lba: u64, data: &[u8]) -> Result<(), UsbError> {
+        let d = self.live_disk(window.disk)?;
+        let info = self.devices[d].info.disk.ok_or(UsbError::NoDevice)?;
+        let bs = info.block_size as usize;
+        let count = (data.len() / bs) as u64;
+        if data.is_empty()
+            || !data.len().is_multiple_of(bs)
+            || lba.checked_add(count).is_none_or(|end| end > info.blocks)
+        {
+            return Err(UsbError::OutOfRange);
+        }
+        if !window.allows(lba, count) {
+            self.stats.writes_refused += 1;
+            return Err(UsbError::NotWritable);
+        }
+        let per = (DISK_BUFFER_PAGES * PAGE as usize / bs).max(1);
+        for (i, chunk) in data.chunks(per * bs).enumerate() {
+            let at = lba + (i * per) as u64;
+            let n = (chunk.len() / bs) as u32;
+            {
+                let m = self.devices[d].msc.as_ref().ok_or(UsbError::NoDevice)?;
+                for (part, page) in chunk.chunks(PAGE as usize).zip(&m.buf) {
+                    if !self.dma.write_bytes(*page, 0, part) {
+                        return Err(UsbError::Dma);
+                    }
+                }
+            }
+            let (cdb, len) = scsi::write(at, n);
+            let done = self.bot(d, &cdb[..len], Stage::Out(chunk.len() as u32))?;
+            if !done.passed {
+                return Err(UsbError::Scsi(self.sense(d)?));
+            }
+            if done.moved as usize != chunk.len() || done.residue != 0 {
+                let e = UsbError::Storage("short write");
+                self.fail_disk(d, e);
+                return Err(e);
+            }
+            self.stats.blocks_written += u64::from(n);
+        }
+        Ok(())
+    }
+
+    /// SYNCHRONIZE CACHE on the window's disk. A disk that does not know
+    /// the command (ILLEGAL REQUEST: many sticks have no volatile cache) is
+    /// taken as synchronized.
+    pub fn sync_cache(&mut self, window: &WriteWindow) -> Result<(), UsbError> {
+        let d = self.live_disk(window.disk)?;
+        if self.bot(d, &scsi::synchronize_cache(), Stage::None)?.passed {
+            return Ok(());
+        }
+        match self.sense(d)? {
+            s if s.key == Sense::ILLEGAL_REQUEST => Ok(()),
+            s => Err(UsbError::Scsi(s)),
+        }
+    }
+
+    /// The device index of disk `disk`, if it is attached and not given up.
+    fn live_disk(&self, disk: u32) -> Result<usize, UsbError> {
+        self.devices
+            .iter()
+            .position(|x| x.info.disk.is_some_and(|k| k.id == disk) && x.msc.as_ref().is_some_and(|m| !m.dead))
+            .ok_or(UsbError::NoDevice)
     }
 
     /// Disks ready for [`read_blocks`](Self::read_blocks) (given-up ones

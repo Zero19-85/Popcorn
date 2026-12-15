@@ -249,6 +249,35 @@ impl Host for KernelHost {
         power(cmd)
     }
 
+    fn log_read(
+        &mut self,
+        agent: ophanim_agent::AgentId,
+        cap: cherub_cap::CapId,
+        file: u32,
+        off: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, Errno> {
+        logs_allowed(agent, cap, Rights::READ)?;
+        let mut out = alloc::vec![0u8; len];
+        crate::usb::log_read(file as usize, off, &mut out).map_err(log_errno)?;
+        Ok(out)
+    }
+
+    fn log_write(
+        &mut self,
+        agent: ophanim_agent::AgentId,
+        cap: cherub_cap::CapId,
+        file: u32,
+        off: u64,
+        data: &[u8],
+    ) -> Result<(), Errno> {
+        logs_allowed(agent, cap, Rights::WRITE)?;
+        crate::usb::log_write(file as usize, off, data).map_err(|e| {
+            kprintln!("  usb         \x1b[91mlog write to record file {} at {} failed: {}\x1b[0m", file, off, e);
+            log_errno(e)
+        })
+    }
+
     fn net_open(
         &mut self,
         agent: ophanim_agent::AgentId,
@@ -643,6 +672,16 @@ pub fn init() -> bool {
         };
         let init_power = r.grant_original(init, Object::Power(1), Rights::ALL)?;
         let power = Some(r.delegate(init, init_power, to_linux, Rights::EXECUTE | Rights::GRANT)?);
+        // The boot disk's log record files (`/dev/aetherion-logs`), only
+        // when `usb::init` found the boot disk uniquely and a log partition
+        // on it; `init` keeps the original.
+        let logs = match crate::usb::logs() {
+            Some(_) => {
+                let c = r.grant_original(init, Object::Logs(1), Rights::ALL)?;
+                Some(r.delegate(init, c, to_linux, rwg)?)
+            }
+            None => None,
+        };
         // The bus (`/dev/aetherion-bus`): WRITE on `app` (writers register
         // `app.*` intents) and EXECUTE on the kernel's own intents.
         let mut app = None;
@@ -668,6 +707,7 @@ pub fn init() -> bool {
             net: None,
             netpolicy: None,
             app,
+            logs,
             kintents,
         })
     })
@@ -678,16 +718,18 @@ pub fn init() -> bool {
     }
     // `GPU` (sleeping) is taken inside, `LINUX` is not held yet.
     linux.set_inventory(inventory());
+    linux.set_log_files(crate::usb::log_files());
     *LINUX.lock() = Some(linux);
     crate::usb::attach_tty_if_keyboard();
     sched::install_idle_hook();
     kprintln!(
-        "  linux       personality agent {} (volume cap READ|WRITE|EXECUTE|GRANT{}, NT-sync cap -> /dev/ntsync{}{}{}); x86-64 syscall ABI, static ELF64 + static-pie",
+        "  linux       personality agent {} (volume cap READ|WRITE|EXECUTE|GRANT{}, NT-sync cap -> /dev/ntsync{}{}{}{}); x86-64 syscall ABI, static ELF64 + static-pie",
         cfg.agent,
         if cfg.gpu.is_some() { ", GPU cap -> /dev/dri" } else { "" },
         if cfg.blk.is_some() { ", block-lane cap -> /dev/nvme-lane" } else { "" },
         if cfg.attest.is_some() { ", attest cap -> /dev/aetherion-attest" } else { "" },
         if cfg.app.is_some() { ", app namespace + kernel intents -> /dev/aetherion-bus" } else { "" },
+        if cfg.logs.is_some() { ", logs cap -> /dev/aetherion-logs" } else { "" },
     );
     true
 }
@@ -1024,4 +1066,25 @@ pub fn identifiers(pid: i32) -> Option<alloc::vec::Vec<alloc::string::String>> {
 /// `pid`'s working directory.
 pub fn cwd_of(pid: i32) -> Option<alloc::string::String> {
     LINUX.lock().as_ref()?.cwd_of(pid)
+}
+
+/// The kernel's own check of a process's `Object::Logs` capability (the
+/// personality checked it too, before the job).
+fn logs_allowed(agent: ophanim_agent::AgentId, cap: cherub_cap::CapId, needed: Rights) -> Result<(), Errno> {
+    match with_registry(|r| r.lookup(agent, cap, needed)) {
+        Ok(Object::Logs(_)) => Ok(()),
+        _ => Err(errno::EACCES),
+    }
+}
+
+/// A log record I/O error as an errno.
+fn log_errno(e: seraph_usb::UsbError) -> Errno {
+    use seraph_usb::UsbError as U;
+    match e {
+        U::NoDevice => errno::ENODEV,
+        U::OutOfRange => errno::EINVAL,
+        U::NotWritable => errno::EPERM,
+        U::Scsi(s) if s.key == seraph_usb::msc::Sense::DATA_PROTECT => errno::EROFS,
+        _ => errno::EIO,
+    }
 }

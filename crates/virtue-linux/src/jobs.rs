@@ -151,6 +151,10 @@ pub(crate) enum HostJob {
     NetSetIpv4 { agent: AgentId, net: CapId, stream: u64, ip: [u8; 4], gw: Option<[u8; 6]> },
     /// Intent-bus work (`/dev/aetherion-bus`).
     Bus(crate::bus::BusJob),
+    /// Read a log record file (`/dev/aetherion-logs`).
+    LogRead { agent: AgentId, cap: CapId, file: u32, off: u64, len: usize },
+    /// Write a log record file in place.
+    LogWrite { agent: AgentId, cap: CapId, file: u32, off: u64, data: Vec<u8> },
 }
 
 /// What host work produced (`M`: shared memory).
@@ -162,6 +166,7 @@ pub(crate) enum HostVal<M> {
     Nic(crate::netdev::NicFacts),
     Policy(crate::netdev::PolicyOut),
     Bus(crate::bus::BusVal),
+    Data(Vec<u8>),
 }
 
 /// Where a write goes.
@@ -768,6 +773,10 @@ fn run_host<H: Host>(host: &mut H, j: HostJob) -> HostResult<H::Space> {
             host.net_set_ipv4(agent, net, stream, ip, gw).map(|()| HostVal::Unit)
         }
         HostJob::Bus(j) => host.bus(j).map(HostVal::Bus),
+        HostJob::LogRead { agent, cap, file, off, len } => host.log_read(agent, cap, file, off, len).map(HostVal::Data),
+        HostJob::LogWrite { agent, cap, file, off, data } => {
+            host.log_write(agent, cap, file, off, &data).map(|()| HostVal::Unit)
+        }
     }
 }
 

@@ -22,18 +22,28 @@
 //! disk** is the one whose GPT disk GUID is the one Limine reported for the
 //! kernel file (`BootMedium`), holding the partition whose GUID Limine
 //! reported too; never "the first stick". Two disks with that GUID (a
-//! cloned stick) make neither the boot disk. Every disk, the boot disk
-//! included, is only ever read here; [`boot_disk`] is what a later writer
-//! may build on.
+//! cloned stick) make neither the boot disk.
+//!
+//! **The log partition, written in place (issue #27b).** Only when the boot
+//! disk was identified uniquely, its GPT partition named `SOVLOGS` (basic
+//! data type, FAT32) is read (`seraph_hal::logpart`) and its preallocated
+//! record files' blocks become the one [`WriteWindow`] in the kernel
+//! ([`LogDisk`]). Writes (`/dev/aetherion-logs/<file>`, [`log_write`]) are
+//! read-modify-write of whole blocks inside one file's extents, followed by
+//! SYNCHRONIZE CACHE; the driver refuses anything outside the window before
+//! a command is sent. The GPT, the ESP, the FAT32 metadata and every other
+//! disk are never written: no window names them.
 //!
 //! Lock order: `USB` (sleeping mutex) is never held with another sleeping
-//! mutex and never taken under a spinlock; `HID_QUEUE` and `TAP` are
-//! leaves (never held across anything else; `attest_keeper` drains `HID_QUEUE`
-//! under `ATTEST`).
+//! mutex and never taken under a spinlock; `HID_QUEUE`, `TAP`, `DISKS` and
+//! `LOGS` are leaves (never held across anything else; `attest_keeper`
+//! drains `HID_QUEUE` under `ATTEST`).
 #![cfg_attr(not(feature = "selftest-xhci"), allow(dead_code))] // inspection API: first user is the xHCI self-test
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -45,10 +55,12 @@ use seraph_frame::pci::PciAddress;
 use seraph_frame::sync::SpinLock;
 use seraph_hal::gpt::{self, BootMatch, Gpt, GptError, Guid};
 use seraph_hal::hid::{HidSource, RawInput};
+use seraph_hal::logpart::{self, LogError, LogPlan};
+use seraph_usb::UsbError;
 use seraph_usb::hid::Input;
 use seraph_usb::hw::{self, Binding, HwXhci};
 use seraph_usb::spec::speed;
-use seraph_usb::xhci::{Config, DeviceInfo, DiskInfo, Topo};
+use seraph_usb::xhci::{Config, DeviceInfo, DiskInfo, Topo, WriteWindow};
 
 use crate::{attest, kprint, kprintln, platform};
 
@@ -119,6 +131,56 @@ pub enum BootSearch {
 
 /// Disks seen at boot and the boot disk search (written once by [`init`]).
 static DISKS: SpinLock<(Vec<Disk>, Option<BootSearch>)> = SpinLock::new((Vec::new(), None));
+
+/// The boot disk's log partition: its record files and the only write
+/// window the kernel ever builds.
+pub struct LogDisk {
+    /// The boot disk's controller.
+    pub ctrl: PciAddress,
+    /// Its block size.
+    pub block_size: u32,
+    /// The partition and its record files (extents as disk LBAs).
+    pub plan: LogPlan,
+    window: WriteWindow,
+}
+
+impl LogDisk {
+    /// The boot disk's driver id (the window's disk).
+    pub fn disk(&self) -> u32 {
+        self.window.disk()
+    }
+
+    /// The write window's extents (sorted (LBA, blocks)).
+    #[cfg_attr(not(feature = "selftest-usb"), allow(dead_code))]
+    pub fn window_extents(&self) -> &[(u64, u64)] {
+        self.window.extents()
+    }
+}
+
+/// Self-test: send one block of zeroes to `lba` through the write window,
+/// which must refuse it before any command (`lba` must lie outside it: this
+/// never writes a block the window allows). Returns the driver's answer and
+/// its (blocks written, writes refused) counters afterwards.
+#[cfg(feature = "selftest-usb")]
+pub fn window_probe(lba: u64) -> (Result<(), UsbError>, u64, u64) {
+    let l = logs().expect("selftest: no log partition");
+    assert!(!l.window.allows(lba, 1), "selftest: probe LBA {} lies inside the write window", lba);
+    let zero = alloc::vec![0u8; l.block_size as usize];
+    let mut counts = (0, 0);
+    let r = with_log_ctrl(&l, |x| {
+        let r = x.write_blocks(&l.window, lba, &zero);
+        let st = x.stats();
+        counts = (st.blocks_written, st.writes_refused);
+        Ok(r)
+    })
+    .and_then(|r| r);
+    (r, counts.0, counts.1)
+}
+
+/// The log partition, if the boot disk has one (written once by [`init`]).
+static LOGS: SpinLock<Option<Arc<LogDisk>>> = SpinLock::new(None);
+/// How the log partition search ended, for the boot log and inventory.
+static LOG_STATE: SpinLock<Option<Result<(), LogError>>> = SpinLock::new(None);
 
 impl Usb {
     fn hid_devices(&self) -> usize {
@@ -316,12 +378,16 @@ fn find_boot_disk(usb: &mut Usb) {
     for d in &disks {
         kprintln!("  usb         {}", describe_disk(d));
     }
+    // Writes exist only for a uniquely identified boot disk.
+    if let BootSearch::Found(i) = search {
+        plan_logs(usb, &disks[i]);
+    }
     match (search, medium) {
         (BootSearch::Found(i), Some(m)) => {
             let d = &disks[i];
             let p = d.boot_partition();
             kprintln!(
-                "  usb         \x1b[92mboot disk\x1b[0m: {} port {} (GPT disk {} and partition {} GUIDs match Limine's{}); read-only, {} other USB disk(s) never written",
+                "  usb         \x1b[92mboot disk\x1b[0m: {} port {} (GPT disk {} and partition {} GUIDs match Limine's{}); {}, {} other USB disk(s) never written",
                 d.ctrl,
                 d.topo,
                 Guid(m.gpt_disk),
@@ -331,6 +397,7 @@ fn find_boot_disk(usb: &mut Usb) {
                 } else {
                     ", \x1b[93mpartition number differs\x1b[0m"
                 },
+                if logs().is_some() { "only its SOVLOGS record files are ever written" } else { "read-only" },
                 disks.len() - 1
             );
         }
@@ -354,6 +421,151 @@ fn find_boot_disk(usb: &mut Usb) {
         _ => {}
     }
     *DISKS.lock() = (disks, Some(search));
+}
+
+/// Read the boot disk's log partition and build the write window over its
+/// record files (nothing is written here).
+fn plan_logs(usb: &mut Usb, d: &Disk) {
+    let Ok(g) = &d.gpt else { return };
+    let Some(c) = usb.ctrls.iter_mut().find(|c| c.binding.addr() == d.ctrl) else { return };
+    let (id, bs) = (d.info.id, d.info.block_size);
+    let x = &mut c.x;
+    let r = logpart::plan(&g.partitions, bs, &mut |lba, buf| x.read_blocks(id, lba, buf).is_ok());
+    // Belt and braces: never the partition Limine booted from, never the
+    // GPT's own blocks (the partitions' usable range already excludes them).
+    let boot = d.boot_partition().map(|p| (p.first_lba, p.last_lba));
+    let (lo, hi) = (g.header.first_usable, g.header.last_usable);
+    let r = r.and_then(|plan| {
+        let clear = plan.extents().iter().all(|&(s, n)| {
+            let e = s + n - 1;
+            s >= lo && e <= hi && boot.is_none_or(|(a, b)| e < a || s > b)
+        });
+        if clear { Ok(plan) } else { Err(LogError::Outside) }
+    });
+    let plan = match r {
+        Ok(plan) => plan,
+        Err(e) => {
+            if e != LogError::Missing {
+                kprintln!("  usb         \x1b[93mlog partition not served: {}\x1b[0m", e);
+            } else {
+                kprintln!("  usb         no log partition on the boot disk ({})", e);
+            }
+            *LOG_STATE.lock() = Some(Err(e));
+            return;
+        }
+    };
+    let Some(window) = WriteWindow::new(id, plan.extents()) else {
+        *LOG_STATE.lock() = Some(Err(LogError::Outside));
+        return;
+    };
+    kprintln!(
+        "  usb         logs {} (partition #{}, FAT32, {} B clusters): {} record file(s), {} writable in place ({} blocks); GPT, ESP, FAT metadata and other disks never written",
+        logpart::NAME,
+        plan.index,
+        plan.cluster_bytes,
+        plan.files.len(),
+        cherub_mm::Bytes(window.blocks() * u64::from(bs)),
+        window.blocks()
+    );
+    for f in plan.files.iter().take(8) {
+        kprintln!(
+            "                {} {} in {} extent(s) from LBA {}",
+            f.name,
+            cherub_mm::Bytes(f.size),
+            f.extents.len(),
+            f.extents[0].0
+        );
+    }
+    if plan.files.len() > 8 {
+        kprintln!("                +{} more", plan.files.len() - 8);
+    }
+    if plan.skipped > 0 {
+        kprintln!("                {} other file(s) skipped (not preallocated)", plan.skipped);
+    }
+    *LOGS.lock() = Some(Arc::new(LogDisk { ctrl: d.ctrl, block_size: bs, plan, window }));
+    *LOG_STATE.lock() = Some(Ok(()));
+}
+
+/// The boot disk's log partition, if served.
+pub fn logs() -> Option<Arc<LogDisk>> {
+    LOGS.lock().clone()
+}
+
+/// How the log partition search ended (`None`: no boot disk identified).
+pub fn log_state() -> Option<Result<(), LogError>> {
+    *LOG_STATE.lock()
+}
+
+/// Record files: (name, bytes), index order.
+pub fn log_files() -> Vec<(String, u64)> {
+    logs().map(|l| l.plan.files.iter().map(|f| (f.name.clone(), f.size)).collect()).unwrap_or_default()
+}
+
+/// Blocks of record file `file` holding bytes `off..off + len` (within its
+/// size): the first file block and the block count.
+fn covered(l: &LogDisk, file: usize, off: u64, len: usize) -> Result<(u64, u64), UsbError> {
+    let f = l.plan.files.get(file).ok_or(UsbError::NoDevice)?;
+    let end = off.checked_add(len as u64).filter(|&e| e <= f.size && len > 0).ok_or(UsbError::OutOfRange)?;
+    let bs = u64::from(l.block_size);
+    Ok((off / bs, end.div_ceil(bs) - off / bs))
+}
+
+/// Read the blocks of `file` from file block `first` into `buf`.
+fn read_file_blocks(x: &mut HwXhci, l: &LogDisk, file: usize, first: u64, buf: &mut [u8]) -> Result<(), UsbError> {
+    let bs = l.block_size as usize;
+    let runs = l.plan.files[file].map(first, (buf.len() / bs) as u64).ok_or(UsbError::OutOfRange)?;
+    let mut at = 0;
+    for (lba, n) in runs {
+        let len = n as usize * bs;
+        x.read_blocks(l.disk(), lba, &mut buf[at..at + len])?;
+        at += len;
+    }
+    Ok(())
+}
+
+fn with_log_ctrl<R>(l: &LogDisk, f: impl FnOnce(&mut HwXhci) -> Result<R, UsbError>) -> Result<R, UsbError> {
+    let mut g = USB.lock();
+    let usb = g.as_mut().ok_or(UsbError::NoDevice)?;
+    let c = usb.ctrls.iter_mut().find(|c| c.binding.addr() == l.ctrl).ok_or(UsbError::NoDevice)?;
+    f(&mut c.x)
+}
+
+/// Read bytes `off..off + out.len()` of record file `file`.
+pub fn log_read(file: usize, off: u64, out: &mut [u8]) -> Result<(), UsbError> {
+    let l = logs().ok_or(UsbError::NoDevice)?;
+    let (first, count) = covered(&l, file, off, out.len())?;
+    let bs = u64::from(l.block_size);
+    let mut buf = alloc::vec![0u8; (count * bs) as usize];
+    with_log_ctrl(&l, |x| read_file_blocks(x, &l, file, first, &mut buf))?;
+    let skip = (off - first * bs) as usize;
+    out.copy_from_slice(&buf[skip..skip + out.len()]);
+    Ok(())
+}
+
+/// Write `data` into record file `file` at byte `off` (within its size), in
+/// place: partial blocks are read first, then every covered block of the
+/// file is written (one WRITE per run of its extents, all inside the write
+/// window) and the disk's cache synchronized.
+pub fn log_write(file: usize, off: u64, data: &[u8]) -> Result<(), UsbError> {
+    let l = logs().ok_or(UsbError::NoDevice)?;
+    let (first, count) = covered(&l, file, off, data.len())?;
+    let bs = u64::from(l.block_size);
+    let mut buf = alloc::vec![0u8; (count * bs) as usize];
+    let skip = (off - first * bs) as usize;
+    with_log_ctrl(&l, |x| {
+        if skip != 0 || !(data.len() as u64).is_multiple_of(bs) {
+            read_file_blocks(x, &l, file, first, &mut buf)?;
+        }
+        buf[skip..skip + data.len()].copy_from_slice(data);
+        let runs = l.plan.files[file].map(first, count).ok_or(UsbError::OutOfRange)?;
+        let mut at = 0;
+        for (lba, n) in runs {
+            let len = (n * bs) as usize;
+            x.write_blocks(&l.window, lba, &buf[at..at + len])?;
+            at += len;
+        }
+        x.sync_cache(&l.window)
+    })
 }
 
 /// One disk: where, what, its table and whether it is the boot disk.

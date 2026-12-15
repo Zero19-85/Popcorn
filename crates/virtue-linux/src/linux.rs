@@ -148,6 +148,20 @@ pub trait Host {
         let _ = (agent, net, stream, ip, gw);
         Err(ENODEV)
     }
+    /// Read `len` bytes of log record file `file` at `off` (inside its size)
+    /// through `agent`'s `Object::Logs` capability `cap` (READ). Only from
+    /// jobs (in the kernel this takes the USB lock).
+    fn log_read(&mut self, agent: AgentId, cap: CapId, file: u32, off: u64, len: usize) -> Result<Vec<u8>, Errno> {
+        let _ = (agent, cap, file, off, len);
+        Err(ENODEV)
+    }
+    /// Write `data` into log record file `file` at `off` (inside its size)
+    /// through `agent`'s capability `cap` (WRITE), in place and synchronized
+    /// to the medium before it returns. Only from jobs.
+    fn log_write(&mut self, agent: AgentId, cap: CapId, file: u32, off: u64, data: &[u8]) -> Result<(), Errno> {
+        let _ = (agent, cap, file, off, data);
+        Err(ENODEV)
+    }
     /// Intent-bus work for `/dev/aetherion-bus` ([`crate::bus::run`] over the
     /// kernel's bus and registry). Only from jobs and deferred work.
     fn bus(&mut self, job: crate::bus::BusJob) -> Result<crate::bus::BusVal, Errno> {
@@ -243,6 +257,9 @@ pub struct Config {
     /// The `app` intent namespace (`Object::Namespace`, WRITE | GRANT)
     /// behind `/dev/aetherion-bus`: writers register `app.*` intents.
     pub app: Option<CapId>,
+    /// The boot disk's log record files (`Object::Logs`, READ | WRITE |
+    /// GRANT) behind `/dev/aetherion-logs`, if the kernel serves them.
+    pub logs: Option<CapId>,
     /// Kernel intents (`Object::Intent`, EXECUTE | GRANT) every process may
     /// call through `/dev/aetherion-bus` (`sys.status`, `agent.query`,
     /// `net.status`).
@@ -471,6 +488,10 @@ pub(crate) enum Obj {
     EventFd(crate::eventfd::Counter),
     /// A timerfd ([`crate::eventfd`]).
     TimerFd(crate::eventfd::Timer),
+    /// A log record file `/dev/aetherion-logs/<name>` ([`crate::logs`]).
+    LogFile {
+        file: u32,
+    },
 }
 
 impl Obj {
@@ -596,6 +617,8 @@ pub(crate) struct Proc {
     pub netpolicy: Option<CapId>,
     /// The `app` intent namespace (WRITE: register intents).
     pub app: Option<CapId>,
+    /// Log record files (`/dev/aetherion-logs`).
+    pub logs: Option<CapId>,
     /// Intents it may call (EXECUTE): the kernel's, granted and public ones.
     pub intents: Vec<CapId>,
     /// Masks for the capabilities of the processes it forks
@@ -731,6 +754,8 @@ pub struct Linux<S: UserSpace> {
     pub(crate) block_until: Option<u64>,
     /// The kernel's hardware inventory (`/sys`, `/proc/cpuinfo`).
     pub(crate) hw: crate::sysfs::Inventory,
+    /// Log record files (`/dev/aetherion-logs`): name, bytes.
+    pub(crate) log_files: Vec<(String, u64)>,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Linux<S> {
@@ -784,6 +809,7 @@ impl<S: UserSpace> Linux<S> {
             shm: Default::default(),
             input: Default::default(),
             hw: Default::default(),
+            log_files: Vec::new(),
             ptys: Default::default(),
             net: Default::default(),
             ibus: Default::default(),
@@ -997,6 +1023,8 @@ impl<S: UserSpace> Linux<S> {
             // call the kernel's intents.
             let app =
                 give(cfg.app, kind::APP_NAMESPACE, if writer { Rights::WRITE } else { Rights::NONE }).ok().flatten();
+            // Log record files: written in place by writers, read by readers.
+            let logs = give(cfg.logs, kind::LOGS, rw).ok().flatten();
             let mut intents = Vec::new();
             for c in cfg.kintents.iter().copied() {
                 if let Ok(Some(c)) = give(c, kind::INTENT, Rights::EXECUTE) {
@@ -1017,6 +1045,7 @@ impl<S: UserSpace> Linux<S> {
                 net,
                 netpolicy,
                 app,
+                logs,
                 intents,
             })
         })
@@ -1151,6 +1180,7 @@ impl<S: UserSpace> Linux<S> {
             net,
             netpolicy,
             app,
+            logs,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &crate::caps::Scope::default()) {
@@ -1183,6 +1213,7 @@ impl<S: UserSpace> Linux<S> {
             net,
             netpolicy,
             app,
+            logs,
             intents,
             scope: crate::caps::Scope::default(),
             narrowed: false,
@@ -1733,6 +1764,7 @@ pub(crate) struct NewAgent {
     pub net: Option<CapId>,
     pub netpolicy: Option<CapId>,
     pub app: Option<CapId>,
+    pub logs: Option<CapId>,
     pub intents: Vec<CapId>,
     /// The process's rights (READ / WRITE) after the limits.
     pub rights: Rights,

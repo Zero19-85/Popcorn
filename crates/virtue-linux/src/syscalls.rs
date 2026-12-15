@@ -1315,6 +1315,7 @@ impl<S: UserSpace> Linux<S> {
             net,
             netpolicy,
             app,
+            logs,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &limits) {
@@ -1372,6 +1373,7 @@ impl<S: UserSpace> Linux<S> {
             net,
             netpolicy,
             app,
+            logs,
             intents,
             scope,
             narrowed,

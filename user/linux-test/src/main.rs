@@ -36,6 +36,9 @@
 //! * `ramroot RUN`: on a RAM root (a boot module): writes
 //!   `/tmp/ramroot-marker` and reads it back; run 1 must find it absent
 //!   (nothing survives a boot), later runs of the same boot find it.
+//! * `logs [ro]`: the boot stick's `SOVLOGS` record files through
+//!   `/dev/aetherion-logs`: the next boot record written in place and read
+//!   back, the refusals (see [`logs`]); `ro` as a reader.
 //! * `cputime`: spins about 2 s, then checks CPU-time accounting: its own
 //!   ticks in `/proc/self/stat` against the wall clock and
 //!   `CLOCK_PROCESS_CPUTIME_ID`, and `/proc/stat` (the `cpu` line is the sum
@@ -51,6 +54,7 @@ mod drm;
 mod enclave;
 mod events;
 mod game;
+mod logs;
 mod snap;
 mod sysinfo;
 
@@ -104,6 +108,7 @@ fn main() -> ExitCode {
         "unix-client" => desktop::client(rest),
         "reboot" => desktop::reboot(rest),
         "ramroot" => ramroot(rest),
+        "logs" => logs::run(rest),
         "cputime" => report("cputime", cputime()),
         "overflow" => events::overflow(),
         "sysinfo" => sysinfo::run(rest),

@@ -154,6 +154,11 @@ pub enum Object {
     /// Machine power control (EXECUTE = restart, halt or power off: the
     /// Linux `reboot` system call).
     Power(u64),
+    /// The boot disk's log record files (`/dev/aetherion-logs`: READ = open
+    /// and read, WRITE = write in place). Minted only when the boot disk was
+    /// identified uniquely and holds a log partition; the files' blocks are
+    /// the only USB blocks anything can write.
+    Logs(u64),
 }
 
 /// Lifecycle of a live agent.

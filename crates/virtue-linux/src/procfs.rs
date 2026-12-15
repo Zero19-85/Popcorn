@@ -280,6 +280,10 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
                 Some(Obj::NetLane(_)) => "anon_inode:aetherion-net-lane".into(),
                 Some(Obj::Ptm(_)) => "/dev/ptmx".into(),
                 Some(Obj::Pts(n)) => format!("/dev/pts/{n}"),
+                Some(Obj::LogFile { file }) => {
+                    let name = l.log_files.get(*file as usize).map_or("?", |f| f.0.as_str());
+                    format!("{}/{name}", crate::logs::DIR)
+                }
                 None => return Err(ENOENT),
             })
         }

@@ -223,6 +223,15 @@ impl<S: UserSpace> Linux<S> {
             Route::DriDir => Ok(StatBuf::new(DEV_PROC + 2, 2, Kind::Dir, 0)),
             Route::InputDir => Ok(StatBuf::new(DEV_PROC + 2, 3, Kind::Dir, 0)),
             Route::PtsDir => Ok(StatBuf::new(DEV_PROC + 2, 4, Kind::Dir, 0)),
+            Route::LogsDir if self.logs_served() => {
+                Ok(StatBuf::new(DEV_PROC + 2, 5, Kind::Dir, 0).with_perm(Some(0o755)))
+            }
+            Route::LogsDir => Err(ENOENT),
+            Route::Log(name) => {
+                let (file, size) = self.log_file(&name).ok_or(ENOENT)?;
+                Ok(StatBuf::new(DEV_PROC + 2, crate::logs::INO_BASE + u64::from(file), Kind::File, size)
+                    .with_perm(Some(0o644)))
+            }
             Route::Pts(n) if !self.pts_exists(n) => Err(ENOENT),
             Route::Pts(n) => {
                 let rdev = vfs::makedev(136, n);
@@ -303,6 +312,9 @@ impl<S: UserSpace> Linux<S> {
                 entries.push(Dirent { ino: 2, kind: Kind::Dir, name: "dri".into() });
                 entries.push(Dirent { ino: 3, kind: Kind::Dir, name: "input".into() });
                 entries.push(Dirent { ino: 4, kind: Kind::Dir, name: "pts".into() });
+                if self.logs_served() {
+                    entries.push(Dirent { ino: 5, kind: Kind::Dir, name: "aetherion-logs".into() });
+                }
                 Obj::SynthDir { path, entries }
             }
             Route::PtsDir => {
@@ -322,6 +334,16 @@ impl<S: UserSpace> Linux<S> {
                 }
                 self.open_pts(pid, n, flags & o::NOCTTY != 0)?
             }
+            Route::LogsDir => {
+                if !self.logs_served() {
+                    return Err(if flags & o::CREAT != 0 { EROFS } else { ENOENT });
+                }
+                if wants_write {
+                    return Err(EISDIR);
+                }
+                Obj::SynthDir { path, entries: self.log_dirents() }
+            }
+            Route::Log(name) => self.open_log(host, pid, &name, flags)?,
             Route::InputDir => {
                 if wants_write {
                     return Err(EISDIR);
@@ -499,6 +521,10 @@ impl<S: UserSpace> Linux<S> {
             // Resolved at open: never a description's object.
             Obj::Dev(Dev::Tty | Dev::Ptmx, _) => return Err(EINVAL),
             Obj::AttestDev { .. } => self.attest_reply(id, len),
+            Obj::LogFile { file } => {
+                let file = *file;
+                self.log_read(host, pid, file, off, len)?
+            }
             Obj::Vol { cap, .. } => {
                 let (agent, cap) = (self.cfg.agent, *cap);
                 let FsVal::Data(b) = self.fs(FsJob::Read { agent, cap, off, len })? else { return Err(EIO) };
@@ -696,6 +722,20 @@ impl<S: UserSpace> Linux<S> {
             }
             return self.bus_node_write(host, pid, desc, &data).map(Some);
         }
+        if let Obj::LogFile { file } = f.obj {
+            let off = match (at, f.flags & o::APPEND != 0) {
+                (Some(o), _) => o,
+                (None, true) => self.log_size(file),
+                (None, false) => f.off,
+            };
+            let n = self.log_write(host, pid, file, off, &data)?;
+            if at.is_none()
+                && let Some(f) = self.files.get_mut(&id)
+            {
+                f.off = off + n as u64;
+            }
+            return Ok(Some(n));
+        }
         let append = f.flags & o::APPEND != 0;
         let n = match &f.obj {
             Obj::Vol { dir: true, .. } => return Err(EISDIR),
@@ -787,6 +827,10 @@ impl<S: UserSpace> Linux<S> {
                 st
             }
             Obj::Lane { lane } => StatBuf::new(DEV_PROC + 6, *lane, Kind::File, 0),
+            Obj::LogFile { file } => {
+                StatBuf::new(DEV_PROC + 2, crate::logs::INO_BASE + u64::from(*file), Kind::File, self.log_size(*file))
+                    .with_perm(Some(0o644))
+            }
             Obj::AttestDev { .. } => {
                 let rdev = vfs::makedev(10, 241);
                 let mut st = StatBuf::new(DEV_PROC + 2, rdev, Kind::Char, 0);
@@ -810,6 +854,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Vol { dir: true, .. } | Obj::SynthDir { .. } => 0,
             Obj::Synth { data, .. } => data.len() as i64,
             Obj::Memfd(m) => self.shm_size(*m) as i64,
+            Obj::LogFile { file } => self.log_size(*file) as i64,
             Obj::Dev(..) | Obj::Drm { .. } => return Ok(0),
             _ => return Err(ESPIPE),
         };
@@ -1180,6 +1225,10 @@ impl<S: UserSpace> Linux<S> {
         if f.flags & o::ACCMODE == o::RDONLY {
             return Err(EINVAL);
         }
+        if matches!(f.obj, Obj::LogFile { .. }) {
+            // Record files have a fixed size.
+            return Err(EPERM);
+        }
         let shared = match f.obj {
             Obj::Memfd(m) => Some(m),
             Obj::Vol { obj, dir: false, .. } => self.file_cache(obj),
@@ -1216,7 +1265,8 @@ impl<S: UserSpace> Linux<S> {
         match vfs::route(path)? {
             Route::Volume => {}
             Route::Proc(_) | Route::Sys(_) => return Err(EACCES),
-            Route::DevDir | Route::DriDir | Route::InputDir | Route::PtsDir => return Err(EISDIR),
+            Route::DevDir | Route::DriDir | Route::InputDir | Route::PtsDir | Route::LogsDir => return Err(EISDIR),
+            Route::Log(_) => return Err(EPERM),
             Route::Dev(..) | Route::Dri(..) | Route::Pts(_) => return Err(EINVAL),
         }
         self.authorize(host, pid, Rights::WRITE)?;
