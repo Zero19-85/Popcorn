@@ -28,6 +28,7 @@ use alloc::vec::Vec;
 
 use cherub_crypto::blake3;
 use cherub_crypto::mlkem::{self, CT_BYTES, DecapsKey, EK_BYTES, EncapsKey};
+use cherub_crypto::secret::{Wipe, wipe};
 
 /// Frame magic.
 pub const MAGIC: [u8; 4] = *b"PCM1";
@@ -156,6 +157,13 @@ struct Keys {
     enc: [u8; 32],
 }
 
+impl Drop for Keys {
+    fn drop(&mut self) {
+        self.mac.wipe();
+        self.enc.wipe();
+    }
+}
+
 impl core::fmt::Debug for Keys {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Keys(..)")
@@ -243,7 +251,21 @@ fn derive(ss: &[u8; 32], ek: &[u8], ct: &[u8], psk: Option<&[u8; 32]>, initiator
     material.extend_from_slice(psk.unwrap_or(&[0; 32]));
     let i2r = Keys { mac: blake3::derive_key(CTX_I2R_MAC, &material), enc: blake3::derive_key(CTX_I2R_ENC, &material) };
     let r2i = Keys { mac: blake3::derive_key(CTX_R2I_MAC, &material), enc: blake3::derive_key(CTX_R2I_ENC, &material) };
+    wipe(&mut material);
     if initiator { (i2r, r2i) } else { (r2i, i2r) }
+}
+
+/// The PSK and the handshake key are wiped with the session (the
+/// direction keys and an initiator's ML-KEM key wipe themselves).
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(k) = self.hs_key.as_mut() {
+            k.wipe();
+        }
+        if let Some(k) = self.psk.as_mut() {
+            k.wipe();
+        }
+    }
 }
 
 impl Session {
@@ -257,7 +279,10 @@ impl Session {
                 let mut z = [0u8; 32];
                 rng(&mut d);
                 rng(&mut z);
-                (State::AwaitAccept(mlkem::keygen(&d, &z)), psk)
+                let dk = mlkem::keygen(&d, &z);
+                d.wipe();
+                z.wipe();
+                (State::AwaitAccept(dk), psk)
             }
             Auth::Respond(psk) => (State::AwaitHello, psk),
         };
@@ -399,8 +424,10 @@ impl Session {
                 let ek = EncapsKey::from_bytes(body).ok_or(StreamError::Malformed)?;
                 let mut m = [0u8; 32];
                 rng(&mut m);
-                let (ss, ct) = ek.encapsulate(&m);
+                let (mut ss, ct) = ek.encapsulate(&m);
                 let (tx, rx) = derive(&ss, body, &ct, self.psk.as_ref(), false);
+                ss.wipe();
+                m.wipe();
                 let flags = if self.hs_key.is_some() { FLAG_KEYED } else { 0 };
                 let reply = self.frame(KIND_ACCEPT, flags, ct.to_vec(), now_tsc, None);
                 self.state = State::Established { tx, rx, answered: Some((blake3::hash(body), ct.to_vec())) };
@@ -415,9 +442,10 @@ impl Session {
             }
             (KIND_ACCEPT, State::AwaitAccept(dk)) => {
                 let ct: &[u8; CT_BYTES] = body.try_into().map_err(|_| StreamError::Malformed)?;
-                let ss = dk.decapsulate(ct);
+                let mut ss = dk.decapsulate(ct);
                 let ek: [u8; EK_BYTES] = *dk.encaps_key().as_bytes();
                 let (tx, rx) = derive(&ss, &ek, ct, self.psk.as_ref(), true);
+                ss.wipe();
                 self.state = State::Established { tx, rx, answered: None };
                 Ok(Received::Handshake { established: true, reply: None })
             }

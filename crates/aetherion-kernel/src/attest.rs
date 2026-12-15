@@ -43,6 +43,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cherub_cap::{CapId, Rights};
 use cherub_crypto::rand::{EntropyPool, Source};
+use cherub_crypto::secret::Key32;
 use cherub_crypto::sha2::sha256;
 use cherub_crypto::sha3::shake256;
 use dominion_bus::{BusError, Inbound, Listener, SchemaId};
@@ -179,13 +180,14 @@ static INIT_CAP: SpinLock<Option<CapId>> = SpinLock::new(None);
 
 /// The machine key (32 bytes): persistent with a TPM, per boot otherwise.
 /// Before [`init`] (or if it never ran) a per-boot key is made on first use.
-pub fn machine_key() -> [u8; 32] {
+/// The copy handed out is wiped when the caller drops it.
+pub fn machine_key() -> Key32 {
     MACHINE.init(|m| *m = Some(MachineKey { key: pool(None).extract(), source: KeySource::Ephemeral }));
     loop {
         // Set by [`init`] on the BSP before any user; spin only past a
         // concurrent first initialisation.
         if let Some(Some(m)) = MACHINE.get() {
-            return m.key;
+            return Key32::new(m.key);
         }
         core::hint::spin_loop();
     }
@@ -317,24 +319,25 @@ pub fn init() {
     let t0 = platform::now_ns();
     let mut tpm = probe_tpm();
     let iface = tpm.as_ref().map(Tpm::interface);
-    let fresh = pool(tpm.as_mut()).extract();
+    // Seeds and keys below are `Key32`s: wiped when `init` returns.
+    let fresh = Key32::new(pool(tpm.as_mut()).extract());
     // The machine key.
     let (seed, source) = match tpm.as_mut().map(|t| t.machine_seed(NV_MACHINE_SEED, &fresh)) {
-        Some(Ok((s, created))) => (s, KeySource::TpmNv { created }),
+        Some(Ok((s, created))) => (Key32::new(s), KeySource::TpmNv { created }),
         Some(Err(e)) => {
             kprintln!("  attest      TPM NV unavailable ({:?}): per-boot machine key", e);
             (fresh, KeySource::Ephemeral)
         }
         None => (fresh, KeySource::Ephemeral),
     };
-    let key: [u8; 32] = shake256(&[b"aetherion machine key v1", &seed]);
-    if MACHINE.init(|m| *m = Some(MachineKey { key, source })).is_none() {
+    let key = Key32::new(shake256(&[b"aetherion machine key v1", &seed[..]]));
+    if MACHINE.init(|m| *m = Some(MachineKey { key: *key, source })).is_none() {
         kprintln!("  attest      \x1b[91mmachine key was used before attestation started\x1b[0m");
     }
     // The attestation key: persistent with the machine seed, else per boot.
-    let ak_seed: [u8; 32] = shake256(&[b"aetherion attestation key v1", &seed]);
-    let drbg_seed = pool(tpm.as_mut()).extract();
-    let boot: [u8; 32] = shake256(&[b"aetherion boot id", &drbg_seed]);
+    let ak_seed = Key32::new(shake256(&[b"aetherion attestation key v1", &seed[..]]));
+    let drbg_seed = Key32::new(pool(tpm.as_mut()).extract());
+    let boot: [u8; 32] = shake256(&[b"aetherion boot id", &drbg_seed[..]]);
     let has_tpm = tpm.is_some();
     let mut a = Attestor::new(AttestConfig {
         seed: drbg_seed,

@@ -61,10 +61,8 @@ impl SharedMemory {
         let mut frames = Vec::with_capacity(pages);
         for _ in 0..pages {
             match src.allocate_frame(PageSize::Size4K) {
-                Some(f) => {
-                    f.zero();
-                    frames.push(f);
-                }
+                // Claimed frames are zero (`mem::claim`).
+                Some(f) => frames.push(f),
                 None => {
                     frames.into_iter().for_each(|f| src.release_frame(f));
                     return Err(MapError::OutOfFrames);

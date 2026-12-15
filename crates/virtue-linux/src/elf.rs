@@ -32,8 +32,12 @@ pub const INTERP_BASE: u64 = 0x7f00_0000_0000;
 pub const MAX_DYN_SPAN: u64 = 4 << 30;
 /// Longest interpreter path (`PATH_MAX`).
 pub const MAX_INTERP: u64 = 4096;
-/// Highest address an image may occupy (exclusive): the 47-bit user half.
-pub const USER_TOP: u64 = 1 << 47;
+/// First address above user memory (exclusive): the 47-bit user half minus
+/// its top page, Linux's `TASK_SIZE_MAX` (`2^47 - 4096`). The frame never
+/// maps that page (`paging::user_top`), so no instruction ends on the
+/// canonical boundary; mappings, FS/GS bases, TLS, SUD ranges and signal
+/// stacks all stay below this.
+pub const USER_TOP: u64 = (1 << 47) - 4096;
 /// Lowest address an image may occupy.
 pub const USER_BOTTOM: u64 = 0x1_0000;
 const MAX_PHNUM: u16 = 64;

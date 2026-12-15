@@ -55,7 +55,7 @@ use crate::errno::{EACCES, EEXIST, EFAULT, EINVAL, EIO, ENOMEM, Errno};
 /// Page size.
 pub const PAGE: u64 = 4096;
 /// Top of the main thread's stack (exclusive).
-pub const STACK_TOP: u64 = 0x7fff_ffff_f000;
+pub const STACK_TOP: u64 = crate::elf::USER_TOP;
 /// Stack area size (populated on demand).
 pub const STACK_SIZE: u64 = 8 << 20;
 /// `mmap` allocates downwards from here.

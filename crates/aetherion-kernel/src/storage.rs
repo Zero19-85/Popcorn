@@ -98,11 +98,11 @@ const VOLUME_KEY_CONTEXT: &str = "aetherion volume attribute key v2 (machine key
 /// ([`crate::attest::machine_key`]), so it is sealed in the TPM's NV storage
 /// when there is one and **per boot** otherwise (attributes MAC'd in an
 /// earlier boot then read as tampered). Never a constant in the image.
-pub fn volume_key(uuid: [u8; 16]) -> [u8; 32] {
-    let mut m = [0u8; 48];
-    m[..32].copy_from_slice(&crate::attest::machine_key());
+pub fn volume_key(uuid: [u8; 16]) -> cherub_crypto::secret::Key32 {
+    let mut m = cherub_crypto::secret::Secret::new([0u8; 48]);
+    m[..32].copy_from_slice(&crate::attest::machine_key()[..]);
     m[32..].copy_from_slice(&uuid);
-    blake3::derive_key(VOLUME_KEY_CONTEXT, &m)
+    cherub_crypto::secret::Key32::new(blake3::derive_key(VOLUME_KEY_CONTEXT, &m[..]))
 }
 
 /// A volatile RAM copy of a boot module: one owned 4 KiB frame per
@@ -589,7 +589,7 @@ fn mount_disk(mut disk: RootDisk) -> Result<AetherionFs<RootDisk>, FsError> {
     let Some(uuid) = superblock_uuid(&mut disk) else {
         return Err(FsError::NotFormatted);
     };
-    AetherionFs::mount(disk, volume_key(uuid))
+    AetherionFs::mount(disk, *volume_key(uuid))
 }
 
 /// UUID of the newest valid superblock, if any.

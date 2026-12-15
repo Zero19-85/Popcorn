@@ -263,7 +263,7 @@ impl DmaSpace {
             self.iova.free(iova, 1);
             return Err(DmaError::NoMemory);
         };
-        frame.zero();
+        // Claimed frames are zero (`mem::claim`).
         self.domain.map(iova, frame, writable).map_err(|(e, frame)| {
             frames.release_frame(frame);
             self.iova.free(iova, 1);

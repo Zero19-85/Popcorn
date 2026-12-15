@@ -78,6 +78,12 @@ pub struct Drbg {
     counter: u64,
 }
 
+impl Drop for Drbg {
+    fn drop(&mut self) {
+        crate::secret::wipe(&mut self.key);
+    }
+}
+
 impl core::fmt::Debug for Drbg {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Drbg(#{})", self.counter)
@@ -104,6 +110,7 @@ impl Drbg {
         let mut next = [0u8; 32];
         h.squeeze(&mut next);
         self.key = next;
+        crate::secret::wipe(&mut next);
         self.counter += 1;
     }
 

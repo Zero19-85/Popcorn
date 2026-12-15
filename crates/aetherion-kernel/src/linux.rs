@@ -86,8 +86,8 @@ impl UserSpace for KSpace {
     type Shared = SharedMemory;
 
     fn alloc_page(&self, init: &[u8]) -> Result<PhysFrame, Errno> {
+        // Claimed frames are zero (`mem::claim`).
         let f = cherub_mm::frames().and_then(|a| a.alloc(PageSize::Size4K)).ok_or(errno::ENOMEM)?;
-        f.zero();
         if !init.is_empty() && !f.write_bytes(0, init) {
             free(f);
             return Err(errno::EINVAL);

@@ -238,23 +238,30 @@ fn scope() {
 /// Synchronous fault signals: `nt-test faults` three times (a PROT_NONE
 /// read, an unmapped address, a read-only store, `ud2` and `int3`, each
 /// caught by its handler, which moves RIP past it; then a child whose
-/// handler faults again, killed by SIGSEGV). Run 3 must leave every count
-/// as run 2 did.
+/// handler faults again, killed by SIGSEGV; the reserved top user page
+/// refused to `mmap`, and a child whose handler `rt_sigreturn`s to `2^47`,
+/// never entered and killed by SIGSEGV). Run 3 must leave every count as
+/// run 2 did.
 fn faults() {
     let mut second = None;
     let mut third = None;
     for run in 1..=3u32 {
-        let before = linux::snapshot().expect("personality").stats.fault_signals;
+        let before = linux::snapshot().expect("personality").stats;
         let pid = linux::spawn("/bin/nt-test", &["nt-test", "faults"], ENV, Rights::READ)
             .expect("selftest: spawn nt-test faults");
         assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test faults run {run} failed");
         crate::selftest::wait_threads_gone();
         let snap = linux::snapshot().expect("personality");
         assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: faults residue");
-        let delivered = snap.stats.fault_signals - before;
-        // 5 probes + 3 repeats in the parent, 1 in the child before it dies.
-        assert_eq!(delivered, 9, "selftest: fault signals delivered in run {run}");
-        kprintln!("selftest: faults run {run}: nt-test faults exit 0, {delivered} fault signals delivered to handlers");
+        let delivered = snap.stats.fault_signals - before.fault_signals;
+        // 5 probes + 3 repeats in the parent, 1 in each child before it dies.
+        assert_eq!(delivered, 10, "selftest: fault signals delivered in run {run}");
+        // The nested fault and the return to 2^47.
+        let kills = snap.stats.kills - before.kills;
+        assert_eq!(kills, 2, "selftest: faults run {run}: {kills} kills");
+        kprintln!(
+            "selftest: faults run {run}: nt-test faults exit 0, {delivered} fault signals delivered to handlers, {kills} children killed by SIGSEGV"
+        );
         match run {
             2 => second = Some(usage()),
             3 => third = Some(usage()),

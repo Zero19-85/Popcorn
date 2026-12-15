@@ -10,6 +10,14 @@
 //! Contents of owned frames are only reachable by copy (`read_u64` /
 //! `write_u64` / `zero` through the HHDM), never by Rust reference, so a
 //! frame that is simultaneously mapped elsewhere can't create aliasing UB.
+//!
+//! **Scrubbing.** A [`PhysFrame`] from [`claim`] is always all zeroes, and
+//! [`release`] zeroes a block before it becomes FREE again, so no data
+//! (keys, page contents, DMA buffers, a dead thread's stack, freed heap
+//! pages) outlives its owner in free RAM. Usable RAM starts DIRTY (whatever
+//! firmware and the bootloader left there); `claim` zeroes a DIRTY frame
+//! before handing it out, so FREE means "free and zero". Callers never need
+//! to zero a fresh frame.
 
 use core::fmt;
 use core::ptr;
@@ -33,6 +41,8 @@ const RESERVED: u8 = 4;
 /// Mapped into a frame-managed kernel region (heap page, thread stack page);
 /// no token exists while in this state.
 const KERNEL: u8 = 5;
+/// Usable RAM, not owned, not zeroed yet (boot state; `claim` zeroes it).
+const DIRTY: u8 = 6;
 
 struct MemState {
     meta: &'static [AtomicU8],
@@ -94,7 +104,7 @@ pub(crate) fn init(info: &crate::boot::BootInfo) -> Result<(), &'static str> {
         let start = align_up(r.base, PAGE_SIZE) / PAGE_SIZE;
         let end = align_down(r.end(), PAGE_SIZE) / PAGE_SIZE;
         for pfn in start.max(1)..end {
-            meta[pfn as usize].store(FREE, Ordering::Relaxed);
+            meta[pfn as usize].store(DIRTY, Ordering::Relaxed);
         }
     }
     for pfn in meta_pa / PAGE_SIZE..(meta_pa + meta_bytes) / PAGE_SIZE {
@@ -321,9 +331,24 @@ pub enum ClaimError {
     },
 }
 
-/// Atomically take ownership of the `size` block starting at `pfn`.
+/// Zero the 4 KiB frame `pfn` through the HHDM. The caller owns it in the
+/// metadata (OWNED, no token handed out yet, or a token being released).
+fn zero_frame(hhdm: u64, pfn: u64) {
+    let p = (hhdm + pfn * PAGE_SIZE) as *mut u8;
+    // SAFETY: `pfn` is usable RAM (it was FREE/DIRTY or is owned by a token
+    // being consumed), HHDM-mapped writable in every address space; the
+    // caller holds it exclusively in the metadata, so no other owner exists,
+    // and safe code only ever reaches RAM by copy through the HHDM, never
+    // through a Rust reference that this write could invalidate.
+    unsafe { ptr::write_bytes(p, 0, PAGE_SIZE as usize) }
+}
+
+/// Atomically take ownership of the `size` block starting at `pfn`. Every
+/// byte of the block is zero when this returns (DIRTY frames are zeroed
+/// here, FREE ones already are).
 pub fn claim(pfn: u64, size: PageSize) -> Result<PhysFrame, ClaimError> {
-    let meta = state().ok_or(ClaimError::NotReady)?.meta;
+    let s = state().ok_or(ClaimError::NotReady)?;
+    let meta = s.meta;
     if !pfn.is_multiple_of(size.frames()) {
         return Err(ClaimError::Misaligned);
     }
@@ -332,19 +357,28 @@ pub fn claim(pfn: u64, size: PageSize) -> Result<PhysFrame, ClaimError> {
         return Err(ClaimError::OutOfRange);
     }
     for p in pfn..end {
-        if meta[p as usize].compare_exchange(FREE, OWNED, Ordering::AcqRel, Ordering::Relaxed).is_err() {
-            for q in pfn..p {
-                meta[q as usize].store(FREE, Ordering::Release);
-            }
-            return Err(ClaimError::NotFree { pfn: p });
+        let m = &meta[p as usize];
+        if m.compare_exchange(FREE, OWNED, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            continue;
         }
+        if m.compare_exchange(DIRTY, OWNED, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            zero_frame(s.hhdm, p);
+            continue;
+        }
+        // Everything taken so far is zero now: it goes back FREE.
+        for q in pfn..p {
+            meta[q as usize].store(FREE, Ordering::Release);
+        }
+        return Err(ClaimError::NotFree { pfn: p });
     }
     Ok(PhysFrame { pfn, size })
 }
 
-/// Give a block back. Returns its `(pfn, size)` so the allocator can reuse it.
+/// Give a block back: it is zeroed, then becomes FREE. Returns its
+/// `(pfn, size)` so the allocator can reuse it.
 pub fn release(frame: PhysFrame) -> (u64, PageSize) {
     if let Some(s) = state() {
+        frame.zero();
         for p in frame.pfn..frame.pfn + frame.size.frames() {
             s.meta[p as usize].store(FREE, Ordering::Release);
         }
@@ -352,12 +386,13 @@ pub fn release(frame: PhysFrame) -> (u64, PageSize) {
     (frame.pfn, frame.size)
 }
 
-/// Visit every maximal run `[start_pfn, end_pfn)` of FREE frames.
+/// Visit every maximal run `[start_pfn, end_pfn)` of unowned usable frames
+/// (FREE or DIRTY: [`claim`] takes both).
 pub fn for_each_free_range(mut f: impl FnMut(u64, u64)) {
     let Some(s) = state() else { return };
     let mut run: Option<u64> = None;
     for (pfn, m) in s.meta.iter().enumerate() {
-        let free = m.load(Ordering::Relaxed) == FREE;
+        let free = matches!(m.load(Ordering::Relaxed), FREE | DIRTY);
         match (free, run) {
             (true, None) => run = Some(pfn as u64),
             (false, Some(start)) => {
@@ -376,7 +411,10 @@ pub fn for_each_free_range(mut f: impl FnMut(u64, u64)) {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub struct FrameCensus {
+    /// Free and zero.
     pub free: u64,
+    /// Free, not zeroed yet (boot RAM never claimed).
+    pub dirty: u64,
     pub owned: u64,
     pub page_tables: u64,
     pub reserved: u64,
@@ -391,6 +429,7 @@ pub fn census() -> FrameCensus {
         for m in s.meta {
             match m.load(Ordering::Relaxed) {
                 FREE => c.free += 1,
+                DIRTY => c.dirty += 1,
                 OWNED => c.owned += 1,
                 PAGE_TABLE => c.page_tables += 1,
                 RESERVED => c.reserved += 1,
@@ -419,9 +458,14 @@ pub fn boot_alloc_atomics(words: usize) -> Option<&'static [AtomicU64]> {
     });
     let start = start?;
     for pfn in start..start + pages {
-        if s.meta[pfn as usize].compare_exchange(FREE, RESERVED, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        let m = &s.meta[pfn as usize];
+        let taken = m.compare_exchange(FREE, RESERVED, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            || m.compare_exchange(DIRTY, RESERVED, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+        if !taken {
+            // Possibly dirty frames go back DIRTY (conservative: a FREE
+            // frame marked DIRTY is only zeroed once more).
             for q in start..pfn {
-                s.meta[q as usize].store(FREE, Ordering::Release);
+                s.meta[q as usize].store(DIRTY, Ordering::Release);
             }
             return None;
         }

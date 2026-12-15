@@ -270,9 +270,8 @@ struct Global {
 static GLOBAL: SpinLock<Option<Global>> = SpinLock::new(None);
 
 fn alloc(size: PageSize) -> Result<PhysFrame, SvmError> {
-    let f = crate::paging::frame_source().and_then(|s| s.allocate_frame(size)).ok_or(SvmError::NoMemory)?;
-    f.zero();
-    Ok(f)
+    // Claimed frames are zero (`mem::claim`).
+    crate::paging::frame_source().and_then(|s| s.allocate_frame(size)).ok_or(SvmError::NoMemory)
 }
 
 fn free(frame: PhysFrame) {

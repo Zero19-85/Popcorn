@@ -244,7 +244,7 @@ fn first_boot() {
     let uuid: [u8; 16] = blake3::hash(&platform::now_ns().to_le_bytes()).as_bytes()[..16].try_into().expect("16");
     AetherionFs::format(&mut disk, uuid).expect("selftest: format");
     let blocks = disk.block_count();
-    let fs = AetherionFs::mount(disk, storage::volume_key(uuid)).expect("selftest: mount");
+    let fs = AetherionFs::mount(disk, *storage::volume_key(uuid)).expect("selftest: mount");
     let generation = fs.info().generation;
     let root = storage::serve(fs);
     kprintln!(

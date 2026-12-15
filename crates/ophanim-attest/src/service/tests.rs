@@ -51,7 +51,13 @@ fn world() -> World {
     };
     let game_conns = conns(&mut reg, &mut bus, game, to_game);
     let rogue_conns = conns(&mut reg, &mut bus, rogue, to_rogue);
-    let att = Attestor::new(AttestConfig { seed: [1; 32], ak_seed: [2; 32], boot_id: [3; 16], tsc_hz: 0, tpm: None });
+    let att = Attestor::new(AttestConfig {
+        seed: [1; 32].into(),
+        ak_seed: [2; 32].into(),
+        boot_id: [3; 16],
+        tsc_hz: 0,
+        tpm: None,
+    });
     World { reg, bus, att, out: Outbox::default(), game, rogue, game_cap, rogue_cap, game_conns, rogue_conns }
 }
 

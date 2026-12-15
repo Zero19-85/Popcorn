@@ -18,6 +18,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use crate::secret::Wipe;
 use crate::sha3::{Shake128, Shake256};
 
 const N: usize = 256;
@@ -286,11 +287,37 @@ fn expand_a(rho: &[u8; 32]) -> Matrix {
     Matrix(m)
 }
 
-fn zeros(n: usize) -> Vec<Poly> {
-    alloc::vec![[0i32; N]; n]
+/// Polynomial vectors, wiped on drop (s1, s2, t0 and the mask y are
+/// secret; public ones pay a few hundred stores).
+#[derive(Clone)]
+struct Polys(Vec<Poly>);
+
+impl core::ops::Deref for Polys {
+    type Target = Vec<Poly>;
+    fn deref(&self) -> &Vec<Poly> {
+        &self.0
+    }
 }
 
-fn expand_mask(rho: &[u8; 64], kappa: u16) -> Vec<Poly> {
+impl core::ops::DerefMut for Polys {
+    fn deref_mut(&mut self) -> &mut Vec<Poly> {
+        &mut self.0
+    }
+}
+
+impl Drop for Polys {
+    fn drop(&mut self) {
+        for p in self.0.iter_mut() {
+            p.wipe();
+        }
+    }
+}
+
+fn zeros(n: usize) -> Polys {
+    Polys(alloc::vec![[0i32; N]; n])
+}
+
+fn expand_mask(rho: &[u8; 64], kappa: u16) -> Polys {
     let mut y = zeros(L);
     let mut v = [0u8; 640];
     for (r, p) in y.iter_mut().enumerate() {
@@ -348,6 +375,12 @@ impl core::fmt::Debug for PublicKey {
 /// An ML-DSA-65 private key.
 #[derive(Clone)]
 pub struct SecretKey(Box<[u8; SK_BYTES]>);
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        self.0.wipe();
+    }
+}
 
 impl core::fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -420,6 +453,10 @@ pub fn keygen(xi: &[u8; 32]) -> (PublicKey, SecretKey) {
         bitpack(p, 1 << (D - 1), 13, &mut sk);
     }
     let sk: Box<[u8; SK_BYTES]> = sk.into_boxed_slice().try_into().expect("sk size");
+    let (mut seed, mut rho_p, mut key) = (seed, rho_p, key);
+    seed.wipe();
+    rho_p.wipe();
+    key.wipe();
     (PublicKey(pk), SecretKey(sk))
 }
 
@@ -482,7 +519,7 @@ impl SecretKey {
         }
         let mut mu = [0u8; 64];
         hm.squeeze(&mut mu);
-        let rho_pp: [u8; 64] = h(&[key, rnd, &mu]);
+        let rho_pp = crate::secret::Secret::new(h::<64>(&[key, rnd, &mu]));
         let mut kappa: u16 = 0;
         loop {
             let y = expand_mask(&rho_pp, kappa);
@@ -521,6 +558,7 @@ impl SecretKey {
                 for i in 0..N {
                     z[s][i] = addq(y[s][i], cs1[i]);
                 }
+                cs1.wipe();
                 if norm(&z[s]) >= GAMMA1 - BETA {
                     ok = false;
                 }
@@ -554,6 +592,8 @@ impl SecretKey {
                     hint[r][i] = hb;
                     ones += usize::from(hb);
                 }
+                cs2.wipe();
+                ct0.wipe();
             }
             if !ok || ones > OMEGA {
                 continue;

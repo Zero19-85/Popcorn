@@ -828,6 +828,11 @@ static FAULT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static FAULT_INSTALLED: AtomicU8 = AtomicU8::new(0);
 /// Fault again inside the handler (the kernel must kill the process).
 static FAULT_NESTED: AtomicU8 = AtomicU8::new(0);
+/// Resume at `2^47` (the first non-canonical address) instead of past the
+/// probe: `rt_sigreturn` then asks the kernel to return there.
+static FAULT_TOP: AtomicU8 = AtomicU8::new(0);
+/// The first address past the user half (Linux's `TASK_SIZE_MAX` + 4 KiB).
+pub const USER_END: u64 = 1 << 47;
 
 /// Faults handled so far, and the last one.
 pub fn last_fault() -> (u64, Fault) {
@@ -858,11 +863,15 @@ extern "C" fn fault_handler(sig: i32, info: *const u8, uc: *mut u8) {
             FAULT[i + 1].store(v, Ordering::Relaxed);
         }
         let sites = probe_sites();
-        match sites.iter().find(|s| s.0 == rip) {
-            Some(&(_, end)) => gregs.add(16).write_unaligned(end),
-            None if rip == sites[3].1 => {}
-            None => {
-                raw(nr::EXIT_GROUP, [99, 0, 0, 0, 0, 0]);
+        if FAULT_TOP.load(Ordering::Acquire) != 0 {
+            gregs.add(16).write_unaligned(USER_END);
+        } else {
+            match sites.iter().find(|s| s.0 == rip) {
+                Some(&(_, end)) => gregs.add(16).write_unaligned(end),
+                None if rip == sites[3].1 => {}
+                None => {
+                    raw(nr::EXIT_GROUP, [99, 0, 0, 0, 0, 0]);
+                }
             }
         }
     }
@@ -892,6 +901,21 @@ pub fn install_fault_handlers() -> Result<(), Errno> {
 /// Make the handler fault again on its next run.
 pub fn fault_inside_handler() {
     FAULT_NESTED.store(1, Ordering::Release);
+}
+
+/// Make the handler return to [`USER_END`] (`rt_sigreturn` with RIP = 2^47):
+/// the kernel must end the process with SIGSEGV, never resume there.
+pub fn resume_at_user_end() {
+    FAULT_TOP.store(1, Ordering::Release);
+}
+
+/// `mmap(addr, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | flags)`: the
+/// mapped address, or the error. Used on the reserved top user page, where
+/// it must fail; a page it does map is unmapped again at once.
+pub fn mmap_anon_at(addr: u64, flags: u64) -> Result<u64, Errno> {
+    let va = ret(raw(nr::MMAP, [addr, 4096, 1, 0x22 | flags, u64::MAX, 0]))?;
+    ret(raw(nr::MUNMAP, [va, 4096, 0, 0, 0, 0]))?;
+    Ok(va)
 }
 
 fn installed() {

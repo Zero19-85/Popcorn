@@ -2612,8 +2612,8 @@ impl World {
     /// Start the attestor (deterministic keys).
     fn start_attest(&mut self) {
         self.h.attest = Some(ophanim_attest::Attestor::new(ophanim_attest::AttestConfig {
-            seed: [3; 32],
-            ak_seed: [4; 32],
+            seed: [3; 32].into(),
+            ak_seed: [4; 32].into(),
             boot_id: [5; 16],
             tsc_hz: 1_000_000_000,
             tpm: None,

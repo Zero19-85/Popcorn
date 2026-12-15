@@ -78,6 +78,13 @@ pub struct Keccak {
     squeezing: bool,
 }
 
+/// The sponge state is wiped on drop: it absorbed keys and seeds.
+impl Drop for Keccak {
+    fn drop(&mut self) {
+        crate::secret::Wipe::wipe(&mut self.st);
+    }
+}
+
 impl core::fmt::Debug for Keccak {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Keccak(rate {}, ds {:#x})", self.rate, self.ds)

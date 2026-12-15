@@ -45,8 +45,9 @@
 //!   outside untouched), `PR_AETHERION_CAPS` child scopes and restriction,
 //!   and `/dev/aetherion-bus` (kernel intents, a PUBLIC intent served to a
 //!   child) (`scope.rs`, safe).
-//! * `nt-test faults [nested]`: synchronous fault signals caught by
-//!   handlers that read si_code, si_addr and REG_TRAPNO/ERR/CR2.
+//! * `nt-test faults [nested|top]`: synchronous fault signals caught by
+//!   handlers that read si_code, si_addr and REG_TRAPNO/ERR/CR2; the
+//!   reserved top user page and a return to `2^47`.
 //! * `ntbig big` (built with the `big` feature, `/bin/ntbig`): a 128 MiB
 //!   program paged in on demand (`big.rs`, safe).
 //!
@@ -99,6 +100,7 @@ fn main() -> ExitCode {
         Some("net") => net::run(),
         Some("scope") => scope::run(),
         Some("faults") if args.get(2).is_some_and(|a| a == "nested") => faults_nested(),
+        Some("faults") if args.get(2).is_some_and(|a| a == "top") => faults_top(),
         Some("faults") => faults(),
         Some("scope-child") => scope::child_main(args.get(2).map_or("-", String::as_str)),
         #[cfg(feature = "big")]
@@ -1083,10 +1085,40 @@ fn faults() -> R {
         .map_err(|e| println!("nt-test: FAIL spawn: {e}"))?;
     use std::os::unix::process::ExitStatusExt;
     check!(st.signal() == Some(SIGSEGV as i32), "the nested fault ended the child with {st}");
+    // The top user page is reserved (Linux's TASK_SIZE_MAX): nothing maps
+    // there, so no instruction can end at 2^47 and no SYSCALL can return
+    // to it; a handler that sends rt_sigreturn there gets SIGSEGV.
+    const ENOMEM: i32 = 12;
+    let top = sys::USER_END - 4096;
+    for (what, flags) in [("MAP_FIXED", 0x10u64), ("MAP_FIXED_NOREPLACE", 0x10_0000)] {
+        match sys::mmap_anon_at(top, flags) {
+            Err(ENOMEM) => {}
+            r => check!(false, "{what} at the top user page {top:#x}: {r:?} (want ENOMEM)"),
+        }
+    }
+    let hinted =
+        sys::mmap_anon_at(top, 0).map_err(|e| println!("nt-test: FAIL mmap with a hint at the top page: {e}"))?;
+    check!(hinted < top, "a hint at the top page was honoured: {hinted:#x}");
+    let st =
+        std::process::Command::new(std::env::current_exe().map_err(|e| println!("nt-test: FAIL current_exe: {e}"))?)
+            .args(["faults", "top"])
+            .status()
+            .map_err(|e| println!("nt-test: FAIL spawn: {e}"))?;
+    check!(st.signal() == Some(SIGSEGV as i32), "rt_sigreturn to 2^47 ended the child with {st}");
     println!(
-        "nt-test: faults: PROT_NONE read -> SIGSEGV SEGV_ACCERR at the address (REG_TRAPNO 14, CR2), resumed past it; unmapped -> SEGV_MAPERR; read-only store -> SEGV_ACCERR (write in REG_ERR); ud2 -> SIGILL ILL_ILLOPN; int3 -> SIGTRAP SI_KERNEL; a fault inside the handler -> killed by SIGSEGV"
+        "nt-test: faults: PROT_NONE read -> SIGSEGV SEGV_ACCERR at the address (REG_TRAPNO 14, CR2), resumed past it; unmapped -> SEGV_MAPERR; read-only store -> SEGV_ACCERR (write in REG_ERR); ud2 -> SIGILL ILL_ILLOPN; int3 -> SIGTRAP SI_KERNEL; a fault inside the handler -> killed by SIGSEGV; the top user page {top:#x} refused (MAP_FIXED, NOREPLACE: ENOMEM, a hint lands below); rt_sigreturn to 2^47 -> killed by SIGSEGV"
     );
     Ok(())
+}
+
+/// The child of [`faults`] whose handler returns to `2^47`: the SYSCALL
+/// (`rt_sigreturn`) that would resume there must end it with SIGSEGV.
+fn faults_top() -> R {
+    check!(sys::install_fault_handlers().is_ok(), "rt_sigaction");
+    sys::resume_at_user_end();
+    sys::probe_ud2();
+    println!("nt-test: FAIL resumed after rt_sigreturn to 2^47");
+    Err(())
 }
 
 /// The child of [`faults`]: its handler faults again; it must never return.

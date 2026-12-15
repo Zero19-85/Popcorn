@@ -277,6 +277,8 @@ mod paging {
             assert_eq!(paging::translate(va).and_then(|t| t.cache), Some(CacheMode::WriteCombining));
         }
 
+        scrub();
+
         // Dynamic mappings.
         let freed_before = paging::region_stats().tables_freed;
         let pt_before = mem::census().page_tables;
@@ -316,6 +318,58 @@ mod paging {
             stats.tables_freed - freed_before
         );
         kprintln!("selftest: paging OK ({}-level)", mode.levels());
+    }
+
+    /// Whether every byte of `f` is zero (a 1 GiB block: the first and last
+    /// words of every 4 KiB frame).
+    fn all_zero(f: &mem::PhysFrame) -> bool {
+        let mut buf = [0u8; 4096];
+        (0..f.size().bytes() / 4096).all(|i| {
+            if f.size() == PageSize::Size1G {
+                f.read_u64(i * 4096) == Some(0) && f.read_u64(i * 4096 + 4088) == Some(0)
+            } else {
+                f.read_bytes(i * 4096, &mut buf) && buf.iter().all(|&b| b == 0)
+            }
+        })
+    }
+
+    /// Frame scrubbing: a claimed block is zero (boot RAM starts DIRTY and
+    /// is zeroed on its first claim), and a released frame is zeroed before
+    /// anyone can claim it again.
+    fn scrub() {
+        let before = mem::census();
+        let t0 = cpu::rdtsc();
+        let mut blocks = 0;
+        // One 1 GiB block: zeroing it (on claim and again on release) is
+        // the expensive part.
+        for (size, n) in [(PageSize::Size4K, 4), (PageSize::Size2M, 4), (PageSize::Size1G, 1)] {
+            for _ in 0..n {
+                let Some(f) = frames().alloc(size) else { break };
+                assert!(all_zero(&f), "selftest: a claimed {} block at {:#x} is not zero", size.label(), f.start());
+                frames().free(f);
+                blocks += 1;
+            }
+        }
+        // Write a pattern, give the frame back to the frame layer only (the
+        // allocator's bitmap keeps it, so nothing else can take it), claim
+        // the same frame again: the pattern must be gone.
+        let f = frames().alloc(PageSize::Size4K).expect("selftest: frame");
+        let pfn = f.pfn();
+        assert!(f.write_bytes(0, &[0xA5; 4096]));
+        let (back, _) = mem::release(f);
+        assert_eq!(back, pfn);
+        let again = mem::claim(pfn, PageSize::Size4K).expect("selftest: reclaim the released frame");
+        assert!(all_zero(&again), "selftest: released frame {:#x} kept its contents", pfn << 12);
+        frames().free(again);
+        let after = mem::census();
+        assert!(after.dirty <= before.dirty, "selftest: frames became dirty again");
+        kprintln!(
+            "selftest: scrub: {} fresh 4K/2M/1G blocks read zero, a released frame came back zeroed; {} frames still dirty (boot RAM never claimed), {} free and zero ({} cycles)",
+            blocks,
+            after.dirty,
+            after.free,
+            cpu::rdtsc() - t0
+        );
     }
 
     /// Map and unmap a page; return the now-unmapped address.

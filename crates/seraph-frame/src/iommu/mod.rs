@@ -438,9 +438,8 @@ pub fn faults_seen() -> u64 {
 }
 
 fn alloc_zeroed(size: PageSize) -> Result<PhysFrame, IommuError> {
-    let f = crate::paging::frame_source().and_then(|s| s.allocate_frame(size)).ok_or(IommuError::OutOfFrames)?;
-    f.zero();
-    Ok(f)
+    // Claimed frames are zero (`mem::claim`).
+    crate::paging::frame_source().and_then(|s| s.allocate_frame(size)).ok_or(IommuError::OutOfFrames)
 }
 
 fn free(frame: PhysFrame) {

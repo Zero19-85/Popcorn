@@ -860,6 +860,7 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
 }
 
 const PAGING_EXPECT: &[&str] = &[
+    "fresh 4K/2M/1G blocks read zero, a released frame came back zeroed",
     "selftest: paging OK",
     "selftest: 4K page mapped",
     "selftest: 2M page mapped",
@@ -970,6 +971,7 @@ const USER_EXPECT: &[&str] = &[
     "selftest: Ring 3 produced 1000 SQEs into a shared SPSC ring",
     "selftest: user faults -> exits: kernel read #PF(5), cli #GP, code write #PF(7), NX stack #PF(0x15), unmapped #PF(0x14)",
     "selftest: Ring 3 spin loop preempted 5x by the x2APIC timer and resumed",
+    "reserved: map refused, RIP 0x",
     "; SS reloaded on ",
     "selftest: address space dropped",
     "selftest: user OK",
@@ -1071,8 +1073,9 @@ const LINUX_EXPECT: &[&str] = &[
     "nt-test: scope bus: sys.status = ",
     "selftest: scope run 3: nt-test scope",
     "selftest: scope third run left every count as the second: zero leaks",
-    "nt-test: faults: PROT_NONE read -> SIGSEGV SEGV_ACCERR at the address (REG_TRAPNO 14, CR2), resumed past it; unmapped -> SEGV_MAPERR; read-only store -> SEGV_ACCERR (write in REG_ERR); ud2 -> SIGILL ILL_ILLOPN; int3 -> SIGTRAP SI_KERNEL; a fault inside the handler -> killed by SIGSEGV",
-    "selftest: faults run 3: nt-test faults exit 0, 9 fault signals delivered to handlers",
+    "nt-test: faults: PROT_NONE read -> SIGSEGV SEGV_ACCERR at the address (REG_TRAPNO 14, CR2), resumed past it; unmapped -> SEGV_MAPERR; read-only store -> SEGV_ACCERR (write in REG_ERR); ud2 -> SIGILL ILL_ILLOPN; int3 -> SIGTRAP SI_KERNEL; a fault inside the handler -> killed by SIGSEGV; the top user page 0x7ffffffff000 refused (MAP_FIXED, NOREPLACE: ENOMEM, a hint lands below); rt_sigreturn to 2^47 -> killed by SIGSEGV",
+    "selftest: faults run 3: nt-test faults exit 0, 10 fault signals delivered to handlers, 2 children killed by SIGSEGV",
+    "cannot resume at rip 0x800000000000: killed by signal 11",
     "selftest: faults third run left every count as the second: zero leaks",
     "nt-test: big: 128 MiB program, marker + 16 samples read, write(2) from unfilled pages, VmRSS ",
     "selftest: big run 3: ntbig big (128 MiB program) exit 0 in ",

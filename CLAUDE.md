@@ -50,10 +50,17 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - The `selftest` feature (deliberate faults, QEMU exit port) is for `cargo xtask selftest`
   only. Never enable it in a normal build.
 - **Memory: frame validates, mm decides.** `frame::mem` keeps one state byte per 4 KiB
-  frame (FREE/OWNED/PAGE_TABLE/RESERVED) and is the only ground truth for ownership.
+  frame (FREE/DIRTY/OWNED/PAGE_TABLE/RESERVED) and is the only ground truth for ownership.
   RAM is owned only through an unforgeable `PhysFrame` from `mem::claim` (atomic
-  FREE→OWNED). Allocation *policy* (which frame, alignment search, per-CPU hints) lives
+  FREE→OWNED, or DIRTY→OWNED then zeroed). Allocation *policy* (which frame, alignment search, per-CPU hints) lives
   in `cherub-mm`; never make soundness depend on mm being correct.
+- **Scrubbing: a claimed frame is always zero.** Boot RAM starts DIRTY (firmware and bootloader
+  leftovers); `claim` zeroes a DIRTY frame before it hands it out, `release` zeroes a frame before
+  it goes back to FREE (every reminted kernel or table frame goes through `release`), so FREE means
+  free *and* zero and no frame ever carries one owner's data to the next. Callers never zero a
+  fresh frame (`DmaSpace`, IOMMU tables, SVM pages, `SharedMemory`, user pages rely on this); keep
+  `PhysFrame::zero` for re-zeroing a frame already in use. `FrameCensus::dirty` counts frames never
+  claimed since boot; the paging self-test checks fresh 4K/2M/1G blocks and a released frame.
 - Owned RAM is accessed by copy (`read_u64`/`write_u64`/`read_bytes`/`write_bytes`/`zero`, volatile
   via the HHDM, bounds-checked), never as `&`/`&mut` handed to safe code, so double-mapped frames
   can't create UB. `DmaSpace::read_bytes`/`write_bytes` build on these for driver DMA buffers.
@@ -71,8 +78,11 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   area, rw- NX, exposed only as `&[AtomicU64]`) unmaps with a shootdown *before* releasing its
   frames. User pages go only through `AddressSpace::map_user_frame` (an owned `PhysFrame`) /
   `map_user_shared` (a `SharedMemory` handle the space keeps alive), into the user half
-  `[USER_MIN, user_limit())`, r--/rw-/r-x (`UserAccess`, no RWX); user tables carry the USER
-  bit and `map_leaf` refuses a user/supervisor mix. Dropping a process root unmaps everything,
+  `[USER_MIN, user_top())`, r--/rw-/r-x (`UserAccess`, no RWX); user tables carry the USER
+  bit and `map_leaf` refuses a user/supervisor mix. The top user page `[user_top(), user_limit())`
+  is reserved as on Linux (`TASK_SIZE_MAX` = 2^47 - 4096 with 4-level paging): mapping it is
+  `MapError::Reserved`, `read_user`/`write_user` refuse it, so no instruction can end at the
+  canonical boundary and no `SYSCALL` can leave a non-canonical RCX. Dropping a process root unmaps everything,
   frees user tables, then the root; anything it cannot prove unmapped is leaked, never
   released. Do not add a safe API that maps an arbitrary physical address or VA, or
   edits a PTE directly.
@@ -725,7 +735,9 @@ crates/cherub-crypto    safe no_std crypto, zero dependencies (host-tested, Open
                         testdata/): BLAKE3 (moved from cherub-fs, re-exported there), Keccak/SHA3/SHAKE,
                         SHA-256, ML-KEM-768 (FIPS 203: keygen/encaps/decaps, implicit rejection), ML-DSA-65
                         (FIPS 204: keygen/sign/verify, contexts, hedged signing), EntropyPool (RDRAND/jitter/
-                        TPM, SHAKE256) + Drbg (ratcheting), ct_eq/ct_select
+                        TPM, SHAKE256) + Drbg (ratcheting), ct_eq/ct_select; secret.rs = `Wipe` + `Secret<T>`
+                        (zero-on-drop wrapper, `Key32`; Keccak state, Drbg key, ML-KEM decapsulation and
+                        ML-DSA secret keys and their intermediates wiped on drop)
 crates/ophanim-attest   safe attestation (host-tested): pcr.rs = software PCR bank (SHA-256, PCRs 8-11) +
                         measurement log (IMA-style templates, PCL1 encoding, replay); quote.rs = PCQ1 quotes
                         (nonce, boot id, AK fingerprint, PCRs + digest, log length/digest, SecurityState, TSC,
@@ -995,7 +1007,8 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # iommu-amd (amd-iommu,dma-remap=on + edu), ring (cross-CPU SPSC/MPSC),
                                # bus (two scoped agents), user/user-4level (Ring 3 round trips on
                                # SYSRETQ, a rewritten RCX/R11/RFLAGS back exactly via IRETQ, SS
-                               # reloaded after Ring-3 traps),
+                               # reloaded after Ring-3 traps, the top user page refused, RIP =
+                               # user_limit() refused, a fetch from the top page #PF),
                                # nvme/nvme-amd (64 MiB NVMe image under VT-d/AMD-Vi, booted twice:
                                # queues + MSI-X, AetherionFS snapshot/corrupt/rollback/remount, persistence;
                                # boot 2 sees boot 1's xattr as Tampered: no TPM, per-boot volume key),
@@ -1011,8 +1024,10 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # 1,0,1,0, an idle ET wait sleeps 300 ms on almost no CPU, a closed fd's
                                # number re-added; no epoll watch left) and a thread stack overflow caught by Rust's SIGSEGV
                                # handler on its altstack; `nt-test scope` 3 runs with zero leaks, no Ring-3
-                               # snapshot or bus state left; `nt-test faults` 3 runs (9 fault signals
-                               # handled each, the third leaving every count as the second); `ntbig big`
+                               # snapshot or bus state left; `nt-test faults` 3 runs (10 fault signals
+                               # handled each, two children killed by SIGSEGV: a fault inside the handler
+                               # and an rt_sigreturn to 2^47 (never entered), the top user page refused
+                               # to mmap, the third leaving every count as the second); `ntbig big`
                                # 3 runs: a 128 MiB program paged in on demand (marker + samples, write(2)
                                # from unfilled pages, VmRSS far below its size, a forked child refilling,
                                # ETXTBSY, an exec of itself; fewer than 512 fills, at least half on pooled
@@ -1253,6 +1268,11 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   writes into a loaded image. The image ships `/bin/pie` + `/lib/ld-aetherion-x86_64.so.1`
   (hand-assembled in `xtask/src/dynelf.rs`; the same pair runs on a host Linux kernel); real
   ld-musl is not tested yet.
+  The personality's user half ends at `elf::USER_TOP` = 2^47 - 4096 (Linux's `TASK_SIZE_MAX`, the
+  frame's reserved top page; the stack top `mm::STACK_TOP` is the same): a fixed `mmap` or an
+  `mprotect` reaching it -> `ENOMEM`, a hint there lands below, `ARCH_SET_FS/GS` at or above it ->
+  `EPERM`, and a context the frame refuses to enter (a handler's `rt_sigreturn` to 2^47) ends the
+  process with SIGSEGV (`Linux::unenterable`).
 - **Demand-paged programs and file mappings** (`linux-abi/fill.rs`, `mm.rs`, `jobs.rs` `load`):
   - `execve` streams the program once (1 MiB reads, at most `MAX_PROGRAM` = 1 GiB; an image may
     span `MAX_DYN_SPAN` = 4 GiB): SHA-256 for PCR 9 (before it runs), a BLAKE3 digest per 64 KiB
@@ -1572,6 +1592,9 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   - `attest.*` intents: READ on `Object::Attest` (by handle); refusals audited `AttestDenied`.
     Quotes for bus clients wait in the `Outbox` (a few per agent) and are handed out once.
   - Machine key, AK seed and DRBG seed are never logged, quoted or written anywhere but TPM NV.
+    They travel as `cherub_crypto::secret::Key32` (`AttestConfig::seed` / `ak_seed`,
+    `attest::machine_key()`, `storage::volume_key()`): wiped when dropped. Keep new key material in a
+    `Secret` (or wipe it with `secret::wipe`); never `Clone` one into a plain array that outlives it.
 - **Sealed game enclaves (`linux-abi/attest.rs`):** `/dev/aetherion-attest` (misc 10,241) is a
   `/dev/tpm0`-style command/response file (write a command, read its reply), so safe Ring-3 code
   needs no `ioctl`; every command re-checks the process's `Object::Attest` capability (READ;

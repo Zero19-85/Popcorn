@@ -15,6 +15,7 @@
 
 use alloc::boxed::Box;
 
+use crate::secret::Wipe;
 use crate::sha3::{Shake128, sha3_256, sha3_512, shake256};
 
 const N: usize = 256;
@@ -284,6 +285,11 @@ fn kpke_keygen(d: &[u8; 32]) -> ([u8; EK_BYTES], [u8; 384 * K]) {
         encode(&s[i], 12, &mut dk[384 * i..384 * (i + 1)]);
     }
     ek[384 * K..].copy_from_slice(&rho);
+    let mut sigma = sigma;
+    sigma.wipe();
+    for p in s.iter_mut().chain(e.iter_mut()) {
+        p.wipe();
+    }
     (ek, dk)
 }
 
@@ -332,6 +338,12 @@ fn kpke_encrypt(ek: &[u8; EK_BYTES], m: &[u8; 32], r: &[u8; 32]) -> [u8; CT_BYTE
         *x = compress(add(add(*x, e), decompress(b, 1)), DV);
     }
     encode(&v, DV, &mut c[32 * DU as usize * K..]);
+    // The encryption randomness recovers `m`.
+    for p in y.iter_mut().chain(e1.iter_mut()) {
+        p.wipe();
+    }
+    let mut e2 = e2;
+    e2.wipe();
     c
 }
 
@@ -344,8 +356,9 @@ fn kpke_decrypt(dk: &[u8], c: &[u8; CT_BYTES]) -> [u8; 32] {
             *x = decompress(*x, DU);
         }
         ntt(&mut u);
-        let s = decode(&dk[384 * i..384 * (i + 1)], 12);
+        let mut s = decode(&dk[384 * i..384 * (i + 1)], 12);
         mul_acc(&mut acc, &s, &u);
+        s.wipe();
     }
     ntt_inv(&mut acc);
     let v = decode(&c[w * K..], DV);
@@ -355,12 +368,20 @@ fn kpke_decrypt(dk: &[u8], c: &[u8; CT_BYTES]) -> [u8; 32] {
     }
     let mut out = [0u8; 32];
     encode(&m, 1, &mut out);
+    acc.wipe();
+    m.wipe();
     out
 }
 
 /// An ML-KEM-768 decapsulation key (with its encapsulation key).
 #[derive(Clone)]
 pub struct DecapsKey(Box<[u8; DK_BYTES]>);
+
+impl Drop for DecapsKey {
+    fn drop(&mut self) {
+        self.0.wipe();
+    }
+}
 
 impl core::fmt::Debug for DecapsKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -394,10 +415,15 @@ impl DecapsKey {
         let z = &dk[768 * K + 64..];
         let m = kpke_decrypt(&dk[..384 * K], ct);
         let (k, r) = g(&[&m, h]);
-        let k_bar: [u8; 32] = shake256(&[z, ct]);
+        let mut k_bar: [u8; 32] = shake256(&[z, ct]);
         let ct2 = kpke_encrypt(ek, &m, &r);
         let equal = crate::ct_eq(ct, &ct2);
-        crate::ct_select(equal, &k, &k_bar)
+        let out = crate::ct_select(equal, &k, &k_bar);
+        let (mut m, mut k, mut r) = (m, k, r);
+        for x in [&mut m, &mut k, &mut r, &mut k_bar] {
+            x.wipe();
+        }
+        out
     }
 }
 
@@ -443,8 +469,10 @@ impl EncapsKey {
 /// ML-KEM seed is `d ‖ z`).
 pub fn keygen(d: &[u8; 32], z: &[u8; 32]) -> DecapsKey {
     let (ek, dk_pke) = kpke_keygen(d);
+    let (ek, mut dk_pke) = (ek, dk_pke);
     let mut dk = Box::new([0u8; DK_BYTES]);
     dk[..384 * K].copy_from_slice(&dk_pke);
+    dk_pke.wipe();
     dk[384 * K..768 * K + 32].copy_from_slice(&ek);
     dk[768 * K + 32..768 * K + 64].copy_from_slice(&sha3_256(&[&ek]));
     dk[768 * K + 64..].copy_from_slice(z);

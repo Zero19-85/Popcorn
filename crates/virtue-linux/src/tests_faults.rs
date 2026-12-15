@@ -271,3 +271,35 @@ fn linux_kills_when_no_handler_can_take_the_fault() {
     assert_eq!(w.l.stats().fault_signals, 0);
     w.assert_no_leaks();
 }
+
+/// The top user page (`2^47 - 4096 .. 2^47`) is reserved as on Linux
+/// (`TASK_SIZE_MAX`): nothing can be mapped there, so no instruction ends on
+/// the canonical boundary and no `SYSCALL` returns RCX = `2^47`. A context
+/// that would resume at `2^47` anyway (a handler rewrote RIP) is refused by
+/// the frame and the process dies with SIGSEGV.
+#[test]
+fn the_top_user_page_is_reserved() {
+    const TOP: u64 = (1 << 47) - 4096;
+    const FIXED: u64 = 0x32; // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+    const NOREPLACE: u64 = 0x10_0022; // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
+    assert_eq!(crate::elf::USER_TOP, TOP, "USER_TOP is Linux's TASK_SIZE_MAX");
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    assert_eq!(w.call(pid, nr::MMAP, &[TOP, 4096, 3, FIXED, u64::MAX, 0]), -ENOMEM, "MAP_FIXED on the top page");
+    assert_eq!(w.call(pid, nr::MMAP, &[TOP, 4096, 3, NOREPLACE, u64::MAX, 0]), -ENOMEM);
+    assert_eq!(w.call(pid, nr::MMAP, &[TOP - 4096, 8192, 3, FIXED, u64::MAX, 0]), -ENOMEM, "crossing into it");
+    // A hint there is only a hint: the mapping lands below.
+    let hinted = w.call(pid, nr::MMAP, &[TOP, 4096, 3, 0x22, u64::MAX, 0]);
+    assert!(hinted > 0 && (hinted as u64) + 4096 <= TOP, "hinted mapping at {hinted:#x}");
+    assert_eq!(w.call(pid, nr::MUNMAP, &[hinted as u64, 4096]), 0);
+    assert_eq!(w.call(pid, nr::MPROTECT, &[TOP, 4096, 1]), -ENOMEM);
+    // FS base: the last page is refused, the one below it accepted.
+    assert_eq!(w.call(pid, nr::ARCH_PRCTL, &[0x1002, TOP]), -EPERM);
+    assert_eq!(w.call(pid, nr::ARCH_PRCTL, &[0x1002, TOP - 4096]), 0);
+    // What a SYSCALL in the last byte of that page would return to (and what
+    // a handler could still write into its frame): refused, SIGSEGV.
+    assert_eq!(w.l.unenterable(&mut w.h, pid, 1 << 47), Step::Exit);
+    w.pump();
+    w.ended_by(pid, 11);
+    w.assert_no_leaks();
+}

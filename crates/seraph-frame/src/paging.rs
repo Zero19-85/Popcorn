@@ -48,6 +48,9 @@ pub trait FrameSource: Sync {
 pub enum MapError {
     /// Virtual address is not canonical for the active paging mode.
     NotCanonical,
+    /// The top page of the user half ([`user_top`]..[`user_limit`]) is
+    /// never mapped.
+    Reserved,
     /// Address not aligned to the page size.
     Misaligned,
     /// A leaf (or table) already occupies the slot.
@@ -115,6 +118,15 @@ pub const USER_MIN: u64 = 0x1000;
 /// First address above the user half (`1 << 47`, or `1 << 56` with LA57).
 pub fn user_limit() -> u64 {
     1 << (current_mode().virt_bits() - 1)
+}
+
+/// First user address that is never mapped: the top page of the user half
+/// is reserved, as Linux reserves it (`TASK_SIZE_MAX = 2^47 - 4096`). No
+/// user mapping ends at the canonical boundary, so no instruction can end
+/// there: a `SYSCALL` can never leave RCX = [`user_limit`] (non-canonical),
+/// and a fetch that runs off the last mapped page faults below the boundary.
+pub fn user_top() -> u64 {
+    user_limit() - 4096
 }
 
 /// Effective translation of one virtual address.
@@ -1281,8 +1293,12 @@ impl AddressSpace {
         if !va.is_multiple_of(4096) {
             return Err(MapError::Misaligned);
         }
-        if va < USER_MIN || va.checked_add(len).is_none_or(|end| end > user_limit()) || pages == 0 {
+        let end = va.checked_add(len).filter(|_| va >= USER_MIN && pages > 0).ok_or(MapError::NotCanonical)?;
+        if end > user_limit() {
             return Err(MapError::NotCanonical);
+        }
+        if end > user_top() {
+            return Err(MapError::Reserved);
         }
         Ok(p)
     }
@@ -1391,7 +1407,7 @@ impl AddressSpace {
         if len == 0 {
             return Ok(());
         }
-        let end = va.checked_add(len as u64).filter(|&e| e <= user_limit()).ok_or(fault(va))?;
+        let end = va.checked_add(len as u64).filter(|&e| e <= user_top()).ok_or(fault(va))?;
         let regions = p.regions.lock();
         let frame_at = |page: u64| -> Option<&PhysFrame> {
             let (start, r) = regions.range(..=page).next_back()?;

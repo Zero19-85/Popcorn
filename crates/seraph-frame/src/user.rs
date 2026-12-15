@@ -134,6 +134,9 @@ pub const fn sanitize_rflags(rflags: u64) -> u64 {
 /// RIP itself needs no test here: [`run`] refuses any RIP at or above
 /// `paging::user_limit()`, so it is canonical and the Intel SYSRET #GP on a
 /// non-canonical RCX (taken in Ring 0 with the user's RSP) cannot happen.
+/// Nor can a `SYSCALL` produce RCX = `user_limit()`: the top user page is
+/// never mapped (`paging::user_top`), so no instruction ends at the
+/// boundary; a context rewritten to that RIP is refused (`BadRip`).
 pub const fn sysret_ok(regs: &UserRegs) -> bool {
     regs.rcx == regs.rip && regs.r11 == regs.rflags
 }

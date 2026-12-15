@@ -9,6 +9,8 @@
 //! * [`mldsa`]: ML-DSA-65 signatures (FIPS 204).
 //! * [`rand`]: an entropy pool that mixes hardware sources (RDRAND, TSC
 //!   jitter, TPM) and a SHAKE256 DRBG with forward secrecy.
+//! * [`secret`]: [`secret::Secret`], values wiped when dropped, and
+//!   [`secret::wipe`]; this crate's key types wipe themselves too.
 //!
 //! Integer-only code (the kernel is soft-float, no SIMD). The PQC
 //! implementations were cross-checked against OpenSSL 3.5 (`testdata/`).
@@ -25,6 +27,7 @@ pub mod blake3;
 pub mod mldsa;
 pub mod mlkem;
 pub mod rand;
+pub mod secret;
 pub mod sha2;
 pub mod sha3;
 

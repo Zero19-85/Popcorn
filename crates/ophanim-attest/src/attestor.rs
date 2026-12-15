@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use cherub_crypto::mldsa::{self, PublicKey, SIG_BYTES, SecretKey};
 use cherub_crypto::mlkem::{CT_BYTES, EncapsKey};
 use cherub_crypto::rand::Drbg;
+use cherub_crypto::secret::Key32;
 use cherub_crypto::sha2::sha256;
 use cherub_crypto::sha3::sha3_256;
 
@@ -60,11 +61,12 @@ impl AttestError {
 
 /// Configuration at boot.
 pub struct AttestConfig {
-    /// Seed for the attestor's DRBG (keys, signing randomness).
-    pub seed: [u8; 32],
+    /// Seed for the attestor's DRBG (keys, signing randomness); wiped when
+    /// the config is dropped.
+    pub seed: Key32,
     /// Seed of the attestation key: per boot, or derived from a persistent
-    /// machine seed (then the AK survives reboots).
-    pub ak_seed: [u8; 32],
+    /// machine seed (then the AK survives reboots); wiped on drop.
+    pub ak_seed: Key32,
     /// Per-boot identifier.
     pub boot_id: [u8; 16],
     /// TSC frequency (Hz; 0 if unknown).
@@ -474,8 +476,8 @@ mod tests {
 
     fn attestor(tpm: Option<Box<dyn PcrDevice>>) -> Attestor {
         let mut a = Attestor::new(AttestConfig {
-            seed: [1; 32],
-            ak_seed: [2; 32],
+            seed: [1; 32].into(),
+            ak_seed: [2; 32].into(),
             boot_id: [3; 16],
             tsc_hz: 1_000_000_000,
             tpm,
@@ -521,8 +523,13 @@ mod tests {
         }
         assert_eq!(got.check_log(&log), Err(VerifyError::LogMismatch));
         // Another kernel's AK.
-        let other =
-            Attestor::new(AttestConfig { seed: [1; 32], ak_seed: [7; 32], boot_id: [3; 16], tsc_hz: 0, tpm: None });
+        let other = Attestor::new(AttestConfig {
+            seed: [1; 32].into(),
+            ak_seed: [7; 32].into(),
+            boot_id: [3; 16],
+            tsc_hz: 0,
+            tpm: None,
+        });
         assert_eq!(quote::verify(&q.quote, &q.sig[..], other.ak_public(), &n0).unwrap_err(), VerifyError::WrongKey);
         assert_eq!(a.stats().verified, 1);
     }

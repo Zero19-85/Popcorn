@@ -52,9 +52,8 @@ struct Stats {
 }
 
 fn frame() -> mem::PhysFrame {
-    let f = cherub_mm::frames().and_then(|a| a.alloc(PageSize::Size4K)).expect("selftest: out of frames");
-    f.zero();
-    f
+    // Claimed frames are zero (`mem::claim`).
+    cherub_mm::frames().and_then(|a| a.alloc(PageSize::Size4K)).expect("selftest: out of frames")
 }
 
 /// A process with the test program at `CODE_VA` (r-x) and a stack (rw-).
@@ -354,6 +353,37 @@ pub fn user() {
             e
         }),
         Err(paging::MapError::NotCanonical)
+    );
+    // The top user page is reserved (Linux's TASK_SIZE_MAX): nothing ends on
+    // the canonical boundary, so no SYSCALL can return RCX = user_limit().
+    let top = paging::user_top();
+    assert_eq!(top, paging::user_limit() - 4096);
+    assert_eq!(
+        space.map_user_frame(top, frame(), UserAccess::ReadExecute).map_err(|(e, f)| {
+            cherub_mm::frames().expect("frames").free(f);
+            e
+        }),
+        Err(paging::MapError::Reserved),
+        "selftest: the top user page was mapped"
+    );
+    space.map_user_frame(top - 4096, frame(), UserAccess::ReadOnly).expect("selftest: the page below the top");
+    let below = space.unmap_user(top - 4096).expect("selftest: unmap below the top").expect("frame");
+    cherub_mm::frames().expect("frames").free(below);
+    // RIP = user_limit() is what a SYSCALL ending there would leave: refused,
+    // never entered, never SYSRET.
+    let mut bad = UserContext::new(paging::user_limit(), STACK_TOP);
+    assert_eq!(user::run(&mut bad, &space), Exit::Refused(Refusal::BadRip));
+    let mut bad = UserContext::new(paging::user_limit() - 2, STACK_TOP);
+    assert!(
+        matches!(user::run(&mut bad, &space), Exit::Fault { vector: 14, cr2, .. } if cr2 == paging::user_limit() - 2),
+        "selftest: a fetch from the reserved top page must fault"
+    );
+    kprintln!(
+        "selftest: top user page {:#x}..{:#x} reserved: map refused, RIP {:#x} refused, a fetch at {:#x} faults",
+        top,
+        paging::user_limit(),
+        paging::user_limit(),
+        paging::user_limit() - 2
     );
 
     // ---- Teardown frees every user page and table ----
