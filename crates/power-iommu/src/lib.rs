@@ -364,6 +364,7 @@ mod tests {
             ecap: 0,
             enforcing,
             interrupt_remap: false,
+            queued_invalidation: false,
             error: (!enforcing).then_some(IommuError::Timeout),
         }
     }

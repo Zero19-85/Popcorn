@@ -100,6 +100,9 @@ pub enum IommuError {
     /// The interrupt source has no entry in a remapping table (MSI-X
     /// entries beyond the table's 511th).
     BadIrqIndex,
+    /// The unit refused a queued invalidation descriptor or reported an
+    /// invalidation error (VT-d IQE / ICE / ITE).
+    InvalidationFailed,
 }
 
 /// One remapping unit as the frame sees it.
@@ -124,6 +127,9 @@ pub struct UnitInfo {
     pub enforcing: bool,
     /// Interrupts are remapped (AMD-Vi: every other device's aborted).
     pub interrupt_remap: bool,
+    /// VT-d invalidation goes through the invalidation queue (QI); false on
+    /// AMD-Vi (its command buffer) and on a VT-d unit without QI.
+    pub queued_invalidation: bool,
     /// Why enabling failed, if it did.
     pub error: Option<IommuError>,
 }
@@ -213,6 +219,7 @@ fn unit(kind: Kind, base: u64, segment: u16, covers_all: bool) -> UnitInfo {
         ecap: 0,
         enforcing: false,
         interrupt_remap: false,
+        queued_invalidation: false,
         error: None,
     }
 }
@@ -391,6 +398,7 @@ pub fn enable() -> Result<Vec<UnitInfo>, IommuError> {
                     slot.info.ecap = u.ecap();
                     slot.info.cap = cap;
                     flush |= !u.coherent();
+                    slot.info.queued_invalidation = u.queued();
                     // SAGAW bit 1 = 39-bit (3-level), bit 2 = 48-bit (4-level).
                     if (cap >> 8) & 0b10 == 0 {
                         levels = 4;
@@ -571,6 +579,22 @@ pub fn remap_stats() -> RemapStats {
             out.tables += c.tables;
             out.entries += c.entries;
             out.invalidations += c.invalidations;
+        }
+    }
+    out
+}
+
+/// VT-d queued invalidation: (units with QI on, wait descriptors completed
+/// on them since boot).
+pub fn queued_invalidations() -> (usize, u64) {
+    let st = STATE.lock();
+    let mut out = (0, 0);
+    for slot in &st.units {
+        if let Some(Engine::Vtd(u)) = &slot.engine
+            && u.queued()
+        {
+            out.0 += 1;
+            out.1 += u.queued_waits();
         }
     }
     out
@@ -1180,6 +1204,27 @@ mod tests {
         assert_eq!(IrqSource::Msix(0).index(), Ok(1));
         assert_eq!(IrqSource::Msix(510).index(), Ok(511));
         assert_eq!(IrqSource::Msix(511).index(), Err(IommuError::BadIrqIndex));
+    }
+
+    #[test]
+    fn queued_invalidation_descriptors() {
+        // Context-cache invalidate: type 1, global granularity (G = 01 at 5:4).
+        assert_eq!(vtd::desc_context_global(), [0x11, 0]);
+        // IOTLB invalidate: type 2, global, DW bit 6, DR bit 7 (Linux's
+        // QI_IOTLB_DW / QI_IOTLB_DR), address / AM unused.
+        assert_eq!(vtd::desc_iotlb_global(false, false), [0x12, 0]);
+        assert_eq!(vtd::desc_iotlb_global(true, false), [0x52, 0]);
+        assert_eq!(vtd::desc_iotlb_global(false, true), [0x92, 0]);
+        assert_eq!(vtd::desc_iotlb_global(true, true), [0xd2, 0]);
+        // Invalidation wait: type 5, SW (bit 5), FN (bit 6), status data in
+        // 63:32, status address dword-aligned in the high quadword.
+        assert_eq!(vtd::desc_wait(0x1234_5000, 7), [0x0000_0007_0000_0065, 0x1234_5000]);
+        assert_eq!(vtd::desc_wait(0x0000_1003, u32::MAX), [0xffff_ffff_0000_0065, 0x1000]);
+        // Every descriptor of the queue is legacy 128-bit: the type field's
+        // high bits (11:9) stay zero.
+        for d in [vtd::desc_context_global(), vtd::desc_iotlb_global(true, true), vtd::desc_wait(0x1000, 1)] {
+            assert_eq!(d[0] & 0xe00, 0);
+        }
     }
 
     #[test]

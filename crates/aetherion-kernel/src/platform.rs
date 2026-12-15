@@ -382,11 +382,12 @@ pub fn init_iommu() {
                 Some(e) => alloc::format!(" ({:?})", e),
                 None if u.kind == seraph_frame::iommu::Kind::IntelVtd => {
                     alloc::format!(
-                        ", ver {}.{}, cap {:#x}, ecap {:#x}",
+                        ", ver {}.{}, cap {:#x}, ecap {:#x}, {} invalidation",
                         (u.version >> 4) & 0xf,
                         u.version & 0xf,
                         u.cap,
-                        u.ecap
+                        u.ecap,
+                        if u.queued_invalidation { "queued" } else { "register" }
                     )
                 }
                 None if u.interrupt_remap => alloc::format!(

@@ -217,7 +217,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   invalidation (every IOVA checked first; unmap clears every entry, invalidates once, and only
   then drops the handles, all of them kept if the invalidation fails). `DmaSpace::map_shared` /
   `unmap_shared` use them: per-page invalidation made a 1 MiB window cost 256 invalidations.
-  **Interrupt remapping (AMD-Vi; VT-d not yet):** on when the unit's IVRS IVHD lists an I/O APIC
+  **VT-d invalidation is queued (QI)** whenever ECAP.QI is set: a firmware-left queue is drained
+  and switched off, then one 4 KiB queue (256 legacy 128-bit descriptors, IQA.QS = 0) and a status
+  page; every request (context-cache + IOTLB, global, DW/DR only where CAP.DWD/DRD) is followed by
+  an invalidation wait (status write + fence) and returns only after the unit wrote that request's
+  sequence number. A refused descriptor (IQE) is overwritten with the wait so the queue drains,
+  and the request fails (`InvalidationFailed`: callers keep, never release, the frames). Only a
+  unit without QI uses the CCMD / IOTLB registers (never both). The boot line says `queued` or
+  `register invalidation`; `iommu::queued_invalidations()` counts completed waits.
+  **Interrupt remapping (AMD-Vi; VT-d is v4.2, on top of QI):** on when the unit's IVRS IVHD lists an I/O APIC
   (special entry 0x48, variety 1: Linux's test; QEMU emits one only with `intremap=on`, and a
   DTE with IV set on a QEMU unit without it blocks every MSI). Then every DTE's interrupt
   quadword starts as **abort** (IV, IntCtl 00; INIT/EINT/NMI/LINT0/LINT1 pass bits clear), so a
@@ -623,7 +631,7 @@ crates/seraph-frame     unsafe TCB: Limine requests (+ the boot medium's GPT GUI
                         GDT/TSS/IST + GS (smp, AP entry, cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, local APIC
                         (x2APIC or the xAPIC MMIO fallback: timer, IPIs), I/O APIC masking, PM timer,
                         ACPI table walker (+ the DSDT), MMIO claims (+ the frame-internal xAPIC page claim),
-                        PCI ECAM + MSI/MSI-X/BAR mapping + ASPM off, IOMMU engine (VT-d, AMD-Vi, IVRS DMA aliases, AMD-Vi interrupt remapping), guard-paged
+                        PCI ECAM + MSI/MSI-X/BAR mapping + ASPM off, IOMMU engine (VT-d + queued invalidation, AMD-Vi, IVRS DMA aliases, AMD-Vi interrupt remapping), guard-paged
                         stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
                         context switch (task), Ring 3 entry/exit + SYSCALL/SYSRET (user), shared
                         memory (shm), machine power (power: reset register / 0xCF9 / 8042 / triple
@@ -1041,7 +1049,8 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), xapic (-smp 4 with
                                # -cpu ...,-x2apic: xAPIC MMIO page claimed, xAPIC timer on every CPU, IPIs +
-                               # TLB shootdowns 3 runs with zero leaks, no ICR timeouts), iommu (intel-iommu + edu),
+                               # TLB shootdowns 3 runs with zero leaks, no ICR timeouts), iommu (intel-iommu + edu;
+                               # VT-d must run on queued invalidation, waits completed in the run),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), irq-remap-amd (amd-iommu
                                # intremap=on + edu with a 64-bit DMA mask: 5 forged MSIs (fixed, lowest
                                # priority, NMI, INIT, ExtINT) DMA'd to 0xfee0x000 aborted, no CPU

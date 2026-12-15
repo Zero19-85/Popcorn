@@ -396,6 +396,11 @@ pub fn iommu() {
 
     pci::set_bus_master(edu, true).expect("selftest: bus master behind an enforcing IOMMU");
     let _ = iommu::drain_faults();
+    // Every VT-d unit QEMU emulates offers QI: none may fall back to
+    // register invalidation.
+    let vtd = iommu::units().iter().filter(|u| u.kind == iommu::Kind::IntelVtd).count();
+    let (qi_units, qi_waits0) = iommu::queued_invalidations();
+    assert_eq!(qi_units, vtd, "selftest: a VT-d unit without queued invalidation");
 
     // 1. Default deny: unattached device, physical address of owned RAM.
     let victim = low_frame();
@@ -487,6 +492,19 @@ pub fn iommu() {
     pci::set_bus_master(edu, false).expect("selftest: bus master off");
     let total = iommu::faults_seen();
     kprintln!("selftest: {} DMA faults decoded in total", total);
+    if vtd > 0 {
+        let (_, qi_waits) = iommu::queued_invalidations();
+        // Attach, unmap and detach above each invalidated.
+        assert!(qi_waits > qi_waits0, "selftest: no queued invalidation completed during the run");
+        kprintln!(
+            "selftest: iommu invalidation: queued (VT-d QI) on {} unit(s), {} wait descriptor(s) completed in this run, {} since boot",
+            vtd,
+            qi_waits - qi_waits0,
+            qi_waits
+        );
+    } else {
+        kprintln!("selftest: iommu invalidation: AMD-Vi command buffer");
+    }
     kprintln!("selftest: iommu OK");
 }
 

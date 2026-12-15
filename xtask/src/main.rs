@@ -967,6 +967,7 @@ const IOMMU_EXPECT: &[&str] = &[
     "detached: DMA to IOVA",
     "edu MSI vector",
     "e1000e 0000:00:02.0 MSI-X entry 0",
+    "selftest: iommu invalidation: ",
     "selftest: iommu OK",
     // The inventory reports the blocked DMA of the run (none IVMD-covered:
     // QEMU's IVRS declares no IVMD).
