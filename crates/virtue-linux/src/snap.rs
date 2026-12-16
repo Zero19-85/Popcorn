@@ -139,7 +139,7 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
     })
 }
 
-const STATE_VERSION: u8 = 2;
+const STATE_VERSION: u8 = 3;
 const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
 const MAX_FD: i32 = 1 << 16;
 
@@ -156,6 +156,10 @@ struct ProcImage {
     brk_start: u64,
     brk: u64,
     actions: Vec<(i32, SigAction)>,
+    /// `PR_SET_MDWE` flags.
+    mdwe: u8,
+    /// `membarrier` registrations.
+    membarrier: u32,
     /// Native Win32 state ([`crate::win32`]): imports, allocations, handles.
     win32: Option<Vec<u8>>,
 }
@@ -184,6 +188,8 @@ impl ProcImage {
                 w.u64(v);
             }
         }
+        w.u8(self.mdwe);
+        w.u32(self.membarrier);
         match &self.win32 {
             Some(b) => {
                 w.u8(1);
@@ -223,6 +229,8 @@ impl ProcImage {
             last = signo;
             actions.push((signo, a));
         }
+        let mdwe = r.u8().map_err(bad)?;
+        let membarrier = r.u32().map_err(bad)?;
         let win32 = match r.u8().map_err(bad)? {
             0 => None,
             1 => Some(r.bytes(1 << 22).map_err(bad)?),
@@ -234,11 +242,27 @@ impl ProcImage {
             && umask & !0o777 == 0
             && cwd.starts_with('/')
             && brk_start <= brk
-            && brk <= USER_TOP;
+            && brk <= USER_TOP
+            && crate::syscalls::mdwe::set(0, [0, u64::from(mdwe), 0, 0, 0, 0]).is_ok_and(|m| m == mdwe)
+            && membarrier & !crate::syscalls::membarrier::REGISTERABLE == 0;
         if !ok {
             return Err(EINVAL);
         }
-        Ok(Self { rights, comm, exe, cmdline, cwd, umask, exe_digest, brk_start, brk, actions, win32 })
+        Ok(Self {
+            rights,
+            comm,
+            exe,
+            cmdline,
+            cwd,
+            umask,
+            exe_digest,
+            brk_start,
+            brk,
+            actions,
+            mdwe,
+            membarrier,
+            win32,
+        })
     }
 }
 
@@ -516,6 +540,8 @@ impl<S: UserSpace> Linux<S> {
             brk_start: mm.brk_start,
             brk: mm.brk,
             actions: p.actions.iter().collect(),
+            mdwe: p.mdwe,
+            membarrier: p.membarrier,
             win32,
         }
         .encode();
@@ -707,6 +733,8 @@ impl<S: UserSpace> Linux<S> {
         p.cmdline = inst.proc.cmdline;
         p.exe_digest = inst.proc.exe_digest;
         p.actions = inst.proc.actions.into_iter().collect();
+        p.mdwe = inst.proc.mdwe;
+        p.membarrier = inst.proc.membarrier;
         p.frozen = false;
         let agent = p.agent;
         self.put_mm(old_mm);
@@ -808,6 +836,8 @@ impl<S: UserSpace> Linux<S> {
             pgid: pid,
             ctty: crate::tty::Ctty::Console,
             execed: false,
+            mdwe: inst.proc.mdwe,
+            membarrier: inst.proc.membarrier,
             frozen: false,
             win32: None,
         };

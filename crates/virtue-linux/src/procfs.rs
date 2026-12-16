@@ -70,6 +70,7 @@ pub(crate) fn open<S: UserSpace, H: Host<Space = S>>(
             .map(|n| Dirent { ino: ino(&format!("/proc/{n}")), kind: Kind::File, name: (*n).into() })
             .collect();
         entries.push(Dirent { ino: ino("/proc/self"), kind: Kind::Link, name: "self".into() });
+        entries.push(Dirent { ino: ino("/proc/sys"), kind: Kind::Dir, name: "sys".into() });
         for &pid in l.procs.keys() {
             entries.push(Dirent { ino: ino(&format!("/proc/{pid}")), kind: Kind::Dir, name: pid.to_string() });
         }
@@ -78,7 +79,16 @@ pub(crate) fn open<S: UserSpace, H: Host<Space = S>>(
     if let Some((pid, tail)) = pid_path(l, me, rest) {
         return open_pid(l, host, pid, &tail);
     }
+    // `/proc/sys`: only `vm/mmap_min_addr`, which programs read to learn
+    // that the lowest pages can never be mapped (Bun's compiled code relies
+    // on it for its null checks).
+    match rest {
+        "sys" => return Ok(dir("/proc/sys", &[("vm", Kind::Dir)])),
+        "sys/vm" => return Ok(dir("/proc/sys/vm", &[("mmap_min_addr", Kind::File)])),
+        _ => {}
+    }
     let text = match rest {
+        "sys/vm/mmap_min_addr" => format!("{}\n", crate::elf::USER_BOTTOM),
         "meminfo" => format!(
             "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\nCached:                0 kB\n",
             sys.mem_total / 1024,

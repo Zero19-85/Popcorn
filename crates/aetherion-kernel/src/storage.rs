@@ -589,7 +589,10 @@ fn mount_disk(mut disk: RootDisk) -> Result<AetherionFs<RootDisk>, FsError> {
     let Some(uuid) = superblock_uuid(&mut disk) else {
         return Err(FsError::NotFormatted);
     };
-    AetherionFs::mount(disk, *volume_key(uuid))
+    let mut fs = AetherionFs::mount(disk, *volume_key(uuid))?;
+    // Modification times are wall-clock (CMOS RTC at boot + TSC).
+    fs.set_clock(crate::platform::realtime_ns);
+    Ok(fs)
 }
 
 /// UUID of the newest valid superblock, if any.

@@ -272,6 +272,42 @@ fn faults() {
     kprintln!("selftest: faults third run left every count as the second: zero leaks");
 }
 
+/// The v4.2.0 system calls from Ring 3: `nt-test abi` three times
+/// (`madvise`/`msync`/`mincore` over holes and the null page,
+/// `mmap_min_addr`, `preadv2`/`pwritev2`, `utimensat` mtimes, `membarrier`
+/// barriers on every CPU, `close_range`, `epoll_pwait2`,
+/// `sendmmsg`/`recvmmsg`, MDWE), told the memory map's usable RAM, which
+/// `/proc/meminfo`'s `MemTotal` must equal. Run 3 must leave every count as
+/// run 2 did.
+fn abi() {
+    let usable = seraph_frame::boot::info().map_or(0, |b| cherub_mm::MemoryStats::from_map(b.memory_map()).ram_total());
+    let kib = alloc::format!("{}", usable / 1024);
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let barriers = seraph_frame::smp::barriers_issued();
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "abi", &kib], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn nt-test abi");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test abi run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: abi residue");
+        assert_eq!(snap.epolls, 0, "selftest: abi left an epoll watch");
+        let barriers = seraph_frame::smp::barriers_issued() - barriers;
+        assert!(barriers >= 65, "selftest: abi run {run}: {barriers} membarrier barriers across CPUs");
+        kprintln!(
+            "selftest: abi run {run}: nt-test abi exit 0, MemTotal {kib} kB = usable RAM, {barriers} membarrier barriers acknowledged by every CPU"
+        );
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: abi resources leaked between runs");
+    kprintln!("selftest: abi third run left every count as the second: zero leaks");
+}
+
 /// A real musl dynamic program: `/bin/musl-dyn` (a std program linked
 /// against musl's `libc.so`) three times. The kernel maps it and its
 /// `PT_INTERP`, the real ld-musl (`/lib/ld-musl-x86_64.so.1`), which
@@ -403,6 +439,7 @@ pub fn run() {
     cputime();
     scope();
     faults();
+    abi();
     musl_dynamic();
     big();
     kprintln!("selftest: linux OK");

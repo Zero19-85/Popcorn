@@ -48,6 +48,11 @@
 //! * `nt-test faults [nested|top]`: synchronous fault signals caught by
 //!   handlers that read si_code, si_addr and REG_TRAPNO/ERR/CR2; the
 //!   reserved top user page and a return to `2^47`.
+//! * `nt-test abi [MEMTOTAL_KIB]`: the system calls v4.2.0 added
+//!   (`madvise`/`msync`/`mincore` over holes, `mmap_min_addr`,
+//!   `preadv2`/`pwritev2`, `utimensat`, `membarrier`, `close_range`,
+//!   `epoll_pwait2`, `sendmmsg`/`recvmmsg`, MDWE) with Linux's results
+//!   (`abi.rs`, safe).
 //! * `ntbig big` (built with the `big` feature, `/bin/ntbig`): a 128 MiB
 //!   program paged in on demand (`big.rs`, safe).
 //!
@@ -80,7 +85,8 @@ macro_rules! check {
 
 type R = Result<(), ()>;
 
-// After `check!`, which it uses.
+// After `check!`, which they use.
+mod abi;
 #[cfg(feature = "big")]
 mod big;
 
@@ -99,6 +105,7 @@ fn main() -> ExitCode {
         Some("net") if args.get(2).is_some_and(|a| a == "ro") => net::read_only(),
         Some("net") => net::run(),
         Some("scope") => scope::run(),
+        Some("abi") => abi::run(args.get(2).and_then(|a| a.parse().ok())),
         Some("faults") if args.get(2).is_some_and(|a| a == "nested") => faults_nested(),
         Some("faults") if args.get(2).is_some_and(|a| a == "top") => faults_top(),
         Some("faults") => faults(),

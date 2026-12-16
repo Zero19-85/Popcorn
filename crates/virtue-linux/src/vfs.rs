@@ -267,7 +267,8 @@ pub struct StatBuf {
     pub rdev: u64,
     /// Size.
     pub size: u64,
-    /// Modification time (seconds).
+    /// Modification time, nanoseconds since the Unix epoch (also reported
+    /// as the access and change times).
     pub mtime: u64,
 }
 
@@ -287,6 +288,13 @@ impl StatBuf {
         self
     }
 
+    /// The same with modification time `ns` (Unix nanoseconds; AetherionFS
+    /// keeps it per inode, 0 when never known).
+    pub fn with_mtime(mut self, ns: u64) -> Self {
+        self.mtime = ns;
+        self
+    }
+
     /// The x86-64 `struct stat` (144 bytes).
     pub fn encode(&self) -> [u8; 144] {
         let mut b = [0u8; 144];
@@ -299,8 +307,10 @@ impl StatBuf {
         put(&mut b, 48, self.size);
         put(&mut b, 56, 4096); // blksize
         put(&mut b, 64, self.size.div_ceil(512)); // blocks
+        // st_atim, st_mtim, st_ctim: { tv_sec, tv_nsec }.
         for o in [72, 88, 104] {
-            put(&mut b, o, self.mtime);
+            put(&mut b, o, self.mtime / 1_000_000_000);
+            put(&mut b, o + 8, self.mtime % 1_000_000_000);
         }
         b
     }

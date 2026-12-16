@@ -1017,3 +1017,278 @@ pub fn exit_now(code: i32) -> ! {
     raw(nr::EXIT_GROUP, [code as u64, 0, 0, 0, 0, 0]);
     unreachable!("exit_group returned")
 }
+
+// ---------------------------------------------------------------------------
+// `nt-test abi`: the v4.2.0 M1 calls, probed raw (`abi.rs` decides what is
+// right). Every wrapper is sound for any argument: memory the kernel may
+// change or drop is an [`Anon`] region no Rust reference ever points into,
+// buffers are Rust slices, and nothing closes a descriptor it does not own.
+// ---------------------------------------------------------------------------
+
+mod abi_nr {
+    pub const MSYNC: u64 = 26;
+    pub const MINCORE: u64 = 27;
+    pub const MADVISE: u64 = 28;
+    pub const UTIMENSAT: u64 = 280;
+    pub const EVENTFD2: u64 = 290;
+    pub const EPOLL_CREATE1: u64 = 291;
+    pub const EPOLL_CTL: u64 = 233;
+    pub const RECVMMSG: u64 = 299;
+    pub const SENDMMSG: u64 = 307;
+    pub const MEMBARRIER: u64 = 324;
+    pub const PREADV2: u64 = 327;
+    pub const PWRITEV2: u64 = 328;
+    pub const CLOSE_RANGE: u64 = 436;
+    pub const EPOLL_PWAIT2: u64 = 441;
+}
+
+/// Private anonymous memory that Rust code never reads or writes through a
+/// reference (only its address is handed out), so `madvise`, `mprotect`
+/// and partial unmapping by the kernel can never invalidate one. Unmapped
+/// on drop.
+pub struct Anon {
+    addr: u64,
+    len: u64,
+}
+
+impl Anon {
+    /// `pages` fresh read-write pages.
+    pub fn new(pages: u64) -> Result<Self, Errno> {
+        const MAP_PRIVATE_ANON: u64 = 0x22;
+        let len = pages.checked_mul(4096).filter(|&l| l != 0).ok_or(EINVAL)?;
+        let addr = ret(raw(nr::MMAP, [0, len, PROT_RW, MAP_PRIVATE_ANON, u64::MAX, 0]))?;
+        Ok(Self { addr, len })
+    }
+
+    /// `[addr + off, + len)` if it lies inside the region.
+    fn span(&self, off: u64, len: u64) -> Result<(u64, u64), Errno> {
+        match off.checked_add(len) {
+            Some(end) if end <= self.len => Ok((self.addr + off, len)),
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// Unmap page `page` of the region, leaving a hole.
+    pub fn punch(&self, page: u64) -> Result<(), Errno> {
+        let (a, l) = self.span(page * 4096, 4096)?;
+        ret(raw(nr::MUNMAP, [a, l, 0, 0, 0, 0])).map(|_| ())
+    }
+
+    /// `madvise` over part of the region (any advice: nothing here is
+    /// referenced, so even `MADV_DONTNEED` is harmless).
+    pub fn madvise(&self, off: u64, len: u64, advice: u64) -> Result<u64, Errno> {
+        let (a, l) = self.span(off, len)?;
+        ret(raw(abi_nr::MADVISE, [a, l, advice, 0, 0, 0]))
+    }
+
+    /// `msync` over part of the region (`MS_ASYNC` 1 / `MS_SYNC` 4).
+    pub fn msync(&self, off: u64, len: u64, flags: u64) -> Result<u64, Errno> {
+        let (a, l) = self.span(off, len)?;
+        ret(raw(abi_nr::MSYNC, [a, l, flags, 0, 0, 0]))
+    }
+
+    /// `mincore` over part of the region into `vec` (one byte per page,
+    /// checked to fit).
+    pub fn mincore(&self, off: u64, len: u64, vec: &mut [u8]) -> Result<u64, Errno> {
+        let (a, l) = self.span(off, len)?;
+        if (vec.len() as u64) < l.div_ceil(4096) {
+            return Err(EINVAL);
+        }
+        ret(raw(abi_nr::MINCORE, [a, l, vec.as_mut_ptr() as u64, 0, 0, 0]))
+    }
+
+    /// `mprotect` the whole region to `prot` (it is never executed, read or
+    /// written through Rust, whatever `prot` allows).
+    pub fn mprotect(&self, prot: u64) -> Result<u64, Errno> {
+        ret(raw(nr::MPROTECT, [self.addr, self.len, prot, 0, 0, 0]))
+    }
+
+    /// Make the page at `off` resident without a Rust reference into it:
+    /// `read(2)` one byte of `src` there (the kernel writes it).
+    pub fn fill_from(&self, src: &impl AsRawFd, off: u64) -> Result<u64, Errno> {
+        const READ: u64 = 0;
+        let (a, l) = self.span(off, 1)?;
+        ret(raw(READ, [src.as_raw_fd() as u64, a, l, 0, 0, 0]))
+    }
+}
+
+impl Drop for Anon {
+    fn drop(&mut self) {
+        let _ = raw(nr::MUNMAP, [self.addr, self.len, 0, 0, 0, 0]);
+    }
+}
+
+/// `madvise` / `msync` / `mincore` at the null page, which is never mapped
+/// (`mmap_min_addr`): `which` 0 = madvise(MADV_NORMAL), 1 = msync(MS_ASYNC),
+/// 2 = mincore (into a one-byte vector).
+pub fn null_page(which: u32) -> Result<u64, Errno> {
+    let mut v = [0u8; 1];
+    match which {
+        0 => ret(raw(abi_nr::MADVISE, [0, 4096, 0, 0, 0, 0])),
+        1 => ret(raw(abi_nr::MSYNC, [0, 4096, 1, 0, 0, 0])),
+        _ => ret(raw(abi_nr::MINCORE, [0, 4096, v.as_mut_ptr() as u64, 0, 0, 0])),
+    }
+}
+
+/// `mmap(addr, 4096, rw-, MAP_PRIVATE | MAP_ANONYMOUS | fixed)` below
+/// `mmap_min_addr` (`addr` < 65536, nothing of the program lives there);
+/// `noreplace`: `MAP_FIXED_NOREPLACE`, else `MAP_FIXED`. A mapping that was
+/// made is unmapped at once.
+pub fn mmap_low(addr: u64, noreplace: bool) -> Result<u64, Errno> {
+    if addr >= 65536 {
+        return Err(EINVAL);
+    }
+    let fixed = if noreplace { 0x10_0000 } else { 0x10 };
+    let va = ret(raw(nr::MMAP, [addr, 4096, PROT_RW, 0x22 | fixed, u64::MAX, 0]))?;
+    let _ = raw(nr::MUNMAP, [va, 4096, 0, 0, 0, 0]);
+    Ok(va)
+}
+
+/// `mmap(hint, 4096, rw-, MAP_PRIVATE | MAP_ANONYMOUS)`: where a hint lands
+/// (unmapped at once).
+pub fn mmap_hint(hint: u64) -> Result<u64, Errno> {
+    let va = ret(raw(nr::MMAP, [hint, 4096, PROT_RW, 0x22, u64::MAX, 0]))?;
+    let _ = raw(nr::MUNMAP, [va, 4096, 0, 0, 0, 0]);
+    Ok(va)
+}
+
+/// `pwritev2(fd, bufs, off, flags)`: the kernel only reads the slices.
+pub fn pwritev2(fd: &impl AsRawFd, bufs: &[&[u8]], off: i64, flags: u64) -> Result<u64, Errno> {
+    let iov: Vec<[u64; 2]> = bufs.iter().map(|b| [b.as_ptr() as u64, b.len() as u64]).collect();
+    let a = [fd.as_raw_fd() as u64, iov.as_ptr() as u64, iov.len() as u64, off as u64, 0, flags];
+    ret(raw(abi_nr::PWRITEV2, a))
+}
+
+/// `preadv2(fd, [buf], off, flags)`: the kernel writes at most `buf.len()`.
+pub fn preadv2(fd: &impl AsRawFd, buf: &mut [u8], off: i64, flags: u64) -> Result<u64, Errno> {
+    let iov = [[buf.as_mut_ptr() as u64, buf.len() as u64]];
+    let a = [fd.as_raw_fd() as u64, iov.as_ptr() as u64, 1, off as u64, 0, flags];
+    ret(raw(abi_nr::PREADV2, a))
+}
+
+/// `prctl(PR_SET_MDWE, bits, 0, 0, 0)`.
+pub fn mdwe_set(bits: u64) -> Result<u64, Errno> {
+    ret(raw(nr::PRCTL, [65, bits, 0, 0, 0, 0]))
+}
+
+/// `prctl(PR_GET_MDWE, 0, 0, 0, 0)`.
+pub fn mdwe_get() -> Result<u64, Errno> {
+    ret(raw(nr::PRCTL, [66, 0, 0, 0, 0, 0]))
+}
+
+/// `membarrier(cmd, flags, 0)`.
+pub fn membarrier(cmd: u64, flags: u64) -> Result<u64, Errno> {
+    ret(raw(abi_nr::MEMBARRIER, [cmd, flags, 0, 0, 0, 0]))
+}
+
+/// `close_range(first, last, CLOSE_RANGE_CLOEXEC | extra)`: with
+/// `CLOEXEC` set the call never closes anything (only marks), whatever
+/// `extra` holds.
+pub fn close_range_cloexec(first: u32, last: u32, extra: u64) -> Result<u64, Errno> {
+    const CLOEXEC: u64 = 4;
+    ret(raw(abi_nr::CLOSE_RANGE, [u64::from(first), u64::from(last), CLOEXEC | extra, 0, 0, 0]))
+}
+
+/// `close_range(first, last, 0)` over descriptors this program owns: `fds`
+/// must be exactly the numbers `first..=last` (every one of them, so nothing
+/// else is closed); they are consumed.
+pub fn close_range_owned(fds: Vec<OwnedFd>) -> Result<u64, Errno> {
+    use std::os::fd::IntoRawFd;
+    let mut raw_fds: Vec<i32> = fds.iter().map(AsRawFd::as_raw_fd).collect();
+    raw_fds.sort_unstable();
+    let (Some(&first), Some(&last)) = (raw_fds.first(), raw_fds.last()) else { return Err(EINVAL) };
+    if raw_fds.windows(2).any(|w| w[1] != w[0] + 1) {
+        return Err(EINVAL);
+    }
+    for fd in fds {
+        let _ = fd.into_raw_fd(); // closed by the call below
+    }
+    ret(raw(abi_nr::CLOSE_RANGE, [first as u64, last as u64, 0, 0, 0, 0]))
+}
+
+/// `utimensat(dirfd, path, times, flags)`: `times` are `[atime, mtime]` as
+/// `(sec, nsec)` (`None`: a null pointer); the kernel only reads them and
+/// the path.
+pub fn utimensat(
+    dirfd: i32,
+    path: Option<&std::ffi::CStr>,
+    times: Option<[(i64, i64); 2]>,
+    flags: u64,
+) -> Result<u64, Errno> {
+    let ts = times.map(|t| [t[0].0, t[0].1, t[1].0, t[1].1]);
+    let tp = ts.as_ref().map_or(0, |t| t.as_ptr() as u64);
+    let pp = path.map_or(0, |p| p.as_ptr() as u64);
+    ret(raw(abi_nr::UTIMENSAT, [dirfd as i64 as u64, pp, tp, flags, 0, 0]))
+}
+
+/// `eventfd2(0, EFD_CLOEXEC)`.
+pub fn eventfd() -> Result<OwnedFd, Errno> {
+    ret(raw(abi_nr::EVENTFD2, [0, 0o2_000_000, 0, 0, 0, 0])).map(adopt)
+}
+
+/// `epoll_create1(EPOLL_CLOEXEC)`.
+pub fn epoll_create() -> Result<OwnedFd, Errno> {
+    ret(raw(abi_nr::EPOLL_CREATE1, [0o2_000_000, 0, 0, 0, 0, 0])).map(adopt)
+}
+
+/// `epoll_ctl(ep, EPOLL_CTL_ADD, fd, { events, data })`.
+pub fn epoll_add(ep: &impl AsRawFd, fd: &impl AsRawFd, events: u32, data: u64) -> Result<u64, Errno> {
+    let mut ev = [0u8; 12];
+    ev[..4].copy_from_slice(&events.to_le_bytes());
+    ev[4..].copy_from_slice(&data.to_le_bytes());
+    ret(raw(abi_nr::EPOLL_CTL, [ep.as_raw_fd() as u64, 1, fd.as_raw_fd() as u64, ev.as_ptr() as u64, 0, 0]))
+}
+
+/// `epoll_pwait2(ep, events, max, timeout, NULL, 8)`: `(events, data)` of
+/// what was ready; `timeout` `None` is a null pointer (wait forever).
+pub fn epoll_pwait2(ep: &impl AsRawFd, max: usize, timeout: Option<(i64, i64)>) -> Result<Vec<(u32, u64)>, Errno> {
+    let mut out = vec![0u8; 12 * max.max(1)];
+    let ts = timeout.map(|(s, n)| [s, n]);
+    let tp = ts.as_ref().map_or(0, |t| t.as_ptr() as u64);
+    let n = ret(raw(abi_nr::EPOLL_PWAIT2, [ep.as_raw_fd() as u64, out.as_mut_ptr() as u64, max as u64, tp, 0, 8]))?;
+    let n = (n as usize).min(max);
+    Ok(out[..12 * n]
+        .chunks(12)
+        .map(|e| (u32::from_le_bytes(e[..4].try_into().unwrap()), u64::from_le_bytes(e[4..].try_into().unwrap())))
+        .collect())
+}
+
+/// `struct mmsghdr` array for `msgs` iovecs (pointers into the caller's
+/// buffers, kept alive by the caller for the call).
+fn mmsghdrs(iov: &[[u64; 2]]) -> Vec<[u64; 8]> {
+    iov.iter()
+        .map(|v| {
+            let mut h = [0u64; 8];
+            h[2] = v as *const [u64; 2] as u64; // msg_iov
+            h[3] = 1; // msg_iovlen
+            h
+        })
+        .collect()
+}
+
+/// `sendmmsg(fd, msgs, flags)`: each message one datagram; the kernel only
+/// reads the payloads. The `msg_len`s of the messages sent.
+pub fn sendmmsg(fd: &impl AsRawFd, msgs: &[&[u8]], flags: u64) -> Result<Vec<u32>, Errno> {
+    let iov: Vec<[u64; 2]> = msgs.iter().map(|m| [m.as_ptr() as u64, m.len() as u64]).collect();
+    let mut hdrs = mmsghdrs(&iov);
+    let n =
+        ret(raw(abi_nr::SENDMMSG, [fd.as_raw_fd() as u64, hdrs.as_mut_ptr() as u64, hdrs.len() as u64, flags, 0, 0]))?;
+    Ok(hdrs.iter().take((n as usize).min(hdrs.len())).map(|h| h[7] as u32).collect())
+}
+
+/// `recvmmsg(fd, bufs, flags, timeout)`: one datagram into each buffer
+/// (the kernel writes at most each buffer's length). The `msg_len`s.
+pub fn recvmmsg(
+    fd: &impl AsRawFd,
+    bufs: &mut [Vec<u8>],
+    flags: u64,
+    timeout: Option<(i64, i64)>,
+) -> Result<Vec<u32>, Errno> {
+    let iov: Vec<[u64; 2]> = bufs.iter_mut().map(|b| [b.as_mut_ptr() as u64, b.len() as u64]).collect();
+    let mut hdrs = mmsghdrs(&iov);
+    let ts = timeout.map(|(s, n)| [s, n]);
+    let tp = ts.as_ref().map_or(0, |t| t.as_ptr() as u64);
+    let n =
+        ret(raw(abi_nr::RECVMMSG, [fd.as_raw_fd() as u64, hdrs.as_mut_ptr() as u64, hdrs.len() as u64, flags, tp, 0]))?;
+    Ok(hdrs.iter().take((n as usize).min(hdrs.len())).map(|h| h[7] as u32).collect())
+}

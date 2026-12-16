@@ -115,6 +115,45 @@ impl<S: UserSpace> Linux<S> {
         Ok(())
     }
 
+    /// `close_range(first, last, flags)`: close (or, with
+    /// `CLOSE_RANGE_CLOEXEC`, mark close-on-exec) every descriptor in
+    /// `first..=last`. `CLOSE_RANGE_UNSHARE` is honoured as Linux does it
+    /// for a table nobody else uses: a process's threads share one table
+    /// here, so a process with other threads gets `EINVAL` rather than
+    /// closing their descriptors too.
+    pub(crate) fn close_range<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        a: [u64; 6],
+    ) -> crate::linux::SysResult {
+        const UNSHARE: u64 = 2;
+        const CLOEXEC: u64 = 4;
+        let (first, last, flags) = (a[0] as u32, a[1] as u32, a[2]);
+        if flags & !(UNSHARE | CLOEXEC) != 0 || first > last {
+            return Err(EINVAL);
+        }
+        let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+        if flags & UNSHARE != 0 && p.threads.len() > 1 {
+            return Err(EINVAL);
+        }
+        // Descriptors are non-negative `i32`s: `first` past `i32::MAX`
+        // names none.
+        let Ok(lo) = i32::try_from(first) else { return Ok(crate::linux::Ret::Val(0)) };
+        let hi = i32::try_from(last).unwrap_or(i32::MAX);
+        if flags & CLOEXEC != 0 {
+            for (_, f) in p.fds.range_mut(lo..=hi) {
+                f.cloexec = true;
+            }
+            return Ok(crate::linux::Ret::Val(0));
+        }
+        let gone: Vec<i32> = p.fds.range(lo..=hi).map(|(&fd, _)| fd).collect();
+        for fd in gone {
+            self.close_fd(host, pid, fd)?;
+        }
+        Ok(crate::linux::Ret::Val(0))
+    }
+
     /// Drop one reference to an open file description.
     pub(crate) fn put_file<H: Host<Space = S>>(&mut self, host: &mut H, id: u64) {
         let last = self.files.get_mut(&id).is_some_and(|f| {
@@ -209,7 +248,7 @@ impl<S: UserSpace> Linux<S> {
                 let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
                 let FsVal::Stat(st) = self.fs(FsJob::Stat { agent, vol, path: path.into() })? else { return Err(EIO) };
                 let size = self.file_cache(st.obj).map_or(st.size, |c| self.shm_size(c));
-                Ok(StatBuf::new(DEV_VOLUME, st.obj, kind_of(st.kind), size).with_perm(st.mode))
+                Ok(StatBuf::new(DEV_VOLUME, st.obj, kind_of(st.kind), size).with_perm(st.mode).with_mtime(st.mtime))
             }
             Route::Proc(rest) => {
                 let node = procfs::lookup(self, host, pid, &rest)?;
@@ -785,7 +824,9 @@ impl<S: UserSpace> Linux<S> {
                 let FsVal::Stat(st) = self.fs(FsJob::Fstat { agent, cap })? else { return Err(EIO) };
                 // A shared cache is the file: its size wins.
                 let size = self.file_cache(obj).map_or(st.size, |c| self.shm_size(c));
-                StatBuf::new(DEV_VOLUME, st.obj, if dir { Kind::Dir } else { Kind::File }, size).with_perm(st.mode)
+                StatBuf::new(DEV_VOLUME, st.obj, if dir { Kind::Dir } else { Kind::File }, size)
+                    .with_perm(st.mode)
+                    .with_mtime(st.mtime)
             }
             Obj::Unix(s) => StatBuf::new(DEV_PROC + 7, *s, Kind::Sock, 0),
             Obj::Memfd(m) => StatBuf::new(DEV_PROC + 8, *m, Kind::File, self.shm_size(*m)),
@@ -1172,6 +1213,19 @@ impl<S: UserSpace> Linux<S> {
         path: &str,
         mode: u32,
     ) -> Result<(), Errno> {
+        self.set_attr_path(host, pid, path, crate::jobs::Attr::Mode(mode))
+    }
+
+    /// [`chmod_path`](Self::chmod_path) for any [`Attr`](crate::jobs::Attr):
+    /// `utimensat` sets the modification time the same way (the volume
+    /// keeps it; `/proc` and `/sys` `EPERM`; other nodes without effect).
+    pub(crate) fn set_attr_path<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        path: &str,
+        attr: crate::jobs::Attr,
+    ) -> Result<(), Errno> {
         match vfs::route(path)? {
             Route::Volume if self.unix.names.contains_key(path.as_bytes()) => self.authorize(host, pid, Rights::WRITE),
             Route::Volume => {
@@ -1179,7 +1233,7 @@ impl<S: UserSpace> Linux<S> {
                 let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
                 let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
                 let target = crate::jobs::ChmodTarget::Path(path.into());
-                self.fs(FsJob::Chmod { agent, vol, target, mode, commit }).map(|_| ())
+                self.fs(FsJob::Chmod { agent, vol, target, attr, commit }).map(|_| ())
             }
             Route::Proc(_) | Route::Sys(_) => {
                 self.stat_path(host, pid, path)?;
@@ -1200,13 +1254,25 @@ impl<S: UserSpace> Linux<S> {
         fd: i32,
         mode: u32,
     ) -> Result<(), Errno> {
+        self.set_attr_fd(host, pid, fd, crate::jobs::Attr::Mode(mode))
+    }
+
+    /// [`chmod_fd`](Self::chmod_fd) for any [`Attr`](crate::jobs::Attr)
+    /// (`futimens`).
+    pub(crate) fn set_attr_fd<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        fd: i32,
+        attr: crate::jobs::Attr,
+    ) -> Result<(), Errno> {
         match &self.file(pid, fd)?.obj {
             Obj::Vol { cap, .. } => {
                 let cap = *cap;
                 self.authorize(host, pid, Rights::WRITE)?;
                 let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
                 let target = crate::jobs::ChmodTarget::File(cap);
-                self.fs(FsJob::Chmod { agent, vol, target, mode, commit: (agent, vol) }).map(|_| ())
+                self.fs(FsJob::Chmod { agent, vol, target, attr, commit: (agent, vol) }).map(|_| ())
             }
             Obj::Synth { .. } | Obj::SynthDir { .. } => Err(EPERM),
             _ => Ok(()),

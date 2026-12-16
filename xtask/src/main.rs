@@ -1141,6 +1141,9 @@ const LINUX_EXPECT: &[&str] = &[
     "selftest: faults run 3: nt-test faults exit 0, 10 fault signals delivered to handlers, 2 children killed by SIGSEGV",
     "cannot resume at rip 0x800000000000: killed by signal 11",
     "selftest: faults third run left every count as the second: zero leaks",
+    "nt-test: abi: madvise/msync/mincore ENOMEM over holes and the null page, mmap_min_addr 65536 (MAP_FIXED below: EPERM), preadv2/pwritev2, utimensat/futimens mtimes, membarrier, close_range, epoll_pwait2, sendmmsg/recvmmsg, MDWE; MemTotal",
+    "selftest: abi run 3: nt-test abi exit 0, MemTotal",
+    "selftest: abi third run left every count as the second: zero leaks",
     "musl-dyn: loaded  ok   program at 0x555555550000, ld-musl at 0x7f0000000000",
     "musl-dyn: tls     ok   main + 8 threads, each from the initialiser on its own",
     "musl-dyn: unwind  ok   panic caught by catch_unwind (libunwind via dl_iterate_phdr)",
@@ -1167,6 +1170,7 @@ const LINUX_REBOOT_EXPECT: &[&str] = &[
     "lxtest-cputime: spun ",
     "selftest: scope third run left every count as the second: zero leaks",
     "selftest: faults third run left every count as the second: zero leaks",
+    "selftest: abi third run left every count as the second: zero leaks",
     "selftest: musl-dyn third run left every count as the second: zero leaks",
     "selftest: big third run left every count as the second: zero leaks",
     "selftest: linux OK",
@@ -2417,6 +2421,12 @@ fn nvme_args(img: &Path, lane: Option<&Path>, kv: Option<&Path>) -> Vec<OsString
     args.into_iter().map(OsString::from).collect()
 }
 
+/// System calls v4.2.0 implemented (`mincore`, `utimensat`, `recvmmsg`,
+/// `sendmmsg`, `membarrier`, `preadv2`, `pwritev2`, `close_range`,
+/// `epoll_pwait2`): a Linux self-test log never says one is missing (ld-musl
+/// calls `membarrier` at start-up, musl's `pwrite` is `pwritev2`).
+const IMPLEMENTED_SINCE_4_2: [u32; 9] = [27, 280, 299, 307, 324, 327, 328, 436, 441];
+
 /// Never acceptable in any self-test log.
 const FORBIDDEN: &[&str] =
     &["nested CPU exception", "DOUBLE PANIC", "seraph-frame: unhandled", "handler returned from"];
@@ -2645,6 +2655,14 @@ fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str, la57: bool) -> 
     for bad in FORBIDDEN {
         if log.contains(bad) {
             problems.push(format!("log contains {bad:?}"));
+        }
+    }
+    if case.linux {
+        for n in IMPLEMENTED_SINCE_4_2 {
+            let line = format!("system call {n} not implemented");
+            if log.contains(&line) {
+                problems.push(format!("log contains {line:?}"));
+            }
         }
     }
     if case.exit != EXIT_PANICKED && log.contains("KERNEL PANIC") {

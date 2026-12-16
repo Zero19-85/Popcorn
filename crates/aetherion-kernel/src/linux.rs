@@ -242,8 +242,11 @@ impl Host for KernelHost {
     }
 
     fn system(&self) -> SystemInfo {
-        let (total, free) =
-            cherub_mm::frames().map_or((0, 0), |a| (a.bitmap().capacity() * 4096, a.bitmap().free_frames() * 4096));
+        // The memory map's usable RAM, not the bitmap's span (which runs from
+        // 0 to the top of RAM, holes included).
+        let total =
+            seraph_frame::boot::info().map_or(0, |b| cherub_mm::MemoryStats::from_map(b.memory_map()).ram_total());
+        let free = cherub_mm::frames().map_or(0, |a| a.bitmap().free_frames() * 4096);
         SystemInfo { cpus: smp::cpu_count().max(1), mem_total: total, mem_free: free, uptime_ns: platform::now_ns() }
     }
 
@@ -261,6 +264,10 @@ impl Host for KernelHost {
 
     fn power(&mut self, cmd: virtue_linux::power::PowerCmd) -> Result<(), Errno> {
         power(cmd)
+    }
+
+    fn membarrier(&mut self) {
+        seraph_frame::smp::barrier_all();
     }
 
     fn log_read(

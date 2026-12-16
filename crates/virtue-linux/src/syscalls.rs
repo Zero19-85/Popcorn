@@ -44,7 +44,9 @@ pub mod nr {
     pub const SCHED_YIELD: u64 = 24;
     pub const MREMAP: u64 = 25;
     pub const MSYNC: u64 = 26;
+    pub const MINCORE: u64 = 27;
     pub const MADVISE: u64 = 28;
+    pub const MEMBARRIER: u64 = 324;
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
     pub const PAUSE: u64 = 34;
@@ -132,7 +134,11 @@ pub mod nr {
     pub const EPOLL_CREATE1: u64 = 291;
     pub const DUP3: u64 = 292;
     pub const PIPE2: u64 = 293;
+    pub const PREADV: u64 = 295;
+    pub const PWRITEV: u64 = 296;
     pub const PRLIMIT64: u64 = 302;
+    pub const PREADV2: u64 = 327;
+    pub const PWRITEV2: u64 = 328;
     pub const SYNCFS: u64 = 306;
     pub const RENAMEAT2: u64 = 316;
     pub const GETRANDOM: u64 = 318;
@@ -156,6 +162,11 @@ pub mod nr {
     pub const RECVFROM: u64 = 45;
     pub const SENDMSG: u64 = 46;
     pub const RECVMSG: u64 = 47;
+    pub const RECVMMSG: u64 = 299;
+    pub const SENDMMSG: u64 = 307;
+    pub const UTIMENSAT: u64 = 280;
+    pub const CLOSE_RANGE: u64 = 436;
+    pub const EPOLL_PWAIT2: u64 = 441;
     pub const SHUTDOWN: u64 = 48;
     pub const BIND: u64 = 49;
     pub const LISTEN: u64 = 50;
@@ -289,6 +300,97 @@ const NS: u64 = 1_000_000_000;
 /// Read-only private mappings are filled on demand, without a limit.
 const MAX_FILE_MAP: u64 = 64 << 20;
 
+/// `PR_SET_MDWE` / `PR_GET_MDWE` (Linux 6.3+): memory-deny-write-execute.
+/// Writable and executable memory is refused for every process anyway; a
+/// process that asks also loses `mprotect` adding `PROT_EXEC`.
+pub(crate) mod mdwe {
+    use crate::errno::*;
+
+    pub const PR_SET_MDWE: u64 = 65;
+    pub const PR_GET_MDWE: u64 = 66;
+    pub const REFUSE_EXEC_GAIN: u8 = 1;
+    pub const NO_INHERIT: u8 = 2;
+
+    /// The flags after `PR_SET_MDWE` with `a` (Linux's checks: unknown bits,
+    /// `NO_INHERIT` alone and trailing arguments `EINVAL`; flags once set
+    /// cannot change, `EPERM`).
+    pub fn set(cur: u8, a: [u64; 6]) -> Result<u8, Errno> {
+        let bits = a[1];
+        if a[2] | a[3] | a[4] != 0 || bits & !u64::from(REFUSE_EXEC_GAIN | NO_INHERIT) != 0 {
+            return Err(EINVAL);
+        }
+        let bits = bits as u8;
+        if bits & NO_INHERIT != 0 && bits & REFUSE_EXEC_GAIN == 0 {
+            return Err(EINVAL);
+        }
+        if cur != 0 && cur != bits {
+            return Err(EPERM);
+        }
+        Ok(bits)
+    }
+
+    /// What a child (`fork`) or a new image (`execve`) keeps.
+    pub fn inherited(bits: u8) -> u8 {
+        if bits & NO_INHERIT != 0 { 0 } else { bits }
+    }
+}
+
+pub(crate) mod membarrier {
+    use crate::errno::*;
+
+    pub const QUERY: u64 = 0;
+    pub const GLOBAL: u64 = 1;
+    pub const GLOBAL_EXPEDITED: u64 = 2;
+    pub const REGISTER_GLOBAL_EXPEDITED: u64 = 4;
+    pub const PRIVATE_EXPEDITED: u64 = 8;
+    pub const REGISTER_PRIVATE_EXPEDITED: u64 = 16;
+    pub const PRIVATE_EXPEDITED_SYNC_CORE: u64 = 32;
+    pub const REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 64;
+    pub const GET_REGISTRATIONS: u64 = 512;
+    /// The registrations a process can hold.
+    pub const REGISTERABLE: u32 =
+        (REGISTER_GLOBAL_EXPEDITED | REGISTER_PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) as u32;
+    /// `MEMBARRIER_CMD_QUERY`'s answer (no RSEQ commands: no rseq).
+    pub const SUPPORTED: u64 = GLOBAL
+        | GLOBAL_EXPEDITED
+        | REGISTER_GLOBAL_EXPEDITED
+        | PRIVATE_EXPEDITED
+        | REGISTER_PRIVATE_EXPEDITED
+        | PRIVATE_EXPEDITED_SYNC_CORE
+        | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+        | GET_REGISTRATIONS;
+
+    /// What a command does to a process holding `regs`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Act {
+        /// Answer this value, nothing else.
+        Value(u64),
+        /// Add these registrations, answer 0.
+        Register(u32),
+        /// A barrier on every CPU, answer 0.
+        Barrier,
+    }
+
+    /// Decide command `cmd` with `flags` (Linux's checks: flags only for the
+    /// RSEQ commands, which need rseq: `EINVAL`; an expedited private
+    /// barrier without its registration `EPERM`).
+    pub fn decide(regs: u32, cmd: u64, flags: u64) -> Result<Act, Errno> {
+        if flags != 0 || cmd & SUPPORTED != cmd || (cmd != QUERY && !cmd.is_power_of_two()) {
+            return Err(EINVAL);
+        }
+        let has = |r: u64| u64::from(regs) & r != 0;
+        Ok(match cmd {
+            QUERY => Act::Value(SUPPORTED),
+            GET_REGISTRATIONS => Act::Value(u64::from(regs)),
+            GLOBAL | GLOBAL_EXPEDITED => Act::Barrier,
+            PRIVATE_EXPEDITED if !has(REGISTER_PRIVATE_EXPEDITED) => return Err(EPERM),
+            PRIVATE_EXPEDITED_SYNC_CORE if !has(REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) => return Err(EPERM),
+            PRIVATE_EXPEDITED | PRIVATE_EXPEDITED_SYNC_CORE => Act::Barrier,
+            r => Act::Register(r as u32),
+        })
+    }
+}
+
 fn io_block(nr: u64) -> Ret {
     Ret::Block(Pending { nr, deadline: None, wait: Wait::Other })
 }
@@ -400,33 +502,27 @@ impl<S: UserSpace> Linux<S> {
                     None => Ok(io_block(n)),
                 }
             }
-            nr::READV | nr::WRITEV => {
-                // One transfer over all the buffers (one volume job, so a
-                // replay sees the same request).
-                let cnt = a[2] as usize;
-                if cnt > 1024 {
-                    return Err(EINVAL);
+            nr::READV | nr::WRITEV => self.rw_vec(host, tid, n, fd0, a[1], a[2], None),
+            nr::PREADV | nr::PWRITEV => {
+                let at = i64::try_from(a[3]).map_err(|_| EINVAL)?;
+                self.rw_vec(host, tid, n, fd0, a[1], a[2], Some(at as u64))
+            }
+            // musl's `pwrite` is `pwritev2(.., RWF_NOAPPEND)` (and `pread`
+            // in some builds `preadv2`), falling back on EOPNOTSUPP. Offset
+            // -1 is the file position. `pwrite` here always writes at the
+            // offset, so RWF_NOAPPEND is what every positioned write does;
+            // every other flag is EOPNOTSUPP, as for flags Linux lacks.
+            nr::PREADV2 | nr::PWRITEV2 => {
+                const RWF_NOAPPEND: u64 = 0x20;
+                if a[5] & !RWF_NOAPPEND != 0 {
+                    return Err(EOPNOTSUPP);
                 }
-                let mut iov = Vec::with_capacity(cnt);
-                for i in 0..cnt as u64 {
-                    let base = self.mm(tid)?.read_u64(a[1] + i * 16)?;
-                    let len = self.mm(tid)?.read_u64(a[1] + i * 16 + 8)? as usize;
-                    if len > 0 {
-                        iov.push((base, len));
-                    }
-                }
-                if iov.is_empty() {
-                    return v(0);
-                }
-                let r = if n == nr::READV {
-                    self.read_fd(host, tid, fd0, &iov, None)?
-                } else {
-                    self.write_fd(host, tid, fd0, &iov, None)?
+                let at = match a[3] as i64 {
+                    -1 => None,
+                    x if x < 0 => return Err(EINVAL),
+                    x => Some(x as u64),
                 };
-                match r {
-                    Some(k) => v(k as i64),
-                    None => Ok(Ret::Block(Pending { nr: n, deadline: self.block_until.take(), wait: Wait::Other })),
-                }
+                self.rw_vec(host, tid, n, fd0, a[1], a[2], at)
             }
             nr::OPEN | nr::OPENAT | nr::CREAT => {
                 let (dirfd, path, flags, mode) = match n {
@@ -438,6 +534,7 @@ impl<S: UserSpace> Linux<S> {
                 v(i64::from(self.open_path(host, pid, dirfd, &path, flags, mode)?))
             }
             nr::CLOSE => self.close_fd(host, pid, fd0).map(|()| Ret::Val(0)),
+            nr::CLOSE_RANGE => self.close_range(host, pid, a),
             nr::STAT | nr::LSTAT | nr::NEWFSTATAT => {
                 let (dirfd, path, buf, flags) =
                     if n == nr::NEWFSTATAT { (a[0] as i32, a[1], a[2], a[3]) } else { (AT_FDCWD, a[0], a[1], 0) };
@@ -560,6 +657,7 @@ impl<S: UserSpace> Linux<S> {
                 }
                 v(0)
             }
+            nr::UTIMENSAT => self.utimensat(host, tid, pid, a),
             nr::FCHOWN => {
                 self.file(pid, fd0)?;
                 chown_ids(a[1], a[2])?;
@@ -683,6 +781,10 @@ impl<S: UserSpace> Linux<S> {
                 let timeout = (t >= 0).then(|| t as u64 * 1_000_000);
                 self.epoll_wait(host, tid, n, fd0, a[1], a[2] as i32, timeout, pending)
             }
+            nr::EPOLL_PWAIT2 => {
+                let timeout = if a[3] == 0 { None } else { Some(self.read_ts(tid, a[3])?) };
+                self.epoll_wait(host, tid, n, fd0, a[1], a[2] as i32, timeout, pending)
+            }
             // ---- memory ------------------------------------------------
             nr::BRK => v(self.mm(tid)?.set_brk(a[0]) as i64),
             nr::MMAP => self.mmap(host, tid, a),
@@ -693,9 +795,18 @@ impl<S: UserSpace> Linux<S> {
             }
             nr::MPROTECT => {
                 let prot = Prot::from_linux(a[2])?;
+                // MDWE: no mapping gains PROT_EXEC it was not mapped with.
+                if self.procs.get(&pid).is_some_and(|p| p.mdwe & mdwe::REFUSE_EXEC_GAIN != 0)
+                    && prot.contains(Prot::EXEC)
+                    && self.mm(tid)?.gains(a[0], a[1], Prot::EXEC)
+                {
+                    return Err(EACCES);
+                }
                 self.mm(tid)?.mprotect(a[0], a[1], prot).map(|()| Ret::Val(0))
             }
-            nr::MADVISE => v(0),
+            nr::MADVISE => self.madvise(tid, a),
+            nr::MEMBARRIER => self.membarrier(pid, a),
+            nr::MINCORE => self.mincore(tid, a),
             nr::MSYNC => self.sys_msync(tid, a),
             // Never moves (MREMAP_MAYMOVE callers fall back to copying).
             nr::MREMAP => {
@@ -947,6 +1058,8 @@ impl<S: UserSpace> Linux<S> {
             nr::RECVFROM => self.sys_recvfrom(host, tid, pid, n, a),
             nr::SENDMSG => self.sys_sendmsg(tid, pid, n, a),
             nr::RECVMSG => self.sys_recvmsg(host, tid, pid, n, a),
+            nr::SENDMMSG => self.sys_sendmmsg(tid, pid, n, a),
+            nr::RECVMMSG => self.sys_recvmmsg(host, tid, pid, n, a),
             // ---- shared memory, power ------------------------------------
             nr::MEMFD_CREATE => self.sys_memfd_create(host, tid, pid, a),
             nr::REBOOT => self.sys_reboot(host, pid, a),
@@ -1127,8 +1240,207 @@ impl<S: UserSpace> Linux<S> {
             }
             1 | 4 | 0x5356_4d41 => Ok(Ret::Val(0)),
             3 => Ok(Ret::Val(1)),
+            mdwe::PR_SET_MDWE => {
+                let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+                p.mdwe = mdwe::set(p.mdwe, a)?;
+                Ok(Ret::Val(0))
+            }
+            mdwe::PR_GET_MDWE => {
+                if a[1..5].iter().any(|&x| x != 0) {
+                    return Err(EINVAL);
+                }
+                Ok(Ret::Val(i64::from(self.procs.get(&pid).ok_or(ESRCH)?.mdwe)))
+            }
             _ => Err(EINVAL),
         }
+    }
+
+    /// `readv`/`writev` and their positioned forms: one transfer over all
+    /// the buffers (one volume job, so a replay sees the same request).
+    #[allow(clippy::too_many_arguments)]
+    fn rw_vec<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        n: u64,
+        fd: i32,
+        iov_at: u64,
+        cnt: u64,
+        at: Option<u64>,
+    ) -> SysResult {
+        if cnt > 1024 {
+            return Err(EINVAL);
+        }
+        let mut iov = Vec::with_capacity(cnt as usize);
+        for i in 0..cnt {
+            let base = self.mm(tid)?.read_u64(iov_at + i * 16)?;
+            let len = self.mm(tid)?.read_u64(iov_at + i * 16 + 8)? as usize;
+            if len > 0 {
+                iov.push((base, len));
+            }
+        }
+        if iov.is_empty() {
+            return Ok(Ret::Val(0));
+        }
+        let read = matches!(n, nr::READV | nr::PREADV | nr::PREADV2);
+        let r = if read { self.read_fd(host, tid, fd, &iov, at)? } else { self.write_fd(host, tid, fd, &iov, at)? };
+        match r {
+            Some(k) => Ok(Ret::Val(k as i64)),
+            None => Ok(Ret::Block(Pending { nr: n, deadline: self.block_until.take(), wait: Wait::Other })),
+        }
+    }
+
+    /// `membarrier`: registrations are the process's; a barrier is a host
+    /// job (every online CPU acknowledges an IPI, so every thread of the
+    /// process has passed a full barrier and a serializing return when it
+    /// completes), skipped when the caller is the process's only thread
+    /// (as Linux skips a single-user mm).
+    fn membarrier(&mut self, pid: Id, a: [u64; 6]) -> SysResult {
+        use membarrier::Act;
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        match membarrier::decide(p.membarrier, a[0], a[1])? {
+            Act::Value(v) => Ok(Ret::Val(v as i64)),
+            Act::Register(r) => {
+                self.procs.get_mut(&pid).ok_or(ESRCH)?.membarrier |= r;
+                Ok(Ret::Val(0))
+            }
+            Act::Barrier
+                if p.threads.len() <= 1
+                    && a[0] & (membarrier::PRIVATE_EXPEDITED | membarrier::PRIVATE_EXPEDITED_SYNC_CORE) != 0 =>
+            {
+                Ok(Ret::Val(0))
+            }
+            Act::Barrier => {
+                self.host_job(crate::jobs::HostJob::Membarrier)?;
+                Ok(Ret::Val(0))
+            }
+        }
+    }
+
+    /// `utimensat(dirfd, path, times, flags)` (and `futimens`: a null path
+    /// names `dirfd`). AetherionFS keeps one time per object, the
+    /// modification time (`stat` reports it for all three): `UTIME_NOW` is
+    /// the volume clock, `UTIME_OMIT` keeps it, and the access time is
+    /// validated but not stored. A time before 1970 is `EINVAL` (it cannot
+    /// be stored); a call that changes nothing only resolves its target.
+    fn utimensat<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, pid: Id, a: [u64; 6]) -> SysResult {
+        use crate::jobs::Attr;
+        const UTIME_NOW: i64 = (1 << 30) - 1;
+        const UTIME_OMIT: i64 = (1 << 30) - 2;
+        let (dirfd, p, times, flags) = (a[0] as i32, a[1], a[2], a[3]);
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(EINVAL);
+        }
+        // `Some(None)`: now; `Some(Some(t))`: t; `None`: keep.
+        let mtime = if times == 0 {
+            Some(None)
+        } else {
+            let mut b = [0u8; 32];
+            self.mm(tid)?.copy_in(times, &mut b)?;
+            let ts = |o: usize| {
+                let sec = i64::from_le_bytes(b[o..o + 8].try_into().expect("8"));
+                let nsec = i64::from_le_bytes(b[o + 8..o + 16].try_into().expect("8"));
+                (sec, nsec)
+            };
+            let (at, mt) = (ts(0), ts(16));
+            for (sec, nsec) in [at, mt] {
+                let special = nsec == UTIME_NOW || nsec == UTIME_OMIT;
+                if !special && (!(0..NS as i64).contains(&nsec) || sec < 0) {
+                    return Err(EINVAL);
+                }
+            }
+            match mt {
+                (_, UTIME_OMIT) => None,
+                (_, UTIME_NOW) => Some(None),
+                (sec, nsec) => {
+                    let t = (sec as u64).checked_mul(NS).and_then(|t| t.checked_add(nsec as u64)).ok_or(EINVAL)?;
+                    Some(Some(t))
+                }
+            }
+        };
+        let on_fd = p == 0 && dirfd != AT_FDCWD;
+        if p == 0 && !on_fd {
+            return Err(EFAULT);
+        }
+        if on_fd && flags != 0 {
+            return Err(EINVAL);
+        }
+        let path = if on_fd { String::new() } else { self.user_str(tid, p)? };
+        let fd_target = on_fd || path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD;
+        match (fd_target, mtime) {
+            (true, None) => self.file(pid, dirfd).map(|_| ())?,
+            (true, Some(t)) => self.set_attr_fd(host, pid, dirfd, Attr::Mtime(t))?,
+            (false, m) => {
+                let abs = self.empty_or_abs(pid, dirfd, &path, flags)?;
+                match m {
+                    None => self.stat_path(host, pid, &abs).map(|_| ())?,
+                    Some(t) => self.set_attr_path(host, pid, &abs, Attr::Mtime(t))?,
+                }
+            }
+        }
+        Ok(Ret::Val(0))
+    }
+
+    /// `madvise`: the advice Linux knows, checked as Linux checks it.
+    /// `MADV_DONTNEED` drops what [`Mm::dont_need`](crate::mm::Mm::dont_need)
+    /// can refill; the other accepted advice changes nothing. A range with
+    /// an unmapped page answers `ENOMEM` (after the mapped parts were
+    /// advised), which programs use to probe for unmapped memory.
+    /// `MADV_WIPEONFORK` / `KEEPONFORK` answer `EINVAL` (as before Linux
+    /// 4.14): accepting them without wiping a child's copy would let a
+    /// forked child share its parent's random-number state.
+    fn madvise(&mut self, tid: Id, a: [u64; 6]) -> SysResult {
+        const DONTNEED: i32 = 4;
+        const DONTNEED_LOCKED: i32 = 24;
+        let (addr, len, advice) = (a[0], a[1], a[2] as i32);
+        // NORMAL..DONTNEED, FREE, DONTFORK..DODUMP, COLD, PAGEOUT,
+        // DONTNEED_LOCKED. Not REMOVE (shared only), WIPEONFORK,
+        // KEEPONFORK, POPULATE_*, COLLAPSE or the poisoning ones.
+        if !matches!(advice, 0..=4 | 8 | 10..=17 | 20 | 21 | 24) || !addr.is_multiple_of(PAGE) {
+            return Err(EINVAL);
+        }
+        let span = crate::mm::page_up(len);
+        if len != 0 && span < len {
+            return Err(EINVAL);
+        }
+        let end = addr.checked_add(span).ok_or(EINVAL)?;
+        if end == addr {
+            return Ok(Ret::Val(0));
+        }
+        let mm = self.mm(tid)?;
+        if matches!(advice, DONTNEED | DONTNEED_LOCKED) {
+            mm.dont_need(addr, end);
+        }
+        if mm.fully_mapped(addr, end) { Ok(Ret::Val(0)) } else { Err(ENOMEM) }
+    }
+
+    /// `mincore`: one byte per page, bit 0 set for a resident page.
+    /// `EINVAL` for an unaligned start, `ENOMEM` for a range outside the
+    /// user half or with an unmapped page, `EFAULT` for a bad vector.
+    fn mincore(&mut self, tid: Id, a: [u64; 6]) -> SysResult {
+        const CHUNK_PAGES: u64 = 4096;
+        let (addr, len, vec) = (a[0], a[1], a[2]);
+        if !addr.is_multiple_of(PAGE) {
+            return Err(EINVAL);
+        }
+        let end = addr
+            .checked_add(crate::mm::page_up(len))
+            .filter(|&e| e <= crate::elf::USER_TOP && crate::mm::page_up(len) >= len)
+            .ok_or(ENOMEM)?;
+        if end == addr {
+            return Ok(Ret::Val(0));
+        }
+        if !self.mm(tid)?.fully_mapped(addr, end) {
+            return Err(ENOMEM);
+        }
+        let mut at = addr;
+        while at < end {
+            let next = at.saturating_add(CHUNK_PAGES * PAGE).min(end);
+            let bytes = self.mm(tid)?.residency(at, next);
+            self.put(tid, vec + (at - addr) / PAGE, &bytes)?;
+            at = next;
+        }
+        Ok(Ret::Val(0))
     }
 
     fn mmap<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, a: [u64; 6]) -> SysResult {
@@ -1142,6 +1454,11 @@ impl<S: UserSpace> Linux<S> {
         }
         let fixed = flags & FIXED != 0;
         let noreplace = flags & NOREPLACE != 0;
+        // Nothing is ever mapped below `mmap_min_addr` (the personality's
+        // USER_BOTTOM, readable in /proc/sys/vm): Linux's answer there.
+        if (fixed || noreplace) && addr.is_multiple_of(PAGE) && addr < crate::elf::USER_BOTTOM {
+            return Err(EPERM);
+        }
         if flags & ANON != 0 {
             return self
                 .mm(tid)?
@@ -1460,6 +1777,8 @@ impl<S: UserSpace> Linux<S> {
             pgid: parent.pgid,
             ctty: parent.ctty,
             execed: false,
+            mdwe: crate::syscalls::mdwe::inherited(parent.mdwe),
+            membarrier: parent.membarrier,
             // Windows has no fork: handles and imports are not inherited.
             win32: None,
         };
@@ -1521,6 +1840,8 @@ impl<S: UserSpace> Linux<S> {
         p.exe = loaded.exe;
         p.exe_digest = loaded.digest;
         p.execed = true;
+        p.mdwe = mdwe::inherited(p.mdwe);
+        p.membarrier = 0;
         // A new program leaves the enclave (the session was the old image's).
         let ended = p.session.take();
         p.comm = comm_of(&p.exe);

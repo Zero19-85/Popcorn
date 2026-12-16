@@ -49,6 +49,8 @@ struct TestHost {
     /// them, and the jobs that reached it.
     log_disk: Vec<(String, Vec<u8>)>,
     log_jobs: u32,
+    /// `membarrier` barriers run.
+    barriers: u64,
     /// CPU time per host thread, per CPU, and the scheduler's load (what
     /// a test sets is what the personality reports).
     thread_time: BTreeMap<u64, crate::CpuTime>,
@@ -185,6 +187,9 @@ impl Host for TestHost {
     fn power(&mut self, cmd: crate::power::PowerCmd) -> Result<(), Errno> {
         self.power.push(cmd);
         Ok(())
+    }
+    fn membarrier(&mut self) {
+        self.barriers += 1;
     }
     /// The kernel re-checks the process's capability as `usb.rs` does.
     fn log_read(&mut self, agent: AgentId, cap: CapId, file: u32, off: u64, len: usize) -> Result<Vec<u8>, Errno> {
@@ -484,6 +489,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         load: ([0; 3], 0),
         log_disk: Vec::new(),
         log_jobs: 0,
+        barriers: 0,
         bus,
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
@@ -3108,6 +3114,9 @@ mod checkpoints {
         );
         assert_eq!(w.call(pid, nr::RT_SIGACTION, &[31, act, 0, 8]), 0);
         assert_eq!(w.call(pid, nr::UMASK, &[0o077]), 0o022);
+        // MDWE and a membarrier registration are process state too.
+        assert_eq!(w.call(pid, nr::PRCTL, &[65, 1, 0, 0, 0]), 0);
+        assert_eq!(w.call(pid, nr::MEMBARRIER, &[16, 0, 0]), 0);
         let pages_before = w.l.mm(pid).unwrap().pages();
         // A checkpoint reads in the program's pages not filled yet.
         let unfilled = w.l.mm(pid).unwrap().unfilled_pages();
@@ -3138,6 +3147,7 @@ mod checkpoints {
         assert_eq!(w.write_str(pid, fd, b"-and-B"), 6);
         let extra = w.open(pid, "/etc/motd", 0);
         assert_eq!(w.call(pid, nr::UMASK, &[0o002]), 0o077);
+        assert_eq!(w.call(pid, nr::MEMBARRIER, &[4, 0, 0]), 0);
         let more = w.scratch(pid, 4096 * 4);
         w.poke(pid, more, b"new memory");
         let t3 = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, stack - 4096, mem + 8, 0, 0]) as Id;
@@ -3157,6 +3167,8 @@ mod checkpoints {
         assert!(!w.l.threads.contains_key(&t3));
         assert_eq!(w.l.procs[&pid].fds.get(&(extra as i32)).map(|f| f.file), None, "opened later: closed");
         assert_eq!(w.call(pid, nr::UMASK, &[0o022]), 0o077, "umask rewound");
+        assert_eq!(w.call(pid, nr::PRCTL, &[66, 0, 0, 0, 0]), 1, "MDWE kept");
+        assert_eq!(w.call(pid, nr::MEMBARRIER, &[512, 0, 0]), 16, "registrations rewound");
         assert_eq!(w.call(pid, nr::LSEEK, &[fd as u64, 0, 1]), 6, "offset rewound");
         // The waiter's context was rewound to its SYSCALL: issue it again.
         assert_eq!(w.ctx[&t].regs.rax, nr::FUTEX);
@@ -3748,3 +3760,6 @@ mod sysfs;
 
 #[path = "tests_exec.rs"]
 mod exec;
+
+#[path = "tests_calls.rs"]
+mod calls;

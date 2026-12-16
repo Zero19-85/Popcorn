@@ -212,6 +212,11 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   threads on other CPUs never lose an update. `FUTEX_WAKE_OP` is its user.
 - `smp::set_idle_hook` lets idle APs run scheduler work (called with interrupts off);
   `smp::kick` sends the wake IPI. `cpu::rdrand64` is CPUID-gated and only ever mixed.
+  `smp::barrier_all` (the personality's `membarrier`) posts a barrier-only request through the
+  shootdown path (`SHOOT_VA` = a non-canonical marker, no TLB flush) and returns once every other
+  online CPU fenced and acknowledged it; whatever it ran (Ring 3 included) resumes through a
+  serializing return. Call it with no spinlock held. Counted in `smp::barriers_issued()`, never in
+  the shootdown counters.
 - **DMA: frame validates, iommu decides.** `pci::init` clears bus mastering on every
   endpoint; `pci::set_bus_master(on)` is refused unless an enforcing IOMMU covers the
   device (`iommu::guards`). IOMMU units (found by the frame in its own DMAR/IVRS copies)
@@ -734,7 +739,10 @@ crates/cherub-fs        safe AetherionFS: pure-Rust BLAKE3 (hash/keyed/derive_ke
                         (rewind one directory from a snapshot) + tree_digest
                         (content digest of a directory, depth <= MAX_TREE_DEPTH); per-inode permission
                         bits (`set_mode`; `u16` with `MODE_SET` in what were the inode's zero padding
-                        bytes, so old images read "unset"; not in the content digests); service.rs =
+                        bytes, so old images read "unset"; not in the content digests); wall-clock
+                        mtimes (`set_clock`, `set_mtime`; `FEATURE_MTIME`: an inode carries a trailing
+                        `u64 mtime` only when it is non-zero, and a superblock with features is format
+                        version 2, which v4.1 readers refuse; not in the content digests); service.rs =
                         Object::Volume/Object::File capabilities + file.* intents; MemDisk with write cache +
                         power-loss model (host-tested)
 crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loader (static, static-pie, PIE +
@@ -749,7 +757,7 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         thread, times, CLOCK_{PROCESS,THREAD}_CPUTIME_ID, /proc/stat cpu = sum of cpuN
                         with irq/softirq/steal 0, /proc/<pid>/stat 14-17, /proc/loadavg; a reaped
                         child's time moves to the parent's children total at wait4),
-                        ~135 syscalls; eventfd.rs (eventfd + timerfd: a counter, timers counted on
+                        ~145 syscalls; eventfd.rs (eventfd + timerfd: a counter, timers counted on
                         demand from the personality's clock); waitq.rs (Waitq: a readiness source's
                         blocked threads + read/write edge counters); epoll.rs (interest keyed by
                         (fd, description), wake-ups on ctl, EPOLLET edges, ONESHOT, EXCLUSIVE); signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
@@ -963,7 +971,10 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         child scopes + RESTRICT, /dev/aetherion-bus kernel intents + a PUBLIC intent served
                         to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
                         that read si_code, si_addr and REG_TRAPNO/ERR/CR2 and resume past the
-                        faulting instruction, and a fault inside a handler that kills; the `big`
+                        faulting instruction, and a fault inside a handler that kills, `abi`: the
+                        v4.2.0 calls with Linux's results (madvise/msync/mincore over holes,
+                        mmap_min_addr, preadv2/pwritev2, utimensat mtimes, membarrier, close_range,
+                        epoll_pwait2, sendmmsg/recvmmsg, MDWE, MemTotal; src/abi.rs, safe); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1027,7 +1038,11 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
                                # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
-                               # ONESHOT/EXCLUSIVE, interest per open file description), fault signals (every vector, si_code, nesting,
+                               # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
+                               # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
+                               # utimensat mtimes + the FEATURE_MTIME format upgrade, close_range,
+                               # epoll_pwait2, sendmmsg/recvmmsg, MemTotal over a hole below 4 GiB),
+                               # fault signals (every vector, si_code, nesting,
                                # altstack, the kill paths), /sys inventory + /proc/cpuinfo (CPUID decoding,
                                # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link), /dev/aetherion-net lanes, /dev/aetherion-bus +
                                # PR_AETHERION_CAPS + directory snapshots, reboot, ntsync, signals/SUD, lanes, gaming
@@ -1104,7 +1119,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # snapshot or bus state left; `nt-test faults` 3 runs (10 fault signals
                                # handled each, two children killed by SIGSEGV: a fault inside the handler
                                # and an rt_sigreturn to 2^47 (never entered), the top user page refused
-                               # to mmap, the third leaving every count as the second); `/bin/musl-dyn`
+                               # to mmap, the third leaving every count as the second); `nt-test abi`
+                               # 3 runs (MemTotal = the memory map's usable RAM, 65 membarrier barriers
+                               # acknowledged by every CPU each; the third leaving every count as the
+                               # second; no "not implemented" line for 27/280/299/307/324/327/328/436/441
+                               # in any Linux self-test log); `/bin/musl-dyn`
                                # 3 runs through the real ld-musl (load addresses, TLS in 9 threads,
                                # catch_unwind, files, a dynamic child, ld-musl as the program mapping it
                                # itself; the third leaving every count as the second); `ntbig big`
@@ -1382,8 +1401,7 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `catch_unwind` (LLVM libunwind through ld-musl's `dl_iterate_phdr`), files, a dynamic child, and
   **ld-musl run as the program** (`/lib/ld-musl-x86_64.so.1 /bin/musl-dyn child`: the kernel maps
   only the loader, which `mmap`s the program's segments itself, as it loads every shared library).
-  ld-musl's startup `membarrier(REGISTER_PRIVATE_EXPEDITED)` gets `ENOSYS` (logged; musl ignores
-  it and would emulate `PRIVATE_EXPEDITED` with signals for `dlopen`'s dynamic TLS).
+  ld-musl's startup `membarrier(REGISTER_PRIVATE_EXPEDITED)` registers (see the memory-calls bullet).
   The personality's user half ends at `elf::USER_TOP` = 2^47 - 4096 (Linux's `TASK_SIZE_MAX`, the
   frame's reserved top page; the stack top `mm::STACK_TOP` is the same): a fixed `mmap` or an
   `mprotect` reaching it -> `ENOMEM`, a hint there lands below, `ARCH_SET_FS/GS` at or above it ->
@@ -1435,6 +1453,38 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     `Linux::backing_residue()` must be 0 once every process is gone (the self-tests check the
     kernel snapshot's `backings`). Stats: `file_fills`, `fill_errors`, `prefilled_pages`,
     `fill_buffers_reused`.
+- **Memory calls, MDWE, `membarrier`** (`syscalls.rs`, `mm.rs`, `shm.rs`), as Linux answers them:
+  - `madvise` (Linux's advice set; `MADV_WIPEONFORK`/`KEEPONFORK` -> `EINVAL`, never pretended: a
+    forked child would share its parent's RNG state), `msync` (a plain `MS_ASYNC` at once, others
+    after the write-back) and `mincore` answer `ENOMEM` when the range has an unmapped page (Bun probes
+    the null page this way). `MADV_DONTNEED` drops anonymous (heap, stack) and clean file pages;
+    `mincore` reports populated, parked and device pages resident.
+  - `mmap_min_addr` = `elf::USER_BOTTOM` (65536, `/proc/sys/vm/mmap_min_addr`): `MAP_FIXED` /
+    `MAP_FIXED_NOREPLACE` below it -> `EPERM`, a hint there lands above.
+  - `PR_SET_MDWE` / `PR_GET_MDWE` (Linux 6.6): `REFUSE_EXEC_GAIN` makes `mprotect` adding
+    `PROT_EXEC` to a mapping without it `EACCES` (new `PROT_EXEC` mappings stay allowed);
+    `NO_INHERIT` (only with `REFUSE_EXEC_GAIN`) clears the flags at fork and execve; set flags never
+    change (`EPERM`). On top of W^X, which stays absolute.
+  - `membarrier`: `QUERY` (no RSEQ commands), per-process registrations (`Proc::membarrier`, kept
+    by fork, cleared by execve), `GET_REGISTRATIONS`; a private expedited barrier without its
+    registration -> `EPERM`. A barrier is a `HostJob::Membarrier` (`smp::barrier_all`, `LINUX`
+    dropped), skipped for a private barrier of a one-thread process.
+  - `preadv`/`pwritev`/`preadv2`/`pwritev2` (flags 0 and `RWF_NOAPPEND`, others `EOPNOTSUPP`, which
+    musl falls back on; offset -1 = the file position). A positioned write always writes at its
+    offset, `O_APPEND` or not (Linux appends without `RWF_NOAPPEND`).
+  - `close_range` (`CLOEXEC`; `UNSHARE` is `EINVAL` while other threads share the table),
+    `epoll_pwait2` (a `timespec`, NULL = forever), `sendmmsg`/`recvmmsg` (loops over
+    `sendmsg`/`recvmsg`: only the first message may block, a block or error later returns the count,
+    so a re-dispatched call never sends twice; `recvmmsg`'s timeout is validated only).
+  - `utimensat`/`futimens`: AetherionFS keeps one wall-clock time per object, the mtime (`stat`
+    reports it as atime, mtime and ctime): writes, truncates and directory changes stamp it from the
+    volume clock (`AetherionFs::set_clock`: `platform::realtime_ns` at mount), `UTIME_NOW` /
+    `UTIME_OMIT`, a null path names the descriptor; WRITE on the volume (as `chmod`), `/proc` and
+    `/sys` `EPERM`, devices without effect, before 1970 `EINVAL`. A volume is upgraded to format
+    version 2 (`FEATURE_MTIME`) by its first stamped inode: v4.1 kernels then refuse to mount it.
+    Images xtask writes have no clock and stay version 1.
+  - `MemTotal` / `sysinfo` `totalram` = the memory map's usable RAM
+    (`MemoryStats::ram_total`), not the frame bitmap's span (holes included).
 - **File modes and ownership** (`files.rs` `chmod_path` / `chmod_fd`, AetherionFS `set_mode`): permission
   bits (`0o7777`) are stored per inode; a file `open(O_CREAT)` creates and a directory `mkdir` creates
   get `mode & ~umask`; never-set inodes report the defaults (files and directories `0o755`).
@@ -1807,7 +1857,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   - While a shim is on trial the process is **sandboxed**: a fault it does not handle (one that
     would kill) or an exit request freezes and parks it (never kills it), a shim trap blocks the caller; each is an `AdaptEvent`.
     Leaving the sandbox thaws a contained process (a held exit then completes).
-  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 2: imports, allocations,
+  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 3, which added MDWE and the
+    `membarrier` registrations: imports, allocations,
     handles, sync-object states, file offsets; lane handles -> `-EOPNOTSUPP`), never per-process
     shim bindings: a rewind drops the trial shim. `Linux::win32_residue()` must be `(0, 0)`
     once every process is gone.

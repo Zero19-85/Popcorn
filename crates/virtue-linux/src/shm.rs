@@ -493,6 +493,13 @@ impl<S: UserSpace> Linux<S> {
             return Err(EINVAL);
         }
         let end = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
+        // Linux: a range with an unmapped page answers ENOMEM, a plain
+        // MS_ASYNC at once, anything else after the mapped parts were
+        // written back.
+        let whole = self.mm(tid)?.fully_mapped(addr, end);
+        if !whole && flags == ASYNC {
+            return Err(ENOMEM);
+        }
         let mapped: BTreeSet<u64> = self.mm(tid)?.device_ids_in(addr, end).collect();
         let caches: Vec<u64> = self
             .shm
@@ -504,7 +511,7 @@ impl<S: UserSpace> Linux<S> {
         for id in caches {
             self.shm_writeback(id)?;
         }
-        Ok(Ret::Val(0))
+        if whole { Ok(Ret::Val(0)) } else { Err(ENOMEM) }
     }
 
     /// Note that a shared object may have lost its last user.

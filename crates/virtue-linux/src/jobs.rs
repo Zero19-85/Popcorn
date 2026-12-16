@@ -105,9 +105,10 @@ pub(crate) enum FsJob {
     /// commit with the personality's.
     /// `mode`: permission bits of a directory `mkdir` creates.
     Dir { agent: AgentId, vol: CapId, path: String, op: DirOp, mode: Option<u32>, commit: (AgentId, CapId) },
-    /// `chmod` family: set permission bits (WRITE on `vol`), then a commit
-    /// with the personality's authority.
-    Chmod { agent: AgentId, vol: CapId, target: ChmodTarget, mode: u32, commit: (AgentId, CapId) },
+    /// `chmod` family and `utimensat`: set permission bits or the
+    /// modification time (WRITE on `vol`), then a commit with the
+    /// personality's authority.
+    Chmod { agent: AgentId, vol: CapId, target: ChmodTarget, attr: Attr, commit: (AgentId, CapId) },
     /// `rename` / `renameat2` with the process's authority, then a commit
     /// with the personality's.
     Rename {
@@ -123,6 +124,15 @@ pub(crate) enum FsJob {
     /// object `obj` at `path`, with the process's authority (commits with
     /// the personality's).
     Snap { agent: AgentId, vol: CapId, op: crate::dirsnap::SnapOp, path: String, obj: u64, commit: (AgentId, CapId) },
+}
+
+/// The metadata a [`FsJob::Chmod`] sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attr {
+    /// Permission bits.
+    Mode(u32),
+    /// Modification time, Unix nanoseconds (`None`: the volume clock's now).
+    Mtime(Option<u64>),
 }
 
 /// What a [`FsJob::Chmod`] changes.
@@ -155,6 +165,8 @@ pub(crate) enum HostJob {
     LogRead { agent: AgentId, cap: CapId, file: u32, off: u64, len: usize },
     /// Write a log record file in place.
     LogWrite { agent: AgentId, cap: CapId, file: u32, off: u64, data: Vec<u8> },
+    /// `membarrier`: a full barrier on every online CPU.
+    Membarrier,
 }
 
 /// What host work produced (`M`: shared memory).
@@ -777,6 +789,10 @@ fn run_host<H: Host>(host: &mut H, j: HostJob) -> HostResult<H::Space> {
         HostJob::LogWrite { agent, cap, file, off, data } => {
             host.log_write(agent, cap, file, off, &data).map(|()| HostVal::Unit)
         }
+        HostJob::Membarrier => {
+            host.membarrier();
+            Ok(HostVal::Unit)
+        }
     }
 }
 
@@ -840,10 +856,12 @@ fn fs_op<D: cherub_fs::BlockDevice>(
             res?;
             v.sync(r, agent, vol).map(|_| FsVal::Unit).map_err(e)
         }
-        FsJob::Chmod { agent, vol, target, mode, commit } => {
-            match target {
-                ChmodTarget::Path(path) => v.chmod(r, agent, vol, &path, mode),
-                ChmodTarget::File(cap) => v.chmod_file(r, agent, vol, cap, mode),
+        FsJob::Chmod { agent, vol, target, attr, commit } => {
+            match (target, attr) {
+                (ChmodTarget::Path(path), Attr::Mode(mode)) => v.chmod(r, agent, vol, &path, mode),
+                (ChmodTarget::File(cap), Attr::Mode(mode)) => v.chmod_file(r, agent, vol, cap, mode),
+                (ChmodTarget::Path(path), Attr::Mtime(t)) => v.set_mtime(r, agent, vol, &path, t),
+                (ChmodTarget::File(cap), Attr::Mtime(t)) => v.set_mtime_file(r, agent, vol, cap, t),
             }
             .map_err(e)?;
             v.sync(r, commit.0, commit.1).map(|_| FsVal::Unit).map_err(e)

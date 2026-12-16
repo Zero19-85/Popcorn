@@ -74,6 +74,7 @@ it (a *reader*); a capability is only given if the machine has the object
 | 8    | `NET`           | READ, WRITE, EXECUTE | READ         | `/dev/aetherion-net` |
 | 9    | `NET_POLICY`    | READ, WRITE          | READ         | `/dev/aetherion-net` policy ioctls |
 | 10   | `APP_NAMESPACE` | WRITE                | —            | registering `app.*` intents (section 3) |
+| 11   | `LOGS`          | READ, WRITE          | READ         | `/dev/aetherion-logs` (the boot stick's record files) |
 | 16   | `INTENT`        | EXECUTE              | EXECUTE      | calling one intent (one capability per intent) |
 
 A process starts with one `INTENT` capability per kernel intent
@@ -327,9 +328,9 @@ ignored.
 | op | name              | `a`              | `b`                | returns |
 |----|-------------------|------------------|--------------------|---------|
 | 1  | `LIST`            | buffer address   | capacity (entries, ≤ 4096) | number of capabilities held |
-| 2  | `RESTRICT`        | kind (1..=10)    | rights to keep     | 0 |
-| 3  | `SET_CHILD_SCOPE` | kind (1..=10, 16), or 0 = every kind | rights mask | 0 |
-| 4  | `GET_CHILD_SCOPE` | kind (1..=10, 16) | —                 | the mask |
+| 2  | `RESTRICT`        | kind (1..=11)    | rights to keep     | 0 |
+| 3  | `SET_CHILD_SCOPE` | kind (1..=11, 16), or 0 = every kind | rights mask | 0 |
+| 4  | `GET_CHILD_SCOPE` | kind (1..=11, 16) | —                 | the mask |
 
 **`LIST`** writes up to `capacity` entries of 16 bytes and returns how many
 the process holds (which may be more than `capacity`):
@@ -348,7 +349,7 @@ not).
 one with `rights & keep`, irreversibly (a later `RESTRICT` can only remove
 more; asking for more is a successful no-op). `keep` = 0 drops the
 capability. Descriptors opened before keep the rights they were opened
-with. Errors: `EINVAL` (kind outside 1..=10, or bits other than 1, 2, 4),
+with. Errors: `EINVAL` (kind outside 1..=11, or bits other than 1, 2, 4),
 `ENOENT` (not held), `EBUSY` (something is derived from it, e.g. a Win32
 handle; close those first). Restricting `VOLUME` to drop WRITE makes the
 process a reader for every later check. A restricted process cannot be

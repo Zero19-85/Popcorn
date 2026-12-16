@@ -99,8 +99,16 @@ pub mod msg {
     pub const EOR: u64 = 0x80;
     pub const WAITALL: u64 = 0x100;
     pub const NOSIGNAL: u64 = 0x4000;
+    pub const WAITFORONE: u64 = 0x1_0000;
     pub const CMSG_CLOEXEC: u64 = 0x4000_0000;
 }
+
+/// `struct mmsghdr`: a `msghdr` then `msg_len` (`u32`, padded).
+const MMSGHDR: u64 = 64;
+/// Where `msg_len` sits in a `struct mmsghdr`.
+const MMSG_LEN_AT: u64 = 56;
+/// Linux's `UIO_MAXIOV`: `vlen` is clamped to it.
+const UIO_MAXIOV: u32 = 1024;
 
 /// Socket type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -813,6 +821,63 @@ impl<S: UserSpace> Linux<S> {
             Some(k) => Ok(Ret::Val(k as i64)),
             None => Ok(Ret::Block(Pending { nr: n, deadline: None, wait: Wait::Other })),
         }
+    }
+
+    /// `sendmmsg`: `sendmsg` for each `mmsghdr` in turn, `msg_len` written
+    /// back. Only the first message may block (a block or an error after
+    /// one was sent ends the call with the count so far: a blocked call is
+    /// dispatched again from the start, so nothing sent may be sent twice).
+    pub(crate) fn sys_sendmmsg(&mut self, tid: Id, pid: Id, n: u64, a: [u64; 6]) -> SysResult {
+        let (vec, vlen) = (a[1], (a[2] as u32).min(UIO_MAXIOV));
+        let mut done = 0u32;
+        while done < vlen {
+            let at = vec + u64::from(done) * MMSGHDR;
+            let flags = if done == 0 { a[3] } else { a[3] | msg::DONTWAIT };
+            match self.sys_sendmsg(tid, pid, n, [a[0], at, flags, 0, 0, 0]) {
+                Ok(Ret::Val(k)) => {
+                    self.mm(tid)?.copy_out(at + MMSG_LEN_AT, &(k as u32).to_le_bytes())?;
+                    done += 1;
+                }
+                r if done == 0 => return r,
+                _ => break,
+            }
+        }
+        Ok(Ret::Val(i64::from(done)))
+    }
+
+    /// `recvmmsg`: `recvmsg` for each `mmsghdr` in turn, `msg_len` written
+    /// back. Only the first message may block (as with `MSG_WAITFORONE`,
+    /// whatever the flags say: a blocked call starts over, so the messages
+    /// received must be returned first). The timeout is validated, and as
+    /// on Linux only consulted after a message arrived (here: never needed).
+    pub(crate) fn sys_recvmmsg<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        pid: Id,
+        n: u64,
+        a: [u64; 6],
+    ) -> SysResult {
+        let (vec, vlen) = (a[1], (a[2] as u32).min(UIO_MAXIOV));
+        if a[4] != 0 {
+            let mut b = [0u8; 16];
+            self.mm(tid)?.copy_in(a[4], &mut b)?;
+            crate::syscalls::timespec(b)?;
+        }
+        let mut done = 0u32;
+        while done < vlen {
+            let at = vec + u64::from(done) * MMSGHDR;
+            let flags = (if done == 0 { a[3] } else { a[3] | msg::DONTWAIT }) & !msg::WAITFORONE;
+            match self.sys_recvmsg(host, tid, pid, n, [a[0], at, flags, 0, 0, 0]) {
+                Ok(Ret::Val(k)) => {
+                    self.mm(tid)?.copy_out(at + MMSG_LEN_AT, &(k as u32).to_le_bytes())?;
+                    done += 1;
+                }
+                r if done == 0 => return r,
+                _ => break,
+            }
+        }
+        Ok(Ret::Val(i64::from(done)))
     }
 
     /// The descriptors named by `SCM_RIGHTS` messages in a control buffer

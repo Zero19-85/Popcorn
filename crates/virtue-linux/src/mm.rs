@@ -1264,6 +1264,67 @@ impl<S: UserSpace> Mm<S> {
         self.mapped.contains_key(&page) || self.parked.contains_key(&page) || self.vma(addr).is_some()
     }
 
+    /// Whether `prot` would add something to an area of `[start, end)` that
+    /// it lacks (MDWE: no mapping gains `PROT_EXEC`).
+    pub fn gains(&self, start: u64, len: u64, prot: Prot) -> bool {
+        let end = start.saturating_add(page_up(len));
+        self.vmas.range(..end).filter(|(_, v)| v.end > start).any(|(_, v)| !v.prot.contains(prot))
+    }
+
+    /// Whether every page of `[start, end)` lies in an area: Linux's
+    /// `ENOMEM` test of `madvise`, `msync` and `mincore`.
+    pub fn fully_mapped(&self, start: u64, end: u64) -> bool {
+        let mut at = start;
+        while at < end {
+            match self.vma(at) {
+                Some((_, v)) => at = v.end,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// `mincore` of `[start, end)` (page aligned, inside areas): one byte per
+    /// page, bit 0 set when the page is resident (populated, parked or
+    /// device memory, which is always mapped).
+    pub fn residency(&self, start: u64, end: u64) -> Vec<u8> {
+        let mut out = alloc::vec![0u8; ((end - start) / PAGE) as usize];
+        let mut set = |p: u64| out[((p - start) / PAGE) as usize] = 1;
+        for &p in self.mapped.range(start..end).map(|(p, _)| p).chain(self.parked.range(start..end).map(|(p, _)| p)) {
+            set(p);
+        }
+        for (&s, v) in self.vmas.range(..end).filter(|(_, v)| v.end > start && v.kind == VmaKind::Device) {
+            let mut p = s.max(start);
+            while p < v.end.min(end) {
+                set(p);
+                p += PAGE;
+            }
+        }
+        out
+    }
+
+    /// `MADV_DONTNEED` over `[start, end)`: anonymous pages (the heap and
+    /// the stack included) go, so the next touch sees zeros, and clean file
+    /// pages go, to be filled again from the file. Pages of a file mapping
+    /// written since stay (writable file pages are always populated, see
+    /// [`copy_out`](Self::copy_out)), and device and shared memory keeps
+    /// its contents, as Linux keeps a shared mapping's.
+    pub fn dont_need(&mut self, start: u64, end: u64) {
+        let doomed: Vec<u64> = self
+            .pages_in(start, end)
+            .into_iter()
+            .filter(|&p| {
+                self.clean.contains(&p)
+                    || self
+                        .vma(p)
+                        .is_some_and(|(_, v)| matches!(v.kind, VmaKind::Anon | VmaKind::Heap | VmaKind::Stack))
+            })
+            .collect();
+        for p in doomed {
+            self.drop_page(p);
+        }
+    }
+
     /// Populate `page` (inside an area, not yet populated) with `init`,
     /// with the area's permissions (file mappings).
     pub fn fill(&mut self, page: u64, init: &[u8]) -> Result<(), Errno> {

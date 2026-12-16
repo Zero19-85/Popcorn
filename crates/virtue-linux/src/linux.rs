@@ -88,6 +88,9 @@ pub trait Host {
         let _ = cmd;
         Err(ENOSYS)
     }
+    /// A full memory barrier on every online CPU, returning once each one
+    /// passed it (`membarrier`). Only from jobs.
+    fn membarrier(&mut self) {}
     /// Open a stream lane of the streaming mesh for `agent` (a process
     /// agent) through its `Object::Net` capability `net`, with Ring-3
     /// mappings: the ring (the user claim taken: Ring 3 submits and reaps),
@@ -655,6 +658,12 @@ pub(crate) struct Proc {
     /// It called `execve` since it was forked (`setpgid` from its parent
     /// then fails with `EACCES`).
     pub execed: bool,
+    /// Memory-deny-write-execute flags (`PR_SET_MDWE`): kept across `fork`
+    /// and `execve` unless `PR_MDWE_NO_INHERIT` is among them.
+    pub mdwe: u8,
+    /// `membarrier` registrations (the `MEMBARRIER_CMD_REGISTER_*` bits):
+    /// copied by `fork`, cleared by `execve`, as Linux keeps them per mm.
+    pub membarrier: u32,
     /// Frozen for a checkpoint: its threads park ([`crate::snap`]).
     pub frozen: bool,
     /// Native Win32 state ([`crate::win32`]), once it used the fast paths.
@@ -1235,6 +1244,8 @@ impl<S: UserSpace> Linux<S> {
             pgid: pid,
             ctty: crate::tty::Ctty::Console,
             execed: false,
+            mdwe: 0,
+            membarrier: 0,
             frozen: false,
             win32: None,
         };
