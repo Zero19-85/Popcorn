@@ -155,7 +155,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   CR3 there and back. SYSCALL MSRs: STAR `(0x13<<48)|(0x08<<32)` (RPL 3 in the SYSRET base: AMD loads SS = base + 8
   without forcing RPL 3, and SS = 0x18 in Ring 3 made the next IRETQ to Ring 3 raise #GP(0x18)), LSTAR `syscall_entry`,
   FMASK TF|IF|DF|IOPL|NT|AC|RF, CSTAR 0; SMEP/SMAP when CPUID has them (`user::init_cpu` on
-  every CPU). `run` also loads the context's FS base (MSR) and user GS base (into
+  every CPU), and UMIP (CPUID 7.ECX[2]): Ring-3 SGDT/SIDT/SLDT/SMSW/STR raise #GP, so no program reads
+  the GDT/IDT addresses (kernel image addresses; `UserFeatures::umip`, the `user` self-test runs an
+  SGDT). `run` also loads the context's FS base (MSR) and user GS base (into
   `KERNEL_GS_BASE`, which `swapgs` makes live in Ring 3), refusing kernel-half values, and restores / saves
   its SSE state with FXRSTOR64 / FXSAVE64 (per-`UserContext` `FpuState`; `init_cpu` sets
   CR4.OSFXSR|OSXMMEXCPT, CR0.MP, clears CR0.EM|TS, keeps CR4.FSGSBASE off so Ring 3 cannot
@@ -1074,8 +1076,8 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # ring (cross-CPU SPSC/MPSC),
                                # bus (two scoped agents), user/user-4level (Ring 3 round trips on
                                # SYSRETQ, a rewritten RCX/R11/RFLAGS back exactly via IRETQ, SS
-                               # reloaded after Ring-3 traps, the top user page refused, RIP =
-                               # user_limit() refused, a fetch from the top page #PF),
+                               # reloaded after Ring-3 traps, SGDT #GP under UMIP, the top user page
+                               # refused, RIP = user_limit() refused, a fetch from the top page #PF),
                                # nvme/nvme-amd (64 MiB NVMe image under VT-d/AMD-Vi, booted twice:
                                # queues + MSI-X, AetherionFS snapshot/corrupt/rollback/remount, persistence;
                                # boot 2 sees boot 1's xattr as Tampered: no TPM, per-boot volume key),
@@ -1241,6 +1243,9 @@ version from `workspace.package.version` (`env!("CARGO_PKG_VERSION")`), the comm
 plain `cargo build`); every self-test checks that line against xtask's own version. A release
 changes only the workspace version. Never put a version or phase number in a boot message or a
 self-test expectation; change the kernel and xtask constants together.
+**The console prints no kernel virtual address** outside trap/panic dumps (no HHDM offset, GDT/IDT
+base, heap or window address): under KASLR it would give the slide away; physical device and RAM
+addresses are fine.
 Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-reboot.log`; disk images
 `<case>.img`). QEMU exit codes: 33 finished,
 35 trap dumped, 37 panic, 0 = VM reset (triple fault).

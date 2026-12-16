@@ -67,6 +67,8 @@ const MSR_FMASK: u32 = 0xC000_0084;
 /// EFER.SCE: SYSCALL/SYSRET enable.
 const EFER_SCE: u64 = 1 << 0;
 /// CR4.SMEP / CR4.SMAP.
+/// User-mode instruction prevention: SGDT/SIDT/SLDT/SMSW/STR fault in Ring 3.
+const CR4_UMIP: u64 = 1 << 11;
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
 /// CR4.OSFXSR (FXSAVE/FXRSTOR + SSE) / CR4.OSXMMEXCPT (#XM for SIMD faults).
@@ -594,6 +596,8 @@ pub struct UserFeatures {
     pub smep: bool,
     /// Supervisor-mode access prevention.
     pub smap: bool,
+    /// User-mode instruction prevention (no SGDT/SIDT/SLDT/SMSW/STR in Ring 3).
+    pub umip: bool,
     /// IA32_STAR as programmed.
     pub star: u64,
     /// IA32_LSTAR as programmed.
@@ -612,6 +616,7 @@ pub fn features() -> UserFeatures {
         syscall: efer & EFER_SCE != 0 && lstar == syscall_entry as *const () as u64,
         smep: cr4 & CR4_SMEP != 0,
         smap: cr4 & CR4_SMAP != 0,
+        umip: cr4 & CR4_UMIP != 0,
         star,
         lstar,
         fmask,
@@ -622,13 +627,24 @@ pub fn features() -> UserFeatures {
 /// current CPU. Needs this CPU's GDT and Aetherion's page tables (no page the
 /// kernel uses may carry the USER bit). Called by the frame for every CPU.
 pub(crate) fn init_cpu() {
-    let leaf7 = if cpu::cpuid(0, 0).eax >= 7 { cpu::cpuid(7, 0).ebx } else { 0 };
+    let (leaf7, leaf7_ecx) = if cpu::cpuid(0, 0).eax >= 7 {
+        let r = cpu::cpuid(7, 0);
+        (r.ebx, r.ecx)
+    } else {
+        (0, 0)
+    };
     let mut cr4 = cpu::read_cr4();
     if leaf7 & (1 << 7) != 0 {
         cr4 |= CR4_SMEP;
     }
     if leaf7 & (1 << 20) != 0 {
         cr4 |= CR4_SMAP;
+    }
+    // UMIP: without it any Ring-3 SGDT/SIDT reads this CPU's GDT and IDT
+    // addresses (kernel image addresses: they would give a KASLR slide
+    // away), STR/SLDT the selectors, SMSW CR0's low bits.
+    if leaf7_ecx & (1 << 2) != 0 {
+        cr4 |= CR4_UMIP;
     }
     // SSE for user code (x86-64 always has FXSR/SSE2); FS/GS bases stay
     // kernel-controlled.
@@ -640,6 +656,8 @@ pub(crate) fn init_cpu() {
     // executed meaningfully from Ring 3 (the kernel never executes it).
     // SMEP/SMAP: the kernel never executes or accesses user pages, and only
     // user-half leaves (made by `AddressSpace::map_user_*`) carry the USER bit.
+    // UMIP only makes SGDT/SIDT/SLDT/SMSW/STR fault at CPL > 0; the frame
+    // reads GDTR/IDTR at CPL 0, which it does not affect.
     // OSFXSR/OSXMMEXCPT/MP and clearing EM/TS only enable SSE instructions
     // and FXSAVE/FXRSTOR; the soft-float kernel never executes them.
     unsafe {

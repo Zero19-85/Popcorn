@@ -296,6 +296,15 @@ pub fn user() {
     assert_eq!(out, Outcome::Fault { vector: 14, error_code: 0b101, cr2: kernel_va }, "selftest: kernel read");
     let (out, _) = drive(&mut context(user_mode::PRIVILEGED), &space, None, 100);
     assert_eq!(out, Outcome::Fault { vector: 13, error_code: 0, cr2: out_cr2(out) }, "selftest: cli");
+    // UMIP: Ring 3 cannot read the GDT's (kernel) address with SGDT.
+    let (out, _) = drive(&mut context(user_mode::SGDT), &space, None, 100);
+    let umip = if user::features().umip {
+        assert_eq!(out, Outcome::Fault { vector: 13, error_code: 0, cr2: out_cr2(out) }, "selftest: sgdt under UMIP");
+        "sgdt #GP (UMIP)"
+    } else {
+        assert!(matches!(out, Outcome::Exited([0, _, _])), "selftest: sgdt without UMIP: {out:?}");
+        "sgdt allowed (no UMIP on this CPU)"
+    };
     let (out, _) = drive(&mut context(user_mode::WRITE_CODE), &space, None, 100);
     assert!(
         matches!(out, Outcome::Fault { vector: 14, error_code: 0b111, cr2 } if (CODE_VA..CODE_VA + 4096).contains(&cr2)),
@@ -314,7 +323,7 @@ pub fn user() {
         "selftest: unmapped fetch"
     );
     kprintln!(
-        "selftest: user faults -> exits: kernel read #PF(5), cli #GP, code write #PF(7), NX stack #PF(0x15), unmapped #PF(0x14)"
+        "selftest: user faults -> exits: kernel read #PF(5), cli #GP, {umip}, code write #PF(7), NX stack #PF(0x15), unmapped #PF(0x14)"
     );
 
     // ---- Preemption: the timer takes the CPU back; resuming continues exactly ----
@@ -397,9 +406,10 @@ pub fn user() {
         rs.tables_freed - freed0
     );
     kprintln!(
-        "selftest: SMEP {}, SMAP {}, STAR {:#x}, FMASK {:#x}",
+        "selftest: SMEP {}, SMAP {}, UMIP {}, STAR {:#x}, FMASK {:#x}",
         if f.smep { "on" } else { "off" },
         if f.smap { "on" } else { "off" },
+        if f.umip { "on" } else { "off" },
         f.star,
         f.fmask
     );

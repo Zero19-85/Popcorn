@@ -204,6 +204,9 @@ pub mod user_mode {
     /// RCX = the address after its `syscall` and R11 = RFLAGS (SYSRETQ); SS
     /// reads 0x1b both times. Exits (0, 2) or (6 + failed step, step).
     pub const RESUME: u64 = 7;
+    /// `sgdt` onto its stack: with UMIP it must fault (#GP(0)); without it
+    /// exits (0, GDT base, GDT limit).
+    pub const SGDT: u64 = 8;
 }
 
 /// Syscall numbers used by the test program.
@@ -232,6 +235,7 @@ core::arch::global_asm!(
     "cmp rdi, 5", "je 60f",
     "cmp rdi, 6", "je 70f",
     "cmp rdi, 7", "je 80f",
+    "cmp rdi, 8", "je 90f",
     "mov edi, 0xdead",
     "jmp 99f",
     // ---- echo ----
@@ -385,6 +389,15 @@ core::arch::global_asm!(
     "jmp 99f",
     "88:",
     "lea edi, [rsi + 6]",
+    "jmp 99f",
+    // ---- sgdt (UMIP) ----
+    "90:",
+    "sub rsp, 16",
+    "sgdt [rsp]",
+    "movzx edx, word ptr [rsp]",
+    "mov rsi, [rsp + 2]",
+    "add rsp, 16",
+    "xor edi, edi",
     "jmp 99f",
     // ---- exit(rdi, rsi, rdx) ----
     "99:",

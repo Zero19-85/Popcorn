@@ -103,7 +103,6 @@ fn kmain(boot: &'static BootInfo) -> ! {
     let mut brand = [0u8; 48];
     kprintln!("  bootloader  {}", boot.bootloader());
     kprintln!("  cpu         {}", cpu::brand_string(&mut brand));
-    kprintln!("  hhdm        {:#018x}", boot.hhdm_offset());
 
     match boot.framebuffer() {
         Some(fb) => {
@@ -201,16 +200,13 @@ pub fn stop(outcome: Outcome) -> ! {
 fn report_cpu_tables() {
     let gdtr = cpu::read_gdtr();
     let idtr = cpu::read_idtr();
-    let (gdt_base, gdt_limit) = (gdtr.base, gdtr.limit);
-    let (idt_base, idt_limit) = (idtr.base, idtr.limit);
+    let (gdt_limit, idt_limit) = (gdtr.limit, idtr.limit);
     let (cs, tr) = (cpu::read_cs(), cpu::read_tr());
 
-    kprintln!("  gdt         base {:#x} limit {:#x}, cs {:#06x}, tr {:#06x}", gdt_base, gdt_limit, cs, tr);
-    kprintln!(
-        "  idt         {} gates at {:#x}; IST1 #DF, IST2 NMI, IST3 #MC",
-        (usize::from(idt_limit) + 1) / 16,
-        idt_base
-    );
+    // No kernel address on the console (the table bases are kernel image
+    // addresses: with KASLR they would give the slide away).
+    kprintln!("  gdt         {} entries, cs {:#06x}, tr {:#06x}", (usize::from(gdt_limit) + 1) / 8, cs, tr);
+    kprintln!("  idt         {} gates; IST1 #DF, IST2 NMI, IST3 #MC", (usize::from(idt_limit) + 1) / 16);
     let guards = if stack::guards_active() { "\x1b[92mactive\x1b[0m" } else { "\x1b[91mUNAVAILABLE\x1b[0m" };
     kprintln!(
         "  stacks      boot {}, 3x IST {}, guard pages {}",
@@ -305,12 +301,7 @@ fn init_memory() {
         if r.huge_1g { "" } else { " (no 1G pages)" },
         r.framebuffer
     );
-    kprintln!(
-        "              {} page-table frames, dynamic window {:#x}, {} frames free",
-        r.table_frames,
-        r.window_base,
-        frames.bitmap().free_frames()
-    );
+    kprintln!("              {} page-table frames, {} frames free", r.table_frames, frames.bitmap().free_frames());
 }
 
 /// Bring up the kernel heap and prove `alloc` works.
@@ -322,9 +313,8 @@ fn init_heap() {
     assert!(t.writable && !t.executable, "heap must be rw- NX");
     assert_eq!(probe.iter().sum::<u64>(), 511 * 512 / 2);
     kprintln!(
-        "  heap        {} reserved at {:#x}, rw- NX, backed on demand; {} slab classes {}..{} B + page runs",
+        "  heap        {} reserved, rw- NX, backed on demand; {} slab classes {}..{} B + page runs",
         Bytes(arena.pages() * 4096),
-        arena.base(),
         cherub_mm::heap::CLASSES.len(),
         cherub_mm::heap::CLASSES[0],
         cherub_mm::heap::CLASSES[cherub_mm::heap::CLASSES.len() - 1],

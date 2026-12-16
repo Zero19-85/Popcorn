@@ -546,13 +546,14 @@ pub fn init_ring3() {
     let on = |b: bool| if b { "\x1b[92mon\x1b[0m" } else { "\x1b[93moff\x1b[0m" };
     let bsp = seen.iter().find(|(c, _)| *c == 0).map(|(_, f)| *f).unwrap_or_default();
     kprintln!(
-        "  ring 3      SYSCALL/SYSRET on {}/{} CPUs (STAR {:#x}, FMASK {:#x}); SMEP {}, SMAP {}; RSP0 per CPU",
+        "  ring 3      SYSCALL/SYSRET on {}/{} CPUs (STAR {:#x}, FMASK {:#x}); SMEP {}, SMAP {}, UMIP {}; RSP0 per CPU",
         ready,
         smp::cpu_count(),
         bsp.star,
         bsp.fmask,
         on(all(|f| f.smep)),
         on(all(|f| f.smap)),
+        on(all(|f| f.umip)),
     );
     assert_eq!(ready, seen.len(), "SYSCALL not configured on every CPU");
 }
