@@ -32,6 +32,23 @@ pub const PCR_KEYS: u8 = 11;
 pub const DEFAULT_MASK: u32 = (1 << PCR_KERNEL) | (1 << PCR_PROGRAMS) | (1 << PCR_SECURITY) | (1 << PCR_KEYS);
 /// Longest event description kept.
 pub const MAX_EVENT_DATA: usize = 160;
+/// The description of the kernel-image event, the first (and only) event of
+/// [`PCR_KERNEL`].
+pub const KERNEL_EVENT: &[u8] = b"aetherion-kernel text+rodata";
+
+/// The value [`PCR_KERNEL`] holds after boot in a software bank, or in a
+/// TPM whose PCR 8 nothing before Aetherion extended: one extend of the
+/// kernel event over zero. `image` is the kernel's text and read-only data
+/// as loaded (`__text_start..__rodata_end`), which is what `cargo xtask
+/// repro` publishes: a verifier computes the expected value from a release
+/// build without booting it.
+pub fn kernel_pcr(image: &[u8]) -> [u8; 32] {
+    let event =
+        Event { pcr: PCR_KERNEL, kind: EventKind::Kernel, digest: sha256(&[image]), data: KERNEL_EVENT.to_vec() };
+    let mut bank = PcrBank::new();
+    bank.extend(PCR_KERNEL, &event.template());
+    bank.read(PCR_KERNEL)
+}
 
 /// What an event measured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +269,18 @@ mod tests {
 
     fn ev(pcr: u8, kind: EventKind, what: &[u8]) -> Event {
         Event { pcr, kind, digest: sha256(&[what]), data: what.to_vec() }
+    }
+
+    #[test]
+    fn kernel_pcr_is_one_extend_of_the_kernel_event() {
+        let image = b"text and rodata";
+        let mut bank = PcrBank::new();
+        let event =
+            Event { pcr: PCR_KERNEL, kind: EventKind::Kernel, digest: sha256(&[image]), data: KERNEL_EVENT.to_vec() };
+        bank.extend(PCR_KERNEL, &event.template());
+        assert_eq!(kernel_pcr(image), bank.read(PCR_KERNEL));
+        assert_ne!(kernel_pcr(image), kernel_pcr(b"text and rodatA"));
+        assert_ne!(kernel_pcr(image), [0; 32]);
     }
 
     #[test]

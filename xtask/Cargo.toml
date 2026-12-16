@@ -11,6 +11,10 @@ publish.workspace = true
 [dependencies]
 # Workspace crate (no external dependencies): formats AetherionFS images on the host.
 cherub-fs.workspace = true
+# Workspace crates (MIT OR Apache-2.0, no dependencies of their own beyond
+# cherub-crypto): SHA-256, and the PCR 8 value a kernel image measures to.
+cherub-crypto.workspace = true
+ophanim-attest = { path = "../crates/ophanim-attest", default-features = false }
 
 [lints]
 workspace = true

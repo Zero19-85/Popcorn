@@ -1,7 +1,8 @@
 //! `cargo xtask <command>`: Aetherion's host-side build runner.
 //!
 //! No crates.io dependencies in the build path: std, plus the workspace's own
-//! `cherub-fs` to write AetherionFS disk images.
+//! `cherub-fs` to write AetherionFS disk images, `cherub-crypto` (SHA-256)
+//! and `ophanim-attest` (the PCR 8 value of a kernel, `repro`).
 
 #![forbid(unsafe_code)]
 
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 mod disk;
 mod dynelf;
 mod frame_refs;
+mod repro;
 mod screen;
 mod stack;
 mod usb;
@@ -52,6 +54,11 @@ commands:
                  stacks: fails on a frame > 16 KiB or a #DF/NMI/#MC path
                  larger than its IST stack; lists unbounded parts (indirect
                  calls, recursion)
+  repro [--keep] build the release ISO and USB image twice, from two copies
+                 of the checkout at different paths, require byte-identical
+                 kernels and images and write target/aetherion/repro/MANIFEST
+                 (SHA-256 of each, the kernel image digest and its PCR 8);
+                 --keep keeps both trees
   fetch-limine   clone the Limine binary release into ./limine
 
 options:
@@ -83,7 +90,9 @@ options:
   -- <args>      (run) extra arguments passed straight to QEMU
 
 environment overrides:
-  LIMINE_DIR, OVMF_CODE, OVMF_VARS, QEMU (binary path)";
+  LIMINE_DIR, OVMF_CODE, OVMF_VARS, QEMU (binary path)
+  SOURCE_DATE_EPOCH  ISO dates (default: the commit time of HEAD)
+  AETHERION_COMMIT   the commit on the kernel's version line (default: git)";
 
 type Result<T = ()> = std::result::Result<T, String>;
 
@@ -106,6 +115,8 @@ struct Opts {
     rootfs_image: Option<PathBuf>,
     /// (USB image) Add the `SOVLOGS` log partition after the ESP.
     logs: bool,
+    /// (repro) Keep both build trees.
+    keep: bool,
     positional: Vec<String>,
     qemu_extra: Vec<OsString>,
 }
@@ -129,6 +140,7 @@ fn main() -> ExitCode {
             Some("--usb") => opts.usb = true,
             Some("--rootfs") => opts.rootfs = true,
             Some("--logs") => opts.logs = true,
+            Some("--keep") => opts.keep = true,
             Some("--rootfs-image") => match args.next() {
                 Some(p) => opts.rootfs_image = Some(PathBuf::from(p)),
                 None => {
@@ -188,6 +200,7 @@ fn main() -> ExitCode {
         }
         Some("check-unsafe") => check_unsafe(),
         Some("stack-check") => stack::stack_check(opts.release),
+        Some("repro") => repro::repro(opts.keep),
         Some("fetch-limine") => fetch_limine(),
         Some("help" | "-h" | "--help") => {
             println!("{USAGE}");
@@ -418,6 +431,8 @@ fn build(opts: &Opts) -> Result<PathBuf> {
     check_unsafe()?;
     let mut cmd = cargo();
     cmd.current_dir(root()).args(["build", "--package", KERNEL_BIN, "--target", KERNEL_TARGET]);
+    // No checkout or home path in the image (reproducible builds, `repro`).
+    cmd.args(repro::remap_config(&root()));
     cmd.env("AETHERION_COMMIT", git_commit());
     if opts.release {
         cmd.arg("--release");
@@ -429,11 +444,15 @@ fn build(opts: &Opts) -> Result<PathBuf> {
         cmd.args(["--features", &format!("{KERNEL_BIN}/selftest-{case}")]);
     }
     status(&mut cmd)?;
-    let profile = if opts.release { "release" } else { "debug" };
-    let elf = root().join("target").join(KERNEL_TARGET).join(profile).join(KERNEL_BIN);
+    let elf = kernel_elf(opts.release);
     verify_elf(&elf)?;
     println!("xtask: kernel {}", elf.display());
     Ok(elf)
+}
+
+/// Where `build` leaves the kernel ELF.
+fn kernel_elf(release: bool) -> PathBuf {
+    root().join("target").join(KERNEL_TARGET).join(if release { "release" } else { "debug" }).join(KERNEL_BIN)
 }
 
 /// Guardrail: the kernel must be an ELF64 x86_64 executable with a
@@ -542,9 +561,15 @@ fn iso(opts: &Opts) -> Result<PathBuf> {
     }
     copy(&limine.join("limine-uefi-cd.bin"), &iso_root.join("boot/limine/limine-uefi-cd.bin"))?;
     copy(&limine.join("BOOTX64.EFI"), &iso_root.join("EFI/BOOT/BOOTX64.EFI"))?;
+    // Reproducible: every staged file and directory dated SOURCE_DATE_EPOCH,
+    // which xorriso also takes for the volume dates, the El Torito catalog
+    // and the GPT GUIDs (`man xorrisofs`, ENVIRONMENT).
+    let epoch = repro::source_date_epoch()?;
+    repro::set_tree_mtime(&iso_root, epoch)?;
 
     let iso = out.join("aetherion.iso");
     let output = Command::new("xorriso")
+        .env("SOURCE_DATE_EPOCH", epoch.to_string())
         .args(["-as", "mkisofs", "-R", "-r", "-J"])
         .args(["--efi-boot", "boot/limine/limine-uefi-cd.bin", "-efi-boot-part", "--efi-boot-image"])
         .arg("--protective-msdos-label")
@@ -2409,9 +2434,14 @@ fn version_line() -> String {
     format!("  aetherion   v{} (", env!("CARGO_PKG_VERSION"))
 }
 
-/// The commit being built, for the kernel's version line: the short hash,
-/// `-dirty` with uncommitted changes to tracked files; `unknown` without git.
+/// The commit being built, for the kernel's version line: `AETHERION_COMMIT`
+/// when set (`repro` builds copies outside the repository), else the short
+/// hash, `-dirty` with uncommitted changes to tracked files; `unknown`
+/// without git.
 fn git_commit() -> String {
+    if let Some(c) = std::env::var_os("AETHERION_COMMIT").filter(|c| !c.is_empty()) {
+        return c.to_string_lossy().into_owned();
+    }
     let git = |args: &[&str]| {
         Command::new("git")
             .current_dir(root())
@@ -2923,6 +2953,17 @@ fn selftest(opts: &Opts) -> Result {
         fs::write(&log_path, &log).map_err(|e| e.to_string())?;
         let mut problems = check_selftest(case, code, &log, guest_la57(opts));
         let mut notes = Vec::new();
+        // The kernel measured itself into PCR 8 exactly as xtask computes it
+        // from the ELF (the value `repro` publishes).
+        if let Some(logged) = repro::logged_pcr8(&log) {
+            match repro::kernel_measurement(&kernel_elf(opts.release)) {
+                Ok((_, pcr)) if hex(&pcr[..4]) == logged => {}
+                Ok((_, pcr)) => {
+                    problems.push(format!("PCR 8: the kernel measured {logged}.., the ELF gives {}", hex(&pcr)))
+                }
+                Err(e) => problems.push(format!("PCR 8 from the kernel ELF: {e}")),
+            }
+        }
         if case.screenshot {
             match (taken, screen::ready_size(&log)) {
                 (Some(Ok(())), Some((w, h))) => {

@@ -168,6 +168,15 @@ const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
 const STT_FUNC: u8 = 2;
 
+const PT_LOAD: u32 = 1;
+
+/// A loadable segment: where its file bytes are and where they go.
+pub struct Load {
+    pub offset: u64,
+    pub vaddr: u64,
+    pub filesz: u64,
+}
+
 pub struct Elf {
     data: Vec<u8>,
     sections: Vec<Section>,
@@ -284,6 +293,45 @@ impl Elf {
         out.sort();
         out.dedup_by_key(|f| f.0);
         Ok(out)
+    }
+
+    /// The value of the symbol `name` (any type), if the image has one.
+    pub fn symbol(&self, name: &str) -> Option<u64> {
+        let sym = self.sections.iter().find(|s| s.kind == SHT_SYMTAB)?;
+        let strtab = self.sections.get(sym.link as usize)?.offset;
+        self.bytes(sym)
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .find(|e| u32_at(&e[..], 0).is_some_and(|n| n != 0 && cstr(&self.data, strtab + u64::from(n)) == name))
+            .and_then(|e| u64_at(&e[..], 8))
+    }
+
+    /// The `PT_LOAD` program headers.
+    pub fn loads(&self) -> Result<Vec<Load>> {
+        let bad = || "kernel program headers are malformed".to_owned();
+        let phoff = u64_at(&self.data, 0x20).ok_or_else(bad)?;
+        let phentsize = u64::from(u16_at(&self.data, 0x36).ok_or_else(bad)?);
+        let phnum = u64::from(u16_at(&self.data, 0x38).ok_or_else(bad)?);
+        let mut out = Vec::new();
+        for i in 0..phnum {
+            let h = phoff + i * phentsize;
+            if u32_at(&self.data, h).ok_or_else(bad)? != PT_LOAD {
+                continue;
+            }
+            out.push(Load {
+                offset: u64_at(&self.data, h + 8).ok_or_else(bad)?,
+                vaddr: u64_at(&self.data, h + 16).ok_or_else(bad)?,
+                filesz: u64_at(&self.data, h + 32).ok_or_else(bad)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// `len` bytes of the file at `offset`, if it has them.
+    pub fn file_bytes(&self, offset: u64, len: u64) -> Option<&[u8]> {
+        let start = usize::try_from(offset).ok()?;
+        self.data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
     }
 
     /// The 8-byte value at `addr` if it lies in a loaded, read-only section.

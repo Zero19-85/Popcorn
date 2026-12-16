@@ -256,5 +256,7 @@ dependencies = [
 name = "xtask"
 version = "4.0.1"
 dependencies = [
+ "cherub-crypto",
  "cherub-fs",
+ "ophanim-attest",
 ]

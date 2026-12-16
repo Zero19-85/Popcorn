@@ -967,7 +967,8 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
-xtask                   host build runner (std + workspace cherub-fs, no crates.io deps); disk.rs builds
+xtask                   host build runner (std + workspace cherub-fs, cherub-crypto and ophanim-attest without
+                        `service`, no crates.io deps); disk.rs builds
                         user/linux-test and user/nt-test (and nt-test `--features big` with its 128 MiB
                         periodic blob, target/user-big) for x86_64-unknown-linux-musl, user/musl-dyn as a
                         dynamic PIE against the host's musl libc.so (target/user-dyn; `musl_libc`: MUSL_LIB or
@@ -978,7 +979,12 @@ xtask                   host build runner (std + workspace cherub-fs, no crates.
                         frame_refs.rs = the seraph-frame reference allowlist + its unsafe-block scanner
                         (check-unsafe); stack.rs = stack-check (`-Z emit-stack-sizes` + `-Z build-std` build in
                         target/stack-check, own ELF parser for .stack_sizes / .symtab / read-only GOT slots,
-                        call graph from llvm-objdump, Tarjan SCCs, IST roots) (host-tested)
+                        call graph from llvm-objdump, Tarjan SCCs, IST roots) (host-tested); repro.rs =
+                        reproducible builds: `--remap-path-prefix` flags for every kernel build,
+                        SOURCE_DATE_EPOCH, the kernel image (`__text_start..__rodata_end` from the
+                        PT_LOAD bytes) and its PCR 8 (`ophanim_attest::pcr::kernel_pcr`), `repro`
+docs/reproducible-builds.md  what makes builds reproducible, `repro`'s MANIFEST, computing PCR 8 as a verifier
+docs/design/kaslr-pcr8.md    KASLR vs. a publishable PCR 8 (proposal) + the v4.1 kernel-pointer audit
 boot/limine.conf        Limine config (copied into the ISO and the USB image)
 scripts/hw-probe-*      read-only ground-truth collectors for bare-metal bring-up (Windows PowerShell: raw ACPI via
                         GetSystemFirmwareTable, PnP + adapter settings; Linux live USB: tables, config space, lspci,
@@ -1223,6 +1229,13 @@ cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an e
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=aetherion0,drive=nvm   # NVMe (mounts an AetherionFS volume, e.g. a selftest image)
 cargo xtask check-unsafe       # framekernel guardrails only (+ the frame reference allowlist)
+cargo xtask repro [--keep]     # reproducible release build: copies the tracked files (working tree) to two
+                               # trees at different paths under $TMPDIR/aetherion-repro (never inside a cargo
+                               # project: cargo merges parent .cargo/config.toml files, which changes the
+                               # build), runs `xtask iso --release` + `usb-image --release` in each (same AETHERION_COMMIT / SOURCE_DATE_EPOCH / LIMINE_DIR), requires a
+                               # byte-identical kernel, ISO and USB image and writes
+                               # target/aetherion/repro/MANIFEST (SHA-256s, Limine inputs, kernel image
+                               # digest, PCR 8); see docs/reproducible-builds.md
 cargo xtask stack-check [--release]  # kernel rebuilt with -Z emit-stack-sizes (target/stack-check):
                                # fails on a frame > 16 KiB or a #DF/NMI/#MC static path > the IST
                                # stack; prints the worst IST paths and what is unbounded (indirect
@@ -1243,8 +1256,16 @@ version from `workspace.package.version` (`env!("CARGO_PKG_VERSION")`), the comm
 plain `cargo build`); every self-test checks that line against xtask's own version. A release
 changes only the workspace version. Never put a version or phase number in a boot message or a
 self-test expectation; change the kernel and xtask constants together.
-**The console prints no kernel virtual address** outside trap/panic dumps (no HHDM offset, GDT/IDT
-base, heap or window address): under KASLR it would give the slide away; physical device and RAM
+Every self-test boot that logs its `attest` line (`kernel image N KiB -> PCR 8 xxxxxxxx..`) is checked
+against the PCR 8 xtask computes from the kernel ELF it booted (`repro::kernel_measurement`).
+**Reproducible builds:** every kernel build xtask runs adds `--remap-path-prefix` for the checkout
+(`.`), `CARGO_HOME` (`/cargo`) and `RUSTUP_HOME` (`/rustup`) through `cargo --config` (added to the
+target's rustflags, never replacing them); the ISO's staged files and xorriso get
+`SOURCE_DATE_EPOCH` (env, else the commit time of HEAD, else 2026-01-01); the USB image is
+deterministic by construction; `AETHERION_COMMIT` in the environment overrides git. Never add a
+build time, host name or absolute path to the kernel or an image. **The console prints no kernel
+virtual address** outside trap/panic dumps (no HHDM offset, GDT/IDT base, heap or window address):
+under KASLR it would give the slide away (docs/design/kaslr-pcr8.md); physical device and RAM
 addresses are fine.
 Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-reboot.log`; disk images
 `<case>.img`). QEMU exit codes: 33 finished,
@@ -1681,7 +1702,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   thread's stack) waits for it while holding `VM`, and so does every CPU that then needs `VM`
   (the desktop self-test's backlog writers once hung the screen test that way).
 - **Measured boot + attestation (`ophanim-attest` + `kernel/attest.rs`):**
-  - PCR 8 = kernel image, 9 = Ring-3 programs (each distinct (path, SHA-256) once, measured by the
+  - PCR 8 = kernel image (one event, `pcr::KERNEL_EVENT`; its value is
+    `ophanim_attest::pcr::kernel_pcr(text+rodata)`, published by `cargo xtask repro`), 9 = Ring-3 programs (each distinct (path, SHA-256) once, measured by the
     personality's load job *before* the program runs), 10 = security invariants (fixed statement
     order: IOMMU, kernel W^X walk, NX/SMEP/SMAP, framekernel, confidential computing), 11 = AK + key
     source. Every event is in the log; measurements are deduplicated so steady-state runs do not

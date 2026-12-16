@@ -347,7 +347,7 @@ pub fn init() {
         tpm: tpm.map(|t| Box::new(t) as Box<dyn ophanim_attest::tpm::PcrDevice>),
     });
     let img = paging::kernel_image();
-    a.measure(PCR_KERNEL, EventKind::Kernel, &sha256(&[img]), b"aetherion-kernel text+rodata");
+    a.measure(PCR_KERNEL, EventKind::Kernel, &sha256(&[img]), ophanim_attest::pcr::KERNEL_EVENT);
     let what: &[u8] = match source {
         KeySource::TpmNv { .. } => b"machine key: TPM NV seed",
         KeySource::Ephemeral => b"machine key: per boot",

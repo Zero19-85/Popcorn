@@ -169,6 +169,8 @@ cargo xtask test                    # host unit tests
 cargo xtask selftest                # every QEMU boot self-test (--list shows the cases)
 cargo xtask selftest mesh hv        # selected self-tests
 cargo xtask check-unsafe            # framekernel unsafe-code guardrails only
+cargo xtask repro                   # two release builds at different paths must be byte-identical;
+                                    # writes the digests and the PCR 8 value to publish
 ```
 
 A successful boot prints its version and commit (`aetherion   v4.0.1 (<commit>)`) under the banner
@@ -185,6 +187,10 @@ and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 - [SECURITY.md](SECURITY.md): the trusted computing base, security guarantees, and how to report
   a vulnerability privately.
 - [LICENSING.md](LICENSING.md): the license split and the boundary exception.
+- [docs/reproducible-builds.md](docs/reproducible-builds.md): reproducible builds, `cargo xtask
+  repro`, and how a verifier computes the expected PCR 8.
+- [docs/design/kaslr-pcr8.md](docs/design/kaslr-pcr8.md): how KASLR could coexist with a
+  publishable PCR 8 (proposal), and the kernel-pointer audit.
 - [CLAUDE.md](CLAUDE.md): the complete, binding engineering rules (the source of truth for the
   documents above).
 
