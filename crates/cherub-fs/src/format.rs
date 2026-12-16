@@ -16,8 +16,17 @@ use crate::block::BLOCK_SIZE;
 
 /// Superblock magic.
 pub const MAGIC: [u8; 8] = *b"AETHERFS";
-/// Format version.
+/// Format version of a volume without features.
 pub const VERSION: u32 = 1;
+/// Format version of a volume with [`Superblock::features`] set: readers that
+/// predate the features refuse it (no valid superblock) instead of meeting
+/// records they cannot parse.
+pub const VERSION_FEATURES: u32 = 2;
+/// Feature: inodes may carry a wall-clock modification time
+/// ([`Inode::mtime`]). Set by the first inode written with one; never cleared.
+pub const FEATURE_MTIME: u64 = 1;
+/// Every feature this reader understands.
+pub const KNOWN_FEATURES: u64 = FEATURE_MTIME;
 /// Blocks reserved at the start of the device (two superblock slots).
 pub const RESERVED_BLOCKS: u64 = 2;
 /// Logical size covered by one extent key; an extent stores 1..=16 blocks.
@@ -310,6 +319,9 @@ pub struct Superblock {
     pub snap_root: Ptr,
     /// Volume identity.
     pub uuid: [u8; 16],
+    /// Format features in use (`FEATURE_*`; 0 for a version-1 volume). It
+    /// sits in what was zero padding, so a version-1 superblock reads 0.
+    pub features: u64,
 }
 
 const SB_CHECKSUM_AT: usize = BLOCK_SIZE - 32;
@@ -325,7 +337,8 @@ impl Superblock {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(BLOCK_SIZE);
         out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        let version = if self.features == 0 { VERSION } else { VERSION_FEATURES };
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
         out.extend_from_slice(&self.total_blocks.to_le_bytes());
@@ -334,6 +347,7 @@ impl Superblock {
         self.fs_root.encode(&mut out);
         self.snap_root.encode(&mut out);
         out.extend_from_slice(&self.uuid);
+        out.extend_from_slice(&self.features.to_le_bytes());
         out.resize(SB_CHECKSUM_AT, 0);
         let sum = blake3::derive_key(SB_CONTEXT, &out);
         out.extend_from_slice(&sum);
@@ -346,10 +360,14 @@ impl Superblock {
             return None;
         }
         let mut r = Reader::new(b, 0);
-        if r.array::<8>().ok()? != MAGIC || r.u32().ok()? != VERSION || r.u32().ok()? as usize != BLOCK_SIZE {
+        if r.array::<8>().ok()? != MAGIC {
             return None;
         }
-        Some(Self {
+        let version = r.u32().ok()?;
+        if r.u32().ok()? as usize != BLOCK_SIZE {
+            return None;
+        }
+        let sb = Self {
             generation: r.u64().ok()?,
             total_blocks: r.u64().ok()?,
             next_object: r.u64().ok()?,
@@ -357,7 +375,16 @@ impl Superblock {
             fs_root: Ptr::decode(&mut r).ok()?,
             snap_root: Ptr::decode(&mut r).ok()?,
             uuid: r.array().ok()?,
-        })
+            features: r.u64().ok()?,
+        };
+        // Version 1 has no features; version 2 has some, all of them known
+        // (an unknown one means records this reader cannot parse).
+        let ok = match version {
+            VERSION => sb.features == 0,
+            VERSION_FEATURES => sb.features != 0 && sb.features & !KNOWN_FEATURES == 0,
+            _ => false,
+        };
+        ok.then_some(sb)
     }
 }
 
@@ -381,9 +408,10 @@ pub const MODE_BITS: u16 = 0o7777;
 ///
 /// Encoding (little-endian): `u8 kind` (1 file, 2 dir), `u16 mode`
 /// ([`MODE_SET`] | permission bits, or 0 when unset), `u8 0`, `u64 size`,
-/// `u64 created`, `u64 modified`, `[u8; 32] digest`. The mode sits in what
-/// were zero padding bytes before v3.2.0, so older images read as "unset"
-/// and older readers skip it.
+/// `u64 created`, `u64 modified`, `[u8; 32] digest`, then, only when it is
+/// not 0, `u64 mtime` ([`FEATURE_MTIME`]). The mode sits in what were zero
+/// padding bytes before v3.2.0, so older images read as "unset" and older
+/// readers skip it; an inode without `mtime` is the version-1 record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inode {
     /// Type.
@@ -398,6 +426,10 @@ pub struct Inode {
     pub modified: u64,
     /// Content digest (files: over size and extent digests; dirs: over entries).
     pub digest: Digest,
+    /// Wall-clock time of the last content change (or the one `set_mtime`
+    /// gave), nanoseconds since the Unix epoch; 0 when never known.
+    /// Metadata like the mode: not in any content digest.
+    pub mtime: u64,
 }
 
 impl Inode {
@@ -414,6 +446,9 @@ impl Inode {
         out.extend_from_slice(&self.created.to_le_bytes());
         out.extend_from_slice(&self.modified.to_le_bytes());
         out.extend_from_slice(&self.digest.0);
+        if self.mtime != 0 {
+            out.extend_from_slice(&self.mtime.to_le_bytes());
+        }
         out
     }
 
@@ -430,10 +465,21 @@ impl Inode {
             return Err(r.corrupt());
         }
         r.skip(1)?;
-        let inode =
-            Self { kind, mode, size: r.u64()?, created: r.u64()?, modified: r.u64()?, digest: Digest(r.array()?) };
+        let mut inode = Self {
+            kind,
+            mode,
+            size: r.u64()?,
+            created: r.u64()?,
+            modified: r.u64()?,
+            digest: Digest(r.array()?),
+            mtime: 0,
+        };
         if !r.done() {
-            return Err(r.corrupt());
+            // Canonical: a present mtime is never 0.
+            inode.mtime = r.u64()?;
+            if inode.mtime == 0 || !r.done() {
+                return Err(r.corrupt());
+            }
         }
         Ok(inode)
     }
@@ -592,6 +638,7 @@ mod tests {
             fs_root: ptr(10, 2),
             snap_root: Ptr::default(),
             uuid: [9; 16],
+            features: 0,
         };
         let mut b = sb.encode();
         assert_eq!(Superblock::decode(&b), Some(sb));
@@ -601,10 +648,76 @@ mod tests {
         assert_eq!(Superblock::decode(&[0; BLOCK_SIZE]), None);
     }
 
+    /// Re-seal a superblock image after editing it.
+    fn reseal(b: &mut [u8]) {
+        let sum = blake3::derive_key(SB_CONTEXT, &b[..SB_CHECKSUM_AT]);
+        b[SB_CHECKSUM_AT..].copy_from_slice(&sum);
+    }
+
+    #[test]
+    fn superblock_features_raise_the_version() {
+        let base = Superblock {
+            generation: 3,
+            total_blocks: 1000,
+            next_object: 42,
+            next_snapshot: 3,
+            fs_root: ptr(10, 2),
+            snap_root: Ptr::default(),
+            uuid: [9; 16],
+            features: 0,
+        };
+        // No features: the version-1 bytes, the feature word still zero.
+        let v1 = base.encode();
+        assert_eq!(&v1[8..12], &VERSION.to_le_bytes());
+        let mtime = Superblock { features: FEATURE_MTIME, ..base };
+        let v2 = mtime.encode();
+        assert_eq!(&v2[8..12], &VERSION_FEATURES.to_le_bytes(), "a v4.1 reader refuses it");
+        assert_eq!(Superblock::decode(&v2), Some(mtime));
+        // Exactly the version and the feature word differ.
+        let diff: Vec<usize> = (0..SB_CHECKSUM_AT).filter(|&i| v1[i] != v2[i]).collect();
+        assert_eq!(diff.len(), 2, "{diff:?}");
+        // Inconsistent or unknown: no valid superblock.
+        let mut b = v2.clone();
+        b[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        reseal(&mut b);
+        assert_eq!(Superblock::decode(&b), None, "version 1 with features");
+        let mut b = v1.clone();
+        b[8..12].copy_from_slice(&VERSION_FEATURES.to_le_bytes());
+        reseal(&mut b);
+        assert_eq!(Superblock::decode(&b), None, "version 2 without features");
+        let unknown = Superblock { features: FEATURE_MTIME | 1 << 40, ..base };
+        assert_eq!(Superblock::decode(&unknown.encode()), None, "an unknown feature");
+        let mut b = v1;
+        b[8..12].copy_from_slice(&3u32.to_le_bytes());
+        reseal(&mut b);
+        assert_eq!(Superblock::decode(&b), None, "a future version");
+    }
+
     #[test]
     fn records_round_trip() {
-        let i = Inode { kind: ObjectKind::File, mode: 0, size: 5, created: 1, modified: 2, digest: blake3::hash(b"x") };
+        let i = Inode {
+            kind: ObjectKind::File,
+            mode: 0,
+            size: 5,
+            created: 1,
+            modified: 2,
+            digest: blake3::hash(b"x"),
+            mtime: 0,
+        };
         assert_eq!(Inode::decode(&i.encode()), Ok(i));
+        // An mtime adds 8 bytes; none is the version-1 record (60 bytes).
+        assert_eq!(i.encode().len(), 60);
+        let stamped = Inode { mtime: 1_800_000_000_123_456_789, ..i };
+        let b = stamped.encode();
+        assert_eq!(b.len(), 68);
+        assert_eq!(Inode::decode(&b), Ok(stamped));
+        let mut zero = i.encode();
+        zero.extend_from_slice(&0u64.to_le_bytes());
+        assert!(Inode::decode(&zero).is_err(), "a present mtime is never 0");
+        assert!(Inode::decode(&b[..64]).is_err(), "truncated mtime");
+        let mut long = b;
+        long.push(0);
+        assert!(Inode::decode(&long).is_err());
         // Pre-v3.2.0 encoding: three zero padding bytes after the kind.
         let old = i.encode();
         assert_eq!(&old[1..4], &[0, 0, 0]);

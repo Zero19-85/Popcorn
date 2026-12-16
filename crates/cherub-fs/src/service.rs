@@ -135,6 +135,8 @@ pub mod op {
     pub const RENAME: u64 = 8;
     /// Permission bits set (`chmod`).
     pub const CHMOD: u64 = 9;
+    /// Modification time set (`utimensat`).
+    pub const TIMES: u64 = 10;
 }
 
 /// A mounted volume served under capabilities.
@@ -358,6 +360,47 @@ impl<D: BlockDevice> Volume<D> {
         let node = self.file(reg, agent, file, Rights::READ)?;
         self.fs.set_mode(node, mode)?;
         self.modified(reg, agent, op::CHMOD);
+        Ok(())
+    }
+
+    /// Set the modification time of `path` (WRITE on the volume; `mtime`
+    /// in Unix nanoseconds, `None`: the volume clock's now).
+    pub fn set_mtime(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        path: &str,
+        mtime: Option<u64>,
+    ) -> Result<(), ServiceError> {
+        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        let obj = self.fs.lookup(path)?;
+        self.times(reg, agent, obj, mtime)
+    }
+
+    /// Set the modification time of the object an open file capability
+    /// names (READ on the file, WRITE on the volume, as
+    /// [`chmod_file`](Self::chmod_file)).
+    pub fn set_mtime_file(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        file: CapId,
+        mtime: Option<u64>,
+    ) -> Result<(), ServiceError> {
+        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        let node = self.file(reg, agent, file, Rights::READ)?;
+        self.times(reg, agent, node, mtime)
+    }
+
+    fn times(&mut self, reg: &mut Registry, agent: AgentId, obj: u64, mtime: Option<u64>) -> Result<(), ServiceError> {
+        let t = match mtime {
+            Some(t) => t,
+            None => self.fs.clock_now(),
+        };
+        self.fs.set_mtime(obj, t)?;
+        self.modified(reg, agent, op::TIMES);
         Ok(())
     }
 

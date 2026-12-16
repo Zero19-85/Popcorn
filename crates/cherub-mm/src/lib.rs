@@ -150,6 +150,15 @@ impl MemoryStats {
         s
     }
 
+    /// RAM the system reports as its total (`MemTotal`, `sysinfo`'s
+    /// `totalram`): the usable ranges, as Linux's `totalram_pages`. Holes,
+    /// firmware and ACPI ranges, the kernel image and bootloader memory
+    /// (not reclaimed) are not RAM the system can hand out, and the frame
+    /// bitmap's span up to [`top_of_ram`](Self::top_of_ram) counts them.
+    pub fn ram_total(&self) -> u64 {
+        self.usable
+    }
+
     /// RAM the kernel can eventually own: usable + all reclaimable kinds.
     pub fn eventually_usable(&self) -> u64 {
         self.usable.saturating_add(self.bootloader_reclaimable).saturating_add(self.acpi_reclaimable)
@@ -234,6 +243,29 @@ mod tests {
         assert_eq!(s.usable, 0x9f000 + 0x7f00000);
         assert_eq!(s.top_of_ram, 0x8010000);
         assert_eq!(s.regions, 6);
+    }
+
+    /// #37: a QEMU `-m 4G` q35 map (2 GiB below the PCI hole, 2 GiB above
+    /// 4 GiB, firmware ranges between): the total is the usable RAM, never
+    /// the span up to the top of RAM.
+    #[test]
+    fn ram_total_leaves_out_the_hole_below_4g() {
+        let map = [
+            r(0x0, 0xa0000, MemoryKind::Usable),
+            r(0xf0000, 0x10000, MemoryKind::Reserved),
+            r(0x100000, 0x7fe00000 - 0x100000, MemoryKind::Usable),
+            r(0x7fe00000, 0x100000, MemoryKind::BootloaderReclaimable),
+            r(0x7ff00000, 0x80000, MemoryKind::AcpiNvs),
+            r(0x7ff80000, 0x80000, MemoryKind::Reserved),
+            r(0xb0000000, 0x10000000, MemoryKind::Reserved), // ECAM
+            r(0xfd000000, 0x300000, MemoryKind::Framebuffer),
+            r(0x1_0000_0000, 0x8000_0000, MemoryKind::Usable),
+        ];
+        assert_eq!(validate(&map), Ok(()));
+        let s = MemoryStats::from_map(&map);
+        assert_eq!(s.top_of_ram, 0x1_8000_0000, "the bitmap spans 6 GiB");
+        assert_eq!(s.ram_total(), 0xa0000 + 0x7fe00000 - 0x100000 + 0x8000_0000);
+        assert!(s.ram_total() <= 4 << 30, "never more than the machine has");
     }
 
     #[test]

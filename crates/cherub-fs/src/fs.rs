@@ -77,6 +77,9 @@ pub struct Stat {
     pub digest: Digest,
     /// Permission bits (`0o7777` at most), `None` if never set.
     pub mode: Option<u16>,
+    /// Wall-clock modification time, nanoseconds since the Unix epoch (0:
+    /// never known: written without a clock, or before `FEATURE_MTIME`).
+    pub mtime: u64,
 }
 
 /// A verified extended attribute.
@@ -160,6 +163,10 @@ pub struct AetherionFs<D: BlockDevice> {
     pub(crate) dirty: bool,
     poisoned: bool,
     pub(crate) stats: FsStats,
+    /// Format features in use (the next commit's superblock carries them).
+    features: u64,
+    /// Wall clock for modification times (Unix nanoseconds), if any.
+    clock: Option<fn() -> u64>,
 }
 
 impl<D: BlockDevice> core::fmt::Debug for AetherionFs<D> {
@@ -220,7 +227,8 @@ impl<D: BlockDevice> AetherionFs<D> {
             return Err(FsError::TooSmall);
         }
         let empty_dir = Hasher::new_derive_key(DIR_DIGEST).finalize();
-        let root = Inode { kind: ObjectKind::Dir, mode: 0, size: 0, created: 1, modified: 1, digest: empty_dir };
+        let root =
+            Inode { kind: ObjectKind::Dir, mode: 0, size: 0, created: 1, modified: 1, digest: empty_dir, mtime: 0 };
         let leaf: Node<Ptr> = Node::Leaf(alloc::vec![(inode_key(ROOT_OBJECT), root.encode())]);
         let bytes = format::encode_node(&leaf);
         let block = format::RESERVED_BLOCKS;
@@ -234,6 +242,7 @@ impl<D: BlockDevice> AetherionFs<D> {
             fs_root,
             snap_root: Ptr::default(),
             uuid,
+            features: 0,
         };
         dev.write_blocks(0, &[0; BLOCK_SIZE]).map_err(FsError::Io)?;
         dev.flush().map_err(FsError::Io)?;
@@ -282,6 +291,8 @@ impl<D: BlockDevice> AetherionFs<D> {
             dirty: false,
             poisoned: false,
             stats: FsStats::default(),
+            features: sb.features,
+            clock: None,
         };
         // Everything is in use until a collection proves otherwise (if
         // metadata is unreadable, nothing is freed: see `gc`).
@@ -388,6 +399,7 @@ impl<D: BlockDevice> AetherionFs<D> {
             next_snapshot: self.next_snapshot,
             fs_root,
             snap_root,
+            features: self.features,
             ..self.sb
         };
         self.dev.write_blocks(sb.slot(), &sb.encode()).map_err(FsError::Io)?;
@@ -412,6 +424,9 @@ impl<D: BlockDevice> AetherionFs<D> {
     }
 
     fn put_inode(&mut self, obj: u64, inode: &Inode) -> Result<(), FsError> {
+        if inode.mtime != 0 {
+            self.features |= format::FEATURE_MTIME;
+        }
         self.tree_insert(TreeId::Fs, inode_key(obj), inode.encode()).map(|_| ())
     }
 
@@ -457,7 +472,16 @@ impl<D: BlockDevice> AetherionFs<D> {
 
     fn stat_of(obj: u64, i: &Inode) -> Stat {
         let mode = (i.mode & format::MODE_SET != 0).then_some(i.mode & format::MODE_BITS);
-        Stat { obj, kind: i.kind, size: i.size, created: i.created, modified: i.modified, digest: i.digest, mode }
+        Stat {
+            obj,
+            kind: i.kind,
+            size: i.size,
+            created: i.created,
+            modified: i.modified,
+            digest: i.digest,
+            mode,
+            mtime: i.mtime,
+        }
     }
 
     /// Metadata of `path`.
@@ -510,7 +534,8 @@ impl<D: BlockDevice> AetherionFs<D> {
                 ObjectKind::Dir => Hasher::new_derive_key(DIR_DIGEST).finalize(),
                 ObjectKind::File => Hasher::new_derive_key(FILE_DIGEST).update(&0u64.to_le_bytes()).finalize(),
             };
-            fs.put_inode(obj, &Inode { kind, mode: 0, size: 0, created: g, modified: g, digest })?;
+            let mtime = fs.now().unwrap_or(0);
+            fs.put_inode(obj, &Inode { kind, mode: 0, size: 0, created: g, modified: g, digest, mtime })?;
             let mut list = fs.dirents(fs.fs_root, parent, name)?;
             list.push(DirEntry { name: name.into(), obj, kind });
             fs.tree_insert(
@@ -544,10 +569,47 @@ impl<D: BlockDevice> AetherionFs<D> {
         self.change(|fs| fs.put_inode(obj, &i))
     }
 
+    /// Set the wall-clock modification time of `obj` (`utimensat`): Unix
+    /// nanoseconds; 0 makes it unknown again. Metadata: no content digest
+    /// changes.
+    pub fn set_mtime(&mut self, obj: u64, mtime: u64) -> Result<(), FsError> {
+        let mut i = self.inode_in(self.fs_root, obj)?;
+        i.mtime = mtime;
+        i.modified = self.generation();
+        self.change(|fs| fs.put_inode(obj, &i))
+    }
+
+    /// Give the volume a wall clock (Unix nanoseconds): from now on content
+    /// changes stamp their object's (and a directory change its directory's)
+    /// modification time. Without one, times only change by
+    /// [`set_mtime`](Self::set_mtime). A clock reading 0 stamps nothing.
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.clock = Some(clock);
+    }
+
+    /// The clock's time (0 without a clock).
+    pub fn clock_now(&self) -> u64 {
+        self.now().unwrap_or(0)
+    }
+
+    /// The clock's time, if there is a clock and it is set.
+    fn now(&self) -> Option<u64> {
+        self.clock.map(|c| c()).filter(|&t| t != 0)
+    }
+
+    /// Format features in use (`format::FEATURE_*`), including those the
+    /// next commit records.
+    pub fn features(&self) -> u64 {
+        self.features
+    }
+
     /// Mark `obj` changed in this generation; its digest is recomputed lazily.
     fn touch(&mut self, obj: u64) -> Result<(), FsError> {
         let mut i = self.inode_in(self.fs_root, obj)?;
         i.modified = self.generation();
+        if let Some(t) = self.now() {
+            i.mtime = t;
+        }
         self.put_inode(obj, &i)?;
         self.stale_digests.insert(obj);
         Ok(())
@@ -772,6 +834,9 @@ impl<D: BlockDevice> AetherionFs<D> {
             let mut ino = ino;
             ino.size = ino.size.max(end);
             ino.modified = fs.generation();
+            if let Some(t) = fs.now() {
+                ino.mtime = t;
+            }
             fs.put_inode(obj, &ino)?;
             fs.stale_digests.insert(obj);
             Ok(data.len())
@@ -842,6 +907,9 @@ impl<D: BlockDevice> AetherionFs<D> {
             }
             ino.size = size;
             ino.modified = fs.generation();
+            if let Some(t) = fs.now() {
+                ino.mtime = t;
+            }
             fs.put_inode(obj, &ino)?;
             fs.stale_digests.insert(obj);
             Ok(())

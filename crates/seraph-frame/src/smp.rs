@@ -636,11 +636,15 @@ pub fn run_on(index: usize, f: fn(usize), arg: usize) -> Result<(), SmpError> {
 
 /// `SHOOT_VA` value meaning "flush everything".
 const FLUSH_ALL: u64 = u64::MAX;
+/// `SHOOT_VA` value meaning "no translation: a memory barrier only" (not
+/// canonical, so never a page address).
+const BARRIER_ONLY: u64 = u64::MAX - 1;
 
 static SHOOT_LOCK: SpinLock<()> = SpinLock::new(());
 static SHOOT_VA: AtomicU64 = AtomicU64::new(0);
 static SHOOT_GEN: AtomicU64 = AtomicU64::new(0);
 static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
+static BARRIERS: AtomicU64 = AtomicU64::new(0);
 
 /// Shootdowns issued so far (cumulative).
 pub fn shootdowns_issued() -> u64 {
@@ -651,14 +655,40 @@ pub fn shootdowns_issued() -> u64 {
 /// translations for `None`), and wait until all of them did. The caller
 /// has already invalidated its own TLB.
 pub(crate) fn shootdown(va: Option<u64>) {
+    request(va.unwrap_or(FLUSH_ALL));
+}
+
+/// Barriers issued with [`barrier_all`] so far (cumulative).
+pub fn barriers_issued() -> u64 {
+    BARRIERS.load(Ordering::Relaxed)
+}
+
+/// A full memory barrier on every online CPU (`membarrier`): returns once
+/// every other online CPU took the shootdown IPI, fenced and acknowledged
+/// it. Whatever it was running (Ring 3 included) was interrupted, so it
+/// also resumes through a serializing return. Spins like a shootdown (and
+/// services shootdowns while it waits for the lock), so call it with no
+/// spinlock held.
+pub fn barrier_all() {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    request(BARRIER_ONLY);
+}
+
+/// Post `word` (a page, [`FLUSH_ALL`] or [`BARRIER_ONLY`]) to every other
+/// online CPU and wait until all of them acknowledged it.
+fn request(word: u64) {
     let me = current();
     if registered().all(|c| core::ptr::eq(c, me) || !c.online.load(Ordering::Acquire)) {
         return;
     }
     let _serial = SHOOT_LOCK.lock();
-    SHOOT_VA.store(va.unwrap_or(FLUSH_ALL), Ordering::Relaxed);
+    SHOOT_VA.store(word, Ordering::Relaxed);
     let generation = SHOOT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+    if word == BARRIER_ONLY {
+        BARRIERS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+    }
     me.shoot_ack.store(generation, Ordering::Release);
     crate::apic::broadcast_frame_ipi(crate::irq::SHOOTDOWN_VECTOR);
     for c in registered() {
@@ -681,10 +711,16 @@ pub(crate) fn service_shootdown() {
     // Requests are serialised and each waits for every acknowledgement, so
     // `SHOOT_VA` belongs to generation `generation` here.
     match SHOOT_VA.load(Ordering::Relaxed) {
-        FLUSH_ALL => crate::cpu::flush_tlb_all(),
-        va => crate::cpu::invlpg(va),
+        BARRIER_ONLY => core::sync::atomic::fence(Ordering::SeqCst),
+        word => {
+            if word == FLUSH_ALL {
+                crate::cpu::flush_tlb_all();
+            } else {
+                crate::cpu::invlpg(word);
+            }
+            me.shoot_ipis.fetch_add(1, Ordering::Relaxed);
+        }
     }
-    me.shoot_ipis.fetch_add(1, Ordering::Relaxed);
     me.shoot_ack.store(generation, Ordering::Release);
 }
 

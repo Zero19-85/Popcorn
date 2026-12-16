@@ -841,3 +841,54 @@ fn modes_persist_survive_snapshots_and_leave_digests_alone() {
     assert_eq!(fs.set_mode(9999, 0o600), Err(FsError::NotFound));
     fs.scrub().unwrap();
 }
+
+/// A fixed wall clock (Unix nanoseconds).
+fn clock() -> u64 {
+    1_800_000_000_123_456_789
+}
+
+/// The format version of the newest commit's superblock on `fs`'s device.
+fn newest_version(fs: &mut AetherionFs<MemDisk>) -> u32 {
+    let sb = fs.superblock();
+    let mut b = alloc::vec![0u8; crate::block::BLOCK_SIZE];
+    fs.device_mut().read_blocks(sb.slot(), &mut b).unwrap();
+    u32::from_le_bytes(b[8..12].try_into().unwrap())
+}
+
+#[test]
+fn mtimes_need_a_clock_upgrade_the_format_once_and_leave_digests_alone() {
+    use crate::format::{FEATURE_MTIME, VERSION, VERSION_FEATURES};
+    let mut fs = fresh(512);
+    fs.mkdir("/scope").unwrap();
+    fs.write_file("/scope/a", b"hello").unwrap();
+    fs.commit().unwrap();
+    // No clock: nothing is stamped and the volume stays version 1 (a v4.1
+    // kernel still mounts it).
+    assert_eq!(fs.stat("/scope/a").unwrap().mtime, 0);
+    assert_eq!((fs.features(), newest_version(&mut fs)), (0, VERSION));
+    let before = fs.tree_digest(None, "/scope").unwrap();
+    fs.snapshot("before").unwrap();
+    // With a clock, a write stamps the file, a create its directory.
+    fs.set_clock(clock);
+    fs.write_file("/scope/a", b"hello!").unwrap();
+    fs.write_file("/scope/b", b"").unwrap();
+    assert_eq!(fs.stat("/scope/a").unwrap().mtime, clock());
+    assert_eq!(fs.stat("/scope").unwrap().mtime, clock());
+    assert_eq!(fs.features(), FEATURE_MTIME);
+    fs.commit().unwrap();
+    assert_eq!(newest_version(&mut fs), VERSION_FEATURES);
+    // set_mtime is metadata: the content digest of an unchanged tree stays.
+    fs.restore_subtree("before", "/scope").unwrap();
+    assert_eq!(fs.tree_digest(None, "/scope").unwrap(), before);
+    let f2 = fs.lookup("/scope/a").unwrap();
+    fs.set_mtime(f2, 5).unwrap();
+    assert_eq!(fs.tree_digest(None, "/scope").unwrap(), before);
+    assert_eq!(fs.stat("/scope/a").unwrap().mtime, 5);
+    // Durable; the feature never goes away, even back at mtime 0.
+    fs.set_mtime(f2, 0).unwrap();
+    let mut fs = remount(fs);
+    assert_eq!(fs.stat("/scope/a").unwrap().mtime, 0);
+    assert_eq!(fs.features(), FEATURE_MTIME);
+    assert_eq!(fs.set_mtime(9999, 1), Err(FsError::NotFound));
+    fs.scrub().unwrap();
+}
