@@ -60,6 +60,7 @@ pub mod inet;
 pub mod inetp;
 pub mod input;
 pub mod jobs;
+pub mod kmsg;
 pub mod lanes;
 mod linux;
 pub mod logs;

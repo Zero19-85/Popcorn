@@ -91,6 +91,18 @@ pub trait Host {
     /// A full memory barrier on every online CPU, returning once each one
     /// passed it (`membarrier`). Only from jobs.
     fn membarrier(&mut self) {}
+    /// The kernel record log's (oldest kept, next) sequence numbers
+    /// (`/dev/kmsg`). Cheap and lock-free: may be called with the
+    /// personality lock held.
+    fn klog_bounds(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    /// Kernel log record `seq`, its text copied into `text` (cut to its
+    /// size). Lock-free, like [`klog_bounds`](Self::klog_bounds).
+    fn klog_read(&self, seq: u64, text: &mut [u8]) -> crate::kmsg::KlogRead {
+        let _ = (seq, text);
+        crate::kmsg::KlogRead::End
+    }
     /// Open a stream lane of the streaming mesh for `agent` (a process
     /// agent) through its `Object::Net` capability `net`, with Ring-3
     /// mappings: the ring (the user claim taken: Ring 3 submits and reaps),
@@ -266,6 +278,9 @@ pub struct Config {
     /// The network-provider seat (`Object::InetProvider`, EXECUTE | GRANT)
     /// behind `/dev/aetherion-inet`.
     pub inet: Option<CapId>,
+    /// The kernel's record log (`Object::KernelLog`, READ | GRANT) behind
+    /// `/dev/kmsg` and `syslog`.
+    pub klog: Option<CapId>,
     /// Kernel intents (`Object::Intent`, EXECUTE | GRANT) every process may
     /// call through `/dev/aetherion-bus` (`sys.status`, `agent.query`,
     /// `net.status`).
@@ -493,6 +508,9 @@ pub(crate) enum Obj {
     /// The registered network provider's `/dev/aetherion-inet`
     /// ([`crate::inetp`]).
     InetDev(u64),
+    /// `/dev/kmsg` ([`crate::kmsg`]); the description's offset is the
+    /// sequence number of its next record.
+    Kmsg,
     /// An eventfd ([`crate::eventfd`]).
     EventFd(crate::eventfd::Counter),
     /// A timerfd ([`crate::eventfd`]).
@@ -630,6 +648,8 @@ pub(crate) struct Proc {
     pub logs: Option<CapId>,
     /// The network-provider seat (`/dev/aetherion-inet`, EXECUTE).
     pub inet: Option<CapId>,
+    /// The kernel's record log (`/dev/kmsg`, READ).
+    pub klog: Option<CapId>,
     /// Intents it may call (EXECUTE): the kernel's, granted and public ones.
     pub intents: Vec<CapId>,
     /// Masks for the capabilities of the processes it forks
@@ -758,6 +778,9 @@ pub struct Linux<S: UserSpace> {
     pub(crate) unix: crate::unix::Sockets,
     /// The Ring-3 network provider and its sockets' rings.
     pub(crate) inetp: crate::inetp::Provider<S::Shared>,
+    /// The kernel log's (oldest, next) record as the current system call
+    /// found it (`/dev/kmsg` readiness).
+    pub(crate) klog: (u64, u64),
     /// Shared memory objects (memfds, shared file caches).
     pub(crate) shm: crate::shm::ShmTable<S::Shared>,
     /// The console terminal (stdin line discipline) and the evdev devices.
@@ -826,6 +849,7 @@ impl<S: UserSpace> Linux<S> {
             now: 0,
             unix: Default::default(),
             inetp: Default::default(),
+            klog: (0, 0),
             shm: Default::default(),
             input: Default::default(),
             hw: Default::default(),
@@ -1049,6 +1073,9 @@ impl<S: UserSpace> Linux<S> {
             // one does; PID 1 scopes it to the process meant to serve).
             let inet =
                 give(cfg.inet, kind::INET_PROVIDER, if writer { Rights::EXECUTE } else { Rights::NONE }).ok().flatten();
+            // The kernel log: writers only (it names devices and addresses).
+            let klog =
+                give(cfg.klog, kind::KERNEL_LOG, if writer { Rights::READ } else { Rights::NONE }).ok().flatten();
             let mut intents = Vec::new();
             for c in cfg.kintents.iter().copied() {
                 if let Ok(Some(c)) = give(c, kind::INTENT, Rights::EXECUTE) {
@@ -1071,6 +1098,7 @@ impl<S: UserSpace> Linux<S> {
                 app,
                 logs,
                 inet,
+                klog,
                 intents,
             })
         })
@@ -1207,6 +1235,7 @@ impl<S: UserSpace> Linux<S> {
             app,
             logs,
             inet,
+            klog,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &crate::caps::Scope::default()) {
@@ -1241,6 +1270,7 @@ impl<S: UserSpace> Linux<S> {
             app,
             logs,
             inet,
+            klog,
             intents,
             scope: crate::caps::Scope::default(),
             narrowed: false,
@@ -1683,6 +1713,7 @@ impl<S: UserSpace> Linux<S> {
         self.rewind_jobs(tid);
         self.caller = tid;
         self.now = host.now_ns();
+        self.klog = host.klog_bounds();
         self.block_until = None;
         // Syscall User Dispatch first: a redirected call never runs.
         let redirected = if fresh { self.user_dispatch(host, tid, ctx) } else { None };
@@ -1795,6 +1826,7 @@ pub(crate) struct NewAgent {
     pub app: Option<CapId>,
     pub logs: Option<CapId>,
     pub inet: Option<CapId>,
+    pub klog: Option<CapId>,
     pub intents: Vec<CapId>,
     /// The process's rights (READ / WRITE) after the limits.
     pub rights: Rights,

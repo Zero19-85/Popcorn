@@ -60,6 +60,9 @@ struct TestHost {
     /// namespaces owned by the personality; `sys.status` answered by the
     /// host with [`SYS_STATUS`].
     bus: dominion_bus::Bus,
+    /// The kernel's record log: (oldest sequence number, records as
+    /// (level, microseconds, text)).
+    klog: (u64, Vec<(u8, u64, Vec<u8>)>),
 }
 
 /// What the test host's `sys.status` answers.
@@ -190,6 +193,20 @@ impl Host for TestHost {
     }
     fn membarrier(&mut self) {
         self.barriers += 1;
+    }
+    fn klog_bounds(&self) -> (u64, u64) {
+        (self.klog.0, self.klog.0 + self.klog.1.len() as u64)
+    }
+    fn klog_read(&self, seq: u64, text: &mut [u8]) -> crate::kmsg::KlogRead {
+        use crate::kmsg::KlogRead;
+        let (first, recs) = (&self.klog.0, &self.klog.1);
+        if seq < *first {
+            return KlogRead::Gone { first: *first };
+        }
+        let Some((level, usec, t)) = recs.get((seq - first) as usize) else { return KlogRead::End };
+        let n = t.len().min(text.len());
+        text[..n].copy_from_slice(&t[..n]);
+        KlogRead::Record { seq, level: *level, usec: *usec, len: t.len() }
     }
     /// The kernel re-checks the process's capability as `usb.rs` does.
     fn log_read(&mut self, agent: AgentId, cap: CapId, file: u32, off: u64, len: usize) -> Result<Vec<u8>, Errno> {
@@ -429,6 +446,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
     let net_cap = reg.grant_original(me, Object::Net(1), Rights::ALL).unwrap();
     let pol_cap = reg.grant_original(me, Object::NetPolicy(1), Rights::READ | Rights::WRITE | Rights::GRANT).unwrap();
     let inet_cap = reg.grant_original(me, Object::InetProvider(1), Rights::EXECUTE | Rights::GRANT).unwrap();
+    let klog_cap = reg.grant_original(me, Object::KernelLog(1), Rights::READ | Rights::GRANT).unwrap();
     // The bus: the kernel's namespaces are init's there; here the
     // personality owns them (it only needs the delegated copies).
     let mut bus = dominion_bus::Bus::new();
@@ -452,6 +470,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         netpolicy: Some(pol_cap),
         logs: None,
         inet: Some(inet_cap),
+        klog: Some(klog_cap),
         app: Some(app_ns),
         kintents: [Some(status_cap), None, None, None],
     });
@@ -493,6 +512,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         log_jobs: 0,
         barriers: 0,
         bus,
+        klog: (0, Vec::new()),
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }
@@ -3768,6 +3788,8 @@ mod exec;
 mod inet;
 #[path = "tests_inetp.rs"]
 mod inetp;
+#[path = "tests_kmsg.rs"]
+mod kmsg;
 
 #[path = "tests_calls.rs"]
 mod calls;

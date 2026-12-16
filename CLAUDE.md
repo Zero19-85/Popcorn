@@ -467,7 +467,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (`reboot`); `init` keeps both originals. When the boot disk's log partition is served
   (`usb::logs()`) it gets READ|WRITE|GRANT on `Object::Logs(1)` (`/dev/aetherion-logs`, the record
   files from `usb::log_files`; `init` keeps the original). It always gets EXECUTE|GRANT on
-  `Object::InetProvider(1)` (`/dev/aetherion-inet`; `init` keeps the original). The mesh starts later, so `linux::attach_net` (right
+  `Object::InetProvider(1)` (`/dev/aetherion-inet`) and READ|GRANT on `Object::KernelLog(1)`
+  (`/dev/kmsg`, `syslog`; `init` keeps both originals). The mesh starts later, so `linux::attach_net` (right
   after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` and
   READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/aetherion-net`, `Linux::set_net`) and
   hands it the NIC list (`Linux::set_nics`). `linux::init` also hands over the hardware inventory
@@ -475,7 +476,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   from `platform::cpu_records`, the PCI functions with their subsystem IDs, the NVMe controller
   holding the volume from `storage::served_nvme`, `gpu::card`), taking `GPU` before `LINUX`.
   Processes get attenuated copies at spawn: Input READ; Power EXECUTE, Net READ|WRITE|EXECUTE,
-  NetPolicy READ|WRITE, Logs READ|WRITE, InetProvider EXECUTE, volume READ|WRITE|EXECUTE and `app` WRITE only for
+  NetPolicy READ|WRITE, Logs READ|WRITE, InetProvider EXECUTE, KernelLog READ, volume READ|WRITE|EXECUTE and `app` WRITE only for
   processes that may write the volume (Net READ, NetPolicy READ and Logs READ otherwise); EXECUTE on the kernel intents for every
   process. A forked child gets at most its parent's rights masked by the parent's child scope
   (`PR_AETHERION_CAPS`, see the scopes bullet). Only the
@@ -769,7 +770,8 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         AdaptEvents, Win32 state in checkpoints), unix.rs (AF_UNIX stream/datagram,
                         SCM_RIGHTS), inet.rs (AF_INET loopback TCP/UDP on unix.rs's queues: ports,
                         ephemeral binds, non-blocking connect, options), inetp.rs (/dev/aetherion-inet: the
-                        Ring-3 network provider, per-socket byte rings, events/commands), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
+                        Ring-3 network provider, per-socket byte rings, events/commands), kmsg.rs
+                        (/dev/kmsg + syslog over the kernel's record log), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
                         + the console terminal), tty.rs (the line discipline, controlling terminals,
                         setsid/getsid/TIOCSCTTY, process groups: setpgid/getpgid, kill to a group /
                         everyone), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/aetherion-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
@@ -917,7 +919,9 @@ crates/seraph-usb       safe USB stack (host-tested against sim.rs: a simulated 
                         write: `write_blocks` / `sync_cache` refuse anything outside one extent before a
                         command (`NotWritable`, counted); hw.rs = frame binding
                         (BAR 0, IOMMU DmaSpace below 4 GiB, MSI-X entry 0 or MSI)
-crates/seraph-console   safe lock-free MPSC crash ring buffer + non-blocking drain pipe
+crates/seraph-console   safe lock-free MPSC crash ring buffer + non-blocking drain pipe; kmsg.rs = RecordLog
+                        (the drain-token holder cuts console output into records: seq, usec, level, text
+                        without colour escapes; seqlock-style lock-free readers; oldest dropped first)
 crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
                         inventory.rs (the boot-time hardware inventory screen), IPC objects (ipc.rs), storage
                         (storage.rs: NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
@@ -972,7 +976,8 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         client on a /dev/aetherion-net raw lane (src/net.rs, safe) + the policy ioctls,
                         `net ro`: the refusals, `provider`: the same stack as the /dev/aetherion-inet
                         provider carrying an `inet-remote` child's std TcpStream/UdpSocket to slirp and a
-                        reader child refused (src/net/provider.rs, safe), `scope`: directory snapshot + rollback of /tmp/scope,
+                        reader child refused (src/net/provider.rs, safe), `kmsg`: /dev/kmsg records in order +
+                        syslog READ_ALL, `kmsg ro` refused (src/kmsg.rs, safe), `scope`: directory snapshot + rollback of /tmp/scope,
                         child scopes + RESTRICT, /dev/aetherion-bus kernel intents + a PUBLIC intent served
                         to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
                         that read si_code, si_addr and REG_TRAPNO/ERR/CR2 and resume past the
@@ -1044,7 +1049,7 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
-                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), memfd + MAP_SHARED write-back, evdev +
+                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
@@ -1196,7 +1201,8 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # second registration EBUSY, its own sockets loopback only) and carries an
                                # `inet-remote` child's TcpStream::connect_timeout echo to 10.0.2.100:7 and a UDP
                                # DNS query over the raw lane, a reader child (child scope Net READ) EACCES; no
-                               # registration, ring or socket left; a bare qemu-xhci: `lxtest sysinfo` checks /proc/cpuinfo's
+                               # registration, ring or socket left; `nt-test kmsg` reads /dev/kmsg in order
+                               # (xHCI, NVMe and NIC attach lines) + syslog READ_ALL, `kmsg ro` refused; a bare qemu-xhci: `lxtest sysinfo` checks /proc/cpuinfo's
                                # model name against the kernel's CPUID brand string, every cpuN topology/cache
                                # node, the PCI ids (virtio-net + xHCI among them), eth0's MAC, nvme0n1's size and
                                # that writes are refused, `lxtest sysinfo ro` is refused the NVMe serial; 4 runs: NIC back at 10.77.0.1, 5 rules, no lane, and runs
@@ -1546,6 +1552,19 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   stays `EAFNOSUPPORT` (musl's probe takes it as "no IPv6"). `SO_REUSEADDR/REUSEPORT/KEEPALIVE/
   BROADCAST` and `TCP_NODELAY` are kept, buffer/timeout/`TCP_KEEP*`/`IP_TOS`-style options accepted
   without effect. Images ship `/etc/hosts` (`127.0.0.1 localhost`). Not checkpointable (as AF_UNIX).
+- **`/dev/kmsg` and `syslog`** (`linux-abi/kmsg.rs`, issue #24): the kernel's record log is
+  `console::KMSG` (`seraph_console::kmsg::RecordLog`, 128 KiB, at most 4096 records), fed by the
+  console drain-token holder (its only writer; a second writer drops its byte, nobody waits): one
+  record per line, colour escapes and `\r` left out, stamped with `platform::now_ns` when the
+  line's first byte is drained, level 6 (0 once the kernel panicked). Readers are lock-free
+  (`Host::klog_bounds` / `klog_read`, callable under `LINUX`). `/dev/kmsg` (1:11): Linux's
+  `PRI,SEQ,USEC,-;TEXT` records one per `read` from the oldest kept, `EINVAL` for a short buffer,
+  `EPIPE` once when records were dropped under the reader, `EAGAIN` / a blocking wait (re-checked
+  every 100 ms, `kmsg::POLL_NS`; poll and epoll the same way), `lseek(0, SEEK_SET | SEEK_DATA |
+  SEEK_END)`, writes `EPERM`. `syslog`: `READ_ALL` (newest records that fit, oldest first, as
+  `<6>[S.UUUUUU] TEXT`), `SIZE_BUFFER`, `SIZE_UNREAD`, `OPEN` / `CLOSE`; the rest `EPERM`. Both need
+  READ on the process's `Object::KernelLog` (capability kind 13, writers only): `EACCES` / `EPERM`.
+  Not checkpointable.
 - **`/dev/aetherion-inet`** (`linux-abi/inetp.rs`, misc 10:244, issue #29b; the complete Ring-3 ABI
   is `docs/abi/aetherion-inet.md`, self-contained: keep it in step with every change): `AF_INET`
   beyond loopback is carried by **one** registered Ring-3 network provider (a user-space TCP/IP

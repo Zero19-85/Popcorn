@@ -61,6 +61,9 @@
 //!   ephemeral port via epoll, non-blocking connect, UDP with
 //!   `sendmmsg`/`recvmmsg`, `localhost`) and, without a network provider,
 //!   `ENETUNREACH` (`inet.rs`, safe).
+//! * `nt-test kmsg [ro]`: the kernel's record log through `/dev/kmsg` and
+//!   `syslog`, and their refusal without the kernel-log capability
+//!   (`kmsg.rs`, safe).
 //! * `ntbig big` (built with the `big` feature, `/bin/ntbig`): a 128 MiB
 //!   program paged in on demand (`big.rs`, safe).
 //!
@@ -98,6 +101,7 @@ mod abi;
 #[cfg(feature = "big")]
 mod big;
 mod inet;
+mod kmsg;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -118,6 +122,7 @@ fn main() -> ExitCode {
         Some("scope") => scope::run(),
         Some("abi") => abi::run(args.get(2).and_then(|a| a.parse().ok())),
         Some("inet") => inet::run(),
+        Some("kmsg") => kmsg::run(args.get(2).is_some_and(|a| a == "ro")),
         Some("inet-peer") => inet::peer(args.get(2).map_or("-", String::as_str)),
         Some("faults") if args.get(2).is_some_and(|a| a == "nested") => faults_nested(),
         Some("faults") if args.get(2).is_some_and(|a| a == "top") => faults_top(),
@@ -129,7 +134,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

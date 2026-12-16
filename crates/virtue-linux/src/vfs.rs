@@ -75,6 +75,8 @@ pub enum Dev {
     Ptmx,
     /// Random bytes.
     Random,
+    /// `/dev/kmsg`: the kernel's record log (opened as its own object).
+    Kmsg,
     /// `/dev/ntsync` (NT synchronization; opened as its own object).
     NtSync,
     /// `/dev/nvme-lane` (zero-copy block lanes; opened as its own object).
@@ -99,6 +101,7 @@ pub const DEVICES: &[(&str, Dev, u32, u32)] = &[
     ("full", Dev::Full, 1, 7),
     ("random", Dev::Random, 1, 8),
     ("urandom", Dev::Random, 1, 9),
+    ("kmsg", Dev::Kmsg, 1, 11),
     ("tty", Dev::Tty, 5, 0),
     ("console", Dev::Console, 5, 1),
     ("ptmx", Dev::Ptmx, 5, 2),

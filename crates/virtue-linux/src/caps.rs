@@ -73,8 +73,10 @@ pub mod kind {
     pub const LOGS: u32 = 11;
     /// The Ring-3 network provider seat (`/dev/aetherion-inet`).
     pub const INET_PROVIDER: u32 = 12;
+    /// The kernel's record log (`/dev/kmsg`, `syslog`).
+    pub const KERNEL_LOG: u32 = 13;
     /// The last capability kind (kinds are `VOLUME..=LAST`).
-    pub const LAST: u32 = INET_PROVIDER;
+    pub const LAST: u32 = KERNEL_LOG;
     /// An intent (EXECUTE invokes it).
     pub const INTENT: u32 = 16;
 }
@@ -128,6 +130,7 @@ impl Proc {
             kind::APP_NAMESPACE => self.app,
             kind::LOGS => self.logs,
             kind::INET_PROVIDER => self.inet,
+            kind::KERNEL_LOG => self.klog,
             _ => None,
         }
     }
@@ -146,6 +149,7 @@ impl Proc {
             kind::APP_NAMESPACE => &mut self.app,
             kind::LOGS => &mut self.logs,
             kind::INET_PROVIDER => &mut self.inet,
+            kind::KERNEL_LOG => &mut self.klog,
             _ => return None,
         })
     }
@@ -239,6 +243,7 @@ impl<S: UserSpace> Linux<S> {
             kind::NET_POLICY => cfg.netpolicy,
             kind::LOGS => cfg.logs,
             kind::INET_PROVIDER => cfg.inet,
+            kind::KERNEL_LOG => cfg.klog,
             _ => cfg.app,
         };
         let p = self.procs.get(&pid).ok_or(ESRCH)?;

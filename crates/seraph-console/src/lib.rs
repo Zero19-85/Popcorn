@@ -13,6 +13,8 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod kmsg;
+
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Multi-producer, lock-free, overwrite-oldest byte ring of capacity `N`.

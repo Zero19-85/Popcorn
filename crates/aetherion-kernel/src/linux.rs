@@ -270,6 +270,20 @@ impl Host for KernelHost {
         seraph_frame::smp::barrier_all();
     }
 
+    fn klog_bounds(&self) -> (u64, u64) {
+        crate::console::kmsg().bounds()
+    }
+
+    fn klog_read(&self, seq: u64, text: &mut [u8]) -> virtue_linux::kmsg::KlogRead {
+        use seraph_console::kmsg::Read;
+        use virtue_linux::kmsg::KlogRead;
+        match crate::console::kmsg().read(seq, text) {
+            Read::Record { seq, level, usec, len } => KlogRead::Record { seq, level, usec, len },
+            Read::Gone { first } => KlogRead::Gone { first },
+            Read::End => KlogRead::End,
+        }
+    }
+
     fn log_read(
         &mut self,
         agent: ophanim_agent::AgentId,
@@ -711,6 +725,10 @@ pub fn init() -> bool {
         // socket; `init` keeps the original.
         let init_inet = r.grant_original(init, Object::InetProvider(1), Rights::ALL)?;
         let inet = Some(r.delegate(init, init_inet, to_linux, Rights::EXECUTE | Rights::GRANT)?);
+        // The kernel's record log (`/dev/kmsg`, `syslog`: READ); `init`
+        // keeps the original.
+        let init_klog = r.grant_original(init, Object::KernelLog(1), Rights::ALL)?;
+        let klog = Some(r.delegate(init, init_klog, to_linux, Rights::READ | Rights::GRANT)?);
         // The bus (`/dev/aetherion-bus`): WRITE on `app` (writers register
         // `app.*` intents) and EXECUTE on the kernel's own intents.
         let mut app = None;
@@ -738,6 +756,7 @@ pub fn init() -> bool {
             app,
             logs,
             inet,
+            klog,
             kintents,
         })
     })
@@ -762,6 +781,10 @@ pub fn init() -> bool {
         if cfg.logs.is_some() { ", logs cap -> /dev/aetherion-logs" } else { "" },
     );
     kprintln!("  linux       inet provider cap -> /dev/aetherion-inet (AF_INET beyond 127.0.0.0/8)");
+    kprintln!(
+        "  linux       kernel log cap -> /dev/kmsg + syslog (read-only, {} KiB record log)",
+        crate::console::kmsg().capacity() / 1024
+    );
     true
 }
 

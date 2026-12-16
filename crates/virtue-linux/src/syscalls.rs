@@ -176,6 +176,7 @@ pub mod nr {
     pub const SETSOCKOPT: u64 = 54;
     pub const GETSOCKOPT: u64 = 55;
     pub const REBOOT: u64 = 169;
+    pub const SYSLOG: u64 = 103;
     pub const ACCEPT4: u64 = 288;
     pub const MEMFD_CREATE: u64 = 319;
     pub const TIMERFD_CREATE: u64 = 283;
@@ -1063,6 +1064,7 @@ impl<S: UserSpace> Linux<S> {
             // ---- shared memory, power ------------------------------------
             nr::MEMFD_CREATE => self.sys_memfd_create(host, tid, pid, a),
             nr::REBOOT => self.sys_reboot(host, pid, a),
+            nr::SYSLOG => self.sys_syslog(host, tid, pid, a),
             _ => {
                 let first = !self.stats.unknown.contains_key(&n);
                 *self.stats.unknown.entry(n).or_default() += 1;
@@ -1707,6 +1709,7 @@ impl<S: UserSpace> Linux<S> {
             app,
             logs,
             inet,
+            klog,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &limits) {
@@ -1766,6 +1769,7 @@ impl<S: UserSpace> Linux<S> {
             app,
             logs,
             inet,
+            klog,
             intents,
             scope,
             narrowed,

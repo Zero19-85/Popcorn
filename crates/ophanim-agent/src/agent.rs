@@ -163,6 +163,9 @@ pub enum Object {
     /// register as the provider that carries every non-loopback `AF_INET`
     /// socket of the Linux personality).
     InetProvider(u64),
+    /// The kernel's record log (`/dev/kmsg`, `syslog`: READ = read the
+    /// boot's records). Never writable: Ring 3 cannot add kernel records.
+    KernelLog(u64),
 }
 
 /// Lifecycle of a live agent.

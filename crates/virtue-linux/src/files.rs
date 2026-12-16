@@ -180,6 +180,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::NetLane(lane) => self.close_netlane(lane),
             Obj::BusNode(desc) => self.close_bus_node(desc),
             Obj::InetDev(token) => self.close_inet_dev(token),
+            Obj::Kmsg => {}
             Obj::Drm { client, .. } => self.deferred.close.push(crate::jobs::Close::Gpu { client }),
             Obj::NtObject { obj, .. } => {
                 self.ntsync.put(obj);
@@ -305,6 +306,7 @@ impl<S: UserSpace> Linux<S> {
         let wants_write = acc != o::RDONLY || flags & (o::CREAT | o::TRUNC) != 0;
         let status = flags & (o::ACCMODE | o::APPEND | o::NONBLOCK);
         let cloexec = flags & o::CLOEXEC != 0;
+        let mut start = None;
         let obj = match vfs::route(&path)? {
             Route::Volume if self.unix.names.contains_key(path.as_bytes()) => return Err(ENXIO),
             Route::Volume => return self.open_volume(host, pid, path, flags, mode),
@@ -435,6 +437,10 @@ impl<S: UserSpace> Linux<S> {
                     self.open_bus_node()?
                 } else if d == Dev::Inet {
                     self.open_inet_dev(host, pid)?
+                } else if d == Dev::Kmsg {
+                    let (obj, first) = self.open_kmsg(host, pid)?;
+                    start = Some(first);
+                    obj
                 } else if let Dev::Input(dev) = d {
                     self.open_input(host, pid, dev)?
                 } else if d == Dev::Ptmx {
@@ -455,6 +461,9 @@ impl<S: UserSpace> Linux<S> {
             return Err(ENOTDIR);
         }
         let id = self.new_file(obj, status);
+        if let (Some(off), Some(f)) = (start, self.files.get_mut(&id)) {
+            f.off = off;
+        }
         self.install_new(host, pid, id, cloexec)
     }
 
@@ -550,13 +559,16 @@ impl<S: UserSpace> Linux<S> {
             Obj::Pts(n) => {
                 return if at.is_some() { Err(ESPIPE) } else { self.pty_read(tid, (*n, false), iov, nonblock) };
             }
-            Obj::NetDev | Obj::NetLane(_) | Obj::Dev(Dev::Net | Dev::Bus | Dev::Inet | Dev::Input(_), _) => {
+            Obj::NetDev
+            | Obj::NetLane(_)
+            | Obj::Dev(Dev::Net | Dev::Bus | Dev::Inet | Dev::Kmsg | Dev::Input(_), _) => {
                 return Err(EINVAL);
             }
             Obj::InetDev(t) => {
                 let t = *t;
                 return if at.is_some() { Err(ESPIPE) } else { self.inet_dev_read(tid, t, iov, nonblock) };
             }
+            Obj::Kmsg => return if at.is_some() { Err(ESPIPE) } else { self.kmsg_read(host, tid, id, iov, nonblock) },
             Obj::BusNode(_) => return if at.is_some() { Err(ESPIPE) } else { self.bus_node_read(tid, id, iov) },
             Obj::EventFd(_) | Obj::TimerFd(_) => {
                 let total = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1));
@@ -752,6 +764,10 @@ impl<S: UserSpace> Linux<S> {
         if matches!(f.obj, Obj::Input(_) | Obj::NetDev | Obj::NetLane(_) | Obj::Drm { .. }) {
             return Err(EINVAL);
         }
+        if matches!(self.files.get(&id).map(|f| &f.obj), Some(Obj::Kmsg)) {
+            // Ring 3 adds no kernel records.
+            return Err(EPERM);
+        }
         let data = self.gather(tid, iov, len)?;
         let f = self.files.get(&id).ok_or(EBADF)?;
         if matches!(f.obj, Obj::AttestDev { .. }) {
@@ -854,6 +870,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::NetDev => chardev(vfs::makedev(10, 242)),
             Obj::BusNode(_) => chardev(vfs::makedev(10, 243)),
             Obj::InetDev(_) => chardev(vfs::makedev(10, 244)),
+            Obj::Kmsg => chardev(vfs::makedev(1, 11)),
             Obj::EventFd(_) | Obj::TimerFd(_) => StatBuf::new(DEV_PROC + 10, file_ino, Kind::File, 0),
             Obj::NetLane(l) => StatBuf::new(DEV_PROC + 9, *l, Kind::File, 0),
             // `/sys` files report a sysfs attribute's size, as `stat` does.
@@ -915,6 +932,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Synth { data, .. } => data.len() as i64,
             Obj::Memfd(m) => self.shm_size(*m) as i64,
             Obj::LogFile { file } => self.log_size(*file) as i64,
+            Obj::Kmsg => return self.kmsg_seek(host, pid, fd, off, whence),
             Obj::Dev(..) | Obj::Drm { .. } => return Ok(0),
             _ => return Err(ESPIPE),
         };
@@ -1093,6 +1111,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::NetLane(l) => self.netlane_readiness(*l),
             Obj::BusNode(d) => self.bus_node_readiness(*d),
             Obj::InetDev(t) => self.inet_dev_readiness(*t),
+            Obj::Kmsg => self.files.get(&file).map_or(ev::NVAL, |f| self.kmsg_readiness(f.off)),
             Obj::EventFd(c) => c.readiness(),
             Obj::TimerFd(t) => t.readiness(self.now),
             Obj::Drm { events, .. } => {
@@ -1163,6 +1182,10 @@ impl<S: UserSpace> Linux<S> {
             .filter_map(|f| match self.files.get(f).map(|f| &f.obj) {
                 Some(Obj::Drm { events, .. }) => events.next_after(now),
                 Some(Obj::TimerFd(t)) => t.next_after(now),
+                // New kernel records make no wake-up: look again soon.
+                Some(Obj::Kmsg) if self.files.get(f).is_some_and(|d| self.kmsg_readiness(d.off) == 0) => {
+                    Some(now.saturating_add(crate::kmsg::POLL_NS))
+                }
                 _ => None,
             })
             .min()

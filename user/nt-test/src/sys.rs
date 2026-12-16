@@ -1030,6 +1030,7 @@ mod abi_nr {
     pub const SOCKET: u64 = 41;
     pub const CONNECT: u64 = 42;
     pub const GETSOCKOPT: u64 = 55;
+    pub const SYSLOG: u64 = 103;
     pub const MINCORE: u64 = 27;
     pub const MADVISE: u64 = 28;
     pub const UTIMENSAT: u64 = 280;
@@ -1299,6 +1300,12 @@ pub fn recvmmsg(
 /// `socket(AF_INET, ty | SOCK_CLOEXEC, 0)`.
 pub fn inet_socket(ty: u64) -> Result<OwnedFd, Errno> {
     ret(raw(abi_nr::SOCKET, [2, ty | 0o2_000_000, 0, 0, 0, 0])).map(adopt)
+}
+
+/// `syslog(action, buf, buf.len())`: the kernel writes at most `buf.len()`
+/// bytes into `buf` (`READ_ALL`) or none.
+pub fn syslog(action: u64, buf: &mut [u8]) -> Result<u64, Errno> {
+    ret(raw(abi_nr::SYSLOG, [action, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]))
 }
 
 /// `connect(fd, { AF_INET, port, ip }, 16)`: the kernel only reads the

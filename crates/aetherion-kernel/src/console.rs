@@ -11,10 +11,17 @@
 //! draws nothing, even in a drain that began before the client took it;
 //! taking the screen waits out a draw already in progress; giving it back
 //! repaints the grid ([`screen_released`]); a panic takes it back.
+//!
+//! The drain also cuts what it outputs into the record log ([`KMSG`]: 128
+//! KiB, at most 4096 lines, the oldest dropped first) that `/dev/kmsg` and
+//! `syslog` read: lines without the console's colours, stamped with the
+//! monotonic clock when their first byte is drained, level 6 (level 0 once
+//! the kernel panicked). The drain-token holder is its only writer.
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use seraph_console::kmsg::RecordLog;
 use seraph_console::{LogPipe, Sink};
 use seraph_frame::framebuffer::Framebuffer;
 use seraph_frame::{boot, serial};
@@ -27,6 +34,13 @@ static FBCON: FbConsole = FbConsole::new();
 static SCREEN: Screen = Screen::new(&crate::gpu::GOP_ACTIVE);
 static FB_READY: AtomicBool = AtomicBool::new(false);
 static PANIC_MODE: AtomicBool = AtomicBool::new(false);
+/// The kernel's record log: 16384 words (128 KiB), at most 4096 records.
+static KMSG: RecordLog<16384, 4096> = RecordLog::new();
+
+/// The kernel's record log (`/dev/kmsg`).
+pub fn kmsg() -> &'static RecordLog<16384, 4096> {
+    &KMSG
+}
 
 struct Outputs {
     fb: Option<Framebuffer>,
@@ -49,6 +63,8 @@ impl Sink for Outputs {
         if let Some(fb) = &self.fb {
             SCREEN.put(&FBCON, fb, byte);
         }
+        let level = if PANIC_MODE.load(Ordering::Relaxed) { 0 } else { 6 };
+        KMSG.put(byte, level, || crate::platform::now_ns() / 1000);
     }
 
     fn refresh(&mut self) {
