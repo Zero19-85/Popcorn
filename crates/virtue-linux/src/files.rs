@@ -524,13 +524,21 @@ impl<S: UserSpace> Linux<S> {
         if acc == o::WRONLY && flags & o::CREAT == 0 {
             needed = Rights::WRITE;
         }
-        self.authorize(host, pid, needed)?;
+        self.authorize(host, pid, needed, Some((&path, false)))?;
+        let scope = self.scope_auth(pid, needed, &path)?;
         // O_CREAT: the new file's mode is `mode & ~umask`.
         let umask = self.procs.get(&pid).ok_or(ESRCH)?.umask;
         let mode = (flags & o::CREAT != 0).then_some(mode & !umask & 0o7777);
         let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
-        let FsVal::Opened { cap, stat, dir, changed } =
-            self.fs(FsJob::Open { agent, vol, path: path.clone(), flags, mode, busy: self.mapped_objects(true) })?
+        let FsVal::Opened { cap, stat, dir, changed } = self.fs(FsJob::Open {
+            agent,
+            vol,
+            path: path.clone(),
+            flags,
+            mode,
+            busy: self.mapped_objects(true),
+            scope,
+        })?
         else {
             return Err(EIO);
         };
@@ -616,6 +624,7 @@ impl<S: UserSpace> Linux<S> {
                 return if at.is_some() { Err(ESPIPE) } else { self.counter_read(tid, id, iov, total, nonblock) };
             }
             Obj::Memfd(_) => return Err(EBADF),
+            Obj::Ruleset(_) => return Err(EINVAL),
             Obj::NtSyncDev { .. } | Obj::NtObject { .. } | Obj::Dev(Dev::NtSync, _) => return Err(EINVAL),
             Obj::BlkLanes | Obj::Lane { .. } | Obj::Dev(Dev::NvmeLane, _) => return Err(EINVAL),
             Obj::Dev(Dev::Attest, _) => return Err(EINVAL),
@@ -912,7 +921,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::BusNode(_) => chardev(vfs::makedev(10, 243)),
             Obj::InetDev(_) => chardev(vfs::makedev(10, 244)),
             Obj::Kmsg => chardev(vfs::makedev(1, 11)),
-            Obj::EventFd(_) | Obj::TimerFd(_) => StatBuf::new(DEV_PROC + 10, file_ino, Kind::File, 0),
+            Obj::EventFd(_) | Obj::TimerFd(_) | Obj::Ruleset(_) => StatBuf::new(DEV_PROC + 10, file_ino, Kind::File, 0),
             Obj::NetLane(l) => StatBuf::new(DEV_PROC + 9, *l, Kind::File, 0),
             // `/sys` files report a sysfs attribute's size, as `stat` does.
             Obj::Synth { path, .. } if path.starts_with("/sys/") => {
@@ -1275,14 +1284,14 @@ impl<S: UserSpace> Linux<S> {
                 DirOp::Mkdir => Err(EEXIST),
                 DirOp::Rmdir => Err(ENOTDIR),
                 DirOp::Unlink => {
-                    self.authorize(_host, pid, Rights::WRITE)?;
+                    self.authorize(_host, pid, Rights::WRITE, Some((path, true)))?;
                     self.unbind_path(path);
                     Ok(())
                 }
             };
         }
+        let (agent, vol) = self.vol_cap(pid, Rights::WRITE, path, true)?;
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
         let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
         let mode = (op == DirOp::Mkdir).then_some(mode & !p.umask & 0o7777);
         // An unlinked file keeps what processes mapped of it.
@@ -1311,8 +1320,7 @@ impl<S: UserSpace> Linux<S> {
         if self.unix.names.contains_key(path.as_bytes()) {
             return Err(EEXIST);
         }
-        let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+        let (agent, vol) = self.vol_cap(pid, Rights::WRITE, path, true)?;
         let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
         self.fs(FsJob::Symlink { agent, vol, path: path.into(), target: target.into(), commit })?;
         Ok(())
@@ -1346,10 +1354,11 @@ impl<S: UserSpace> Linux<S> {
         attr: crate::jobs::Attr,
     ) -> Result<(), Errno> {
         match vfs::route(path)? {
-            Route::Volume if self.unix.names.contains_key(path.as_bytes()) => self.authorize(host, pid, Rights::WRITE),
+            Route::Volume if self.unix.names.contains_key(path.as_bytes()) => {
+                self.authorize(host, pid, Rights::WRITE, Some((path, false))).map(|_| ())
+            }
             Route::Volume => {
-                let p = self.procs.get(&pid).ok_or(ESRCH)?;
-                let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+                let (agent, vol) = self.vol_cap(pid, Rights::WRITE, path, false)?;
                 let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
                 let target = crate::jobs::ChmodTarget::Path(path.into());
                 self.fs(FsJob::Chmod { agent, vol, target, attr, commit }).map(|_| ())
@@ -1386,9 +1395,14 @@ impl<S: UserSpace> Linux<S> {
         attr: crate::jobs::Attr,
     ) -> Result<(), Errno> {
         match &self.file(pid, fd)?.obj {
+            // A restricted process: by the description's path, in scope.
+            Obj::Vol { path, .. } if self.procs.get(&pid).is_some_and(|p| !p.scopes.is_empty()) => {
+                let path = path.clone();
+                self.set_attr_path(host, pid, &path, attr)
+            }
             Obj::Vol { cap, .. } => {
                 let cap = *cap;
-                self.authorize(host, pid, Rights::WRITE)?;
+                self.authorize(host, pid, Rights::WRITE, None)?;
                 let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
                 let target = crate::jobs::ChmodTarget::File(cap);
                 self.fs(FsJob::Chmod { agent, vol, target, attr, commit: (agent, vol) }).map(|_| ())
@@ -1454,10 +1468,11 @@ impl<S: UserSpace> Linux<S> {
             Route::Log(_) => return Err(EPERM),
             Route::Dev(..) | Route::Dri(..) | Route::Pts(_) => return Err(EINVAL),
         }
-        self.authorize(host, pid, Rights::WRITE)?;
+        self.authorize(host, pid, Rights::WRITE, Some((path, false)))?;
+        let scope = self.scope_auth(pid, Rights::WRITE, path)?;
         let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
         let busy = self.mapped_objects(true);
-        self.fs(FsJob::TruncatePath { agent, vol, path: path.into(), size, busy }).map(|_| ())
+        self.fs(FsJob::TruncatePath { agent, vol, path: path.into(), size, busy, scope }).map(|_| ())
     }
 }
 

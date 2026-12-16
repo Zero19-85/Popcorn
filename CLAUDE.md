@@ -680,7 +680,8 @@ crates/power-iommu      safe DMA-firewall policy: firewall state, IOVA allocator
 crates/cherub-mm        safe memory policy: memory-map validation, lock-free bitmap frame allocator
                         (4K/2M/1G aligned, FrameSource), kernel heap policy (slabs + page runs)
 crates/cherub-cap       safe object capabilities: generation-tagged CapIds, attenuating derivation,
-                        cascading revocation across tables (host-tested)
+                        cascading revocation across tables, sub-objects derived across tables
+                        (`derive_object_to`: GRANT needed; directory scopes) (host-tested)
 crates/ophanim-agent    safe processes/threads/agents: budgets, hash-chained audit ring, Registry
                         (capability-mediated); scheduler (sched.rs): one IRQ-safe lock, per-CPU run
                         queues + a never-queued home context per CPU, pinned or floating threads (idle
@@ -695,7 +696,8 @@ crates/ophanim-agent    safe processes/threads/agents: budgets, hash-chained aud
                         sync.rs: sleeping Mutex (contenders block in the scheduler; the waiter queue
                         is freed whenever it empties, so a first contention leaves no heap block);
                         objects include
-                        Object::Volume/File/Ring/Namespace/Intent and Object::Gpu (READ open/query,
+                        Object::Volume/VolumeDir (a directory scope: `Registry::derive_scope`)/File/
+                        Ring/Namespace/Intent and Object::Gpu (READ open/query,
                         WRITE buffers/framebuffers/mode set/flush lanes, EXECUTE 3D), Object::NtSync,
                         Object::BlockLane, Object::KvPool (READ status/read, WRITE alloc/write/free,
                         EXECUTE evict/restore), Object::Accel (READ results, EXECUTE submit),
@@ -750,7 +752,9 @@ crates/cherub-fs        safe AetherionFS: pure-Rust BLAKE3 (hash/keyed/derive_ke
                         mtimes (`set_clock`, `set_mtime`; `FEATURE_MTIME`: an inode carries a trailing
                         `u64 mtime` only when it is non-zero, and a superblock with features is format
                         version 2, which v4.1 readers refuse; not in the content digests); service.rs =
-                        Object::Volume/Object::File capabilities + file.* intents; MemDisk with write cache +
+                        Object::Volume/Object::File capabilities + file.* intents, directory-scoped
+                        `Object::VolumeDir` checked by object (`AetherionFs::beneath`, `Volume::check`);
+                        MemDisk with write cache +
                         power-loss model (host-tested)
 crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loader (static, static-pie, PIE +
                         PT_INTERP interpreter, strict W^X, no overlap, programs up to 1 GiB measured whole and
@@ -770,7 +774,8 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         (fd, description), wake-ups on ctl, EPOLLET edges, ONESHOT, EXCLUSIVE); signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
                         prctl, CPU exceptions -> Linux fault signals + si_code), asig.rs (asynchronous
                         signals: pending queues, kill/tgkill/SIGCHLD/SIGWINCH, delivery on return to
-                        Ring 3, EINTR / SA_RESTART, rt_sigsuspend/rt_sigpending/rt_sigtimedwait), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
+                        Ring 3, EINTR / SA_RESTART, rt_sigsuspend/rt_sigpending/rt_sigtimedwait), landlock.rs
+                        (Landlock ABI 3 + directory scopes over Object::VolumeDir), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
                         dominion-ring), snap.rs (freeze/park threads, capture, restore, fork from a
                         checkpoint), win32.rs (native Win32 fast paths: WIN32_IMPORT / WIN32_CALL syscalls
                         into virtue-win32, LxEnv, soft-start blocking + sandbox containment +
@@ -989,7 +994,8 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         (src/locks.rs, safe), `signals`: asynchronous signals (a forked pty session
                         leader's SIGWINCH + ^C handlers, kill to itself, SIGCHLD, EINTR and SA_RESTART on a
                         pipe read, rt_sigsuspend, rt_sigpending + rt_sigtimedwait, tgkill to a thread;
-                        src/signals.rs, safe), `kmsg`: /dev/kmsg records in order +
+                        src/signals.rs, safe), `landlock`: Landlock ABI 3 + directory scopes in a forked
+                        child (src/landlock.rs, safe), `kmsg`: /dev/kmsg records in order +
                         syslog READ_ALL, `kmsg ro` refused (src/kmsg.rs, safe), `scope`: directory snapshot + rollback of /tmp/scope,
                         child scopes + RESTRICT, /dev/aetherion-bus kernel intents + a PUBLIC intent served
                         to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
@@ -1063,7 +1069,7 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
-                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), record locks (SQLite's probe, split/merge, EAGAIN, F_SETLKW wake-up, EDEADLK, OFD, close/exit release), asynchronous signals (handlers on return, EINTR vs SA_RESTART, futex waits left, default actions, SIGCHLD, rt_sigsuspend/rt_sigtimedwait, tgkill, ^C + SIGWINCH, checkpoint queues), memfd + MAP_SHARED write-back, evdev +
+                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), record locks (SQLite's probe, split/merge, EAGAIN, F_SETLKW wake-up, EDEADLK, OFD, close/exit release), asynchronous signals (handlers on return, EINTR vs SA_RESTART, futex waits left, default actions, SIGCHLD, rt_sigsuspend/rt_sigtimedwait, tgkill, ^C + SIGWINCH, checkpoint queues), Landlock + directory scopes (access folding, layer intersection, EXDEV, links out of a scope, fork/execve inheritance, RESTRICT_DIRS, LIST/SCOPE_PATH; cherub-fs scope checks by object), memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
@@ -1161,7 +1167,10 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # (pty SIGWINCH + ^C, kill(self), SIGCHLD, EINTR + SA_RESTART, rt_sigsuspend,
                                # rt_sigtimedwait, tgkill to a thread: >= 8 handlers, >= 2 EINTR, >= 1
                                # restart per run, no pty left; the third leaving every count as the
-                               # second); `/bin/musl-dyn`
+                               # second); `nt-test landlock` 3 runs (a forked child restricted to two
+                               # directories + /bin: EACCES outside, EXDEV across scopes, a restricted
+                               # program it runs, a second layer + RESTRICT_DIRS; the third leaving every
+                               # count as the second); `/bin/musl-dyn`
                                # 3 runs through the real ld-musl (load addresses, TLS in 9 threads,
                                # catch_unwind, files, a dynamic child, ld-musl as the program mapping it
                                # itself; the third leaving every count as the second); `ntbig big`
@@ -1813,12 +1822,37 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     inherited; a child's volume without WRITE makes it a reader for every kind). Child
     capabilities are always derived from the personality's, so revoking the personality's
     reaches every process. A narrowed process (or one holding non-kernel intents, or a bus
-    descriptor) is not checkpointable (`EOPNOTSUPP`).
+    descriptor) is not checkpointable (`EOPNOTSUPP`). `RESTRICT_DIRS` (5) and `SCOPE_PATH` (6):
+    directory scopes, next bullet; `LIST` marks a scope with bit 8 of its rights word.
   - *Directory snapshots* (`'P'` 0x10-0x13 on a volume directory descriptor): one `FsJob::Snap`
     each, with the process's volume capability (create EXECUTE, list READ, rollback/drop
     WRITE|EXECUTE); AetherionFS snapshots named `u-<dir object>-<n>` after a commit, <= 64 per volume;
     rollback = `restore_subtree` + `tree_digest` check (`EBADMSG`), refused with `EBUSY` while any
     shared file cache exists. The same on NVMe (persistent) and the RAM root (volatile).
+- **Directory scopes and Landlock** (`linux-abi/landlock.rs`, issue #32): a process restricted to
+  directories holds one `Object::VolumeDir { volume, dir }` capability per scope (`Proc::scopes`:
+  path, object, capability, READ/WRITE), each derived from the **personality's** volume capability
+  (`Registry::derive_scope`, GRANT), instead of its whole-volume one (`Proc::vol` = the first scope,
+  for lookups). AetherionFS decides by object (`Volume::authorize_at`: the object, or for an entry
+  change its parent, must lie beneath `dir` along the canonical path, after every link: no link
+  leads out, a scope follows its renamed directory, the scope's own directory is never moved or
+  removed through it); metadata (`stat`, `walk`, `readlink`) is answered anywhere; whole-volume
+  operations (sync, snapshots) are refused. The personality only picks the scope to present
+  (`Linux::vol_cap`: the deepest lexical match) and passes it to the job: the process's own cap for
+  `FsJob::Dir`/`Symlink`/`Chmod`/`Rename` (across two scopes `EXDEV`), a `scope` check before
+  `FsJob::Open` / `TruncatePath` (files stay opened with the personality's capability), every file
+  a `LoadJob` reads (program, `#!` and ELF interpreters) READ in a scope. Landlock ABI 3
+  (`landlock_create_ruleset` 444 with the VERSION flag answers 3, `landlock_add_rule` 445
+  `PATH_BENEATH`, `landlock_restrict_self` 446; ABI 4+ fields `E2BIG`) folds access bits into
+  READ (`READ_FILE` + `READ_DIR` on a directory; `EXECUTE` decides only alone) and WRITE (every
+  handled write bit for the rule's kind): a partial grant in a class is none, an unhandled class is
+  given everywhere; layers intersect (`landlock::intersect`, at most 16), `PR_AETHERION_CAPS`
+  `RESTRICT_DIRS` is the same layer from `(fd, rights)` pairs. Inherited by `fork` (masked by the
+  child scope), kept by `execve`; a failed derivation leaves the process with **no** volume
+  capability (fails closed). Deviations (documented in `landlock.rs` and the bus ABI doc): the
+  whole process is restricted, `/proc` `/sys` `/dev` are not scoped, descriptors opened before
+  keep their access, an `O_PATH` open needs READ in scope. Restricted processes are `narrowed`
+  (not checkpointable).
 - **`reboot`** (`linux-abi/power.rs`): magic checked first (`EINVAL`), then EXECUTE on the
   process's `Object::Power` (`EPERM`, logged); RESTART/HALT/POWER_OFF run as a job: the kernel
   commits the volume (a failed commit refuses with `EIO`), then `frame::power` (soft-off with the

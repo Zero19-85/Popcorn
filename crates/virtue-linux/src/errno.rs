@@ -38,6 +38,8 @@ pub const ENAMETOOLONG: Errno = 36;
 pub const ENOSYS: Errno = 38;
 pub const ENOTEMPTY: Errno = 39;
 pub const ELOOP: Errno = 40;
+/// No message of the desired type (Landlock: an empty access set).
+pub const ENOMSG: Errno = 42;
 pub const ENODATA: Errno = 61;
 pub const ETIME: Errno = 62;
 pub const ESTALE: Errno = 116;
@@ -48,6 +50,8 @@ pub const EPROTO: Errno = 71;
 /// Bad message.
 pub const EBADMSG: Errno = 74;
 pub const EOVERFLOW: Errno = 75;
+/// File descriptor in bad state (not a Landlock ruleset).
+pub const EBADFD: Errno = 77;
 pub const EDEADLK: Errno = 35;
 pub const ENOTSOCK: Errno = 88;
 pub const EDESTADDRREQ: Errno = 89;

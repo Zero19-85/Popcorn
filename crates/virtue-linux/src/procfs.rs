@@ -289,6 +289,7 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
                 Some(Obj::Kmsg) => "/dev/kmsg".into(),
                 Some(Obj::EventFd(_)) => "anon_inode:[eventfd]".into(),
                 Some(Obj::TimerFd(_)) => "anon_inode:[timerfd]".into(),
+                Some(Obj::Ruleset(_)) => "anon_inode:landlock-ruleset".into(),
                 Some(Obj::NetLane(_)) => "anon_inode:aetherion-net-lane".into(),
                 Some(Obj::Ptm(_)) => "/dev/ptmx".into(),
                 Some(Obj::Pts(n)) => format!("/dev/pts/{n}"),

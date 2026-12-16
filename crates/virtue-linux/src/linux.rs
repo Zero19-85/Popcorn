@@ -520,6 +520,8 @@ pub(crate) enum Obj {
     /// The registered network provider's `/dev/aetherion-inet`
     /// ([`crate::inetp`]).
     InetDev(u64),
+    /// A Landlock ruleset being built ([`crate::landlock`]).
+    Ruleset(crate::landlock::Ruleset),
     /// `/dev/kmsg` ([`crate::kmsg`]); the description's offset is the
     /// sequence number of its next record.
     Kmsg,
@@ -640,7 +642,14 @@ pub(crate) struct Proc {
     pub waiters: BTreeSet<Id>,
     pub agent: AgentId,
     pub to_agent: CapId,
+    /// The volume capability: the whole volume, or (restricted with
+    /// directory scopes) the first scope, used for path lookups and `stat`.
     pub vol: Option<CapId>,
+    /// Directory scopes replacing the whole-volume capability
+    /// ([`crate::landlock`]); empty: unscoped.
+    pub scopes: Vec<crate::landlock::DirScope>,
+    /// Landlock layers applied (at most [`crate::landlock::MAX_LAYERS`]).
+    pub layers: u8,
     /// GPU capability (`/dev/dri`), attenuated to `rights`.
     pub gpu: Option<CapId>,
     /// NT synchronization capability (`/dev/ntsync`).
@@ -1152,14 +1161,60 @@ impl<S: UserSpace> Linux<S> {
         })
     }
 
-    /// Check that process `pid` may act on the volume with `needed`.
-    pub(crate) fn authorize<H: Host<Space = S>>(&self, host: &mut H, pid: Id, needed: Rights) -> Result<(), Errno> {
+    /// Check that process `pid` may act on the volume with `needed`: on
+    /// `at` (a canonical path; with `true`, its directory entry) or, with
+    /// `None`, anywhere (a restricted process: its root scope). Returns the
+    /// capability to present. For a scoped process the choice is lexical
+    /// ([`crate::landlock::pick`]); AetherionFS checks it by object where the
+    /// capability is used (or [`Linux::scope_auth`] hands it to the job).
+    pub(crate) fn authorize<H: Host<Space = S>>(
+        &self,
+        host: &mut H,
+        pid: Id,
+        needed: Rights,
+        at: Option<(&str, bool)>,
+    ) -> Result<CapId, Errno> {
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+        let agent = p.agent;
+        let vol = match at {
+            Some((path, entry)) => self.vol_cap(pid, needed, path, entry)?.1,
+            None if p.scopes.is_empty() => p.vol.ok_or(EACCES)?,
+            None => crate::landlock::pick(&p.scopes, "/", needed).ok_or(EACCES)?,
+        };
         match host.registry(|r| r.lookup(agent, vol, needed)) {
-            Ok(Object::Volume(_)) => Ok(()),
+            Ok(Object::Volume(_) | Object::VolumeDir { .. }) => Ok(vol),
             _ => Err(EACCES),
         }
+    }
+
+    /// The process's agent and the volume capability to present for
+    /// `needed` on `path` (its directory entry with `entry`): the whole
+    /// volume, or the scope that contains it lexically. No registry check
+    /// (the job's AetherionFS call makes it, by object).
+    pub(crate) fn vol_cap(&self, pid: Id, needed: Rights, path: &str, entry: bool) -> Result<(AgentId, CapId), Errno> {
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        if p.scopes.is_empty() {
+            return Ok((p.agent, p.vol.ok_or(EACCES)?));
+        }
+        let target = if entry { crate::landlock::parent(path) } else { path };
+        Ok((p.agent, crate::landlock::pick(&p.scopes, target, needed).ok_or(EACCES)?))
+    }
+
+    /// For a job that acts with the personality's capability on behalf of a
+    /// scoped process: the process's scope to check by object first
+    /// (`None`: unscoped, its authority was checked already).
+    pub(crate) fn scope_auth(
+        &self,
+        pid: Id,
+        needed: Rights,
+        path: &str,
+    ) -> Result<Option<(AgentId, CapId, Rights)>, Errno> {
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        if p.scopes.is_empty() {
+            return Ok(None);
+        }
+        let (agent, cap) = self.vol_cap(pid, needed, path, false)?;
+        Ok(Some((agent, cap, needed)))
     }
 
     /// Start a program as a new process (parent: the kernel). `rights` is
@@ -1230,6 +1285,7 @@ impl<S: UserSpace> Linux<S> {
         }
         let job = LoadJob {
             auth: None,
+            scopes: None,
             agent: self.cfg.agent,
             vol: self.cfg.vol,
             path: path.into(),
@@ -1293,6 +1349,8 @@ impl<S: UserSpace> Linux<S> {
             klog,
             intents,
             scope: crate::caps::Scope::default(),
+            scopes: Vec::new(),
+            layers: 0,
             narrowed: false,
             exe_digest: [0; 32],
             session: None,

@@ -598,7 +598,7 @@ impl<S: UserSpace> Linux<S> {
             if vfs::route(path)? != Route::Volume {
                 return Err(EACCES);
             }
-            self.authorize(host, pid, Rights::WRITE)?;
+            self.authorize(host, pid, Rights::WRITE, Some((path, true)))?;
             let p = self.procs.get(&pid).ok_or(ESRCH)?;
             let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
             let (dir, _) = vfs::split(path).ok_or(EINVAL)?;

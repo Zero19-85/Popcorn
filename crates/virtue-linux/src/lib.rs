@@ -62,6 +62,7 @@ pub mod inetp;
 pub mod input;
 pub mod jobs;
 pub mod kmsg;
+pub mod landlock;
 pub mod lanes;
 mod linux;
 pub(crate) mod locks;

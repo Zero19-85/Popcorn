@@ -100,8 +100,17 @@ pub(crate) enum FsJob {
     /// A file it creates gets permission bits `mode` (already masked by the
     /// umask; `None`: left unset).
     /// A file of `busy` (a running program) is not opened for writing or
-    /// truncated (`ETXTBSY`).
-    Open { agent: AgentId, vol: CapId, path: String, flags: u32, mode: Option<u32>, busy: Vec<u64> },
+    /// truncated (`ETXTBSY`). `scope`: a restricted process's directory
+    /// scope and the rights it needs, checked by object first.
+    Open {
+        agent: AgentId,
+        vol: CapId,
+        path: String,
+        flags: u32,
+        mode: Option<u32>,
+        busy: Vec<u64>,
+        scope: Option<(AgentId, CapId, Rights)>,
+    },
     /// List a directory.
     Readdir { agent: AgentId, vol: CapId, path: String },
     /// Commit the volume.
@@ -109,7 +118,14 @@ pub(crate) enum FsJob {
     /// `ftruncate` of an open file capability.
     Truncate { agent: AgentId, cap: CapId, size: u64 },
     /// `truncate` of a path: open for writing, truncate, close, commit.
-    TruncatePath { agent: AgentId, vol: CapId, path: String, size: u64, busy: Vec<u64> },
+    TruncatePath {
+        agent: AgentId,
+        vol: CapId,
+        path: String,
+        size: u64,
+        busy: Vec<u64>,
+        scope: Option<(AgentId, CapId, Rights)>,
+    },
     /// `mkdir` / `unlink` / `rmdir` with the process's authority, then a
     /// commit with the personality's.
     /// `mode`: permission bits of a directory `mkdir` creates.
@@ -233,6 +249,10 @@ pub(crate) struct LoadJob {
     /// Checked first: the process's agent and volume capability must allow
     /// READ (`None`: the caller already checked).
     pub auth: Option<(AgentId, Option<CapId>)>,
+    /// A restricted process: its agent and directory scopes; every file the
+    /// load reads (program, `#!` interpreter, ELF interpreter) must be in
+    /// one with READ, checked by object after its links were followed.
+    pub scopes: Option<(AgentId, Vec<CapId>)>,
     /// The personality's agent and volume (they read the file).
     pub agent: AgentId,
     pub vol: Option<CapId>,
@@ -876,11 +896,15 @@ fn fs_op<D: cherub_fs::BlockDevice>(
             let n = v.write(r, agent, cap, off, &data).map_err(e)?;
             Ok(FsVal::Wrote { n, at: off })
         }
-        FsJob::Open { agent, vol, path, flags, mode, busy } => open_file(v, r, agent, vol, &path, flags, mode, &busy),
+        FsJob::Open { agent, vol, path, flags, mode, busy, scope } => {
+            in_scope(v, r, scope, &path)?;
+            open_file(v, r, agent, vol, &path, flags, mode, &busy)
+        }
         FsJob::Readdir { agent, vol, path } => v.readdir(r, agent, vol, &path).map(FsVal::Entries).map_err(e),
         FsJob::Sync { agent, vol } => v.sync(r, agent, vol).map(|_| FsVal::Unit).map_err(e),
         FsJob::Truncate { agent, cap, size } => v.truncate(r, agent, cap, size).map(|()| FsVal::Unit).map_err(e),
-        FsJob::TruncatePath { agent, vol, path, size, busy } => {
+        FsJob::TruncatePath { agent, vol, path, size, busy, scope } => {
+            in_scope(v, r, scope, &path)?;
             let st = v.stat(r, agent, vol, &path).map_err(e)?;
             if st.kind == ObjectKind::Dir {
                 return Err(EISDIR);
@@ -930,6 +954,20 @@ fn fs_op<D: cherub_fs::BlockDevice>(
         FsJob::Snap { agent, vol, op, path, obj, commit } => {
             crate::dirsnap::run(v, r, agent, vol, op, &path, obj, commit)
         }
+    }
+}
+
+/// A restricted process's scope allows `needed` on `path` (by object, in
+/// the same job as the operation): `EACCES` otherwise.
+fn in_scope<D: cherub_fs::BlockDevice>(
+    v: &mut cherub_fs::service::Volume<D>,
+    r: &mut ophanim_agent::Registry,
+    scope: Option<(AgentId, CapId, Rights)>,
+    path: &str,
+) -> Result<(), Errno> {
+    match scope {
+        Some((agent, cap, needed)) => v.check(r, agent, cap, needed, path, false).map_err(|_| EACCES),
+        None => Ok(()),
     }
 }
 
@@ -1094,7 +1132,13 @@ fn close_handle<H: Host>(host: &mut H, agent: AgentId, cap: CapId) {
 }
 
 /// Open an AetherionFS program for exec and read its first [`elf::HEAD`] bytes.
-fn open_program<H: Host>(host: &mut H, agent: AgentId, vol: Option<CapId>, path: &str) -> Result<Program, Errno> {
+fn open_program<H: Host>(
+    host: &mut H,
+    agent: AgentId,
+    vol: Option<CapId>,
+    path: &str,
+    scopes: Option<&(AgentId, Vec<CapId>)>,
+) -> Result<Program, Errno> {
     if vfs::route(path)? != vfs::Route::Volume {
         return Err(EACCES);
     }
@@ -1108,6 +1152,12 @@ fn open_program<H: Host>(host: &mut H, agent: AgentId, vol: Option<CapId>, path:
             cherub_fs::Walked::Mount { .. } => return Err(EACCES),
         };
         let path = path.as_str();
+        // Landlock: executing needs READ in one of the scopes.
+        if let Some((pa, caps)) = scopes
+            && !caps.iter().any(|&c| v.check(r, *pa, c, Rights::READ, path, false).is_ok())
+        {
+            return Err(EACCES);
+        }
         let st = v.stat(r, agent, vol, path).map_err(from_service)?;
         if st.kind != ObjectKind::File {
             return Err(EACCES);
@@ -1189,9 +1239,10 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob, tally: &Tal
             _ => return Err(EACCES),
         }
     }
+    let scopes = j.scopes.as_ref();
     let mut path = j.path.clone();
     let mut argv = j.argv.clone();
-    let mut prog = open_program(host, j.agent, j.vol, &path)?;
+    let mut prog = open_program(host, j.agent, j.vol, &path, scopes)?;
     if prog.head.starts_with(b"#!") {
         let head = &prog.head;
         let line_end = head.iter().position(|&b| b == b'\n').unwrap_or(head.len()).min(256);
@@ -1208,7 +1259,7 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob, tally: &Tal
         new_argv.extend(argv.into_iter().skip(1));
         argv = new_argv;
         path = interp;
-        prog = open_program(host, j.agent, j.vol, &path)?;
+        prog = open_program(host, j.agent, j.vol, &path, scopes)?;
     }
     let img = match elf::parse_head(&prog.head, prog.size, elf::DYN_BASE) {
         Ok(img) => img,
@@ -1225,7 +1276,7 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob, tally: &Tal
     let interp = match &img.interp {
         None => None,
         Some(ipath) => {
-            let iprog = match open_program(host, j.agent, j.vol, ipath) {
+            let iprog = match open_program(host, j.agent, j.vol, ipath, scopes) {
                 Ok(p) => p,
                 Err(e) => {
                     close_handle(host, prog.agent, prog.cap);

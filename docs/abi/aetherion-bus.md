@@ -333,6 +333,10 @@ ignored.
 | 2  | `RESTRICT`        | kind (1..=13)    | rights to keep     | 0 |
 | 3  | `SET_CHILD_SCOPE` | kind (1..=13, 16), or 0 = every kind | rights mask | 0 |
 | 4  | `GET_CHILD_SCOPE` | kind (1..=13, 16) | —                 | the mask |
+| 5  | `RESTRICT_DIRS`   | entries address  | count (1..=64)     | 0 |
+| 6  | `SCOPE_PATH`      | scope handle     | buffer address; `c` = its length | path length |
+
+(`SCOPE_PATH` takes a third argument `c`, the fifth `prctl` argument.)
 
 **`LIST`** writes up to `capacity` entries of 16 bytes and returns how many
 the process holds (which may be more than `capacity`):
@@ -340,10 +344,12 @@ the process holds (which may be more than `capacity`):
 | offset | size | field |
 |--------|------|-------|
 | 0      | 4    | `kind` (section 2) |
-| 4      | 4    | `rights` (READ 1, WRITE 2, EXECUTE 4) |
+| 4      | 4    | `rights` (READ 1, WRITE 2, EXECUTE 4); bit 8 (`0x100`) set: a directory scope of the volume |
 | 8      | 8    | `handle`: the capability's handle in the process's table (stable while it lives) |
 
-Entries come in kind order, `INTENT` entries last. Only live capabilities are
+Entries come in kind order, `INTENT` entries last. A process restricted to
+directories (`RESTRICT_DIRS`, or Linux's Landlock) lists one `VOLUME` entry
+per directory scope, each marked with bit 8, instead of the whole-volume one. Only live capabilities are
 listed (one the kernel revoked, or an intent whose handler retired it, is
 not).
 
@@ -356,6 +362,39 @@ with. Errors: `EINVAL` (kind outside 1..=13, or bits other than 1, 2, 4),
 handle; close those first). Restricting `VOLUME` to drop WRITE makes the
 process a reader for every later check. A restricted process cannot be
 checkpointed (`EOPNOTSUPP`).
+
+On a process restricted to directories, `RESTRICT(VOLUME, keep)` keeps at
+most `keep` in every scope.
+
+**`RESTRICT_DIRS(entries, count)`** confines the process's volume to
+directories (or single files), irreversibly. Each entry is 8 bytes: `i32
+fd` (an open descriptor of a volume directory or file) and `u32 rights`
+(READ 1, WRITE 2; EXECUTE is ignored: a scope never takes snapshots).
+The process then holds one directory-scoped capability (`Object::VolumeDir`)
+per directory instead of its whole-volume one. Everything it opens, lists,
+creates, changes or runs must lie beneath a scope with the rights it needs,
+checked by AetherionFS by object along the path after every symbolic link
+was followed (so a link inside a scope cannot lead out, and a scope follows
+its directory when it is renamed); creating, removing or renaming an entry
+needs its *parent* in scope, so the scope's own directory is never moved or
+removed through it. `rename` or a link between two scopes fails `EXDEV`.
+Path lookups and `stat` work anywhere on the volume. `/proc`, `/sys` and
+`/dev` are not scoped (their own capabilities decide). It stacks: a path
+keeps the intersection of what every restriction gave it (the rights of
+the deepest entry containing it, which include its ancestors'). The same
+mechanism serves Linux's Landlock (ABI 3, filesystem rules:
+`landlock_create_ruleset` / `landlock_add_rule` / `landlock_restrict_self`,
+syscalls 444-446). Scopes are inherited by `fork` (masked by the child
+scope's `VOLUME` rights) and kept by `execve`; descriptors opened before
+keep their access. The whole process is restricted (Linux's Landlock
+restricts the calling thread). Errors: `EINVAL` (count 0 or above 64, a bad
+rights value, a descriptor not on the volume), `EBADF`, `EACCES` (the
+personality no longer holds the volume: the process keeps no volume
+capability at all). A restricted process cannot be checkpointed.
+
+**`SCOPE_PATH(handle, buf, len)`** writes the path of the scope with that
+`LIST` handle, NUL-terminated, and returns its length (without the NUL).
+`ERANGE` if `len` is too small, `ENOENT` for a handle that is no scope.
 
 **`SET_CHILD_SCOPE(kind, mask)`** sets, per kind, the most a process forked
 from now on (`fork`, `vfork`, `clone` of a process; inherited across

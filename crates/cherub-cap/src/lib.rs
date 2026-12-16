@@ -424,6 +424,34 @@ impl<T: Clone> CapSpace<T> {
     /// Copy `cap` from `from` into `to` with `rights` (a subset of what it
     /// holds). Needs GRANT. The copy is revocable through `cap`.
     pub fn derive(&mut self, from: &CapTable, cap: CapId, to: &CapTable, rights: Rights) -> Result<CapId, CapError> {
+        self.derive_into(from, cap, to, None, rights)
+    }
+
+    /// Copy `cap` from `from` into `to` as a capability to a *different*
+    /// object `object` (a part of what `cap` names, e.g. one directory of a
+    /// volume) with `rights` (a subset of what it holds). Needs GRANT, like
+    /// [`derive`](Self::derive); the copy is `cap`'s child, so revoking
+    /// `cap` removes it. Kernel use: the service owning both objects decides
+    /// that `object` really lies under `cap`'s object.
+    pub fn derive_object_to(
+        &mut self,
+        from: &CapTable,
+        cap: CapId,
+        to: &CapTable,
+        object: T,
+        rights: Rights,
+    ) -> Result<CapId, CapError> {
+        self.derive_into(from, cap, to, Some(object), rights)
+    }
+
+    fn derive_into(
+        &mut self,
+        from: &CapTable,
+        cap: CapId,
+        to: &CapTable,
+        object: Option<T>,
+        rights: Rights,
+    ) -> Result<CapId, CapError> {
         let node = self.resolve(from, cap)?;
         self.table(to)?;
         let src = self.require(node, Rights::GRANT)?;
@@ -431,7 +459,7 @@ impl<T: Clone> CapSpace<T> {
         if excess != Rights::NONE {
             return Err(CapError::Amplification { excess });
         }
-        let object = src.object.clone();
+        let object = object.unwrap_or_else(|| src.object.clone());
         let id = self.insert(to.id, Cap { object, rights, parent: Some(node), children: Vec::new() });
         let child = NodeRef {
             table: to.id.index,
@@ -671,6 +699,29 @@ mod tests {
         // Revoking the volume capability a derived from also kills b's file.
         assert_eq!(s.revoke(&a, vol), Ok(2));
         assert_eq!(s.lookup(&b, file, Rights::NONE), Err(CapError::Stale));
+    }
+
+    #[test]
+    fn sub_objects_derived_across_tables_need_grant_attenuate_and_die_with_their_parent() {
+        let (mut s, a, b, _) = space();
+        let vol = s.insert_original(&a, "volume", Rights::ALL).unwrap();
+        // a scopes b to one directory, read-only.
+        let dir = s.derive_object_to(&a, vol, &b, "volume:/home/b", Rights::READ).unwrap();
+        assert_eq!(s.lookup(&b, dir, Rights::READ), Ok(&"volume:/home/b"));
+        assert!(matches!(s.lookup(&b, dir, Rights::WRITE), Err(CapError::MissingRights { .. })));
+        // b cannot pass it on (no GRANT), nor widen it.
+        assert!(s.derive_object_to(&b, dir, &a, "volume:/home", Rights::READ).is_err());
+        let ro = s.derive(&a, vol, &b, Rights::READ).unwrap();
+        assert!(s.derive_object_to(&b, ro, &a, "x", Rights::READ).is_err(), "GRANT needed");
+        let g = s.derive(&a, vol, &b, Rights::READ | Rights::GRANT).unwrap();
+        assert_eq!(
+            s.derive_object_to(&b, g, &a, "x", RW),
+            Err(CapError::Amplification { excess: Rights::WRITE }),
+            "never more than the parent"
+        );
+        // Revoking the volume capability takes the scoped one with it.
+        assert!(s.revoke(&a, vol).unwrap() >= 3);
+        assert_eq!(s.lookup(&b, dir, Rights::NONE), Err(CapError::Stale));
     }
 
     #[test]

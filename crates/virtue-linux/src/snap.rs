@@ -136,6 +136,7 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
         | Obj::Kmsg
         | Obj::EventFd(_)
         | Obj::TimerFd(_)
+        | Obj::Ruleset(_)
         | Obj::Ptm(_)
         | Obj::Pts(_) => return None,
     })
@@ -841,6 +842,8 @@ impl<S: UserSpace> Linux<S> {
             klog,
             intents,
             scope: crate::caps::Scope::default(),
+            scopes: Vec::new(),
+            layers: 0,
             narrowed: false,
             exe_digest: inst.proc.exe_digest,
             session: None,

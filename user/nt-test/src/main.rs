@@ -107,6 +107,7 @@ mod abi;
 mod big;
 mod inet;
 mod kmsg;
+mod landlock;
 mod links;
 mod locks;
 mod signals;
@@ -132,6 +133,8 @@ fn main() -> ExitCode {
         Some("inet") => inet::run(),
         Some("kmsg") => kmsg::run(args.get(2).is_some_and(|a| a == "ro")),
         Some("links") => links::run(),
+        Some("landlock") => landlock::run(),
+        Some("landlock-child") => landlock::child(),
         Some("locks") => locks::run(),
         Some("locks-child") => locks::child(args.get(2).map_or("-", String::as_str)),
         Some("locks-ofd") => locks::ofd_child(),
@@ -149,7 +152,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

@@ -421,8 +421,15 @@ impl<S: UserSpace> Linux<S> {
         };
         // The personality's own read-write handle (the descriptor's may
         // close while mappings live on).
-        let FsVal::Opened { cap: own, .. } =
-            self.fs(FsJob::Open { agent, vol, path, flags: crate::files::o::RDWR, mode: None, busy: Vec::new() })?
+        let FsVal::Opened { cap: own, .. } = self.fs(FsJob::Open {
+            agent,
+            vol,
+            path,
+            flags: crate::files::o::RDWR,
+            mode: None,
+            busy: Vec::new(),
+            scope: None,
+        })?
         else {
             return Err(EIO);
         };

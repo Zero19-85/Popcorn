@@ -514,6 +514,30 @@ impl<D: BlockDevice> AetherionFs<D> {
         Ok((obj, self.inode_in(root, obj)?))
     }
 
+    /// Whether `path` (canonical: no `.`, `..` or symbolic links on the
+    /// way) names object `obj` or lies beneath it: `obj` is the root or one
+    /// of the directories the path passes through, or the object it names.
+    /// The path need not exist past the directory that matched (a file
+    /// about to be created). Lexical, but by object: a scope follows its
+    /// directory when that is renamed.
+    pub fn beneath(&mut self, path: &str, obj: u64) -> Result<bool, FsError> {
+        let mut cur = ROOT_OBJECT;
+        if cur == obj {
+            return Ok(true);
+        }
+        for p in components(path)? {
+            let Some(e) = self.lookup_in(self.fs_root, cur, p)? else { return Ok(false) };
+            if e.obj == obj {
+                return Ok(true);
+            }
+            if e.kind != ObjectKind::Dir {
+                return Ok(false);
+            }
+            cur = e.obj;
+        }
+        Ok(false)
+    }
+
     /// Object number of `path`.
     pub fn lookup(&mut self, path: &str) -> Result<u64, FsError> {
         self.resolve_in(self.fs_root, path).map(|(o, _)| o)

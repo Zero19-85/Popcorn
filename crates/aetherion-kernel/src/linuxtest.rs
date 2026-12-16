@@ -335,6 +335,32 @@ fn inet() {
     kprintln!("selftest: inet third run left every count as the second: zero leaks");
 }
 
+/// Landlock ABI 3 and directory-scoped volume capabilities from Ring 3:
+/// `nt-test landlock` three times (a forked child restricts itself to two
+/// directories and `/bin`, is refused outside, `EXDEV` across scopes, runs
+/// a restricted program, stacks a second layer and `RESTRICT_DIRS`). Run 3
+/// must leave every count as run 2 did.
+fn landlock() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "landlock"], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn nt-test landlock");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test landlock run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: landlock residue");
+        kprintln!("selftest: landlock run {run}: nt-test landlock exit 0");
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: landlock resources leaked between runs");
+    kprintln!("selftest: landlock third run left every count as the second: zero leaks");
+}
+
 /// AetherionFS symbolic links from Ring 3: `nt-test links` three times (a
 /// versioned install run and moved through its link, physical `..`,
 /// `ELOOP`, musl's `libc.musl-x86_64.so.1` alias running `/bin/musl-dyn`).
@@ -556,6 +582,7 @@ pub fn run() {
     abi();
     inet();
     links();
+    landlock();
     locks();
     signals();
     musl_dynamic();

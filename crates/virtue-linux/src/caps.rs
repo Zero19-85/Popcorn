@@ -45,7 +45,20 @@ pub mod op {
     pub const SET_CHILD_SCOPE: u64 = 3;
     /// `GET_CHILD_SCOPE(kind)`: returns the mask.
     pub const GET_CHILD_SCOPE: u64 = 4;
+    /// `RESTRICT_DIRS(entries, count)`: keep the volume only beneath these
+    /// directories (or files), each with its rights ([`super::DIR_ENTRY`]
+    /// bytes: `i32 dirfd; u32 rights`); stacks on earlier restrictions.
+    pub const RESTRICT_DIRS: u64 = 5;
+    /// `SCOPE_PATH(handle, buf, len)`: the path of a directory scope, NUL
+    /// terminated; returns its length.
+    pub const SCOPE_PATH: u64 = 6;
 }
+
+/// Bytes of a `RESTRICT_DIRS` entry.
+pub const DIR_ENTRY: usize = 8;
+/// Set in a `LIST` entry's rights word: a directory scope of the volume
+/// (`SCOPE_PATH` names it).
+pub const SCOPED: u32 = 1 << 8;
 
 /// Capability kinds.
 pub mod kind {
@@ -161,6 +174,11 @@ impl Proc {
         for k in kind::VOLUME..=kind::LAST {
             s.0[k as usize] = self.cap_of(k).map_or(Rights::NONE, |c| c.rights()) & self.scope.get(k);
         }
+        // A scoped process's device rights follow its overall rights; its
+        // scopes are inherited apart ([`crate::landlock`]).
+        if !self.scopes.is_empty() {
+            s.0[kind::VOLUME as usize] = self.rights & self.scope.get(kind::VOLUME);
+        }
         let intents = if self.intents.is_empty() { Rights::NONE } else { Rights::EXECUTE };
         s.0[kind::INTENT as usize] = intents & self.scope.get(kind::INTENT);
         s
@@ -198,15 +216,64 @@ impl<S: UserSpace> Linux<S> {
                 let p = self.procs.get(&pid).ok_or(ESRCH)?;
                 Ok(Ret::Val(i64::from(p.scope.get(k).bits() & MASK)))
             }
+            op::RESTRICT_DIRS => self.caps_restrict_dirs(host, tid, pid, a[2], a[3]).map(|()| Ret::Val(0)),
+            op::SCOPE_PATH => {
+                let p = self.procs.get(&pid).ok_or(ESRCH)?;
+                let s = p.scopes.iter().find(|s| s.cap.handle() == a[2]).ok_or(ENOENT)?;
+                let mut b = s.path.clone().into_bytes();
+                b.push(0);
+                if (a[4] as usize) < b.len() {
+                    return Err(ERANGE);
+                }
+                self.mm(tid)?.copy_out(a[3], &b)?;
+                Ok(Ret::Val(b.len() as i64 - 1))
+            }
             _ => Err(EINVAL),
         }
+    }
+
+    /// `RESTRICT_DIRS`: a layer of directory scopes, intersected with what
+    /// the process holds ([`crate::landlock`]).
+    fn caps_restrict_dirs<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        pid: Id,
+        ptr: u64,
+        count: u64,
+    ) -> Result<(), Errno> {
+        use crate::landlock::{Entry, entries_of, intersect, normalize};
+        if count == 0 || count > crate::landlock::MAX_SCOPES as u64 {
+            return Err(EINVAL);
+        }
+        let mut b = alloc::vec![0u8; count as usize * DIR_ENTRY];
+        self.mm(tid)?.copy_in(ptr, &mut b)?;
+        let mut layer = alloc::vec::Vec::new();
+        for e in b.as_chunks::<DIR_ENTRY>().0 {
+            let fd = i32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+            let rights = abi_rights(u64::from(u32::from_le_bytes([e[4], e[5], e[6], e[7]])))?;
+            match &self.file(pid, fd)?.obj {
+                crate::linux::Obj::Vol { obj, path, .. } => {
+                    layer.push(Entry { path: path.clone(), obj: *obj, rights: rights & (Rights::READ | Rights::WRITE) })
+                }
+                _ => return Err(EINVAL),
+            }
+        }
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        let next = intersect(&entries_of(&p.scopes, p.rights), &normalize(layer));
+        self.set_scopes(host, pid, &next)
     }
 
     fn caps_list<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, pid: Id, buf: u64, capacity: u64) -> SysResult {
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
         let agent = p.agent;
-        let mut held: alloc::vec::Vec<(u32, CapId)> =
-            (kind::VOLUME..=kind::LAST).filter_map(|k| p.cap_of(k).map(|c| (k, c))).collect();
+        let mut held: alloc::vec::Vec<(u32, CapId)> = (kind::VOLUME..=kind::LAST)
+            .filter(|&k| k != kind::VOLUME || p.scopes.is_empty())
+            .filter_map(|k| p.cap_of(k).map(|c| (k, c)))
+            .collect();
+        // A restricted process: every directory scope, marked.
+        held.extend(p.scopes.iter().map(|s| (kind::VOLUME, s.cap)));
+        let scoped: alloc::vec::Vec<CapId> = p.scopes.iter().map(|s| s.cap).collect();
         held.extend(p.intents.iter().map(|&c| (kind::INTENT, c)));
         // Only live capabilities (an intent its handler retired is gone).
         let live: alloc::vec::Vec<(u32, CapId)> =
@@ -217,7 +284,8 @@ impl<S: UserSpace> Linux<S> {
         let mut out = alloc::vec::Vec::with_capacity(live.len().min(capacity as usize) * ENTRY);
         for &(k, c) in live.iter().take(capacity as usize) {
             out.extend_from_slice(&k.to_le_bytes());
-            out.extend_from_slice(&u32::from(c.rights().bits() & MASK).to_le_bytes());
+            let flag = if scoped.contains(&c) { SCOPED } else { 0 };
+            out.extend_from_slice(&(u32::from(c.rights().bits() & MASK) | flag).to_le_bytes());
             out.extend_from_slice(&c.handle().to_le_bytes());
         }
         if !out.is_empty() {
@@ -247,6 +315,16 @@ impl<S: UserSpace> Linux<S> {
             _ => cfg.app,
         };
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        if k == kind::VOLUME && !p.scopes.is_empty() {
+            // Directory scopes: every one keeps at most `keep`.
+            use crate::landlock::{Entry, entries_of, intersect};
+            let all = Entry { path: "/".into(), obj: cherub_fs::ROOT_OBJECT, rights: keep };
+            let next = intersect(&entries_of(&p.scopes, p.rights), &[all]);
+            self.set_scopes(host, pid, &next)?;
+            let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+            p.rights = p.rights & keep;
+            return Ok(());
+        }
         let (agent, to) = (p.agent, p.to_agent);
         let old = p.cap_of(k).ok_or(ENOENT)?;
         let rights = old.rights() & keep;

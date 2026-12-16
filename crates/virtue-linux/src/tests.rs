@@ -3804,3 +3804,6 @@ mod calls;
 
 #[path = "tests_asig.rs"]
 mod asig;
+
+#[path = "tests_landlock.rs"]
+mod landlock;

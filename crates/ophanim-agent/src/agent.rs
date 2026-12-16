@@ -60,6 +60,16 @@ pub enum Object {
     /// stat; WRITE = create, write, remove, set attributes; EXECUTE = take
     /// snapshots; WRITE + EXECUTE = roll back to a snapshot).
     Volume(u64),
+    /// Part of a mounted AetherionFS volume: what lies beneath directory
+    /// (or file) object `dir` (cherub-fs checks it on every path it is used
+    /// for). Rights as [`Object::Volume`]; only ever derived from a
+    /// whole-volume capability ([`Registry::derive_scope`]).
+    VolumeDir {
+        /// Volume id.
+        volume: u64,
+        /// The directory (or file) object the scope is rooted at.
+        dir: u64,
+    },
     /// A GPU (seraph-gpu; READ = open `/dev/dri` and query, WRITE = buffers,
     /// framebuffers, mode setting and flush lanes, EXECUTE = 3D command
     /// submission).
@@ -452,6 +462,34 @@ impl Registry {
         let get = |id| self.agents.get(&id).map(|a: &Agent| &a.caps).ok_or(AgentError::NoSuchAgent);
         let (src, dst) = (get(from)?, get(to)?);
         let copy = self.caps.derive(src, cap, dst, rights)?;
+        let r = u64::from(rights.bits());
+        self.live_mut(from)?.audit.append(AuditKind::Delegated, to.0, r);
+        self.live_mut(to)?.audit.append(AuditKind::Delegated, from.0, r);
+        Ok(copy)
+    }
+
+    /// Kernel use only: give agent `to` a capability to the part of the
+    /// volume beneath object `dir`, derived from `from`'s whole-volume
+    /// capability `cap` (GRANT on it; never from another scoped one, so a
+    /// scope is never widened through a chain). `rights` attenuate as every
+    /// derivation; the copy is `cap`'s child. The caller (the Linux
+    /// personality) decides which directory; cherub-fs enforces it.
+    pub fn derive_scope(
+        &mut self,
+        from: AgentId,
+        cap: CapId,
+        to: AgentId,
+        dir: u64,
+        rights: Rights,
+    ) -> Result<CapId, AgentError> {
+        self.live(to)?;
+        let volume = match self.lookup(from, cap, Rights::GRANT)? {
+            Object::Volume(v) => v,
+            _ => return Err(AgentError::Cap(cherub_cap::CapError::WrongTable)),
+        };
+        let get = |id| self.agents.get(&id).map(|a: &Agent| &a.caps).ok_or(AgentError::NoSuchAgent);
+        let (src, dst) = (get(from)?, get(to)?);
+        let copy = self.caps.derive_object_to(src, cap, dst, Object::VolumeDir { volume, dir }, rights)?;
         let r = u64::from(rights.bits());
         self.live_mut(from)?.audit.append(AuditKind::Delegated, to.0, r);
         self.live_mut(to)?.audit.append(AuditKind::Delegated, from.0, r);

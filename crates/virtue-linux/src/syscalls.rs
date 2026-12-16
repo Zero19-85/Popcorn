@@ -869,6 +869,9 @@ impl<S: UserSpace> Linux<S> {
             nr::SET_ROBUST_LIST => v(0),
             nr::ARCH_PRCTL => self.arch_prctl(tid, ctx, a[0], a[1]),
             nr::PRCTL if a[0] == crate::caps::PR_AETHERION_CAPS => self.caps_prctl(host, tid, pid, a),
+            crate::landlock::call::CREATE_RULESET => self.landlock_create_ruleset(host, tid, pid, a[0], a[1], a[2]),
+            crate::landlock::call::ADD_RULE => self.landlock_add_rule(tid, pid, a),
+            crate::landlock::call::RESTRICT_SELF => self.landlock_restrict_self(host, pid, a),
             nr::PRCTL => self.prctl(tid, pid, ctx, a),
             nr::EXIT => {
                 let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
@@ -1608,7 +1611,15 @@ impl<S: UserSpace> Linux<S> {
                     Some(v) => (self.cfg.agent, v),
                     None => return Some(Err(ENODEV)),
                 };
-                let opened = self.fs(FsJob::Open { agent, vol, path, flags: o::RDONLY, mode: None, busy: Vec::new() });
+                let opened = self.fs(FsJob::Open {
+                    agent,
+                    vol,
+                    path,
+                    flags: o::RDONLY,
+                    mode: None,
+                    busy: Vec::new(),
+                    scope: None,
+                });
                 let (own, st) = match opened {
                     Ok(FsVal::Opened { cap, stat, .. }) => (cap, stat),
                     Ok(_) => return Some(Err(EIO)),
@@ -1800,6 +1811,8 @@ impl<S: UserSpace> Linux<S> {
             klog,
             intents,
             scope,
+            scopes: Vec::new(),
+            layers: parent.layers,
             narrowed,
             exe_digest: parent.exe_digest,
             session: None,
@@ -1823,7 +1836,22 @@ impl<S: UserSpace> Linux<S> {
             // Windows has no fork: handles and imports are not inherited.
             win32: None,
         };
+        // A restricted parent's child holds the same directory scopes (at
+        // most its child scope's volume rights): Landlock is inherited.
+        let scoped: Vec<crate::landlock::Entry> = self.procs[&pid]
+            .scopes
+            .iter()
+            .map(|s| crate::landlock::Entry {
+                path: s.path.clone(),
+                obj: s.obj,
+                rights: s.rights & limits.get(crate::caps::kind::VOLUME),
+            })
+            .collect();
         self.procs.insert(new, child);
+        if !scoped.is_empty() {
+            // Fails closed: no volume capability at all.
+            let _ = self.set_scopes(host, new, &scoped);
+        }
         if let Some(pp) = self.procs.get_mut(&ppid) {
             pp.children.insert(new);
         }
@@ -1861,8 +1889,10 @@ impl<S: UserSpace> Linux<S> {
             abs = procfs::readlink(self, pid, &rest).map_err(|_| EACCES)?;
         }
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        let scoped = !p.scopes.is_empty();
         let job = LoadJob {
-            auth: Some((p.agent, p.vol)),
+            auth: (!scoped).then_some((p.agent, p.vol)),
+            scopes: scoped.then(|| (p.agent, p.scopes.iter().map(|s| s.cap).collect())),
             agent: self.cfg.agent,
             vol: self.cfg.vol,
             path: abs,
@@ -2173,15 +2203,20 @@ impl<S: UserSpace> Linux<S> {
             if flags & NOREPLACE != 0 && self.unix.names.contains_key(to.as_bytes()) {
                 return Err(EEXIST);
             }
-            self.authorize(host, pid, cherub_cap::Rights::WRITE)?;
+            self.authorize(host, pid, cherub_cap::Rights::WRITE, Some((from, true)))?;
+            self.authorize(host, pid, cherub_cap::Rights::WRITE, Some((to, true)))?;
             if let Some(sock) = self.unix.names.remove(from.as_bytes()) {
                 self.unix.names.insert(to.as_bytes().to_vec(), sock);
                 self.unix.rename_sock(sock, to.as_bytes());
             }
             return Ok(());
         }
-        let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+        // A restricted process renames within one directory scope (Landlock
+        // without `REFER`): across two, `EXDEV`.
+        let (agent, vol) = self.vol_cap(pid, cherub_cap::Rights::WRITE, from, true)?;
+        if self.vol_cap(pid, cherub_cap::Rights::WRITE, to, true)?.1 != vol {
+            return Err(EXDEV);
+        }
         let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
         // A file renamed over keeps what processes mapped of it.
         let doomed = if flags & EXCHANGE == 0 { self.before_removal(agent, vol, to)? } else { None };

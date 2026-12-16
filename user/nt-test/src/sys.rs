@@ -1451,3 +1451,61 @@ pub fn tgkill(tgid: u32, tid: u32, signo: u64) -> Result<(), Errno> {
 pub fn setsid() -> Result<u64, Errno> {
     ret(raw(sig_nr::SETSID, [0; 6]))
 }
+
+// ---- Landlock + directory scopes ---------------------------------------------------
+
+mod landlock_nr {
+    pub const CREATE_RULESET: u64 = 444;
+    pub const ADD_RULE: u64 = 445;
+    pub const RESTRICT_SELF: u64 = 446;
+}
+
+/// `landlock_create_ruleset(NULL, 0, VERSION)`: the ABI version.
+pub fn landlock_abi() -> Result<u64, Errno> {
+    ret(raw(landlock_nr::CREATE_RULESET, [0, 0, 1, 0, 0, 0]))
+}
+
+/// `landlock_create_ruleset` handling `handled` (`handled_access_fs`; the
+/// next 8 bytes `handled_access_net`, `attr_size` 8 or 16).
+pub fn landlock_ruleset(handled: u64, net: u64, size: u64) -> Result<OwnedFd, Errno> {
+    let attr = [handled, net];
+    if size > 16 {
+        return Err(EINVAL);
+    }
+    // The kernel reads `size <= 16` bytes of `attr`.
+    ret(raw(landlock_nr::CREATE_RULESET, [attr.as_ptr() as u64, size, 0, 0, 0, 0])).map(adopt)
+}
+
+/// `landlock_add_rule(ruleset, PATH_BENEATH, {allowed, parent}, 0)`.
+pub fn landlock_add_rule(ruleset: &impl AsRawFd, allowed: u64, parent: &impl AsRawFd) -> Result<u64, Errno> {
+    // struct landlock_path_beneath_attr is packed: u64 then s32.
+    let mut attr = [0u8; 12];
+    attr[..8].copy_from_slice(&allowed.to_le_bytes());
+    attr[8..].copy_from_slice(&parent.as_raw_fd().to_le_bytes());
+    let fd = ruleset.as_raw_fd() as u64;
+    ret(raw(landlock_nr::ADD_RULE, [fd, 1, attr.as_ptr() as u64, 0, 0, 0]))
+}
+
+/// `landlock_restrict_self(ruleset, 0)`.
+pub fn landlock_restrict_self(ruleset: &impl AsRawFd) -> Result<u64, Errno> {
+    ret(raw(landlock_nr::RESTRICT_SELF, [ruleset.as_raw_fd() as u64, 0, 0, 0, 0, 0]))
+}
+
+/// `prctl(PR_AETHERION_CAPS, SCOPE_PATH, handle, buf, len)`.
+pub fn caps_scope_path(handle: u64) -> Result<String, Errno> {
+    let mut buf = [0u8; 256];
+    let n = ret(raw(nr::PRCTL, [0x5043_0001, 6, handle, buf.as_mut_ptr() as u64, buf.len() as u64, 0]))?;
+    Ok(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+/// `prctl(PR_AETHERION_CAPS, RESTRICT_DIRS, entries, n)` with
+/// `(directory, rights)` pairs.
+pub fn caps_restrict_dirs(dirs: &[(&dyn AsRawFd, u32)]) -> Result<u64, Errno> {
+    let mut b = Vec::with_capacity(dirs.len() * 8);
+    for (fd, rights) in dirs {
+        b.extend_from_slice(&fd.as_raw_fd().to_le_bytes());
+        b.extend_from_slice(&rights.to_le_bytes());
+    }
+    // The kernel reads `dirs.len() * 8` bytes.
+    ret(raw(nr::PRCTL, [0x5043_0001, 5, b.as_ptr() as u64, dirs.len() as u64, 0, 0]))
+}

@@ -255,7 +255,8 @@ impl<S: UserSpace, H: Host<Space = S>> Env for LxEnv<'_, S, H> {
         if req.write || req.create || req.truncate {
             needed = needed | Rights::WRITE;
         }
-        self.lx.authorize(self.host, self.pid, needed).map_err(st)?;
+        self.lx.authorize(self.host, self.pid, needed, Some((&abs, false))).map_err(st)?;
+        let scope = self.lx.scope_auth(self.pid, needed, &abs).map_err(st)?;
         let (agent, vol) = (self.lx.cfg.agent, self.lx.cfg.vol.ok_or(Fail::Status(status::DEVICE_NOT_CONNECTED))?);
         // Whether it exists decides CREATED vs OPENED / OVERWRITTEN.
         let exists = match self.lx.fs(FsJob::Stat { agent, vol, path: abs.clone() }) {
@@ -279,7 +280,15 @@ impl<S: UserSpace, H: Host<Space = S>> Env for LxEnv<'_, S, H> {
         }
         let FsVal::Opened { cap, stat, dir, changed } = self
             .lx
-            .fs(FsJob::Open { agent, vol, path: abs.clone(), flags, mode: None, busy: self.lx.mapped_objects(true) })
+            .fs(FsJob::Open {
+                agent,
+                vol,
+                path: abs.clone(),
+                flags,
+                mode: None,
+                busy: self.lx.mapped_objects(true),
+                scope,
+            })
             .map_err(st)?
         else {
             return Err(Fail::Status(status::UNSUCCESSFUL));

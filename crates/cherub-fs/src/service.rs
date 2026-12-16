@@ -10,6 +10,19 @@
 //! | EXECUTE | take a snapshot                                           |
 //! | WRITE + EXECUTE | roll back to a snapshot                           |
 //!
+//! An `Object::VolumeDir { volume, dir }` capability (directory-scoped,
+//! derived from a whole-volume one) has the same rights, but only beneath
+//! object `dir`: a path it opens, lists, reads attributes of or changes
+//! must pass through `dir` (or name it); a path whose directory entry
+//! changes (create, mkdir, symlink, unlink, rename) needs its *parent*
+//! there, so the scope's directory itself is never removed or moved
+//! through it. Paths are canonical (no `.`, `..` or links: the caller
+//! resolves them with [`Volume::walk`] first), so the check is by object
+//! after every link was followed. Metadata (`stat`, `walk`, `readlink`)
+//! is answered anywhere on the volume, whatever the scoped capability's
+//! rights (Linux's Landlock lets path lookups and `stat` through too);
+//! whole-volume operations (`sync`, snapshots, rollback) are refused.
+//!
 //! [`Volume::open`] mints an `Object::File` capability *derived from* the
 //! volume capability it was opened through (rights never exceed it), so
 //! revoking or deleting the volume capability closes every file opened
@@ -81,6 +94,9 @@ pub enum ServiceError {
     BadFlags,
     /// A malformed intent (bad UTF-8, missing field).
     BadMessage,
+    /// A directory-scoped capability used outside its directory (or for a
+    /// whole-volume operation).
+    OutOfScope,
     /// The filesystem refused.
     Fs(FsError),
 }
@@ -94,6 +110,7 @@ impl ServiceError {
             Self::NotAFile => 3,
             Self::BadFlags => 4,
             Self::BadMessage => 5,
+            Self::OutOfScope => 6,
             Self::Fs(e) => 0x100 | e.errno().unsigned_abs(),
         }
     }
@@ -101,7 +118,7 @@ impl ServiceError {
     /// Negative errno for intent replies.
     pub fn errno(self) -> i64 {
         match self {
-            Self::Denied(_) => -13,
+            Self::Denied(_) | Self::OutOfScope => -13,
             Self::WrongVolume | Self::NotAFile => -9,
             Self::BadFlags | Self::BadMessage => -22,
             Self::Fs(e) => e.errno(),
@@ -193,13 +210,76 @@ impl<D: BlockDevice> Volume<D> {
         e
     }
 
-    fn authorize(&self, reg: &mut Registry, agent: AgentId, cap: CapId, needed: Rights) -> Result<(), ServiceError> {
+    /// A whole-volume operation: an unscoped capability with `needed`.
+    fn authorize(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        cap: CapId,
+        needed: Rights,
+    ) -> Result<(), ServiceError> {
+        self.authorize_at(reg, agent, cap, needed, None)
+    }
+
+    /// `needed` on `at`: `(path, entry)`, the object `path` names, or with
+    /// `entry` its directory entry (its parent must be in scope). `None`: the
+    /// whole volume (refused to a scoped capability).
+    fn authorize_at(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        cap: CapId,
+        needed: Rights,
+        at: Option<(&str, bool)>,
+    ) -> Result<(), ServiceError> {
         let r = match reg.lookup(agent, cap, needed) {
             Ok(Object::Volume(v)) if v == self.id => Ok(()),
+            Ok(Object::VolumeDir { volume, dir }) if volume == self.id => match at {
+                Some((path, entry)) => {
+                    let target = if entry { parent_of(path) } else { path };
+                    match self.fs.beneath(target, dir) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(ServiceError::OutOfScope),
+                        Err(e) => Err(e.into()),
+                    }
+                }
+                None => Err(ServiceError::OutOfScope),
+            },
             Ok(_) => Err(ServiceError::WrongVolume),
             Err(e) => Err(ServiceError::Denied(e)),
         };
         r.map_err(|e| self.refused(reg, agent, e))
+    }
+
+    /// Metadata anywhere on the volume: READ on an unscoped capability, any
+    /// scoped one of this volume.
+    fn authorize_meta(&mut self, reg: &mut Registry, agent: AgentId, cap: CapId) -> Result<(), ServiceError> {
+        let r = match reg.lookup(agent, cap, Rights::NONE) {
+            Ok(Object::Volume(v)) if v == self.id => match reg.lookup(agent, cap, Rights::READ) {
+                Ok(_) => Ok(()),
+                Err(e) => Err(ServiceError::Denied(e)),
+            },
+            Ok(Object::VolumeDir { volume, .. }) if volume == self.id => Ok(()),
+            Ok(_) => Err(ServiceError::WrongVolume),
+            Err(e) => Err(ServiceError::Denied(e)),
+        };
+        r.map_err(|e| self.refused(reg, agent, e))
+    }
+
+    /// Kernel use (a broker opening files on a client's behalf with its own
+    /// capability, as the Linux personality does): whether `agent`'s volume
+    /// capability `cap` allows `needed` on `path` (with `entry`, on its
+    /// directory entry). Refusals are audited in `agent`'s chain.
+    pub fn check(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        cap: CapId,
+        needed: Rights,
+        path: &str,
+        entry: bool,
+    ) -> Result<(), ServiceError> {
+        self.authorize_at(reg, agent, cap, needed, Some((path, entry)))
     }
 
     fn file(&self, reg: &mut Registry, agent: AgentId, cap: CapId, needed: Rights) -> Result<u64, ServiceError> {
@@ -236,7 +316,7 @@ impl<D: BlockDevice> Volume<D> {
         if flags & (open::WRITE | open::CREATE | open::TRUNCATE) != 0 {
             rights = rights | Rights::WRITE;
         }
-        self.authorize(reg, agent, vol, rights)?;
+        self.authorize_at(reg, agent, vol, rights, Some((path, false)))?;
         let node = match self.fs.lookup(path) {
             Ok(n) => n,
             Err(FsError::NotFound) if flags & open::CREATE != 0 => {
@@ -307,9 +387,9 @@ impl<D: BlockDevice> Volume<D> {
         Ok(self.fs.stat_obj(node)?)
     }
 
-    /// Metadata of `path` (READ on the volume).
+    /// Metadata of `path` (READ on the volume; any scoped capability).
     pub fn stat(&mut self, reg: &mut Registry, agent: AgentId, vol: CapId, path: &str) -> Result<Stat, ServiceError> {
-        self.authorize(reg, agent, vol, Rights::READ)?;
+        self.authorize_meta(reg, agent, vol)?;
         Ok(self.fs.stat(path)?)
     }
 
@@ -321,7 +401,7 @@ impl<D: BlockDevice> Volume<D> {
         vol: CapId,
         path: &str,
     ) -> Result<Vec<DirEntry>, ServiceError> {
-        self.authorize(reg, agent, vol, Rights::READ)?;
+        self.authorize_at(reg, agent, vol, Rights::READ, Some((path, false)))?;
         Ok(self.fs.readdir(path)?)
     }
 
@@ -338,7 +418,7 @@ impl<D: BlockDevice> Volume<D> {
         is_mount: &dyn Fn(&str) -> bool,
         hops: &mut u32,
     ) -> Result<crate::Walked, ServiceError> {
-        self.authorize(reg, agent, vol, Rights::READ)?;
+        self.authorize_meta(reg, agent, vol)?;
         Ok(self.fs.walk(path, follow, is_mount, hops)?)
     }
 
@@ -351,7 +431,7 @@ impl<D: BlockDevice> Volume<D> {
         path: &str,
         target: &str,
     ) -> Result<u64, ServiceError> {
-        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        self.authorize_at(reg, agent, vol, Rights::WRITE, Some((path, true)))?;
         let n = self.fs.symlink(path, target)?;
         self.modified(reg, agent, op::SYMLINK);
         Ok(n)
@@ -365,13 +445,13 @@ impl<D: BlockDevice> Volume<D> {
         vol: CapId,
         path: &str,
     ) -> Result<String, ServiceError> {
-        self.authorize(reg, agent, vol, Rights::READ)?;
+        self.authorize_meta(reg, agent, vol)?;
         Ok(self.fs.readlink(path)?)
     }
 
     /// Create directory `path` (WRITE).
     pub fn mkdir(&mut self, reg: &mut Registry, agent: AgentId, vol: CapId, path: &str) -> Result<u64, ServiceError> {
-        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        self.authorize_at(reg, agent, vol, Rights::WRITE, Some((path, true)))?;
         let n = self.fs.mkdir(path)?;
         self.modified(reg, agent, op::MKDIR);
         Ok(n)
@@ -386,7 +466,7 @@ impl<D: BlockDevice> Volume<D> {
         path: &str,
         mode: u32,
     ) -> Result<(), ServiceError> {
-        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        self.authorize_at(reg, agent, vol, Rights::WRITE, Some((path, false)))?;
         let obj = self.fs.lookup(path)?;
         self.fs.set_mode(obj, mode)?;
         self.modified(reg, agent, op::CHMOD);
@@ -422,7 +502,7 @@ impl<D: BlockDevice> Volume<D> {
         path: &str,
         mtime: Option<u64>,
     ) -> Result<(), ServiceError> {
-        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        self.authorize_at(reg, agent, vol, Rights::WRITE, Some((path, false)))?;
         let obj = self.fs.lookup(path)?;
         self.times(reg, agent, obj, mtime)
     }
@@ -455,7 +535,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Remove `path` (WRITE).
     pub fn unlink(&mut self, reg: &mut Registry, agent: AgentId, vol: CapId, path: &str) -> Result<(), ServiceError> {
-        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        self.authorize_at(reg, agent, vol, Rights::WRITE, Some((path, true)))?;
         self.fs.unlink(path)?;
         self.modified(reg, agent, op::UNLINK);
         Ok(())
@@ -473,7 +553,8 @@ impl<D: BlockDevice> Volume<D> {
         noreplace: bool,
         exchange: bool,
     ) -> Result<(), ServiceError> {
-        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        self.authorize_at(reg, agent, vol, Rights::WRITE, Some((from, true)))?;
+        self.authorize_at(reg, agent, vol, Rights::WRITE, Some((to, true)))?;
         self.fs.rename(from, to, noreplace, exchange)?;
         self.modified(reg, agent, op::RENAME);
         Ok(())
@@ -489,7 +570,7 @@ impl<D: BlockDevice> Volume<D> {
         name: &str,
         value: &[u8],
     ) -> Result<(), ServiceError> {
-        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        self.authorize_at(reg, agent, vol, Rights::WRITE, Some((path, false)))?;
         let obj = self.fs.lookup(path)?;
         self.fs.set_xattr(obj, name, value)?;
         self.modified(reg, agent, op::XATTR);
@@ -505,7 +586,7 @@ impl<D: BlockDevice> Volume<D> {
         path: &str,
         name: &str,
     ) -> Result<Xattr, ServiceError> {
-        self.authorize(reg, agent, vol, Rights::READ)?;
+        self.authorize_at(reg, agent, vol, Rights::READ, Some((path, false)))?;
         let obj = self.fs.lookup(path)?;
         Ok(self.fs.get_xattr(obj, name)?)
     }
@@ -570,7 +651,7 @@ impl<D: BlockDevice> Volume<D> {
         name: &str,
         path: &str,
     ) -> Result<u64, ServiceError> {
-        self.authorize(reg, agent, vol, Rights::WRITE | Rights::EXECUTE)?;
+        self.authorize_at(reg, agent, vol, Rights::WRITE | Rights::EXECUTE, Some((path, false)))?;
         let id = self.fs.snapshots()?.into_iter().find(|s| s.name == name).map_or(0, |s| s.id);
         let g = self.fs.restore_subtree(name, path)?;
         let _ = reg.record(agent, AuditKind::SnapshotRolledBack, self.id, id);
@@ -600,7 +681,7 @@ impl<D: BlockDevice> Volume<D> {
         snapshot: Option<&str>,
         path: &str,
     ) -> Result<crate::Digest, ServiceError> {
-        self.authorize(reg, agent, vol, Rights::READ)?;
+        self.authorize_at(reg, agent, vol, Rights::READ, Some((path, false)))?;
         Ok(self.fs.tree_digest(snapshot, path)?)
     }
 
@@ -636,6 +717,15 @@ impl<D: BlockDevice> Volume<D> {
             Ok(v) => v,
             Err(e) => e.errno(),
         }
+    }
+}
+
+/// The directory part of a path (`/a/b` -> `/a`, `/a` -> `/`).
+fn parent_of(path: &str) -> &str {
+    let t = path.trim_end_matches('/');
+    match t.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => &t[..i],
     }
 }
 
@@ -704,6 +794,59 @@ mod tests {
         assert_eq!(a.count(AuditKind::FsDenied), 8);
         assert_eq!(a.count(AuditKind::FileOpened), 1);
         assert!(a.verify());
+    }
+
+    #[test]
+    fn directory_scoped_capabilities_stay_beneath_their_directory() {
+        let mut w = world();
+        let (reg, vol) = (&mut w.reg, &mut w.vol);
+        vol.mkdir(reg, w.init, w.root, "/home").unwrap();
+        vol.mkdir(reg, w.init, w.root, "/home/app").unwrap();
+        vol.mkdir(reg, w.init, w.root, "/etc").unwrap();
+        let f = vol.open(reg, w.init, w.root, "/etc/passwd", open::WRITE | open::CREATE).unwrap();
+        vol.write(reg, w.init, f, 0, b"root").unwrap();
+        let dir = vol.fs.lookup("/home/app").unwrap();
+        // A scope is derived from a whole-volume capability with GRANT only.
+        let plain = reg.delegate(w.init, w.root, w.to_app, Rights::READ | Rights::WRITE).unwrap();
+        assert!(reg.derive_scope(w.app, plain, w.app, dir, Rights::READ).is_err(), "no GRANT");
+        let s = reg.derive_scope(w.init, w.root, w.app, dir, Rights::READ | Rights::WRITE).unwrap();
+        assert!(reg.derive_scope(w.app, s, w.app, dir, Rights::READ).is_err(), "a scope of a scope");
+        // Inside: create, write, list, mkdir, rename, unlink.
+        let g = vol.open(reg, w.app, s, "/home/app/a", open::WRITE | open::CREATE).unwrap();
+        vol.write(reg, w.app, g, 0, b"mine").unwrap();
+        vol.mkdir(reg, w.app, s, "/home/app/d").unwrap();
+        vol.rename(reg, w.app, s, "/home/app/a", "/home/app/d/b", false, false).unwrap();
+        assert_eq!(vol.readdir(reg, w.app, s, "/home/app").unwrap().len(), 1);
+        assert_eq!(vol.readdir(reg, w.app, s, "/home/app/d").unwrap().len(), 1);
+        // Metadata anywhere; contents and changes only beneath the scope.
+        assert_eq!(vol.stat(reg, w.app, s, "/etc/passwd").unwrap().size, 4);
+        let out = Err(ServiceError::OutOfScope);
+        assert_eq!(vol.open(reg, w.app, s, "/etc/passwd", open::READ).map(|_| ()), out);
+        assert_eq!(vol.readdir(reg, w.app, s, "/etc").map(|_| ()), out);
+        assert_eq!(vol.open(reg, w.app, s, "/home/x", open::WRITE | open::CREATE).map(|_| ()), out);
+        assert_eq!(vol.mkdir(reg, w.app, s, "/home/y").map(|_| ()), out);
+        assert_eq!(vol.unlink(reg, w.app, s, "/etc/passwd"), out);
+        assert_eq!(vol.chmod(reg, w.app, s, "/etc/passwd", 0o600), out);
+        // Neither the scope's directory itself nor a move out of it.
+        assert_eq!(vol.rename(reg, w.app, s, "/home/app", "/home/app2", false, false), out);
+        assert_eq!(vol.rename(reg, w.app, s, "/home/app/d/b", "/etc/b", false, false), out);
+        assert_eq!(vol.unlink(reg, w.app, s, "/home/app"), out);
+        // Whole-volume operations are refused.
+        assert_eq!(vol.sync(reg, w.app, s).map(|_| ()), out);
+        // The scope follows its directory when the volume's owner moves it.
+        vol.rename(reg, w.init, w.root, "/home/app", "/srv", false, false).unwrap();
+        assert!(vol.open(reg, w.app, s, "/srv/d/b", open::READ).is_ok());
+        assert_eq!(vol.open(reg, w.app, s, "/home/app2", open::WRITE | open::CREATE).map(|_| ()), out);
+        // Attenuation: a read-only copy cannot write beneath it either.
+        let ro = reg.derive_scope(w.init, w.root, w.app, dir, Rights::READ).unwrap();
+        assert!(matches!(vol.mkdir(reg, w.app, ro, "/srv/z"), Err(ServiceError::Denied(_))));
+        assert!(vol.readdir(reg, w.app, ro, "/srv").is_ok());
+        let a = reg.agent(w.app).unwrap().audit();
+        assert!(a.count(AuditKind::FsDenied) >= 11);
+        assert!(a.verify());
+        // Revoking the parent kills the scope.
+        reg.revoke(w.init, w.root).unwrap();
+        assert!(matches!(vol.stat(reg, w.app, s, "/srv"), Err(ServiceError::Denied(_))));
     }
 
     #[test]

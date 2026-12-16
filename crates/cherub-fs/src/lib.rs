@@ -46,7 +46,7 @@ mod tree;
 
 pub use blake3::Digest;
 pub use block::{BLOCK_SIZE, BlockDevice, IoError, MemDisk};
-pub use format::{DirEntry, ObjectKind};
+pub use format::{DirEntry, ObjectKind, ROOT_OBJECT};
 pub use fs::{
     AetherionFs, FsInfo, FsStats, GcReport, MAX_HOPS, MAX_TREE_DEPTH, ScrubReport, SnapshotInfo, Stat, TreeShape,
     Walked, Xattr,

@@ -816,7 +816,7 @@ impl<S: UserSpace> Linux<S> {
             ),
             SysNode::File(s) => Opened::File(s.into_bytes()),
             SysNode::Serial(s) => {
-                self.authorize(host, pid, cherub_cap::Rights::WRITE)?;
+                self.authorize(host, pid, cherub_cap::Rights::WRITE, None)?;
                 Opened::File(s.into_bytes())
             }
             SysNode::Nic(nic, what) => {
