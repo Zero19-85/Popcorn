@@ -785,7 +785,8 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         Ring-3 network provider, per-socket byte rings, events/commands), kmsg.rs
                         (/dev/kmsg + syslog over the kernel's record log), locks.rs (POSIX + OFD record
                         locks: F_GETLK/F_SETLK/F_SETLKW), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
-                        + the console terminal), tty.rs (the line discipline, controlling terminals,
+                        + the console terminal), keymap.rs (console sequences for cursor/edit/function keys,
+                        Alt as ESC, DECCKM from the console output), tty.rs (the line discipline, controlling terminals,
                         setsid/getsid/TIOCSCTTY, process groups: setpgid/getpgid, kill to a group /
                         everyone), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/aetherion-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
                         bus.rs (/dev/aetherion-bus: record wire format, BusJob/BusHost = the kernel
@@ -1070,7 +1071,7 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
                                # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), record locks (SQLite's probe, split/merge, EAGAIN, F_SETLKW wake-up, EDEADLK, OFD, close/exit release), asynchronous signals (handlers on return, EINTR vs SA_RESTART, futex waits left, default actions, SIGCHLD, rt_sigsuspend/rt_sigtimedwait, tgkill, ^C + SIGWINCH, checkpoint queues), Landlock + directory scopes (access folding, layer intersection, EXDEV, links out of a scope, fork/execve inheritance, RESTRICT_DIRS, LIST/SCOPE_PATH; cherub-fs scope checks by object), memfd + MAP_SHARED write-back, evdev +
-                               # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
+                               # tty + console key sequences (cursor-key mode, Alt), eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
                                # utimensat mtimes + the FEATURE_MTIME format upgrade, close_range,
@@ -1268,7 +1269,8 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # datagram sockets, rename/renameat2, GOP page flip + vblank events read via
                                # epoll, evdev keys/motion + the same keys as a tty line, TIOCGWINSZ = the console
                                # grid, Ctrl+C ends a foreground child with SIGINT (^C echoed) and Ctrl+D gives
-                               # EOF; a GOP scanout held 300 ms while kernel writers on 2 other CPUs keep the
+                               # EOF, Up/Delete/F1/Home/Alt+x typed as Linux's console sequences in a canonical
+                               # line and raw in cursor-key mode (ESC [ ? 1 h); a GOP scanout held 300 ms while kernel writers on 2 other CPUs keep the
                                # console draining a backlog: the framebuffer stays the client's picture pixel
                                # for pixel, and turning the scanout off repaints the console; `nt-test grab`:
                                # with event0 grabbed, the injected text, Ctrl+C and Ctrl+D arrive as evdev
@@ -1743,6 +1745,14 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   the framebuffer console's grid (`console::grid()`, handed over by `linux::init` through
   `Linux::set_console_size`; 80x25 on a serial-only boot) until TIOCSWINSZ sets another (a new
   size sends SIGWINCH to the foreground group); the desktop self-test checks it against the `console CxR cells` boot line.
+  **Keys without a character** (`linux-abi/keymap.rs`, issue #34): the kernel hands the terminal
+  `TtyKey`s (`linux::input` -> `Linux::tty_keys`): a character with its Alt flag (`hid::Input::alt`:
+  `ESC` first, Linux's meta-sends-escape) or a Linux key code; Up/Down/Right/Left type `ESC [ A`..`D`
+  (`ESC O A`..`D` in cursor-key mode), Home/Insert/Delete/End/PgUp/PgDn `ESC [ 1..6 ~`, F1-F5
+  `ESC [ [ A`..`E`, F6-F12 `ESC [ 17..24 ~` (no 22), as Linux's console keymap. Cursor-key mode
+  (DECCKM) follows the console's output (`keymap::OutScan`: `ESC [ ? 1 h` / `l`, among other private
+  modes, across writes; `ESC c` resets it). The bytes go through the line discipline (canonical: in
+  the line, `ESC` echoed `^[`). Ptys are not involved (their master types its own sequences).
 - **Terminals and sessions** (`linux-abi/tty.rs`, `pty.rs`): the line discipline above is
   `tty::Tty`, one per terminal (the console's in `InputState`, one per pty pair). Each process has
   a session (`Proc::sid`; the kernel starts session leaders, children inherit), a process group
@@ -2142,7 +2152,9 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     Linux key codes through Linux's `hid_keyboard` table (usages past 0x65 included: F13..F24 =
     183..194; a Copilot key is the chord LMeta + LShift + F23), error rollover ignored, typed text
     from `hid::typed`: US layout, Ctrl+letter as its control character 0x01..0x1a,
-    Ctrl+`[`/`\`/`]` and Esc as 0x1b/0x1c/0x1d/0x1b. Mice: buttons + relative motion + wheel.
+    Ctrl+`[`/`\`/`]` and Esc as 0x1b/0x1c/0x1d/0x1b; a character typed with Alt held is marked
+    (`Input::alt`), and keys without a character reach the terminal as their Linux key code
+    (`virtue_linux::keymap`: cursor, edit and function keys as Linux's console sequences). Mice: buttons + relative motion + wheel.
     A boot mouse's report descriptor is read first (as Linux reads every mouse): when
     `report::parse_mouse` finds a report with relative X and Y, the interface gets
     SET_PROTOCOL(report) and is decoded through that layout (a leading report ID, 12/16-bit axes,

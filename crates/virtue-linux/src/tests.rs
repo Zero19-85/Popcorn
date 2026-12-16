@@ -3807,3 +3807,6 @@ mod asig;
 
 #[path = "tests_landlock.rs"]
 mod landlock;
+
+#[path = "tests_keymap.rs"]
+mod keymap;

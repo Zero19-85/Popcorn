@@ -61,6 +61,7 @@ pub mod inet;
 pub mod inetp;
 pub mod input;
 pub mod jobs;
+pub mod keymap;
 pub mod kmsg;
 pub mod landlock;
 pub mod lanes;

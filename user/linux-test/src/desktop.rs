@@ -71,6 +71,7 @@ pub fn run(args: &[String]) -> i32 {
         ("winsize", t_winsize),
         ("input", t_input),
         ("ctrl", t_ctrl),
+        ("keys", t_keys),
         ("pty", t_pty),
     ];
     run_tests("desktop", args, tests)
@@ -627,6 +628,42 @@ fn ctrl_as(who: &str) -> Outcome {
     let n = io("read stdin", stdin.read_line(&mut line))?;
     check!(n == 0, "Ctrl+D on an empty line read {line:?}, not end of file");
     Ok("Ctrl+C ended the foreground child with SIGINT; Ctrl+D on an empty line: end of file".into())
+}
+
+/// Keys without a character from the USB keyboard (xtask types Up, Delete,
+/// F1, Home, Alt+x, Enter on each ready line): Linux's console sequences,
+/// first inside a canonical line, then in raw mode with cursor-key mode on
+/// (`ESC [ ? 1 h`: Up becomes `ESC O A`).
+fn t_keys() -> Outcome {
+    use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+    let stdin = std::io::stdin();
+    let saved = io("TCGETS", tcgetattr(stdin.as_fd()))?;
+    println!("lxtest-desktop: ready for cursor keys");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    io("read stdin", stdin.read_line(&mut line))?;
+    check!(line == "\x1b[A\x1b[3~\x1b[[A\x1b[1~\x1bx\n", "canonical line {line:?}");
+    let mut raw = saved.clone();
+    raw.local_modes.remove(LocalModes::ICANON | LocalModes::ECHO);
+    io("TCSETS raw", tcsetattr(stdin.as_fd(), OptionalActions::Now, &raw))?;
+    print!("\x1b[?1h");
+    println!("lxtest-desktop: ready for cursor keys (raw, cursor-key mode)");
+    let _ = std::io::stdout().flush();
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut fd = File::from(io("dup stdin", stdin.as_fd().try_clone_to_owned())?);
+    while !got.ends_with(b"\n") && Instant::now() < deadline {
+        if readable(fd.as_fd(), 500)? {
+            let mut b = [0u8; 64];
+            let n = io("read raw", fd.read(&mut b))?;
+            got.extend_from_slice(&b[..n]);
+        }
+    }
+    print!("\x1b[?1l");
+    let _ = std::io::stdout().flush();
+    io("TCSETS back", tcsetattr(stdin.as_fd(), OptionalActions::Now, &saved))?;
+    check!(got == b"\x1bOA\x1b[3~\x1b[[A\x1b[1~\x1bx\n", "raw bytes {got:?}");
+    Ok("Up, Delete, F1, Home, Alt+x: ESC [ A, ESC [ 3 ~, ESC [ [ A, ESC [ 1 ~, ESC x in a canonical line; raw in cursor-key mode: ESC O A".into())
 }
 
 /// A new unlocked pair: (master, slave path).

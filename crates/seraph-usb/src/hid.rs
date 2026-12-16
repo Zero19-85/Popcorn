@@ -139,6 +139,8 @@ pub fn ascii(u: u8, shift: bool) -> Option<u8> {
 pub const CTRL: u8 = 0x11;
 /// Modifier-byte bits of either Shift key (LShift, RShift).
 pub const SHIFT: u8 = 0x22;
+/// Modifier-byte bits of either Alt key (LAlt, RAlt / AltGr).
+pub const ALT: u8 = 0x44;
 
 /// The byte typed by usage `u` with the boot report's modifier byte `mods`
 /// held (US layout): with Ctrl, a letter gives its control character
@@ -168,6 +170,9 @@ pub struct Input {
     pub raw: RawInput,
     /// Key presses only: the byte typed (US layout, see [`typed`]).
     pub ascii: Option<u8>,
+    /// Key presses only: an Alt key was held (a terminal types `ESC`
+    /// before [`ascii`](Self::ascii)).
+    pub alt: bool,
 }
 
 /// Keyboard state between boot reports.
@@ -199,6 +204,7 @@ impl Keyboard {
         let key = |code: u16, value: i32, ascii: Option<u8>| Input {
             raw: RawInput { device: Device::Keyboard, kind: Kind::Key, code, value },
             ascii,
+            alt: ascii.is_some() && r[0] & ALT != 0,
         };
         let mods = r[0];
         for (bit, &code) in MODIFIERS.iter().enumerate() {
@@ -304,6 +310,7 @@ impl Mouse {
         let ev = |kind: Kind, code: u16, value: i32| Input {
             raw: RawInput { device: Device::Mouse, kind, code, value },
             ascii: None,
+            alt: false,
         };
         let buttons = buttons & 7;
         for (bit, code) in [code::BTN_LEFT, code::BTN_RIGHT, code::BTN_MIDDLE].into_iter().enumerate() {
@@ -386,6 +393,7 @@ impl Consumer {
         let key = |code: u16, value: i32| Input {
             raw: RawInput { device: Device::Keyboard, kind: Kind::Key, code, value },
             ascii: None,
+            alt: false,
         };
         let mut i = 0;
         while i < self.held.len() {

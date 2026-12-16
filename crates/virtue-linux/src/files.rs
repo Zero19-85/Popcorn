@@ -883,6 +883,7 @@ impl<S: UserSpace> Linux<S> {
                 n
             }
             Obj::Dev(Dev::Console, _) => {
+                self.input.out.feed(&data);
                 host.console(&data);
                 data.len()
             }

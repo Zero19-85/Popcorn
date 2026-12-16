@@ -508,6 +508,30 @@ fn copilot_key_reports_meta_shift_f23() {
     assert_eq!(presses(&out), [(125, 1), (42, 1), (193, 1), (42, 0), (125, 0), (193, 0)]);
 }
 
+#[test]
+fn alt_and_keys_without_a_character_reach_the_terminal_marked() {
+    // LAlt + `x`: the byte, marked Alt (a terminal types ESC first); the
+    // Alt press itself and every release carry no mark.
+    let mut k = hid::Keyboard::default();
+    let mut out = Vec::new();
+    k.report(&[0x04, 0, 0x1b, 0, 0, 0, 0, 0], &mut out);
+    let x: Vec<_> = out.iter().filter(|i| i.ascii.is_some()).map(|i| (i.ascii, i.alt)).collect();
+    assert_eq!(x, [(Some(b'x'), true)]);
+    assert!(out.iter().filter(|i| i.ascii.is_none()).all(|i| !i.alt), "the modifier press");
+    out.clear();
+    k.report(&[0x40, 0, 0x1b, 0, 0, 0, 0, 0], &mut out);
+    k.report(&[0; 8], &mut out);
+    assert!(out.iter().all(|i| !i.alt || i.raw.value == 1), "releases carry no mark");
+    // Arrows, Home, Delete, F1, F12: Linux key codes, no character.
+    let mut out = Vec::new();
+    let mut k = hid::Keyboard::default();
+    k.report(&[0, 0, 0x52, 0x51, 0x50, 0x4f, 0x4a, 0x4c], &mut out);
+    k.report(&[0, 0, 0x3a, 0x45, 0, 0, 0, 0], &mut out);
+    let presses: Vec<u16> = out.iter().filter(|i| i.raw.value == 1).map(|i| i.raw.code).collect();
+    assert_eq!(presses, [103, 108, 105, 106, 102, 111, 59, 88]);
+    assert!(out.iter().all(|i| i.ascii.is_none()));
+}
+
 // ---- Consumer page keys (report-protocol interfaces) ----
 //
 // The report descriptors below are written by hand from the layouts the HID

@@ -1433,9 +1433,13 @@ const DESKTOP_EXPECT: &[&str] = &[
     // The terminal's echo of Ctrl+C (ECHOCTL), on the console.
     "^C",
     "desktop: ctrl    ok   Ctrl+C ended the foreground child with SIGINT; Ctrl+D on an empty line: end of file",
+    "lxtest-desktop: ready for cursor keys (raw, cursor-key mode)",
+    // The canonical line's echo (ECHOCTL), on the console.
+    "^[[A^[[3~^[[[A^[[1~^[x",
+    "desktop: keys    ok   Up, Delete, F1, Home, Alt+x: ESC [ A, ESC [ 3 ~, ESC [ [ A, ESC [ 1 ~, ESC x in a canonical line; raw in cursor-key mode: ESC O A",
     // A shell on a pseudo-terminal, ^D and ^C through the master.
     "desktop: pty     ok   sh on /dev/pts/0: \"echo hi\" echoed and answered (\\r\\n), ^D ended it, master EIO; ^C ended a session leader and its child on /dev/pts/1 with SIGINT; /dev/pts empty again",
-    "desktop: run 1: all 8 tests passed",
+    "desktop: run 1: all 9 tests passed",
     // A client's scanout held while two CPUs keep the console draining.
     "selftest: desktop screen: ",
     "scanout untouched, pixel for pixel, while 2 CPUs drained",
@@ -1447,9 +1451,9 @@ const DESKTOP_EXPECT: &[&str] = &[
     "nt-test: shared file: two MAP_SHARED views, read/write coherent, a child's store seen, written back by fsync",
     "nt-test: shared memfd: MAP_SHARED view coherent with read(), shared with a child through its stdin",
     "selftest: desktop run 1: OK",
-    "desktop: run 2: all 8 tests passed",
+    "desktop: run 2: all 9 tests passed",
     "selftest: desktop run 2: OK",
-    "desktop: run 3: all 8 tests passed",
+    "desktop: run 3: all 9 tests passed",
     "selftest: desktop run 3: OK",
     "selftest: desktop third run left every count as the second: zero leaks",
     "selftest: desktop OK",
@@ -2578,7 +2582,7 @@ fn run_watched(
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut taken = None;
-        let (mut injected, mut ctrl_injected, mut fkeys_injected) = (0, 0, 0);
+        let (mut injected, mut ctrl_injected, mut fkeys_injected, mut cursor_injected) = (0, 0, 0, 0);
         let (mut unplugged, mut replugged) = (0, 0);
         let mut chunk = [0u8; 4096];
         loop {
@@ -2607,6 +2611,13 @@ fn run_watched(
                     fkeys_injected += 1;
                     if let Err(e) = screen::inject_fkeys(sock) {
                         eprintln!("xtask: QMP Meta+Shift+F23 injection {fkeys_injected} failed: {e}");
+                    }
+                }
+                let cursor = text.split(screen::CURSOR_READY).skip(1).filter(|rest| rest.contains('\n')).count();
+                while cursor_injected < cursor {
+                    cursor_injected += 1;
+                    if let Err(e) = screen::inject_cursor(sock) {
+                        eprintln!("xtask: QMP cursor-key injection {cursor_injected} failed: {e}");
                     }
                 }
                 let unplug = text.split(screen::UNPLUG_READY).skip(1).filter(|rest| rest.contains('\n')).count();

@@ -61,6 +61,10 @@ pub const CTRL_READY: &str = "ready for control keys";
 /// line gets one [`inject_fkeys`].
 pub const FKEY_READY: &str = "ready for function keys";
 
+/// What `lxtest desktop` prints when it waits for keys that type no
+/// character: each line gets one [`inject_cursor`].
+pub const CURSOR_READY: &str = "ready for cursor keys";
+
 /// What the hub self-test prints when the keyboard behind the hub should
 /// leave: each line gets one [`unplug`] of [`HUB_KEYBOARD`].
 pub const UNPLUG_READY: &str = "ready for unplug";
@@ -109,6 +113,18 @@ pub fn inject_input(socket: &Path) -> Result<(), String> {
         let req = format!(r#"{{"execute":"send-key","arguments":{{"keys":[{}],"hold-time":60}}}}"#, list.join(","));
         command(&mut stream, &mut reader, &req)?;
         pause();
+    }
+    Ok(())
+}
+
+/// Press Up, Delete, F1, Home, Alt+x and Enter on the guest's USB keyboard.
+pub fn inject_cursor(socket: &Path) -> Result<(), String> {
+    let (mut stream, mut reader) = connect(socket)?;
+    for keys in [&["up"][..], &["delete"], &["f1"], &["home"], &["alt", "x"], &["ret"]] {
+        let list: Vec<String> = keys.iter().map(|k| format!(r#"{{"type":"qcode","data":"{k}"}}"#)).collect();
+        let req = format!(r#"{{"execute":"send-key","arguments":{{"keys":[{}],"hold-time":60}}}}"#, list.join(","));
+        command(&mut stream, &mut reader, &req)?;
+        std::thread::sleep(Duration::from_millis(150));
     }
     Ok(())
 }

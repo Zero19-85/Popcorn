@@ -740,10 +740,12 @@ const TTY_FOLLOWS_KEYBOARD: bool =
 /// Hand input to the Linux personality (`USB` dropped; `LINUX` is taken
 /// with nothing held): evdev events on `/dev/input/event0` (keyboard) and
 /// `event1` (mouse), each run of one device's events closed by
-/// `SYN_REPORT`, and typed text for the terminal (Backspace as DEL, the
-/// terminal's VERASE). Never while a sealed session has the focus: its input
-/// goes only to it.
+/// `SYN_REPORT`, and typed keys for the terminal (Backspace as DEL, the
+/// terminal's VERASE; Alt+key, and keys that type no character, as the
+/// console's escape sequences: `virtue_linux::keymap`). Never while a sealed
+/// session has the focus: its input goes only to it.
 fn to_linux(inputs: &[Input]) {
+    use virtue_linux::keymap::{TtyKey, sequence};
     let mut events = Vec::with_capacity(inputs.len() * 2);
     let mut text = Vec::new();
     let mut keyboard = false;
@@ -759,7 +761,9 @@ fn to_linux(inputs: &[Input]) {
             events.push((dev, 0, 0, 0)); // EV_SYN / SYN_REPORT
         }
         if let Some(c) = i.ascii {
-            text.push(if c == 0x08 { 0x7f } else { c });
+            text.push(TtyKey::Text { byte: if c == 0x08 { 0x7f } else { c }, alt: i.alt });
+        } else if dev == 0 && i.raw.value == 1 && sequence(i.raw.code, false).is_some() {
+            text.push(TtyKey::Key(i.raw.code));
         }
     }
     if keyboard && TTY_FOLLOWS_KEYBOARD {

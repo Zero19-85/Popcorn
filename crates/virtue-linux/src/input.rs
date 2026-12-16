@@ -35,7 +35,11 @@
 //!   ([`Linux::attach_tty`] never called) stdin reads as end of file, as it
 //!   always did.
 //!
-//! The kernel feeds both ([`Linux::input_event`], [`Linux::tty_input`]) and
+//! Keys that type no character (cursor keys, Home/End, Insert/Delete,
+//! PgUp/PgDn, F1-F12) and Alt+key type Linux's console sequences
+//! ([`crate::keymap`], [`Linux::tty_keys`]).
+//!
+//! The kernel feeds both ([`Linux::input_event`], [`Linux::tty_keys`]) and
 //! never while a sealed enclave session holds the input focus (the
 //! attestation service's rule: sealed input reaches only the enclave).
 
@@ -105,6 +109,8 @@ impl Reader {
 #[derive(Debug, Default)]
 pub struct InputState {
     pub(crate) tty: Tty,
+    /// The console's output, followed for cursor-key mode ([`crate::keymap`]).
+    pub(crate) out: crate::keymap::OutScan,
     /// Keys held now, per device (`EVIOCGKEY`).
     keys: [[u64; 12]; 2],
     /// The description grabbing each device (`EVIOCGRAB`).

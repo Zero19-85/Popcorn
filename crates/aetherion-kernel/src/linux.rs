@@ -914,16 +914,16 @@ pub fn keyboard_grabbed() -> bool {
 /// Deliver USB input: evdev events (`dev` 0 keyboard, 1 mouse) and typed
 /// text for the terminal (dropped by the personality while a description
 /// grabs the keyboard). Called by `usb_keeper` with `USB` dropped.
-pub fn input(events: &[(u8, u16, u16, i32)], text: &[u8]) {
-    if events.is_empty() && text.is_empty() {
+pub fn input(events: &[(u8, u16, u16, i32)], keys: &[virtue_linux::keymap::TtyKey]) {
+    if events.is_empty() && keys.is_empty() {
         return;
     }
     with_linux(|l, h| {
         for &(dev, ty, code, value) in events {
             l.input_event(h, dev, ty, code, value);
         }
-        if !text.is_empty() && l.tty_attached() {
-            l.tty_input(h, text);
+        if !keys.is_empty() && l.tty_attached() {
+            l.tty_keys(h, keys);
         }
     });
 }
