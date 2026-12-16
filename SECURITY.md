@@ -18,7 +18,7 @@ time to release a fix before disclosing publicly.
 ### Supported versions
 
 Aetherion is pre-1.0 research software. Fixes go to the `master` branch and the latest release tag
-(currently `v4.1.0`). Older tags are not maintained.
+(currently `v4.2.0`). Older tags are not maintained.
 
 ## The trusted computing base
 
@@ -62,6 +62,13 @@ What the kernel is designed to enforce, verified by host tests and QEMU self-tes
   with ML-DSA-65 and verified before use. Quotes are signed with ML-DSA-65 (FIPS 204); network
   sessions use ML-KEM-768 (FIPS 203). All of the crypto is in-tree (`cherub-crypto`), with no
   external crates.
+- **Encryption at rest for `/data`:** an encrypted `SOVDATA` volume (AetherionFS format 3) stores
+  only ciphertext: every block is ChaCha20-encrypted under a synthetic nonce and authenticated with
+  a keyed BLAKE3 MAC (bound to its address, length and tree level) that is checked before
+  decryption, and the superblocks are MAC'd too. The random volume key is wrapped under an
+  Argon2id key from the passphrase. Unlocking (`/dev/aetherion-data`) is open only to
+  kernel-started processes, backs off exponentially after a wrong passphrase, and is audited; the
+  kernel wipes the passphrase and key material when it drops them.
 - **Sealed enclaves:** a sealed Ring-3 address space cannot be read, written, traced or inspected by
   any other process, and attempts are audited.
 
@@ -72,9 +79,14 @@ Please read these before relying on Aetherion for anything that matters:
 - **Not audited.** Neither the kernel nor the in-tree cryptography has had an independent security
   audit. The crypto is tested against OpenSSL 3.5 interoperability vectors, which shows
   correctness, not resistance to side channels.
-- **Emulation only.** Everything has been verified under QEMU, not yet on real hardware.
-- **No interrupt remapping yet:** MSIs pass through the IOMMU untranslated, so a malicious device
-  can raise interrupts it was not given (DMA itself is still confined).
+- **Mostly emulation.** Every feature is verified under QEMU; real hardware so far is one AMD
+  desktop (Ryzen 7 9800X3D) booting from USB.
+- **Interrupt remapping on AMD-Vi only:** on Intel VT-d, MSIs still pass through the IOMMU
+  untranslated, so a malicious device can raise interrupts it was not given (DMA itself is still
+  confined).
+- **`/data` encryption covers `/data` only.** The root volume is not encrypted, and while `/data` is
+  unlocked its keys live in kernel memory. The passphrase is the only secret: a weak one falls to
+  an offline guessing attack on a stolen stick, however costly Argon2id makes each guess.
 - **No TPM in testing:** without a TPM, attestation uses a software PCR bank and a per-boot machine
   key, so quotes prove nothing about the platform to a remote verifier. Hardware enclave backing
   (SEV-SNP, TDX) is detected but not used.
