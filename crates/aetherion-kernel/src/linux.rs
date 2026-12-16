@@ -628,6 +628,8 @@ pub struct Snapshot {
     pub bus: (usize, usize, usize),
     /// `/dev/aetherion-inet` (provider registered, rings, queued events).
     pub inet: (bool, usize, usize),
+    /// Record locks held and `F_SETLKW` callers blocked.
+    pub locks: (usize, usize),
 }
 
 /// Current counters (`None`: no personality).
@@ -651,6 +653,7 @@ pub fn snapshot() -> Option<Snapshot> {
         backings: l.backing_residue(),
         bus: l.bus_residue(),
         inet: l.inet_residue(),
+        locks: l.lock_residue(),
     })
 }
 

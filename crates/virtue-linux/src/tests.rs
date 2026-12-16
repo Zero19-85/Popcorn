@@ -722,6 +722,7 @@ impl World {
         assert_eq!(self.l.epoll_residue(), 0, "epoll interest in closed descriptions");
         assert_eq!(self.l.bus_residue(), (0, 0, 0), "bus descriptors, served intents, calls");
         assert_eq!(self.l.inet_residue(), (false, 0, 0), "network provider, rings, events");
+        assert_eq!(self.l.lock_residue(), (0, 0), "record locks, F_SETLKW waiters");
         assert_eq!(self.h.bus.schema_count(), 1, "only the kernel's sys.status is registered");
         assert!(self.h.net.is_empty(), "mesh streams left open");
         assert_eq!(self.h.blk.as_ref().map_or(0, |b| b.attached.len()), 0, "lane memory still device-visible");
@@ -3765,6 +3766,9 @@ mod modes;
 
 #[path = "tests_links.rs"]
 mod links;
+
+#[path = "tests_locks.rs"]
+mod locks;
 
 #[path = "tests_logs.rs"]
 mod logs;

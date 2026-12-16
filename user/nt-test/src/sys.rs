@@ -1026,6 +1026,7 @@ pub fn exit_now(code: i32) -> ! {
 // ---------------------------------------------------------------------------
 
 mod abi_nr {
+    pub const FCNTL: u64 = 72;
     pub const MSYNC: u64 = 26;
     pub const SOCKET: u64 = 41;
     pub const CONNECT: u64 = 42;
@@ -1304,6 +1305,12 @@ pub fn inet_socket(ty: u64) -> Result<OwnedFd, Errno> {
 
 /// `syslog(action, buf, buf.len())`: the kernel writes at most `buf.len()`
 /// bytes into `buf` (`READ_ALL`) or none.
+/// `fcntl(fd, cmd, &flock)`: a record-lock command on a 32-byte
+/// `struct flock`, which the kernel may write back (`F_GETLK`).
+pub fn fcntl_lock(fd: &impl AsRawFd, cmd: u32, flock: &mut [u8; 32]) -> Result<u64, Errno> {
+    ret(raw(abi_nr::FCNTL, [fd.as_raw_fd() as u64, u64::from(cmd), flock.as_mut_ptr() as u64, 0, 0, 0]))
+}
+
 pub fn syslog(action: u64, buf: &mut [u8]) -> Result<u64, Errno> {
     ret(raw(abi_nr::SYSLOG, [action, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]))
 }

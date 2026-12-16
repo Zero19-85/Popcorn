@@ -63,6 +63,7 @@ pub mod jobs;
 pub mod kmsg;
 pub mod lanes;
 mod linux;
+pub(crate) mod locks;
 pub mod logs;
 pub mod mm;
 pub mod netdev;

@@ -111,6 +111,10 @@ impl<S: UserSpace> Linux<S> {
 
     pub(crate) fn close_fd<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id, fd: i32) -> Result<(), Errno> {
         let f = self.procs.get_mut(&pid).and_then(|p| p.fds.remove(&fd)).ok_or(EBADF)?;
+        // POSIX record locks go with any close of the file by the process.
+        if let Some(key) = self.lock_key(f.file) {
+            self.locks_release(key, crate::locks::Owner::Proc(pid));
+        }
         self.put_file(host, f.file);
         Ok(())
     }
@@ -162,6 +166,10 @@ impl<S: UserSpace> Linux<S> {
         });
         if !last {
             return;
+        }
+        // OFD locks go with the description's last close.
+        if let Some(key) = self.lock_key(id) {
+            self.locks_release(key, crate::locks::Owner::Ofd(id));
         }
         let mut f = self.files.remove(&id).expect("present");
         self.epoll_closed(id, &mut f.obj);

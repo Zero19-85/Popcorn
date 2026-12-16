@@ -48,6 +48,7 @@ pub const EPROTO: Errno = 71;
 /// Bad message.
 pub const EBADMSG: Errno = 74;
 pub const EOVERFLOW: Errno = 75;
+pub const EDEADLK: Errno = 35;
 pub const ENOTSOCK: Errno = 88;
 pub const EDESTADDRREQ: Errno = 89;
 pub const EMSGSIZE: Errno = 90;

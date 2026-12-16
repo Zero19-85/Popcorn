@@ -778,6 +778,8 @@ pub struct Linux<S: UserSpace> {
     pub(crate) unix: crate::unix::Sockets,
     /// The Ring-3 network provider and its sockets' rings.
     pub(crate) inetp: crate::inetp::Provider<S::Shared>,
+    /// POSIX and OFD record locks ([`crate::locks`]).
+    pub(crate) locks: crate::locks::Locks,
     /// The kernel log's (oldest, next) record as the current system call
     /// found it (`/dev/kmsg` readiness).
     pub(crate) klog: (u64, u64),
@@ -849,6 +851,7 @@ impl<S: UserSpace> Linux<S> {
             now: 0,
             unix: Default::default(),
             inetp: Default::default(),
+            locks: Default::default(),
             klog: (0, 0),
             shm: Default::default(),
             input: Default::default(),
@@ -1364,6 +1367,13 @@ impl<S: UserSpace> Linux<S> {
         for fd in fds {
             let _ = self.close_fd(host, pid, fd);
         }
+        self.locks_exit(pid);
+    }
+
+    /// Held record locks and blocked `F_SETLKW` callers: `(0, 0)` once
+    /// every process is gone.
+    pub fn lock_residue(&self) -> (usize, usize) {
+        self.locks.residue()
     }
 
     /// Ask every thread of `pid` but `except` to exit.

@@ -590,7 +590,7 @@ impl<S: UserSpace> Linux<S> {
                 }
                 v(i64::from(self.dup(host, pid, fd0, Some(a[1] as i32), 0, a[2] as u32 & o::CLOEXEC != 0)?))
             }
-            nr::FCNTL => self.fcntl(host, pid, fd0, a[1] as u32, a[2]),
+            nr::FCNTL => self.fcntl(host, tid, pid, fd0, a[1] as u32, a[2]),
             nr::IOCTL => self.ioctl(host, tid, pid, fd0, a[1] as u32, a[2], pending),
             nr::GETCWD => {
                 let cwd = self.procs[&pid].cwd.clone();
@@ -1098,7 +1098,7 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
-    fn fcntl<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id, fd: i32, cmd: u32, arg: u64) -> SysResult {
+    fn fcntl<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, pid: Id, fd: i32, cmd: u32, arg: u64) -> SysResult {
         const F_DUPFD: u32 = 0;
         const F_GETFD: u32 = 1;
         const F_SETFD: u32 = 2;
@@ -1121,7 +1121,7 @@ impl<S: UserSpace> Linux<S> {
                 f.flags = (f.flags & !(o::APPEND | o::NONBLOCK)) | (arg as u32 & (o::APPEND | o::NONBLOCK));
                 0
             }
-            5..=7 | 36..=38 => 0, // record locks: no contention to arbitrate
+            5..=7 | 36..=38 => return self.fcntl_lock(host, tid, pid, nr::FCNTL, fd, cmd, arg),
             1033 | 1034 => {
                 // F_ADD_SEALS / F_GET_SEALS: memfds only.
                 let Obj::Memfd(m) = self.file(pid, fd)?.obj else { return Err(EINVAL) };

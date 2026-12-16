@@ -360,6 +360,32 @@ fn links() {
     kprintln!("selftest: links third run left every count as the second: zero leaks");
 }
 
+/// POSIX record locks (issue #38): `nt-test locks` three times (SQLite's
+/// WAL-index probe answered `F_UNLCK`, a child refused and then woken by
+/// the parent's close, OFD locks). No lock or waiter may remain; run 3 must
+/// leave every count as run 2 did.
+fn locks() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "locks"], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn nt-test locks");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test locks run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: locks residue");
+        assert_eq!(snap.locks, (0, 0), "selftest: a record lock or F_SETLKW waiter was left");
+        kprintln!("selftest: locks run {run}: nt-test locks exit 0, no record lock or waiter left");
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: locks resources leaked between runs");
+    kprintln!("selftest: locks third run left every count as the second: zero leaks");
+}
+
 /// A real musl dynamic program: `/bin/musl-dyn` (a std program linked
 /// against musl's `libc.so`) three times. The kernel maps it and its
 /// `PT_INTERP`, the real ld-musl (`/lib/ld-musl-x86_64.so.1`), which
@@ -494,6 +520,7 @@ pub fn run() {
     abi();
     inet();
     links();
+    locks();
     musl_dynamic();
     big();
     kprintln!("selftest: linux OK");

@@ -773,7 +773,8 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         SCM_RIGHTS), inet.rs (AF_INET loopback TCP/UDP on unix.rs's queues: ports,
                         ephemeral binds, non-blocking connect, options), inetp.rs (/dev/aetherion-inet: the
                         Ring-3 network provider, per-socket byte rings, events/commands), kmsg.rs
-                        (/dev/kmsg + syslog over the kernel's record log), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
+                        (/dev/kmsg + syslog over the kernel's record log), locks.rs (POSIX + OFD record
+                        locks: F_GETLK/F_SETLK/F_SETLKW), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
                         + the console terminal), tty.rs (the line discipline, controlling terminals,
                         setsid/getsid/TIOCSCTTY, process groups: setpgid/getpgid, kill to a group /
                         everyone), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/aetherion-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
@@ -979,7 +980,8 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         `net ro`: the refusals, `provider`: the same stack as the /dev/aetherion-inet
                         provider carrying an `inet-remote` child's std TcpStream/UdpSocket to slirp and a
                         reader child refused (src/net/provider.rs, safe), `links`: symbolic links (src/links.rs,
-                        safe), `kmsg`: /dev/kmsg records in order +
+                        safe), `locks`: record locks across processes as SQLite's WAL index takes them
+                        (src/locks.rs, safe), `kmsg`: /dev/kmsg records in order +
                         syslog READ_ALL, `kmsg ro` refused (src/kmsg.rs, safe), `scope`: directory snapshot + rollback of /tmp/scope,
                         child scopes + RESTRICT, /dev/aetherion-bus kernel intents + a PUBLIC intent served
                         to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
@@ -1053,7 +1055,7 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
-                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), memfd + MAP_SHARED write-back, evdev +
+                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), record locks (SQLite's probe, split/merge, EAGAIN, F_SETLKW wake-up, EDEADLK, OFD, close/exit release), memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
@@ -1145,7 +1147,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # ENETUNREACH; no socket, port or epoll watch left; the third leaving every
                                # count as the second); `nt-test links` 3 runs (an install run and
                                # renamed through its link, physical `..`, ELOOP, musl's libc.musl alias
-                               # running /bin/musl-dyn; the third leaving every count as the second); `/bin/musl-dyn`
+                               # running /bin/musl-dyn; the third leaving every count as the second); `nt-test
+                               # locks` 3 runs (F_GETLK -> F_UNLCK, a child refused then woken by the parent's
+                               # close, OFD locks; no lock or waiter left); `/bin/musl-dyn`
                                # 3 runs through the real ld-musl (load addresses, TLS in 9 threads,
                                # catch_unwind, files, a dynamic child, ld-musl as the program mapping it
                                # itself; the third leaving every count as the second); `ntbig big`
@@ -1511,6 +1515,20 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     version 2 (`FEATURE_MTIME`) by its first stamped inode: v4.1 kernels then refuse to mount it.
     Images xtask writes have no clock, but their musl alias link makes them version 2
     (`FEATURE_SYMLINK`, next bullet).
+- **Record locks** (`linux-abi/locks.rs`, issue #38): `fcntl` `F_GETLK`/`F_SETLK`/`F_SETLKW` (owner:
+  the process) and `F_OFD_GETLK`/`F_OFD_SETLK`/`F_OFD_SETLKW` (owner: the open file description), as
+  Linux keeps them, advisory only. A file is its AetherionFS object, its memfd, or else its
+  description. One owner's ranges never conflict with each other (a new lock splits and replaces its
+  overlapping ranges and merges adjacent ones of the same type); a POSIX and an OFD lock of one
+  process are different owners. `F_GETLK` writes back the first conflicting lock (`SEEK_SET`,
+  `l_len` 0 = to the end, `l_pid` = the owner's pid or -1 for OFD) or **`F_UNLCK` and nothing else**
+  (SQLite's WAL index probes the DMS byte this way and spins for ~10 s on any other answer).
+  `F_SETLK` -> `EAGAIN` on a conflict, `F_SETLKW` blocks (re-checked whenever a lock is released or
+  weakened; `EDEADLK` when the holder waits, through POSIX owners, for the caller). Read locks need a
+  readable descriptor, write locks a writable one (`EBADF`); OFD calls need `l_pid` 0. A process's
+  locks on a file go with any close of a descriptor of it and at exit; an OFD's with its last close;
+  forks inherit no POSIX lock. Not carried by checkpoints. `Linux::lock_residue()` must be `(0, 0)`
+  once every process is gone (the kernel snapshot's `locks`).
 - **Symbolic links** (issue #30; `cherub-fs` `symlink` / `readlink` / `walk`, `files.rs` `path_at`):
   an AetherionFS inode kind (3) whose target (<= 4095 bytes, stored verbatim, never resolved at
   creation: it may dangle) lives in inline `LINK` records; the first link sets `FEATURE_SYMLINK`
