@@ -313,7 +313,7 @@ impl<S: UserSpace> Linux<S> {
             return;
         }
         for pid in self.group_members(fg) {
-            self.deliver(host, pid, signo, None);
+            self.deliver(host, pid, signo, crate::asig::Info::kernel(), None);
         }
     }
 
@@ -457,7 +457,15 @@ impl<S: UserSpace> Linux<S> {
                 let mut b = [0u8; 8];
                 match self.mm(tid).and_then(|m| m.copy_in(arg, &mut b)) {
                     Ok(()) => {
-                        tty(self, t).winsize = Winsize::decode(&b);
+                        let ws = Winsize::decode(&b);
+                        let term = tty(self, t);
+                        let changed = term.winsize != ws;
+                        term.winsize = ws;
+                        // The foreground group hears of a new size (SIGWINCH).
+                        if changed {
+                            let fg = term.fg;
+                            self.winch(fg);
+                        }
                         Ok(Ret::Val(0))
                     }
                     Err(e) => Err(e),
@@ -552,22 +560,6 @@ impl<S: UserSpace> Linux<S> {
         self.procs.iter().filter(|(_, p)| p.zombie.is_none() && p.pgid == pgid).map(|(&id, _)| id).collect()
     }
 
-    /// Send `signo` to live process `target`. Handlers run only for a SUD
-    /// `SIGSYS` ([`crate::signals`]), so a signal either does nothing
-    /// (signal 0; SIGCHLD, SIGCONT, SIGURG and SIGWINCH, ignored by default;
-    /// a signal the process ignores with `SIG_IGN`, which SIGKILL and SIGSTOP
-    /// cannot be) or ends the process. `by` is the calling thread when
-    /// `target` is its own process: it exits now. Whether `target` ends.
-    pub(crate) fn deliver<H: Host<Space = S>>(&mut self, host: &mut H, target: Id, signo: i32, by: Option<Id>) -> bool {
-        let Some(p) = self.procs.get(&target).filter(|p| p.zombie.is_none()) else { return false };
-        if matches!(signo, 0 | 17 | 18 | 23 | 28) || (!matches!(signo, 9 | 19) && p.actions.get(signo).handler == 1) {
-            return false;
-        }
-        self.stats.kills += 1;
-        self.exit_group(host, target, crate::linux::ExitStatus::Signal(signo), by);
-        true
-    }
-
     /// `kill(target, signo)` from thread `tid` of process `pid`: one process
     /// (`target > 0`), the caller's process group (0), every process but
     /// pid 1 and the caller (-1), or process group `-target`. `ESRCH` when no
@@ -605,10 +597,11 @@ impl<S: UserSpace> Linux<S> {
         if targets.is_empty() {
             return Err(ESRCH);
         }
+        let info = crate::asig::Info::from(crate::asig::SI_USER, pid);
         for &t in targets.iter().filter(|&&t| t != pid) {
-            self.deliver(host, t, signo, None);
+            self.deliver(host, t, signo, info, None);
         }
-        if targets.contains(&pid) && self.deliver(host, pid, signo, Some(tid)) {
+        if targets.contains(&pid) && self.deliver(host, pid, signo, info, Some(tid)) {
             return Ok(Ret::Exit);
         }
         Ok(Ret::Val(0))

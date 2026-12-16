@@ -386,6 +386,42 @@ fn locks() {
     kprintln!("selftest: locks third run left every count as the second: zero leaks");
 }
 
+/// Asynchronous signals (issue #31), three times: `nt-test signals`
+/// (pty SIGWINCH + ^C, kill to itself, SIGCHLD, EINTR and SA_RESTART on a
+/// pipe read, rt_sigsuspend, rt_sigpending + rt_sigtimedwait, tgkill to a
+/// thread). Every handler runs through the kernel's delivery on return to
+/// Ring 3, the ones from other CPUs after a wake IPI. Run 3 must leave every
+/// count as run 2 did.
+fn signals() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let before = linux::snapshot().expect("personality").stats;
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "signals"], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn nt-test signals");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test signals run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: signals residue");
+        assert_eq!(snap.ptys, 0, "selftest: signals left a pty pair");
+        let s = &snap.stats;
+        let delivered = s.signals_delivered - before.signals_delivered;
+        let (eintr, restarted) = (s.interrupted - before.interrupted, s.restarted - before.restarted);
+        assert!(delivered >= 8, "selftest: signals: only {delivered} handlers entered");
+        assert!(eintr >= 2 && restarted >= 1, "selftest: signals: {eintr} EINTR, {restarted} restarts");
+        kprintln!(
+            "selftest: signals run {run}: nt-test signals exit 0, {delivered} handlers, {eintr} EINTR, {restarted} restarted"
+        );
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: signals resources leaked between runs");
+    kprintln!("selftest: signals third run left every count as the second: zero leaks");
+}
+
 /// A real musl dynamic program: `/bin/musl-dyn` (a std program linked
 /// against musl's `libc.so`) three times. The kernel maps it and its
 /// `PT_INTERP`, the real ld-musl (`/lib/ld-musl-x86_64.so.1`), which
@@ -521,6 +557,7 @@ pub fn run() {
     inet();
     links();
     locks();
+    signals();
     musl_dynamic();
     big();
     kprintln!("selftest: linux OK");

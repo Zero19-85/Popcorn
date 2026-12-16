@@ -461,7 +461,7 @@ fn run_deferred(d: Deferred<KSpace>) {
 fn start_and_wake(l: &mut Linux<KSpace>, host: &mut KernelHost) {
     loop {
         let fx = l.take_effects();
-        if fx.spawn.is_empty() && fx.wake.is_empty() {
+        if fx.spawn.is_empty() && fx.wake.is_empty() && fx.interrupt.is_empty() {
             break;
         }
         for t in fx.spawn {
@@ -477,6 +477,9 @@ fn start_and_wake(l: &mut Linux<KSpace>, host: &mut KernelHost) {
         }
         for w in fx.wake {
             sched::wake(Tid(w));
+        }
+        for w in fx.interrupt {
+            sched::interrupt(Tid(w));
         }
     }
 }

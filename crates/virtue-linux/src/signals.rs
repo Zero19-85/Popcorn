@@ -1,6 +1,7 @@
 //! Signal handlers, masks and alternate stacks, and Syscall User Dispatch.
 //!
-//! Handlers are delivered for two sources:
+//! Handlers run for asynchronous signals (`kill`, `tgkill`, the terminal,
+//! `SIGCHLD`: [`crate::asig`]) and, synchronously, for two sources:
 //!
 //! * a `SIGSYS` raised by Syscall User Dispatch
 //!   (`prctl(PR_SET_SYSCALL_USER_DISPATCH)`, the mechanism Wine/Proton uses
@@ -15,9 +16,6 @@
 //!   inside its own handler without `SA_NODEFER`), ignored or at its
 //!   default action, and killed with `SIGSEGV` when the frame cannot be
 //!   written (no usable stack or alternate stack).
-//!
-//! Every other signal still takes its default action (`kill` of a process
-//! that installed a handler terminates it), as before.
 //!
 //! * `rt_sigaction` keeps per-process actions (`CLONE_SIGHAND` threads share
 //!   them; `fork` copies; `execve` resets handled signals to `SIG_DFL`).
@@ -48,7 +46,7 @@ use crate::linux::{ExitStatus, Host, Id, Linux, Ret, SysResult, sig};
 use crate::mm::{Mm, UserSpace};
 
 /// Signals that can neither be caught nor blocked.
-const UNBLOCKABLE: u64 = (1 << (sig::KILL - 1)) | (1 << (19 - 1));
+pub(crate) const UNBLOCKABLE: u64 = (1 << (sig::KILL - 1)) | (1 << (19 - 1));
 /// `SIGSYS`.
 pub(crate) const SIGSYS: i32 = 31;
 /// Size of the kernel `sigset_t`.
@@ -145,6 +143,18 @@ pub(crate) struct ThreadSignals {
     pub mask: u64,
     /// Alternate signal stack.
     pub alt: AltStack,
+    /// The mask `rt_sigsuspend` replaced, restored by the handler's frame.
+    pub saved: Option<u64>,
+    /// The set a `rt_sigtimedwait` waits for (0: none).
+    pub waiting: u64,
+}
+
+impl ThreadSignals {
+    /// What a new thread or a fork's thread inherits: the mask and the
+    /// alternate stack, never a wait in progress.
+    pub fn inherited(self) -> Self {
+        Self { mask: self.mask, alt: self.alt, ..Self::default() }
+    }
 }
 
 /// Per-process handler table (signals 1..=64).
@@ -197,7 +207,7 @@ impl<S: UserSpace> UserMemory for UMem<'_, S> {
     }
 }
 
-fn bit(signo: i32) -> u64 {
+pub(crate) fn bit(signo: i32) -> u64 {
     1 << (signo - 1)
 }
 
@@ -384,7 +394,15 @@ impl<S: UserSpace> Linux<S> {
     /// and the signal itself (unless `SA_NODEFER`), disarm an
     /// `SS_AUTODISARM` alternate stack the frame went on, reset the action
     /// under `SA_RESETHAND`.
-    fn entered_handler(&mut self, tid: Id, pid: Id, signo: i32, act: &SigAction, st: ThreadSignals, d: Delivered) {
+    pub(crate) fn entered_handler(
+        &mut self,
+        tid: Id,
+        pid: Id,
+        signo: i32,
+        act: &SigAction,
+        st: ThreadSignals,
+        d: Delivered,
+    ) {
         if let Some(t) = self.threads.get_mut(&tid) {
             let mut mask = st.mask | act.mask;
             if act.flags & sa::NODEFER == 0 {

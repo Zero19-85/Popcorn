@@ -29,8 +29,8 @@
 //!   `TCSETS*` family store and return the termios; `TIOCGPGRP` /
 //!   `TIOCSPGRP` name the foreground group. `TIOCGWINSZ` reports the
 //!   framebuffer console's grid ([`Linux::set_console_size`]; 80x25 on a
-//!   serial-only boot) and `TIOCSWINSZ` overrides it (no `SIGWINCH`: the
-//!   personality has no signal handlers, and its default is to ignore it).
+//!   serial-only boot) and `TIOCSWINSZ` overrides it (a new size sends
+//!   `SIGWINCH` to the foreground group: [`crate::asig`]).
 //!   With no keyboard attached
 //!   ([`Linux::attach_tty`] never called) stdin reads as end of file, as it
 //!   always did.

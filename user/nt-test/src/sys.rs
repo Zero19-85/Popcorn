@@ -45,9 +45,7 @@ mod nr {
     pub const ARCH_PRCTL: u64 = 158;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const MEMFD_CREATE: u64 = 319;
-    #[cfg(feature = "big")]
     pub const FORK: u64 = 57;
-    #[cfg(feature = "big")]
     pub const WAIT4: u64 = 61;
 }
 
@@ -128,7 +126,17 @@ const STRUCT_IOCTLS: &[u32] = &[
     ioc(3, b'd', 0xb3, 16),
     ioc(3, b'd', 0xb4, 4),
     ioc(3, b'd', 0xae, 28),
+    // ptys: TIOCGPTN (writes an int), TIOCSPTLCK (reads one)
+    ioc(2, b'T', 0x30, 4),
+    ioc(1, b'T', 0x31, 4),
 ];
+
+/// `TIOCSWINSZ` (an old-style number without a size): the kernel only
+/// reads its 8-byte `struct winsize`.
+pub fn set_winsize(fd: &impl AsRawFd, rows: u16, cols: u16) -> Result<u64, Errno> {
+    let ws = [rows, cols, 0, 0];
+    ret(raw(nr::IOCTL, [fd.as_raw_fd() as u64, 0x5414, ws.as_ptr() as u64, 0, 0, 0]))
+}
 
 /// `ioctl(fd, req, buf)` for the requests in [`STRUCT_IOCTLS`]; `buf` must
 /// hold the request's structure.
@@ -994,7 +1002,6 @@ impl Drop for AnonPage {
 /// meanwhile, and the child cannot inherit a lock some other thread held
 /// half-way, so it may run any code. (musl's cached thread id stays the
 /// parent's in the child; nothing here uses it.)
-#[cfg(feature = "big")]
 pub fn fork() -> Result<u32, Errno> {
     let status = std::fs::read_to_string("/proc/self/status").map_err(|_| EINVAL)?;
     if !status.lines().any(|l| l.split_whitespace().eq(["Threads:", "1"])) {
@@ -1004,7 +1011,6 @@ pub fn fork() -> Result<u32, Errno> {
 }
 
 /// Wait for child `pid` to end: its raw wait status.
-#[cfg(feature = "big")]
 pub fn wait_pid(pid: u32) -> Result<i32, Errno> {
     let mut status = 0i32;
     ret(raw(nr::WAIT4, [u64::from(pid), &raw mut status as u64, 0, 0, 0, 0]))?;
@@ -1012,7 +1018,6 @@ pub fn wait_pid(pid: u32) -> Result<i32, Errno> {
 }
 
 /// End the process at once with `code` (no exit handlers: a forked child).
-#[cfg(feature = "big")]
 pub fn exit_now(code: i32) -> ! {
     raw(nr::EXIT_GROUP, [code as u64, 0, 0, 0, 0, 0]);
     unreachable!("exit_group returned")
@@ -1303,14 +1308,14 @@ pub fn inet_socket(ty: u64) -> Result<OwnedFd, Errno> {
     ret(raw(abi_nr::SOCKET, [2, ty | 0o2_000_000, 0, 0, 0, 0])).map(adopt)
 }
 
-/// `syslog(action, buf, buf.len())`: the kernel writes at most `buf.len()`
-/// bytes into `buf` (`READ_ALL`) or none.
 /// `fcntl(fd, cmd, &flock)`: a record-lock command on a 32-byte
 /// `struct flock`, which the kernel may write back (`F_GETLK`).
 pub fn fcntl_lock(fd: &impl AsRawFd, cmd: u32, flock: &mut [u8; 32]) -> Result<u64, Errno> {
     ret(raw(abi_nr::FCNTL, [fd.as_raw_fd() as u64, u64::from(cmd), flock.as_mut_ptr() as u64, 0, 0, 0]))
 }
 
+/// `syslog(action, buf, buf.len())`: the kernel writes at most `buf.len()`
+/// bytes into `buf` (`READ_ALL`) or none.
 pub fn syslog(action: u64, buf: &mut [u8]) -> Result<u64, Errno> {
     ret(raw(abi_nr::SYSLOG, [action, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]))
 }
@@ -1332,4 +1337,117 @@ pub fn so_error(fd: &impl AsRawFd) -> Result<i32, Errno> {
     let (vp, lp) = (&raw mut v as u64, &raw mut len as u64);
     ret(raw(abi_nr::GETSOCKOPT, [fd.as_raw_fd() as u64, 1, 4, vp, lp, 0]))?;
     Ok(v)
+}
+
+// ---- Asynchronous signals (`signals`) ----------------------------------------------
+
+/// Deliveries per signal (1..=64).
+static ASIG_COUNT: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
+/// The latest delivery: signal, `si_code`, `si_pid`, `si_status`.
+static ASIG_LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The handler of [`on_signal`]: counts the delivery and keeps its
+/// `siginfo`. Async-signal-safe: atomics only.
+extern "C" fn async_handler(sig: i32, info: *const u8, _uc: *mut u8) {
+    // SAFETY: the kernel passes this delivery's 128-byte siginfo on our
+    // stack, alive until we return; the reads stay inside it, unaligned.
+    let (code, pid, status) = unsafe {
+        (
+            info.add(8).cast::<i32>().read_unaligned(),
+            info.add(16).cast::<i32>().read_unaligned(),
+            info.add(24).cast::<i32>().read_unaligned(),
+        )
+    };
+    for (i, v) in [sig, code, pid, status].into_iter().enumerate() {
+        ASIG_LAST[i].store(v as u32 as u64, Ordering::Relaxed);
+    }
+    if let Some(c) = ASIG_COUNT.get(sig as usize) {
+        c.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Handle `signo` with a counting handler (SA_SIGINFO | SA_RESTORER, and
+/// SA_RESTART if `restart`).
+pub fn on_signal(signo: u64, restart: bool) -> Result<(), Errno> {
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    const SA_RESTART: u64 = 0x1000_0000;
+    let handler: extern "C" fn(i32, *const u8, *mut u8) = async_handler;
+    let flags = SA_SIGINFO | SA_RESTORER | if restart { SA_RESTART } else { 0 };
+    let act = [handler as *const () as usize as u64, flags, nt_restore_rt as *const () as usize as u64, 0];
+    ret(raw(nr::RT_SIGACTION, [signo, act.as_ptr() as u64, 0, 8, 0, 0])).map(|_| ())
+}
+
+/// How many times [`on_signal`]'s handler ran for `signo`.
+pub fn signal_count(signo: u64) -> u64 {
+    ASIG_COUNT.get(signo as usize).map_or(0, |c| c.load(Ordering::Acquire))
+}
+
+/// The latest delivery's (signal, `si_code`, `si_pid`, `si_status`).
+pub fn last_signal() -> [i32; 4] {
+    core::array::from_fn(|i| ASIG_LAST[i].load(Ordering::Relaxed) as u32 as i32)
+}
+
+mod sig_nr {
+    pub const RT_SIGPROCMASK: u64 = 14;
+    pub const GETTID: u64 = 186;
+    pub const KILL: u64 = 62;
+    pub const TGKILL: u64 = 234;
+    pub const SETSID: u64 = 112;
+    pub const RT_SIGPENDING: u64 = 127;
+    pub const RT_SIGTIMEDWAIT: u64 = 128;
+    pub const RT_SIGSUSPEND: u64 = 130;
+}
+
+/// `rt_sigprocmask(how, &set, &old)`: the previous mask.
+pub fn sigprocmask(how: u64, set: u64) -> Result<u64, Errno> {
+    let mut old = 0u64;
+    ret(raw(sig_nr::RT_SIGPROCMASK, [how, (&raw const set) as u64, (&raw mut old) as u64, 8, 0, 0]))?;
+    Ok(old)
+}
+
+/// The current signal mask.
+pub fn sigmask() -> Result<u64, Errno> {
+    let mut old = 0u64;
+    ret(raw(sig_nr::RT_SIGPROCMASK, [0, 0, (&raw mut old) as u64, 8, 0, 0]))?;
+    Ok(old)
+}
+
+/// `rt_sigpending`.
+pub fn sigpending() -> Result<u64, Errno> {
+    let mut set = 0u64;
+    ret(raw(sig_nr::RT_SIGPENDING, [(&raw mut set) as u64, 8, 0, 0, 0, 0]))?;
+    Ok(set)
+}
+
+/// `rt_sigsuspend(&mask)`: it only ever fails (`EINTR` after a handler).
+pub fn sigsuspend(mask: u64) -> Errno {
+    ret(raw(sig_nr::RT_SIGSUSPEND, [(&raw const mask) as u64, 8, 0, 0, 0, 0])).err().unwrap_or(0)
+}
+
+/// `rt_sigtimedwait(&set, &info, timeout)`: the signal taken and its
+/// (`si_code`, `si_pid`).
+pub fn sigtimedwait(set: u64, timeout_ns: Option<u64>) -> Result<(i32, i32, i32), Errno> {
+    let mut info = [0u8; 128];
+    let ts = timeout_ns.map(|ns| [ns / 1_000_000_000, ns % 1_000_000_000]);
+    let tsp = ts.as_ref().map_or(0, |t| t.as_ptr() as u64);
+    let signo = ret(raw(sig_nr::RT_SIGTIMEDWAIT, [(&raw const set) as u64, info.as_mut_ptr() as u64, tsp, 8, 0, 0]))?;
+    let g = |o: usize| i32::from_le_bytes(info[o..o + 4].try_into().expect("4 bytes"));
+    Ok((signo as i32, g(8), g(16)))
+}
+
+pub fn gettid() -> u32 {
+    raw(sig_nr::GETTID, [0; 6]) as u32
+}
+
+pub fn kill(pid: u32, signo: u64) -> Result<(), Errno> {
+    ret(raw(sig_nr::KILL, [u64::from(pid), signo, 0, 0, 0, 0])).map(|_| ())
+}
+
+pub fn tgkill(tgid: u32, tid: u32, signo: u64) -> Result<(), Errno> {
+    ret(raw(sig_nr::TGKILL, [u64::from(tgid), u64::from(tid), signo, 0, 0, 0])).map(|_| ())
+}
+
+pub fn setsid() -> Result<u64, Errno> {
+    ret(raw(sig_nr::SETSID, [0; 6]))
 }

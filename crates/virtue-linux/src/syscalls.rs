@@ -904,17 +904,24 @@ impl<S: UserSpace> Linux<S> {
             nr::WAIT4 => self.wait4(tid, pid, a[0] as i32, a[1], a[2] as u32, a[3]),
             nr::KILL => self.sys_kill(host, tid, pid, a[0] as i32, a[1] as i32),
             nr::TKILL | nr::TGKILL => {
-                let (target, signo) = if n == nr::TKILL {
-                    (self.threads.get(&(a[0] as i32)).ok_or(ESRCH)?.pid, a[1] as i32)
-                } else {
-                    let t = self.threads.get(&(a[1] as i32)).ok_or(ESRCH)?;
-                    if t.pid != a[0] as i32 {
-                        return Err(ESRCH);
-                    }
-                    (t.pid, a[2] as i32)
-                };
-                self.sys_kill(host, tid, pid, target, signo)
+                let (to, signo) = if n == nr::TKILL { (a[0] as i32, a[1] as i32) } else { (a[1] as i32, a[2] as i32) };
+                if to <= 0 || !(0..=64).contains(&signo) || (n == nr::TGKILL && a[0] as i32 <= 0) {
+                    return Err(EINVAL);
+                }
+                let target = self.threads.get(&to).ok_or(ESRCH)?.pid;
+                if n == nr::TGKILL && target != a[0] as i32 {
+                    return Err(ESRCH);
+                }
+                let info = crate::asig::Info::from(crate::asig::SI_TKILL, pid);
+                let by = (target == pid).then_some(tid);
+                if self.deliver_to(host, target, Some(to), signo, info, by) && by.is_some() {
+                    return Ok(Ret::Exit);
+                }
+                Ok(Ret::Val(0))
             }
+            crate::asig::call::RT_SIGPENDING => self.rt_sigpending(tid, a[0], a[1]),
+            crate::asig::call::RT_SIGTIMEDWAIT => self.rt_sigtimedwait(tid, a, pending),
+            crate::asig::call::RT_SIGSUSPEND => self.rt_sigsuspend(tid, a[0], a[1], pending),
             nr::RT_SIGACTION => self.rt_sigaction(tid, a[0] as i32, a[1], a[2], a[3]),
             nr::RT_SIGPROCMASK => self.rt_sigprocmask(tid, a[0], a[1], a[2], a[3]),
             nr::SIGALTSTACK => self.sigaltstack(tid, ctx, a[0], a[1]),
@@ -1686,7 +1693,7 @@ impl<S: UserSpace> Linux<S> {
         let new = self.alloc_id();
         let clear_tid = if flags & cf::CHILD_CLEARTID != 0 { ctid } else { 0 };
         let mut new_thread = Thread::new(pid, clear_tid);
-        new_thread.sig = self.threads.get(&tid).ok_or(ESRCH)?.sig;
+        new_thread.sig = self.threads.get(&tid).ok_or(ESRCH)?.sig.inherited();
         if flags & cf::VM != 0 && flags & cf::VFORK == 0 {
             // A thread sharing the address space gets no alternate stack.
             new_thread.sig.alt = Default::default();
@@ -1797,6 +1804,7 @@ impl<S: UserSpace> Linux<S> {
             exe_digest: parent.exe_digest,
             session: None,
             actions: parent.actions.clone(),
+            sigq: Default::default(),
             rights,
             exiting: None,
             zombie: None,

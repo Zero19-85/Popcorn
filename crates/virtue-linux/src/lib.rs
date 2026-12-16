@@ -45,6 +45,7 @@
 
 extern crate alloc;
 
+pub(crate) mod asig;
 pub mod attest;
 pub mod bus;
 pub mod caps;

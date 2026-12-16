@@ -316,6 +316,24 @@ impl SigInfo {
         s
     }
 
+    /// A signal sent with `si_code` `code` (`SI_USER` 0, `SI_TKILL` -6,
+    /// `SI_KERNEL` 0x80) by process `pid` (`_kill = { pid, uid }`).
+    pub fn sender(signo: u32, code: i32, pid: i32, uid: u32) -> Self {
+        let mut s = Self::new(signo, 0, code);
+        s.0[16..20].copy_from_slice(&pid.to_le_bytes());
+        s.0[20..24].copy_from_slice(&uid.to_le_bytes());
+        s
+    }
+
+    /// A `SIGCHLD` (`_sigchld = { pid, uid, status, utime, stime }`, the
+    /// times 0): `code` is `CLD_EXITED` (1, `status` = the exit code) or
+    /// `CLD_KILLED` (2, `status` = the signal).
+    pub fn child(pid: i32, uid: u32, code: i32, status: i32) -> Self {
+        let mut s = Self::sender(17, code, pid, uid);
+        s.0[24..28].copy_from_slice(&status.to_le_bytes());
+        s
+    }
+
     /// `si_signo`.
     pub fn signo(&self) -> u32 {
         u32::from_le_bytes([self.0[0], self.0[1], self.0[2], self.0[3]])
@@ -549,6 +567,18 @@ fn build(
     ctx.reset_fpu();
     ctx.resume_with_iret();
     Ok(Delivered { frame, on_altstack })
+}
+
+/// Make the `SYSCALL` `ctx` just trapped on run again when it resumes
+/// (Linux's restart of a call a signal interrupted under `SA_RESTART`): RIP
+/// back over the two-byte instruction, RAX = the call number `nr`. A signal
+/// frame built afterwards saves the rewound context, so the handler's
+/// `rt_sigreturn` issues the call again. The context resumes with IRETQ.
+pub fn restart_syscall(ctx: &mut UserContext, nr: u64) {
+    let r = &mut ctx.regs;
+    r.rip = r.rip.wrapping_sub(2);
+    r.rax = nr;
+    ctx.resume_with_iret();
 }
 
 /// Redirect the `SYSCALL` `ctx` just made (Syscall User Dispatch): roll RAX

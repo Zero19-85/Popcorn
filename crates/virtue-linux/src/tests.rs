@@ -527,6 +527,7 @@ impl World {
             self.ctx.insert(t.tid, t.ctx);
         }
         self.woken.extend(fx.wake);
+        self.woken.extend(fx.interrupt);
         self.l.take_deferred().run(&mut self.h);
     }
 
@@ -3070,8 +3071,8 @@ mod checkpoints {
             if blocked.contains(&t) {
                 assert_eq!(w.resume(t), Out::Blocked(None), "parks in its call");
             } else {
-                let c = w.ctx[&t].clone();
-                assert_eq!(w.l.preempted(&mut w.h, t, &c), Step::Wait { deadline: None });
+                let mut c = w.ctx[&t].clone();
+                assert_eq!(w.l.preempted(&mut w.h, t, &mut c), Step::Wait { deadline: None });
                 assert_eq!(w.l.resume_parked(&mut w.h, t), None, "stays parked while frozen");
             }
         }
@@ -3162,9 +3163,9 @@ mod checkpoints {
         w.pump();
         // Thawed: the futex waiter is still waiting, the main thread runs.
         assert_eq!(w.resume(t), Out::Blocked(None));
-        let c = w.ctx[&pid].clone();
+        let mut c = w.ctx[&pid].clone();
         assert_eq!(w.l.resume_parked(&mut w.h, pid), Some(Step::Resume));
-        assert_eq!(w.l.preempted(&mut w.h, pid, &c), Step::Resume);
+        assert_eq!(w.l.preempted(&mut w.h, pid, &mut c), Step::Resume);
 
         // Mutate: memory, the file offset, umask, a new descriptor, a thread.
         w.poke(pid, mem + 4096, b"state B: everything changed");
@@ -3800,3 +3801,6 @@ mod kmsg;
 
 #[path = "tests_calls.rs"]
 mod calls;
+
+#[path = "tests_asig.rs"]
+mod asig;

@@ -749,6 +749,22 @@ pub fn wake(tid: Tid) {
     }
 }
 
+/// Wake `tid` if it is blocked; if it is running on another CPU, send
+/// that CPU the wake IPI, which ends a Ring-3 run (`Exit::Interrupted`) so
+/// its personality sees what changed (an asynchronous signal). A ready
+/// thread needs nothing: it looks when it runs again.
+pub fn interrupt(tid: Tid) {
+    let target = {
+        let mut s = SCHED.lock();
+        let running = s.threads.get(&tid).filter(|t| t.state == ThreadState::Running).map(|t| t.cpu);
+        let woken = s.wake(tid);
+        running.or(woken)
+    };
+    if let Some(cpu) = target {
+        kick(cpu);
+    }
+}
+
 /// Clock hook (call from the timer tick with a monotonic time): wake
 /// every sleeper whose deadline passed.
 pub fn tick(now: u64) {

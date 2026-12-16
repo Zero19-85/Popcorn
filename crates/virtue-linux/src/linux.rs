@@ -310,6 +310,10 @@ pub struct NewThread {
 pub struct Effects {
     /// Scheduler ids of threads to wake.
     pub wake: Vec<u64>,
+    /// Scheduler ids of threads a signal is waiting for: wake them if they
+    /// are blocked, interrupt their Ring-3 run if they are running
+    /// (`sched::interrupt`).
+    pub interrupt: Vec<u64>,
     /// Threads to start.
     pub spawn: Vec<NewThread>,
 }
@@ -395,6 +399,14 @@ pub struct Stats {
     pub fault_signals: u64,
     /// Successful `rt_sigreturn`s.
     pub sigreturns: u64,
+    /// Asynchronous signals queued ([`crate::asig`]).
+    pub signals_queued: u64,
+    /// Asynchronous signals delivered to a handler.
+    pub signals_delivered: u64,
+    /// Blocking calls a signal ended with `EINTR`.
+    pub interrupted: u64,
+    /// Blocking calls a signal interrupted that run again (`SA_RESTART`).
+    pub restarted: u64,
     /// Bypass lanes created.
     pub lanes_created: u64,
     /// Lanes torn down because their capability was revoked.
@@ -590,6 +602,8 @@ pub(crate) struct Thread {
     pub futex_woken: bool,
     /// Signal mask and alternate stack.
     pub sig: crate::signals::ThreadSignals,
+    /// Signals sent to this thread (`tkill`, `tgkill`) not taken yet.
+    pub sigq: crate::asig::Queue,
     /// Stopped for a checkpoint (its process is frozen).
     pub parked: Option<crate::snap::Parked>,
 }
@@ -605,6 +619,7 @@ impl Thread {
             pending: None,
             futex_woken: false,
             sig: Default::default(),
+            sigq: Default::default(),
             parked: None,
         }
     }
@@ -664,6 +679,8 @@ pub(crate) struct Proc {
     pub session: Option<u64>,
     /// Signal handlers.
     pub actions: crate::signals::Actions,
+    /// Signals sent to the process not taken yet ([`crate::asig`]).
+    pub sigq: crate::asig::Queue,
     pub rights: Rights,
     pub exiting: Option<ExitStatus>,
     pub zombie: Option<ExitStatus>,
@@ -1280,6 +1297,7 @@ impl<S: UserSpace> Linux<S> {
             exe_digest: [0; 32],
             session: None,
             actions: Default::default(),
+            sigq: Default::default(),
             rights,
             exiting: None,
             zombie: None,
@@ -1491,6 +1509,8 @@ impl<S: UserSpace> Linux<S> {
         let parent_alive = self.procs.get(&ppid).is_some_and(|pp| pp.zombie.is_none());
         let autoreap = self.procs.get(&pid).is_some_and(|p| p.autoreap);
         if parent_alive {
+            // SIGCHLD (ignored by default: dropped unless handled or blocked).
+            self.post_signal(ppid, None, crate::asig::SIGCHLD, crate::asig::Info::child(pid, status));
             let waiters: Vec<Id> = self
                 .procs
                 .get_mut(&ppid)
@@ -1627,12 +1647,16 @@ impl<S: UserSpace> Linux<S> {
     /// Thread `tid` was preempted: exit if its process is dying, park if it
     /// is frozen (`Step::Wait`: then ask [`Linux::resume_parked`] after
     /// every wake-up).
-    pub fn preempted<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, ctx: &UserContext) -> Step {
+    pub fn preempted<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, ctx: &mut UserContext) -> Step {
         if self.threads.get(&tid).is_none_or(|t| t.killed) {
             self.exit_thread(host, tid);
             return Step::Exit;
         }
-        self.park_in_user(tid, ctx).unwrap_or(Step::Resume)
+        if let Some(step) = self.park_in_user(tid, ctx) {
+            return step;
+        }
+        // An asynchronous signal (the sender interrupted this run).
+        self.signal_on_return(host, tid, ctx).unwrap_or(Step::Resume)
     }
 
     /// The kernel thread for `tid` is ending (whatever the reason).
@@ -1774,16 +1798,21 @@ impl<S: UserSpace> Linux<S> {
             }
             r => r,
         };
+        // Back to Ring 3: an asynchronous signal's action runs first.
         Dispatch::Step(match r {
             Ok(Ret::Val(v)) => {
                 ctx.set_return(v as u64);
-                Step::Resume
+                self.signal_on_return(host, tid, ctx).unwrap_or(Step::Resume)
             }
             Err(e) => {
                 ctx.set_return((-e) as u64);
-                Step::Resume
+                self.signal_on_return(host, tid, ctx).unwrap_or(Step::Resume)
             }
             Ok(Ret::Block(p)) => {
+                // A deliverable signal interrupts the call instead.
+                if let Some(step) = self.interrupt_block(host, tid, ctx, p) {
+                    return Dispatch::Step(step);
+                }
                 self.stats.blocks += 1;
                 if let Some(t) = self.threads.get_mut(&tid) {
                     t.pending = Some(p);
@@ -1791,7 +1820,7 @@ impl<S: UserSpace> Linux<S> {
                 Step::Block { deadline: p.deadline }
             }
             Ok(Ret::Exit) => Step::Exit,
-            Ok(Ret::Exec) => Step::Resume,
+            Ok(Ret::Exec) => self.signal_on_return(host, tid, ctx).unwrap_or(Step::Resume),
             Ok(Ret::Yield) => {
                 ctx.set_return(0);
                 Step::Yield

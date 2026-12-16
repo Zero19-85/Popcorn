@@ -179,7 +179,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `sigreturn` restores GPRs/RIP/RSP/RFLAGS from the frame but forces the user CS/SS, and loads
   the FPU image only if its MXCSR passes this CPU's MXCSR_MASK (otherwise nothing changes and the
   personality kills the thread). Both resume with IRETQ (RCX/R11 exact); `user::run` still refuses
-  kernel-half RIP/RSP and sanitises RFLAGS on the next entry. `SyscallDispatch` (per
+  kernel-half RIP/RSP and sanitises RFLAGS on the next entry. `restart_syscall` (an interrupted
+  call under `SA_RESTART`) only moves RIP back over the 2-byte `SYSCALL` and puts the call number in
+  RAX (resumed with IRETQ). `SyscallDispatch` (per
   `UserContext`) holds the SUD exclusion range + selector address and only *decides*
   (`Filter::{Allow, Block, ...}`); whether a SIGSYS is deliverable is the personality's policy.
   Never add a safe API that sets a context's RIP or CS/SS to an arbitrary value outside this
@@ -682,7 +684,8 @@ crates/cherub-cap       safe object capabilities: generation-tagged CapIds, atte
 crates/ophanim-agent    safe processes/threads/agents: budgets, hash-chained audit ring, Registry
                         (capability-mediated); scheduler (sched.rs): one IRQ-safe lock, per-CPU run
                         queues + a never-queued home context per CPU, pinned or floating threads (idle
-                        CPUs steal floating ones), block/wake with no lost wake-ups, deadlines woken by
+                        CPUs steal floating ones), block/wake with no lost wake-ups, `interrupt` (wake,
+                        or the wake IPI to the CPU running it: asynchronous signals), deadlines woken by
                         the tick; CPU-time accounting (acct.rs): TSC nanoseconds charged at every
                         switch-in (thread on-CPU time, Ring-3 time measured around user::run, per-CPU
                         idle from the hlt in wait_for_work / the AP idle hook, system = the rest),
@@ -765,7 +768,9 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         demand from the personality's clock); waitq.rs (Waitq: a readiness source's
                         blocked threads + read/write edge counters); epoll.rs (interest keyed by
                         (fd, description), wake-ups on ctl, EPOLLET edges, ONESHOT, EXCLUSIVE); signals.rs (rt_sigaction/procmask/sigaltstack/rt_sigreturn, SUD
-                        prctl, CPU exceptions -> Linux fault signals + si_code), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
+                        prctl, CPU exceptions -> Linux fault signals + si_code), asig.rs (asynchronous
+                        signals: pending queues, kill/tgkill/SIGCHLD/SIGWINCH, delivery on return to
+                        Ring 3, EINTR / SA_RESTART, rt_sigsuspend/rt_sigpending/rt_sigtimedwait), ntsync.rs (/dev/ntsync), lanes.rs (block + GPU bypass lanes over
                         dominion-ring), snap.rs (freeze/park threads, capture, restore, fork from a
                         checkpoint), win32.rs (native Win32 fast paths: WIN32_IMPORT / WIN32_CALL syscalls
                         into virtue-win32, LxEnv, soft-start blocking + sandbox containment +
@@ -981,7 +986,10 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         provider carrying an `inet-remote` child's std TcpStream/UdpSocket to slirp and a
                         reader child refused (src/net/provider.rs, safe), `links`: symbolic links (src/links.rs,
                         safe), `locks`: record locks across processes as SQLite's WAL index takes them
-                        (src/locks.rs, safe), `kmsg`: /dev/kmsg records in order +
+                        (src/locks.rs, safe), `signals`: asynchronous signals (a forked pty session
+                        leader's SIGWINCH + ^C handlers, kill to itself, SIGCHLD, EINTR and SA_RESTART on a
+                        pipe read, rt_sigsuspend, rt_sigpending + rt_sigtimedwait, tgkill to a thread;
+                        src/signals.rs, safe), `kmsg`: /dev/kmsg records in order +
                         syslog READ_ALL, `kmsg ro` refused (src/kmsg.rs, safe), `scope`: directory snapshot + rollback of /tmp/scope,
                         child scopes + RESTRICT, /dev/aetherion-bus kernel intents + a PUBLIC intent served
                         to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
@@ -1055,7 +1063,7 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
-                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), record locks (SQLite's probe, split/merge, EAGAIN, F_SETLKW wake-up, EDEADLK, OFD, close/exit release), memfd + MAP_SHARED write-back, evdev +
+                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), record locks (SQLite's probe, split/merge, EAGAIN, F_SETLKW wake-up, EDEADLK, OFD, close/exit release), asynchronous signals (handlers on return, EINTR vs SA_RESTART, futex waits left, default actions, SIGCHLD, rt_sigsuspend/rt_sigtimedwait, tgkill, ^C + SIGWINCH, checkpoint queues), memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
@@ -1149,7 +1157,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # renamed through its link, physical `..`, ELOOP, musl's libc.musl alias
                                # running /bin/musl-dyn; the third leaving every count as the second); `nt-test
                                # locks` 3 runs (F_GETLK -> F_UNLCK, a child refused then woken by the parent's
-                               # close, OFD locks; no lock or waiter left); `/bin/musl-dyn`
+                               # close, OFD locks; no lock or waiter left); `nt-test signals` 3 runs
+                               # (pty SIGWINCH + ^C, kill(self), SIGCHLD, EINTR + SA_RESTART, rt_sigsuspend,
+                               # rt_sigtimedwait, tgkill to a thread: >= 8 handlers, >= 2 EINTR, >= 1
+                               # restart per run, no pty left; the third leaving every count as the
+                               # second); `/bin/musl-dyn`
                                # 3 runs through the real ld-musl (load addresses, TLS in 9 threads,
                                # catch_unwind, files, a dynamic child, ld-musl as the program mapping it
                                # itself; the third leaving every count as the second); `ntbig big`
@@ -1391,8 +1403,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   Blocking calls return `Step::Block` and record a `Pending` (what they wait for) instead of
   sleeping under the lock. Wake-ups and new threads come back as `Effects` and are applied
   before the lock is dropped (so a new thread is attached before it can run). Signal
-  handlers run for two sources only (`signals.rs`; `rt_sigaction` per process, mask and
-  `sigaltstack` per thread): a SUD `SIGSYS` (a blocked, ignored or default SIGSYS kills, as do an
+  handlers (`signals.rs`; `rt_sigaction` per process, mask and `sigaltstack` per thread) run for
+  asynchronous signals (next bullet) and two synchronous sources: a SUD `SIGSYS` (a blocked, ignored or default SIGSYS kills, as do an
   unreadable selector (SIGSEGV) and a refused `rt_sigreturn` frame (SIGSEGV)), and the
   **synchronous fault signals**: a Ring-3 exception that demand paging does not serve becomes
   Linux's signal (`signals::classify`: #DE -> FPE_INTDIV, #DB -> TRAP_BRKPT, #BP -> SIGTRAP
@@ -1403,9 +1415,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   A fault signal that is blocked, ignored, default, without `SA_RESTORER`, or whose frame does
   not fit (SIGSEGV: "no room") kills, as on Linux; so does a fault inside its own handler (the
   signal is masked there). During a soft-start trial the handler runs first; only a fault that
-  would kill is contained. Every other signal takes its default action (SIGCHLD/URG/WINCH/CONT ignored, everything else kills),
-  unless the process set it to `SIG_IGN` (never possible for SIGKILL/SIGSTOP): `Linux::deliver`
-  is the one place that decides. There is no job control: stop signals kill, no `^Z`.
+  would kill is contained. There is no job control: stop signals kill (by default; SIGTSTP/TTIN/
+  TTOU can be handled or ignored, SIGSTOP cannot), no `^Z`.
   `execve` clears the SUD configuration and resets handled signals. W^X is absolute: no W+X
   segment, mmap or mprotect, ever (DRM dumb buffers, memfds and shared file mappings are
   `MAP_SHARED` rw-/r--, never executable; device mappings cannot be mprotect'ed or mremap'ed).
@@ -1417,6 +1428,29 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   (and `Heap::trim(0)` before comparing page tables across a cold first run: freed small runs
   and slab pages stay mapped until a trim, so their page tables depend on where transient
   buffers fell).
+- **Asynchronous signals** (`linux-abi/asig.rs`, issue #31): `kill`, `tkill`/`tgkill`, the
+  terminals' `^C` / `^\` and `SIGWINCH` (a `TIOCSWINSZ` that changes the size, to the foreground
+  group) and a child's `SIGCHLD` (`CLD_EXITED` / `CLD_KILLED`, pid, status) reach handlers.
+  `Linux::post_signal` decides (never under any other lock than `LINUX`, never ending anything
+  itself): signal 0 checks only; SIGKILL/SIGSTOP end the process; an ignored signal (`SIG_IGN`, or
+  the default of SIGCHLD/CONT/URG/WINCH) is dropped unless a thread blocks it or waits for it; a
+  default-fatal one kills at once when a thread does not block it, else stays pending; a handled
+  one is queued (process queue, or the thread's for `tkill`/`tgkill`: one instance per signal,
+  real-time ones too) and **one thread that can take it is interrupted** (`Effects::interrupt` ->
+  `sched::interrupt`: woken if blocked, its CPU sent the wake IPI if it runs there, so the Ring-3
+  run ends as a preemption). Delivery is **on return to Ring 3** (`Linux::signal_on_return`, after
+  every system call and every preemption; not while a fork has the address space out): the lowest
+  deliverable signal, the thread's queue first, one handler per return through `signal::deliver`.
+  A call that would block (also on its re-dispatch after a wake-up) while a signal is deliverable
+  is **interrupted** (`Linux::interrupt_block`): it leaves its futex / NT-sync / `F_SETLKW` queue
+  and fails `EINTR`, or under `SA_RESTART` is rewound (`signal::restart_syscall`) to run again after
+  the handler; `pause`, `rt_sigsuspend`, `rt_sigtimedwait`, `poll`/`ppoll`, `epoll_wait`/`pwait`/
+  `pwait2`, `nanosleep`/`clock_nanosleep` and a timed futex wait never restart; a vfork parent's
+  wait, a Win32 call and a soft-start symbol wait are never interrupted. `rt_sigsuspend` swaps the
+  mask until a handler runs (its frame restores the old mask; a freeze gives it back first),
+  `rt_sigpending` reports pending & blocked, `rt_sigtimedwait` takes a signal of its set or blocks
+  until one comes or its timeout (`EAGAIN`). Pending sets are in checkpoints (personality
+  `STATE_VERSION` 4). Counters: `signals_queued`, `signals_delivered`, `interrupted`, `restarted`.
 - **Dynamic programs** (`linux-abi/elf.rs`, `jobs.rs` `load`): static, static-pie, PIE and
   `ET_EXEC` programs with or without `PT_INTERP`. A PIE loads at `DYN_BASE` (0x5555_5555_0000), its
   interpreter at `INTERP_BASE` (0x7f00_0000_0000), each with strict W^X and no overlap; an
@@ -1693,13 +1727,13 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   (`Linux::attach_tty`) stdin reads EOF; then a line discipline (canonical with ICRNL/ECHO/ERASE/
   KILL/EOF, or raw), non-blocking reads, TCGETS/TCSETS*/TCFLSH/TIOCGWINSZ/TIOCSWINSZ/TIOCGPGRP/
   TIOCSPGRP/FIONREAD; readers wake only on a complete line in canonical mode. ^C / ^\ (ISIG) send
-  SIGINT / SIGQUIT to every process of the foreground group (those that ignore it stay; no async
-  handlers), echoed as `^C` / `^\`. Echo follows
+  SIGINT / SIGQUIT to every process of the foreground group (those that ignore it stay; handlers
+  run), echoed as `^C` / `^\`. Echo follows
   ECHOCTL (default on): control characters other than Tab/newline echo as `^X`, DEL as `^?`, so a
   typed ESC never reaches the console raw; the kernel's after-boot key echo does the same. TIOCGWINSZ reports
   the framebuffer console's grid (`console::grid()`, handed over by `linux::init` through
-  `Linux::set_console_size`; 80x25 on a serial-only boot) until TIOCSWINSZ sets another (no
-  SIGWINCH); the desktop self-test checks it against the `console CxR cells` boot line.
+  `Linux::set_console_size`; 80x25 on a serial-only boot) until TIOCSWINSZ sets another (a new
+  size sends SIGWINCH to the foreground group); the desktop self-test checks it against the `console CxR cells` boot line.
 - **Terminals and sessions** (`linux-abi/tty.rs`, `pty.rs`): the line discipline above is
   `tty::Tty`, one per terminal (the console's in `InputState`, one per pty pair). Each process has
   a session (`Proc::sid`; the kernel starts session leaders, children inherit), a process group
@@ -1971,8 +2005,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   - While a shim is on trial the process is **sandboxed**: a fault it does not handle (one that
     would kill) or an exit request freezes and parks it (never kills it), a shim trap blocks the caller; each is an `AdaptEvent`.
     Leaving the sandbox thaws a contained process (a held exit then completes).
-  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 3, which added MDWE and the
-    `membarrier` registrations: imports, allocations,
+  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 4; 3 added MDWE and the
+    `membarrier` registrations, 4 the pending signals: imports, allocations,
     handles, sync-object states, file offsets; lane handles -> `-EOPNOTSUPP`), never per-process
     shim bindings: a rewind drops the trial shim. `Linux::win32_residue()` must be `(0, 0)`
     once every process is gone.

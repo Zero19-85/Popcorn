@@ -109,6 +109,7 @@ mod inet;
 mod kmsg;
 mod links;
 mod locks;
+mod signals;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -134,6 +135,8 @@ fn main() -> ExitCode {
         Some("locks") => locks::run(),
         Some("locks-child") => locks::child(args.get(2).map_or("-", String::as_str)),
         Some("locks-ofd") => locks::ofd_child(),
+        Some("signals") => signals::run(),
+        Some("signals-child") => signals::child(),
         Some("links-child") => links::child(args.get(2).map_or("-", String::as_str)),
         Some("inet-peer") => inet::peer(args.get(2).map_or("-", String::as_str)),
         Some("faults") if args.get(2).is_some_and(|a| a == "nested") => faults_nested(),
@@ -146,7 +149,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

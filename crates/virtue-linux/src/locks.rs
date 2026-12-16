@@ -228,6 +228,11 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
+    /// Thread `tid` no longer waits in `F_SETLKW` (a signal interrupted it).
+    pub(crate) fn locks_forget_waiter(&mut self, tid: Id) {
+        self.locks.waiting.remove(&tid);
+    }
+
     fn wake_lock_waiters(&mut self) {
         let tids: Vec<Id> = core::mem::take(&mut self.locks.waiting).into_keys().collect();
         let live: Vec<Id> = tids.into_iter().filter(|t| self.threads.contains_key(t)).collect();

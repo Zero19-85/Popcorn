@@ -141,7 +141,7 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
     })
 }
 
-const STATE_VERSION: u8 = 3;
+const STATE_VERSION: u8 = 4;
 const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
 const MAX_FD: i32 = 1 << 16;
 
@@ -162,6 +162,8 @@ struct ProcImage {
     mdwe: u8,
     /// `membarrier` registrations.
     membarrier: u32,
+    /// Signals pending for the process.
+    sigq: crate::asig::Queue,
     /// Native Win32 state ([`crate::win32`]): imports, allocations, handles.
     win32: Option<Vec<u8>>,
 }
@@ -192,6 +194,7 @@ impl ProcImage {
         }
         w.u8(self.mdwe);
         w.u32(self.membarrier);
+        self.sigq.encode(&mut w);
         match &self.win32 {
             Some(b) => {
                 w.u8(1);
@@ -233,6 +236,7 @@ impl ProcImage {
         }
         let mdwe = r.u8().map_err(bad)?;
         let membarrier = r.u32().map_err(bad)?;
+        let sigq = crate::asig::Queue::decode(&mut r)?;
         let win32 = match r.u8().map_err(bad)? {
             0 => None,
             1 => Some(r.bytes(1 << 22).map_err(bad)?),
@@ -263,17 +267,20 @@ impl ProcImage {
             actions,
             mdwe,
             membarrier,
+            sigq,
             win32,
         })
     }
 }
 
 /// Per-thread state kept in a checkpoint (`ThreadImage::state`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ThreadState {
     clear_tid: u64,
     mask: u64,
     alt: AltStack,
+    /// Signals pending for the thread.
+    sigq: crate::asig::Queue,
 }
 
 impl ThreadState {
@@ -285,6 +292,7 @@ impl ThreadState {
         w.u64(self.alt.sp);
         w.u32(self.alt.flags);
         w.u64(self.alt.size);
+        self.sigq.encode(&mut w);
         w.0
     }
 
@@ -296,6 +304,7 @@ impl ThreadState {
         let clear_tid = r.u64().map_err(bad)?;
         let mask = r.u64().map_err(bad)?;
         let (sp, flags, size) = (r.u64().map_err(bad)?, r.u32().map_err(bad)?, r.u64().map_err(bad)?);
+        let sigq = crate::asig::Queue::decode(&mut r)?;
         if !r.is_empty() || mask & UNBLOCKABLE != 0 || clear_tid >= USER_TOP {
             return Err(EINVAL);
         }
@@ -304,7 +313,7 @@ impl ThreadState {
         } else {
             crate::signals::validate_altstack(sp, flags, size)?
         };
-        Ok(Self { clear_tid, mask, alt })
+        Ok(Self { clear_tid, mask, alt, sigq })
     }
 }
 
@@ -408,6 +417,12 @@ impl<S: UserSpace> Linux<S> {
             return None;
         }
         let t = self.threads.get_mut(&tid)?;
+        // The call is issued again after a thaw or restore: an
+        // `rt_sigsuspend` gives its mask back, a `rt_sigtimedwait` its set.
+        if let Some(m) = t.sig.saved.take() {
+            t.sig.mask = m;
+        }
+        t.sig.waiting = 0;
         if t.parked.is_none() {
             let mut c = ctx.clone();
             c.regs.rip = c.regs.rip.wrapping_sub(2);
@@ -523,7 +538,7 @@ impl<S: UserSpace> Linux<S> {
         for &tid in &p.threads {
             let t = &self.threads[&tid];
             let parked = t.parked.as_ref().expect("all parked");
-            let st = ThreadState { clear_tid: t.clear_tid, mask: t.sig.mask, alt: t.sig.alt };
+            let st = ThreadState { clear_tid: t.clear_tid, mask: t.sig.mask, alt: t.sig.alt, sigq: t.sigq.clone() };
             threads.push(ThreadImage {
                 tid,
                 context: parked.image.bytes().to_vec(),
@@ -544,6 +559,7 @@ impl<S: UserSpace> Linux<S> {
             actions: p.actions.iter().collect(),
             mdwe: p.mdwe,
             membarrier: p.membarrier,
+            sigq: p.sigq.clone(),
             win32,
         }
         .encode();
@@ -663,6 +679,7 @@ impl<S: UserSpace> Linux<S> {
             let mut t = Thread::new(pid, st.clear_tid);
             t.sig.mask = st.mask;
             t.sig.alt = st.alt;
+            t.sigq = st.sigq;
             self.threads.insert(tid, t);
             self.procs.get_mut(&pid).expect("present").threads.insert(tid);
             self.effects.spawn.push(NewThread { tid, pid, agent, name: name.clone(), ctx });
@@ -737,6 +754,7 @@ impl<S: UserSpace> Linux<S> {
         p.actions = inst.proc.actions.into_iter().collect();
         p.mdwe = inst.proc.mdwe;
         p.membarrier = inst.proc.membarrier;
+        p.sigq = inst.proc.sigq;
         p.frozen = false;
         let agent = p.agent;
         self.put_mm(old_mm);
@@ -827,6 +845,7 @@ impl<S: UserSpace> Linux<S> {
             exe_digest: inst.proc.exe_digest,
             session: None,
             actions: inst.proc.actions.into_iter().collect(),
+            sigq: inst.proc.sigq,
             rights: inst.proc.rights,
             exiting: None,
             zombie: None,
