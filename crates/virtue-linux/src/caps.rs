@@ -2,7 +2,8 @@
 //!
 //! Every process is an agent holding attenuated copies of the personality's
 //! capabilities (volume, GPU, NT sync, block lane, attestation, input,
-//! power, mesh, mesh policy, the `app` intent namespace, log record files)
+//! power, mesh, mesh policy, the `app` intent namespace, log record files,
+//! the network-provider seat)
 //! plus EXECUTE on
 //! intents. Through this `prctl` a process can
 //!
@@ -70,8 +71,10 @@ pub mod kind {
     pub const APP_NAMESPACE: u32 = 10;
     /// The boot disk's log record files (`/dev/aetherion-logs`).
     pub const LOGS: u32 = 11;
+    /// The Ring-3 network provider seat (`/dev/aetherion-inet`).
+    pub const INET_PROVIDER: u32 = 12;
     /// The last capability kind (kinds are `VOLUME..=LAST`).
-    pub const LAST: u32 = LOGS;
+    pub const LAST: u32 = INET_PROVIDER;
     /// An intent (EXECUTE invokes it).
     pub const INTENT: u32 = 16;
 }
@@ -81,7 +84,7 @@ pub const ENTRY: usize = 16;
 /// The rights the ABI names.
 const MASK: u8 = 0b111;
 
-/// Per-kind rights masks (index = kind; 0 and 12..=15 unused).
+/// Per-kind rights masks (index = kind; 0 and 13..=15 unused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scope(pub [Rights; 17]);
 
@@ -110,7 +113,7 @@ fn abi_rights(bits: u64) -> Result<Rights, Errno> {
 }
 
 impl Proc {
-    /// The capability of `kind` (1..=11).
+    /// The capability of `kind` (1..=12).
     pub(crate) fn cap_of(&self, kind: u32) -> Option<CapId> {
         match kind {
             kind::VOLUME => self.vol,
@@ -124,6 +127,7 @@ impl Proc {
             kind::NET_POLICY => self.netpolicy,
             kind::APP_NAMESPACE => self.app,
             kind::LOGS => self.logs,
+            kind::INET_PROVIDER => self.inet,
             _ => None,
         }
     }
@@ -141,6 +145,7 @@ impl Proc {
             kind::NET_POLICY => &mut self.netpolicy,
             kind::APP_NAMESPACE => &mut self.app,
             kind::LOGS => &mut self.logs,
+            kind::INET_PROVIDER => &mut self.inet,
             _ => return None,
         })
     }
@@ -233,6 +238,7 @@ impl<S: UserSpace> Linux<S> {
             kind::NET => cfg.net,
             kind::NET_POLICY => cfg.netpolicy,
             kind::LOGS => cfg.logs,
+            kind::INET_PROVIDER => cfg.inet,
             _ => cfg.app,
         };
         let p = self.procs.get(&pid).ok_or(ESRCH)?;

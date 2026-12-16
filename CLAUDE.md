@@ -466,7 +466,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (`/dev/input/event*`, minted when an xHCI is up) and EXECUTE|GRANT on `Object::Power(1)`
   (`reboot`); `init` keeps both originals. When the boot disk's log partition is served
   (`usb::logs()`) it gets READ|WRITE|GRANT on `Object::Logs(1)` (`/dev/aetherion-logs`, the record
-  files from `usb::log_files`; `init` keeps the original). The mesh starts later, so `linux::attach_net` (right
+  files from `usb::log_files`; `init` keeps the original). It always gets EXECUTE|GRANT on
+  `Object::InetProvider(1)` (`/dev/aetherion-inet`; `init` keeps the original). The mesh starts later, so `linux::attach_net` (right
   after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` and
   READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/aetherion-net`, `Linux::set_net`) and
   hands it the NIC list (`Linux::set_nics`). `linux::init` also hands over the hardware inventory
@@ -474,7 +475,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   from `platform::cpu_records`, the PCI functions with their subsystem IDs, the NVMe controller
   holding the volume from `storage::served_nvme`, `gpu::card`), taking `GPU` before `LINUX`.
   Processes get attenuated copies at spawn: Input READ; Power EXECUTE, Net READ|WRITE|EXECUTE,
-  NetPolicy READ|WRITE, Logs READ|WRITE, volume READ|WRITE|EXECUTE and `app` WRITE only for
+  NetPolicy READ|WRITE, Logs READ|WRITE, InetProvider EXECUTE, volume READ|WRITE|EXECUTE and `app` WRITE only for
   processes that may write the volume (Net READ, NetPolicy READ and Logs READ otherwise); EXECUTE on the kernel intents for every
   process. A forked child gets at most its parent's rights masked by the parent's child scope
   (`PR_AETHERION_CAPS`, see the scopes bullet). Only the
@@ -626,7 +627,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `snap-keeper`, `adapt-keeper`, `hv-keeper`, `net-keeper`, `usb-keeper`) or a role name
   (`kv-governor`, `accel`). A Ring-3 network program is a "user-space network service".
 - Ring-3 interfaces of our own carry the project name: `/dev/aetherion-bus`, `/dev/aetherion-net`,
-  `/dev/aetherion-attest`, `/dev/aetherion-logs`, `PR_AETHERION_CAPS`, `docs/abi/aetherion-*.md`. Standard Linux
+  `/dev/aetherion-attest`, `/dev/aetherion-logs`, `/dev/aetherion-inet`, `PR_AETHERION_CAPS`, `docs/abi/aetherion-*.md`. Standard Linux
   interfaces (`/dev/dri`, `/dev/ntsync`, `/dev/input`, `/proc`, `/sys`, `/sbin/init`, syscall
   numbers) keep their Linux names.
 - Format identifiers follow the same names and are part of the on-disk / wire / crypto format:
@@ -767,7 +768,8 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         into virtue-win32, LxEnv, soft-start blocking + sandbox containment +
                         AdaptEvents, Win32 state in checkpoints), unix.rs (AF_UNIX stream/datagram,
                         SCM_RIGHTS), inet.rs (AF_INET loopback TCP/UDP on unix.rs's queues: ports,
-                        ephemeral binds, non-blocking connect, options), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
+                        ephemeral binds, non-blocking connect, options), inetp.rs (/dev/aetherion-inet: the
+                        Ring-3 network provider, per-socket byte rings, events/commands), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
                         + the console terminal), tty.rs (the line discipline, controlling terminals,
                         setsid/getsid/TIOCSCTTY, process groups: setpgid/getpgid, kill to a group /
                         everyone), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/aetherion-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
@@ -968,7 +970,9 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         memfd coherence across processes and write-back, `grab`: EVIOCGRAB keeps typed
                         keys, ^C and ^D from the console terminal, `net`: a hand-rolled DHCP/ARP/DNS/TCP
                         client on a /dev/aetherion-net raw lane (src/net.rs, safe) + the policy ioctls,
-                        `net ro`: the refusals, `scope`: directory snapshot + rollback of /tmp/scope,
+                        `net ro`: the refusals, `provider`: the same stack as the /dev/aetherion-inet
+                        provider carrying an `inet-remote` child's std TcpStream/UdpSocket to slirp and a
+                        reader child refused (src/net/provider.rs, safe), `scope`: directory snapshot + rollback of /tmp/scope,
                         child scopes + RESTRICT, /dev/aetherion-bus kernel intents + a PUBLIC intent served
                         to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
                         that read si_code, si_addr and REG_TRAPNO/ERR/CR2 and resume past the
@@ -1040,7 +1044,7 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
-                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals), memfd + MAP_SHARED write-back, evdev +
+                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
@@ -1188,7 +1192,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # echoes and closes a TCP connection, all on a raw lane from Ring 3; a SYN to
                                # :4317 blackholed (-EPERM before DMA), a POLICY_ADD rule blocks DNS and is
                                # removed, built-in rule 1 cannot be; a second raw lane -EBUSY; `nt-test net ro`
-                               # refused with EACCES; a bare qemu-xhci: `lxtest sysinfo` checks /proc/cpuinfo's
+                               # refused with EACCES; `nt-test provider` registers on /dev/aetherion-inet (a
+                               # second registration EBUSY, its own sockets loopback only) and carries an
+                               # `inet-remote` child's TcpStream::connect_timeout echo to 10.0.2.100:7 and a UDP
+                               # DNS query over the raw lane, a reader child (child scope Net READ) EACCES; no
+                               # registration, ring or socket left; a bare qemu-xhci: `lxtest sysinfo` checks /proc/cpuinfo's
                                # model name against the kernel's CPUID brand string, every cpuN topology/cache
                                # node, the PCI ids (virtio-net + xHCI among them), eth0's MAC, nvme0n1's size and
                                # that writes are refused, `lxtest sysinfo ro` is refused the NVMe serial; 4 runs: NIC back at 10.77.0.1, 5 rules, no lane, and runs
@@ -1523,7 +1531,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   wholly by the personality on `unix.rs`'s queues (`Sock::family`; a socket's name is its
   `sockaddr_in`), no Ring-3 process involved. Bind `0.0.0.0` or `127/8` (else `EADDRNOTAVAIL`);
   port 0 and an unbound connect/send/listen take an ephemeral port (32768..=60999, source
-  `127.0.0.1`); a destination `0.0.0.0` is `127.0.0.1`, anything outside `127/8` `ENETUNREACH`.
+  `127.0.0.1`); a destination `0.0.0.0` is `127.0.0.1`; anything outside `127/8` goes to the
+  network provider (next bullet), `ENETUNREACH` without one.
   One socket per (protocol, port) (`Sockets::ports`): a second bind is `EADDRINUSE` whatever the
   addresses (no per-address or `SO_REUSEPORT` sharing), and a port is free the moment its socket
   closes (no `TIME_WAIT`; `SO_REUSEADDR` kept and reported). TCP `connect` to a listener completes
@@ -1537,6 +1546,24 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   stays `EAFNOSUPPORT` (musl's probe takes it as "no IPv6"). `SO_REUSEADDR/REUSEPORT/KEEPALIVE/
   BROADCAST` and `TCP_NODELAY` are kept, buffer/timeout/`TCP_KEEP*`/`IP_TOS`-style options accepted
   without effect. Images ship `/etc/hosts` (`127.0.0.1 localhost`). Not checkpointable (as AF_UNIX).
+- **`/dev/aetherion-inet`** (`linux-abi/inetp.rs`, misc 10:244, issue #29b; the complete Ring-3 ABI
+  is `docs/abi/aetherion-inet.md`, self-contained: keep it in step with every change): `AF_INET`
+  beyond loopback is carried by **one** registered Ring-3 network provider (a user-space TCP/IP
+  stack on a raw lane). Registering = opening the device with EXECUTE on the process's
+  `Object::InetProvider` (capability kind 12; writers only; a second registration `EBUSY`); the
+  last close unregisters (connected streams `ECONNRESET`, connecting ones `ENETUNREACH`, every
+  region dropped). Leaving loopback needs WRITE on the caller's `Object::Net` (`EACCES`) and a
+  provider (`ENETUNREACH`); the provider's own sockets never reach it (`ENETUNREACH`). Each
+  carried socket gets one 33-page `SharedMemory` region (header page with four free-running
+  indices, 64 KiB transmit + 64 KiB receive ring; streams = bytes, datagrams = 8-byte-header
+  records) mapped rw-, never executable, at `n << 20` of the provider's descriptor; the kernel
+  copies a caller's bytes in and out under `LINUX`, keeps its own indices and range-checks the
+  provider's (out of range: `EIO`). 32-byte events (`CONNECT`, `OPEN`, coalesced `TX`/`RX_ROOM`,
+  `SHUTDOWN`, `CLOSE`) are read; 32-byte commands (`CONNECTED`/refused, `WAKE`, `EOF`, `RESET`,
+  `RELEASE`) are written, all validated before any applies. Blocking, `O_NONBLOCK`, `EINPROGRESS`/
+  `EALREADY`/`SO_ERROR`, poll and epoll stay the kernel's (`Sock::prov`). No listening beyond
+  loopback; at most 128 regions (`ENOBUFS`). `Linux::inet_residue()` must be `(false, 0, 0)` once
+  every process is gone (the netraw self-test checks it per run).
 - **eventfd / timerfd** (`linux-abi/eventfd.rs`): open file descriptions like any other (shared by
   `dup`/`fork`, `CLOEXEC`, `O_NONBLOCK` by `fcntl`, `anon_inode:[eventfd]` / `[timerfd]` in
   `/proc/<pid>/fd`), refused by checkpoints (`EOPNOTSUPP`). An eventfd is a counter (Linux's

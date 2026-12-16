@@ -179,6 +179,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Pts(n) => self.pty_closed(n, false),
             Obj::NetLane(lane) => self.close_netlane(lane),
             Obj::BusNode(desc) => self.close_bus_node(desc),
+            Obj::InetDev(token) => self.close_inet_dev(token),
             Obj::Drm { client, .. } => self.deferred.close.push(crate::jobs::Close::Gpu { client }),
             Obj::NtObject { obj, .. } => {
                 self.ntsync.put(obj);
@@ -432,6 +433,8 @@ impl<S: UserSpace> Linux<S> {
                     self.open_netdev(host, pid)?
                 } else if d == Dev::Bus {
                     self.open_bus_node()?
+                } else if d == Dev::Inet {
+                    self.open_inet_dev(host, pid)?
                 } else if let Dev::Input(dev) = d {
                     self.open_input(host, pid, dev)?
                 } else if d == Dev::Ptmx {
@@ -547,7 +550,13 @@ impl<S: UserSpace> Linux<S> {
             Obj::Pts(n) => {
                 return if at.is_some() { Err(ESPIPE) } else { self.pty_read(tid, (*n, false), iov, nonblock) };
             }
-            Obj::NetDev | Obj::NetLane(_) | Obj::Dev(Dev::Net | Dev::Bus | Dev::Input(_), _) => return Err(EINVAL),
+            Obj::NetDev | Obj::NetLane(_) | Obj::Dev(Dev::Net | Dev::Bus | Dev::Inet | Dev::Input(_), _) => {
+                return Err(EINVAL);
+            }
+            Obj::InetDev(t) => {
+                let t = *t;
+                return if at.is_some() { Err(ESPIPE) } else { self.inet_dev_read(tid, t, iov, nonblock) };
+            }
             Obj::BusNode(_) => return if at.is_some() { Err(ESPIPE) } else { self.bus_node_read(tid, id, iov) },
             Obj::EventFd(_) | Obj::TimerFd(_) => {
                 let total = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1));
@@ -709,7 +718,7 @@ impl<S: UserSpace> Linux<S> {
             if at.is_some() {
                 return Err(ESPIPE);
             }
-            return self.sock_send(tid, pid, fd, iov, 0, None, Vec::new());
+            return self.sock_send(host, tid, pid, fd, iov, 0, None, Vec::new());
         }
         if let Some(end) = f.obj.pty() {
             if at.is_some() {
@@ -750,6 +759,15 @@ impl<S: UserSpace> Linux<S> {
                 return Err(ESPIPE);
             }
             return self.attest_command(host, pid, id, &data).map(Some);
+        }
+        if let Obj::InetDev(token) = f.obj {
+            if at.is_some() {
+                return Err(ESPIPE);
+            }
+            if len < data.len() || iov.iter().fold(0usize, |a, v| a.saturating_add(v.1)) != data.len() {
+                return Err(EINVAL);
+            }
+            return self.inet_dev_write(token, &data).map(Some);
         }
         if let Obj::BusNode(desc) = f.obj {
             if at.is_some() {
@@ -835,6 +853,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Pts(n) => chardev(vfs::makedev(136, *n)),
             Obj::NetDev => chardev(vfs::makedev(10, 242)),
             Obj::BusNode(_) => chardev(vfs::makedev(10, 243)),
+            Obj::InetDev(_) => chardev(vfs::makedev(10, 244)),
             Obj::EventFd(_) | Obj::TimerFd(_) => StatBuf::new(DEV_PROC + 10, file_ino, Kind::File, 0),
             Obj::NetLane(l) => StatBuf::new(DEV_PROC + 9, *l, Kind::File, 0),
             // `/sys` files report a sysfs attribute's size, as `stat` does.
@@ -1073,6 +1092,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Input(_) => self.input_readiness(file),
             Obj::NetLane(l) => self.netlane_readiness(*l),
             Obj::BusNode(d) => self.bus_node_readiness(*d),
+            Obj::InetDev(t) => self.inet_dev_readiness(*t),
             Obj::EventFd(c) => c.readiness(),
             Obj::TimerFd(t) => t.readiness(self.now),
             Obj::Drm { events, .. } => {
@@ -1115,6 +1135,7 @@ impl<S: UserSpace> Linux<S> {
                     let d = *d;
                     self.bus_node_wait(tid, d);
                 }
+                Some(Obj::InetDev(_)) => self.inet_dev_wait(tid),
                 Some(Obj::NetLane(l)) => {
                     let l = *l;
                     self.netlane_wait(tid, l);

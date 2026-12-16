@@ -41,6 +41,10 @@
 //!   `/dev/aetherion-net` (`net.rs`): DHCP, ARP, DNS and TCP against QEMU's
 //!   user-mode network, then the Ring-0 blackhole and the policy ioctls.
 //!   `ro`: a read-only process is refused the lane and policy edits.
+//! * `nt-test provider`: the same stack as the `/dev/aetherion-inet`
+//!   network provider, carrying a child's std `TcpStream` / `UdpSocket`
+//!   (`nt-test inet-remote DNS`) to slirp, and a reader child refused
+//!   (`nt-test inet-remote ro`) (`net/provider.rs`, safe).
 //! * `nt-test scope`: directory snapshots (`/tmp/scope` rolled back, the
 //!   outside untouched), `PR_AETHERION_CAPS` child scopes and restriction,
 //!   and `/dev/aetherion-bus` (kernel intents, a PUBLIC intent served to a
@@ -109,6 +113,8 @@ fn main() -> ExitCode {
         Some("shared-child") => shared_child(args.get(2).map_or("-", String::as_str)),
         Some("net") if args.get(2).is_some_and(|a| a == "ro") => net::read_only(),
         Some("net") => net::run(),
+        Some("provider") => net::provider(),
+        Some("inet-remote") => net::remote(args.get(2).map_or("-", String::as_str)),
         Some("scope") => scope::run(),
         Some("abi") => abi::run(args.get(2).and_then(|a| a.parse().ok())),
         Some("inet") => inet::run(),
@@ -123,7 +129,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | scope | faults | abi | inet | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

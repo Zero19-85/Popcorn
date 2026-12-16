@@ -602,13 +602,10 @@ pub fn read_only() -> Result<(), ()> {
     Ok(())
 }
 
-/// `nt-test net`.
-pub fn run() -> Result<(), ()> {
-    let dev = open_dev(true)?;
-    let mut st = [0u8; 24];
-    ensure!(sys::ioctl(&dev, STATUS, &mut st).is_ok(), "STATUS");
-    ensure!(le64(&st, 0) >= 1, "no NIC");
-    let info = nic_info(&dev).map_err(|e| println!("nt-test: FAIL NIC_INFO: errno {e}"))?;
+/// NIC 0's raw lane with a DHCP lease, the gateway's MAC and the mesh told
+/// the address (`SET_IPV4`): what every stack on the lane starts from.
+fn bring_up(dev: &OwnedFd) -> Result<(Raw, Lease, [u8; 6]), ()> {
+    let info = nic_info(dev).map_err(|e| println!("nt-test: FAIL NIC_INFO: errno {e}"))?;
     let mut mac = [0u8; 6];
     mac.copy_from_slice(&info[8..14]);
     let driver = String::from_utf8_lossy(&info[24..40]).trim_end_matches('\0').to_string();
@@ -616,12 +613,12 @@ pub fn run() -> Result<(), ()> {
     ensure!(le32(&info, 4) & 1 == 1 && mtu == 1500, "NIC 0: flags {:#x}, mtu {mtu}", le32(&info, 4));
     println!("nt-test: net nic 0: {driver} {}, link up, mtu {mtu}", mac_text(mac));
 
-    let mut raw = Raw::open(&dev, mac).map_err(|e| println!("nt-test: FAIL raw lane: errno {e}"))?;
-    ensure!(nic_info(&dev).is_ok_and(|i| le32(&i, 4) & 2 != 0), "NIC_INFO does not show the raw lane");
+    let mut raw = Raw::open(dev, mac).map_err(|e| println!("nt-test: FAIL raw lane: errno {e}"))?;
+    ensure!(nic_info(dev).is_ok_and(|i| le32(&i, 4) & 2 != 0), "NIC_INFO does not show the raw lane");
     let mut second = [0u8; 64];
     second[12] = 1;
     second[48] = 1;
-    ensure!(sys::ioctl(&dev, OPEN, &mut second).err() == Some(16), "a second raw lane on NIC 0 (want EBUSY)");
+    ensure!(sys::ioctl(dev, OPEN, &mut second).err() == Some(16), "a second raw lane on NIC 0 (want EBUSY)");
 
     // DHCP: discover -> offer -> request -> ack.
     let xid = 0x5043_0000 | (std::process::id() & 0xffff);
@@ -693,7 +690,17 @@ pub fn run() -> Result<(), ()> {
     v4[..4].copy_from_slice(&lease.ip);
     v4[4..10].copy_from_slice(&gw);
     ensure!(sys::ioctl(&raw.fd, SET_IPV4, &mut v4).is_ok(), "SET_IPV4");
-    ensure!(nic_info(&dev).is_ok_and(|i| i[20..24] == lease.ip), "NIC_INFO does not show the lease");
+    ensure!(nic_info(dev).is_ok_and(|i| i[20..24] == lease.ip), "NIC_INFO does not show the lease");
+    Ok((raw, lease, gw))
+}
+
+/// `nt-test net`.
+pub fn run() -> Result<(), ()> {
+    let dev = open_dev(true)?;
+    let mut st = [0u8; 24];
+    ensure!(sys::ioctl(&dev, STATUS, &mut st).is_ok(), "STATUS");
+    ensure!(le64(&st, 0) >= 1, "no NIC");
+    let (mut raw, lease, gw) = bring_up(&dev)?;
 
     // DNS: localhost through slirp's resolver.
     let port = 50000 + (std::process::id() % 1000) as u16;
@@ -832,3 +839,6 @@ pub fn run() -> Result<(), ()> {
     println!("nt-test: net OK");
     Ok(())
 }
+
+mod provider;
+pub use provider::{provider, remote};

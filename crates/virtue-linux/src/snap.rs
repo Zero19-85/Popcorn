@@ -132,6 +132,7 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
         | Obj::NetDev
         | Obj::NetLane(_)
         | Obj::BusNode(_)
+        | Obj::InetDev(_)
         | Obj::EventFd(_)
         | Obj::TimerFd(_)
         | Obj::Ptm(_)
@@ -779,6 +780,7 @@ impl<S: UserSpace> Linux<S> {
             netpolicy,
             app,
             logs,
+            inet,
             intents,
             rights: _,
         } = match self.new_agent(host, &inst.proc.comm, inst.proc.rights, &crate::caps::Scope::default()) {
@@ -815,6 +817,7 @@ impl<S: UserSpace> Linux<S> {
             netpolicy,
             app,
             logs,
+            inet,
             intents,
             scope: crate::caps::Scope::default(),
             narrowed: false,

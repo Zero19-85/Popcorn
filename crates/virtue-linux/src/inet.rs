@@ -41,7 +41,7 @@
 use alloc::vec::Vec;
 
 use crate::errno::*;
-use crate::linux::{Id, Linux, Pending, Ret, SysResult, Wait};
+use crate::linux::{Host, Id, Linux, Pending, Ret, SysResult, Wait};
 use crate::mm::UserSpace;
 use crate::unix::{Family, Kind, Msg, Sock, State};
 use crate::waitq::Edge;
@@ -97,7 +97,7 @@ pub(crate) fn loopback(ip: u32) -> bool {
 }
 
 /// A destination address as Linux routes it (`0.0.0.0` is this host).
-fn dest(ip: u32) -> u32 {
+pub(crate) fn dest(ip: u32) -> u32 {
     if ip == 0 { LOCALHOST } else { ip }
 }
 
@@ -217,8 +217,9 @@ impl<S: UserSpace> Linux<S> {
 
     /// `connect` of an `AF_INET` socket.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn inet_connect(
+    pub(crate) fn inet_connect<H: Host<Space = S>>(
         &mut self,
+        host: &mut H,
         tid: Id,
         pid: Id,
         file: u64,
@@ -228,7 +229,11 @@ impl<S: UserSpace> Linux<S> {
         len: u64,
     ) -> SysResult {
         let to = self.read_sin(tid, addr, len)?;
+        let nonblock = self.files.get(&file).is_some_and(|f| f.flags & crate::files::o::NONBLOCK != 0);
         let s = self.sock(id)?;
+        if s.kind == Kind::Stream && s.prov.is_some() {
+            return self.prov_reconnect(tid, id, n, nonblock);
+        }
         if s.kind == Kind::Dgram {
             let Some((ip, port)) = to else {
                 // AF_UNSPEC: dissolve the association.
@@ -238,10 +243,16 @@ impl<S: UserSpace> Linux<S> {
                 return Ok(Ret::Val(0));
             };
             let ip = dest(ip);
-            if !loopback(ip) {
-                return Err(ENETUNREACH);
+            if loopback(ip) {
+                self.source(id)?;
+            } else {
+                // Beyond loopback: through the provider (rings opened now,
+                // so replies can arrive before the first send).
+                self.prov_reach(host, pid)?;
+                if self.sock(id)?.prov.is_none() {
+                    self.prov_attach(host, pid, id, None)?;
+                }
             }
-            self.source(id)?;
             let s = self.sock_mut(id)?;
             s.remote = Some(sin(ip, port));
             s.error = None;
@@ -263,9 +274,8 @@ impl<S: UserSpace> Linux<S> {
         let (ip, port) = to.ok_or(EAFNOSUPPORT)?;
         let ip = dest(ip);
         if !loopback(ip) {
-            return Err(ENETUNREACH);
+            return self.prov_connect(host, tid, pid, id, n, (ip, port), nonblock);
         }
-        let nonblock = self.files.get(&file).is_some_and(|f| f.flags & crate::files::o::NONBLOCK != 0);
         let listener = self
             .bound_at(IPPROTO_TCP, ip, port)
             .filter(|&t| self.unix.socks.get(&t).is_some_and(|t| matches!(t.state, State::Listening { .. })));
@@ -378,7 +388,7 @@ impl<S: UserSpace> Linux<S> {
             };
             Some(p.ok_or(ENOTCONN)?)
         } else {
-            s.name.clone()
+            s.prov.and_then(|r| self.prov_local(r)).or_else(|| s.name.clone())
         };
         self.write_name(tid, addr, lenp, Family::Inet, name.as_deref())?;
         Ok(Ret::Val(0))

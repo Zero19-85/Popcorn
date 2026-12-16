@@ -428,6 +428,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
     let power_cap = reg.grant_original(me, Object::Power(1), Rights::EXECUTE | Rights::GRANT).unwrap();
     let net_cap = reg.grant_original(me, Object::Net(1), Rights::ALL).unwrap();
     let pol_cap = reg.grant_original(me, Object::NetPolicy(1), Rights::READ | Rights::WRITE | Rights::GRANT).unwrap();
+    let inet_cap = reg.grant_original(me, Object::InetProvider(1), Rights::EXECUTE | Rights::GRANT).unwrap();
     // The bus: the kernel's namespaces are init's there; here the
     // personality owns them (it only needs the delegated copies).
     let mut bus = dominion_bus::Bus::new();
@@ -450,6 +451,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         net: Some(net_cap),
         netpolicy: Some(pol_cap),
         logs: None,
+        inet: Some(inet_cap),
         app: Some(app_ns),
         kintents: [Some(status_cap), None, None, None],
     });
@@ -699,6 +701,7 @@ impl World {
         assert_eq!(self.l.pty_residue(), 0, "pseudo-terminal pairs");
         assert_eq!(self.l.epoll_residue(), 0, "epoll interest in closed descriptions");
         assert_eq!(self.l.bus_residue(), (0, 0, 0), "bus descriptors, served intents, calls");
+        assert_eq!(self.l.inet_residue(), (false, 0, 0), "network provider, rings, events");
         assert_eq!(self.h.bus.schema_count(), 1, "only the kernel's sys.status is registered");
         assert!(self.h.net.is_empty(), "mesh streams left open");
         assert_eq!(self.h.blk.as_ref().map_or(0, |b| b.attached.len()), 0, "lane memory still device-visible");
@@ -3763,6 +3766,8 @@ mod exec;
 
 #[path = "tests_inet.rs"]
 mod inet;
+#[path = "tests_inetp.rs"]
+mod inetp;
 
 #[path = "tests_calls.rs"]
 mod calls;

@@ -285,6 +285,7 @@ pub(crate) fn readlink<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Result
                 Some(Obj::Input(r)) => format!("/dev/input/event{}", r.dev),
                 Some(Obj::NetDev) => "/dev/aetherion-net".into(),
                 Some(Obj::BusNode(_)) => "/dev/aetherion-bus".into(),
+                Some(Obj::InetDev(_)) => "/dev/aetherion-inet".into(),
                 Some(Obj::EventFd(_)) => "anon_inode:[eventfd]".into(),
                 Some(Obj::TimerFd(_)) => "anon_inode:[timerfd]".into(),
                 Some(Obj::NetLane(_)) => "anon_inode:aetherion-net-lane".into(),

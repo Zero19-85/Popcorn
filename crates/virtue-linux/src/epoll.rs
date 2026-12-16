@@ -99,6 +99,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Input(r) => r.wq.seq(),
             Obj::NetLane(l) => self.netlane_edges(*l),
             Obj::BusNode(d) => self.bus_node_edges(*d),
+            Obj::InetDev(_) => self.inet_dev_edges(),
             Obj::Drm { events, .. } => (events.edges(self.now), 0),
             _ => (0, 0),
         }

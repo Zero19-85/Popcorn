@@ -1046,7 +1046,7 @@ impl<S: UserSpace> Linux<S> {
             nr::SOCKETPAIR => self.sys_socketpair(host, tid, pid, a),
             nr::BIND => self.sys_bind(host, tid, pid, a),
             nr::LISTEN => self.sys_listen(pid, fd0, a[1] as i32),
-            nr::CONNECT => self.sys_connect(tid, pid, n, a),
+            nr::CONNECT => self.sys_connect(host, tid, pid, n, a),
             nr::ACCEPT => self.sys_accept(host, tid, pid, n, [a[0], a[1], a[2], 0, 0, 0]),
             nr::ACCEPT4 => self.sys_accept(host, tid, pid, n, a),
             nr::SHUTDOWN => self.sys_shutdown(pid, fd0, a[1]),
@@ -1054,11 +1054,11 @@ impl<S: UserSpace> Linux<S> {
             nr::GETPEERNAME => self.sys_sockname(tid, pid, a, true),
             nr::GETSOCKOPT => self.sys_getsockopt(tid, pid, a),
             nr::SETSOCKOPT => self.sys_setsockopt(tid, pid, a),
-            nr::SENDTO => self.sys_sendto(tid, pid, n, a),
+            nr::SENDTO => self.sys_sendto(host, tid, pid, n, a),
             nr::RECVFROM => self.sys_recvfrom(host, tid, pid, n, a),
-            nr::SENDMSG => self.sys_sendmsg(tid, pid, n, a),
+            nr::SENDMSG => self.sys_sendmsg(host, tid, pid, n, a),
             nr::RECVMSG => self.sys_recvmsg(host, tid, pid, n, a),
-            nr::SENDMMSG => self.sys_sendmmsg(tid, pid, n, a),
+            nr::SENDMMSG => self.sys_sendmmsg(host, tid, pid, n, a),
             nr::RECVMMSG => self.sys_recvmmsg(host, tid, pid, n, a),
             // ---- shared memory, power ------------------------------------
             nr::MEMFD_CREATE => self.sys_memfd_create(host, tid, pid, a),
@@ -1171,11 +1171,14 @@ impl<S: UserSpace> Linux<S> {
                 let n = match &self.files[&file].obj {
                     Obj::PipeR(p) => self.pipes.get(p).map_or(0, |p| p.buf.len()),
                     Obj::Synth { data, .. } => data.len().saturating_sub(self.files[&file].off as usize),
-                    Obj::Unix(s) => self.unix.socks.get(s).map_or(0, |s| s.rx_bytes()),
+                    Obj::Unix(s) => {
+                        self.unix.socks.get(s).map_or(0, |s| s.rx_bytes() + s.prov.map_or(0, |r| self.prov_pending(r)))
+                    }
                     Obj::Dev(crate::vfs::Dev::Console, _) => self.tty_pending(),
                     Obj::Ptm(n) => self.pty_pending((*n, true)),
                     Obj::Pts(n) => self.pty_pending((*n, false)),
                     Obj::BusNode(d) => self.bus_node_pending(*d),
+                    Obj::InetDev(_) => self.inet_dev_pending(),
                     _ => 0,
                 };
                 self.put(tid, arg, &(n as i32).to_le_bytes())?;
@@ -1475,6 +1478,9 @@ impl<S: UserSpace> Linux<S> {
         if let Obj::Lane { lane } = self.file(pid, fd)?.obj {
             return self.lane_mmap(tid, lane, addr, len, prot, flags & SHARED != 0, fixed, off);
         }
+        if let Obj::InetDev(token) = self.file(pid, fd)?.obj {
+            return self.inet_dev_mmap(tid, token, addr, len, prot, flags & SHARED != 0, fixed, off);
+        }
         if let Obj::NetLane(lane) = self.file(pid, fd)?.obj {
             return self.netlane_mmap(tid, lane, addr, len, prot, flags & SHARED != 0, fixed, off);
         }
@@ -1700,6 +1706,7 @@ impl<S: UserSpace> Linux<S> {
             netpolicy,
             app,
             logs,
+            inet,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &limits) {
@@ -1758,6 +1765,7 @@ impl<S: UserSpace> Linux<S> {
             netpolicy,
             app,
             logs,
+            inet,
             intents,
             scope,
             narrowed,

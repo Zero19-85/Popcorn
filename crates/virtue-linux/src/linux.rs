@@ -263,6 +263,9 @@ pub struct Config {
     /// The boot disk's log record files (`Object::Logs`, READ | WRITE |
     /// GRANT) behind `/dev/aetherion-logs`, if the kernel serves them.
     pub logs: Option<CapId>,
+    /// The network-provider seat (`Object::InetProvider`, EXECUTE | GRANT)
+    /// behind `/dev/aetherion-inet`.
+    pub inet: Option<CapId>,
     /// Kernel intents (`Object::Intent`, EXECUTE | GRANT) every process may
     /// call through `/dev/aetherion-bus` (`sys.status`, `agent.query`,
     /// `net.status`).
@@ -487,6 +490,9 @@ pub(crate) enum Obj {
     Pts(u32),
     /// An open `/dev/aetherion-bus` ([`crate::bus`]).
     BusNode(u64),
+    /// The registered network provider's `/dev/aetherion-inet`
+    /// ([`crate::inetp`]).
+    InetDev(u64),
     /// An eventfd ([`crate::eventfd`]).
     EventFd(crate::eventfd::Counter),
     /// A timerfd ([`crate::eventfd`]).
@@ -622,6 +628,8 @@ pub(crate) struct Proc {
     pub app: Option<CapId>,
     /// Log record files (`/dev/aetherion-logs`).
     pub logs: Option<CapId>,
+    /// The network-provider seat (`/dev/aetherion-inet`, EXECUTE).
+    pub inet: Option<CapId>,
     /// Intents it may call (EXECUTE): the kernel's, granted and public ones.
     pub intents: Vec<CapId>,
     /// Masks for the capabilities of the processes it forks
@@ -748,6 +756,8 @@ pub struct Linux<S: UserSpace> {
     pub(crate) now: u64,
     /// `AF_UNIX` sockets and their bound names.
     pub(crate) unix: crate::unix::Sockets,
+    /// The Ring-3 network provider and its sockets' rings.
+    pub(crate) inetp: crate::inetp::Provider<S::Shared>,
     /// Shared memory objects (memfds, shared file caches).
     pub(crate) shm: crate::shm::ShmTable<S::Shared>,
     /// The console terminal (stdin line discipline) and the evdev devices.
@@ -815,6 +825,7 @@ impl<S: UserSpace> Linux<S> {
             adapt_events: Vec::new(),
             now: 0,
             unix: Default::default(),
+            inetp: Default::default(),
             shm: Default::default(),
             input: Default::default(),
             hw: Default::default(),
@@ -1034,6 +1045,10 @@ impl<S: UserSpace> Linux<S> {
                 give(cfg.app, kind::APP_NAMESPACE, if writer { Rights::WRITE } else { Rights::NONE }).ok().flatten();
             // Log record files: written in place by writers, read by readers.
             let logs = give(cfg.logs, kind::LOGS, rw).ok().flatten();
+            // The network-provider seat: writers may register (the first
+            // one does; PID 1 scopes it to the process meant to serve).
+            let inet =
+                give(cfg.inet, kind::INET_PROVIDER, if writer { Rights::EXECUTE } else { Rights::NONE }).ok().flatten();
             let mut intents = Vec::new();
             for c in cfg.kintents.iter().copied() {
                 if let Ok(Some(c)) = give(c, kind::INTENT, Rights::EXECUTE) {
@@ -1055,6 +1070,7 @@ impl<S: UserSpace> Linux<S> {
                 netpolicy,
                 app,
                 logs,
+                inet,
                 intents,
             })
         })
@@ -1190,6 +1206,7 @@ impl<S: UserSpace> Linux<S> {
             netpolicy,
             app,
             logs,
+            inet,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &crate::caps::Scope::default()) {
@@ -1223,6 +1240,7 @@ impl<S: UserSpace> Linux<S> {
             netpolicy,
             app,
             logs,
+            inet,
             intents,
             scope: crate::caps::Scope::default(),
             narrowed: false,
@@ -1776,6 +1794,7 @@ pub(crate) struct NewAgent {
     pub netpolicy: Option<CapId>,
     pub app: Option<CapId>,
     pub logs: Option<CapId>,
+    pub inet: Option<CapId>,
     pub intents: Vec<CapId>,
     /// The process's rights (READ / WRITE) after the limits.
     pub rights: Rights,

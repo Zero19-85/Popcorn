@@ -13,7 +13,13 @@
 //!    removes it, and built-in rule 1 cannot be removed.
 //! 2. `nt-test net ro` (a read-only process): `NIC_INFO` answers, a raw lane
 //!    and `POLICY_ADD` are refused with `EACCES`.
-//! 3. `lxtest sysinfo` checks `/proc/cpuinfo` and `/sys` against what the
+//! 3. `nt-test provider` registers on `/dev/aetherion-inet` and serves, on
+//!    the same raw lane, the `AF_INET` sockets of a child (`nt-test
+//!    inet-remote`: std's `TcpStream::connect_timeout` to the echo target,
+//!    a UDP DNS query); a child whose mesh capability is READ is refused
+//!    (`EACCES`) beyond loopback. The provider's own sockets reach loopback
+//!    only.
+//! 4. `lxtest sysinfo` checks `/proc/cpuinfo` and `/sys` against what the
 //!    kernel passes it: the CPUID brand string, the NIC's MAC, namespace 1's
 //!    size, the virtio-net and xHCI (a bare `qemu-xhci`) PCI functions; every
 //!    node refuses writes. `lxtest sysinfo ro` (a read-only process) is
@@ -130,6 +136,13 @@ fn run_once(run: u32) {
     let rw = Rights::READ | Rights::WRITE;
     assert_eq!(nt(&["net"], rw), Some(ExitStatus::Code(0)), "selftest: nt-test net run {run}");
     assert_eq!(nt(&["net", "ro"], Rights::READ), Some(ExitStatus::Code(0)), "selftest: nt-test net ro run {run}");
+    assert_eq!(nt(&["provider"], rw), Some(ExitStatus::Code(0)), "selftest: nt-test provider run {run}");
+    let snap = linux::snapshot().expect("personality");
+    assert_eq!(snap.inet, (false, 0, 0), "selftest: the network provider left a registration, ring or event");
+    assert_eq!(snap.sockets, (0, 0), "selftest: a provided socket outlived its process");
+    kprintln!(
+        "selftest: netraw run {run}: nt-test provider carried a child's TCP echo + DNS query from Ring 3, a reader refused; no registration, ring or socket left"
+    );
     sysinfo(run);
     let (rules, blocked1, _) = net::policy().expect("policy");
     let n = net::nic_info(0).expect("nic");

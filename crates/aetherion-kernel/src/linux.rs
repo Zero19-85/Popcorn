@@ -612,6 +612,8 @@ pub struct Snapshot {
     pub backings: usize,
     /// `/dev/aetherion-bus` (descriptors, served intents, calls).
     pub bus: (usize, usize, usize),
+    /// `/dev/aetherion-inet` (provider registered, rings, queued events).
+    pub inet: (bool, usize, usize),
 }
 
 /// Current counters (`None`: no personality).
@@ -634,6 +636,7 @@ pub fn snapshot() -> Option<Snapshot> {
         epolls: l.epoll_residue(),
         backings: l.backing_residue(),
         bus: l.bus_residue(),
+        inet: l.inet_residue(),
     })
 }
 
@@ -703,6 +706,11 @@ pub fn init() -> bool {
             }
             None => None,
         };
+        // The network-provider seat (`/dev/aetherion-inet`, EXECUTE): the
+        // process registered there carries every non-loopback AF_INET
+        // socket; `init` keeps the original.
+        let init_inet = r.grant_original(init, Object::InetProvider(1), Rights::ALL)?;
+        let inet = Some(r.delegate(init, init_inet, to_linux, Rights::EXECUTE | Rights::GRANT)?);
         // The bus (`/dev/aetherion-bus`): WRITE on `app` (writers register
         // `app.*` intents) and EXECUTE on the kernel's own intents.
         let mut app = None;
@@ -729,6 +737,7 @@ pub fn init() -> bool {
             netpolicy: None,
             app,
             logs,
+            inet,
             kintents,
         })
     })
@@ -752,6 +761,7 @@ pub fn init() -> bool {
         if cfg.app.is_some() { ", app namespace + kernel intents -> /dev/aetherion-bus" } else { "" },
         if cfg.logs.is_some() { ", logs cap -> /dev/aetherion-logs" } else { "" },
     );
+    kprintln!("  linux       inet provider cap -> /dev/aetherion-inet (AF_INET beyond 127.0.0.0/8)");
     true
 }
 

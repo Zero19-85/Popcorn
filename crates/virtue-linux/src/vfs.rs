@@ -85,6 +85,9 @@ pub enum Dev {
     Net,
     /// `/dev/aetherion-bus` (intents from Ring 3; opened as its own object).
     Bus,
+    /// `/dev/aetherion-inet` (the Ring-3 network provider; opened as its
+    /// own object).
+    Inet,
     /// `/dev/input/eventN` (evdev; opened as its own object).
     Input(u8),
 }
@@ -104,6 +107,7 @@ pub const DEVICES: &[(&str, Dev, u32, u32)] = &[
     ("aetherion-attest", Dev::Attest, 10, 241),
     ("aetherion-net", Dev::Net, 10, 242),
     ("aetherion-bus", Dev::Bus, 10, 243),
+    ("aetherion-inet", Dev::Inet, 10, 244),
 ];
 
 /// evdev nodes under `/dev/input`: (name, device, major, minor).

@@ -168,7 +168,7 @@ pub(crate) struct Sock {
     /// The peer shut its write side (or is gone): reads end at the queue's end.
     peer_shut_wr: bool,
     pub(crate) shut_rd: bool,
-    shut_wr: bool,
+    pub(crate) shut_wr: bool,
     pub(crate) rx: VecDeque<Msg>,
     pub(crate) rx_bytes: usize,
     /// Threads waiting for any change of this socket (readers, writers
@@ -192,6 +192,9 @@ pub(crate) struct Sock {
     pub(crate) connecting: bool,
     /// `AF_INET` boolean options (`crate::inet::opt`).
     pub(crate) opts: u32,
+    /// `AF_INET` beyond loopback: the provider ring carrying it
+    /// ([`crate::inetp`]).
+    pub(crate) prov: Option<u32>,
 }
 
 impl Sock {
@@ -222,6 +225,7 @@ impl Sock {
             remote: None,
             connecting: false,
             opts: 0,
+            prov: None,
         }
     }
 
@@ -295,13 +299,25 @@ fn rd_i32(b: &[u8], o: usize) -> i32 {
 }
 
 /// What `recvmsg` produced.
-struct Received {
+pub(crate) struct Received {
     n: usize,
     /// The whole message's length (a datagram longer than the buffer).
     full: usize,
     flags: u64,
     from: Option<Vec<u8>>,
     fds: Vec<u64>,
+}
+
+impl Received {
+    /// End of stream.
+    pub(crate) fn empty() -> Self {
+        Self { n: 0, full: 0, flags: 0, from: None, fds: Vec::new() }
+    }
+
+    /// `n` bytes copied of a message of `full`, from `from`.
+    pub(crate) fn new(n: usize, full: usize, flags: u64, from: Option<Vec<u8>>) -> Self {
+        Self { n, full, flags, from, fds: Vec::new() }
+    }
 }
 
 impl<S: UserSpace> Linux<S> {
@@ -624,10 +640,17 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// `connect(fd, addr, len)`.
-    pub(crate) fn sys_connect(&mut self, tid: Id, pid: Id, n: u64, a: [u64; 6]) -> SysResult {
+    pub(crate) fn sys_connect<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        pid: Id,
+        n: u64,
+        a: [u64; 6],
+    ) -> SysResult {
         let (file, id) = self.sock_of(pid, a[0] as i32)?;
         if self.sock(id)?.family == Family::Inet {
-            return self.inet_connect(tid, pid, file, id, n, a[1], a[2]);
+            return self.inet_connect(host, tid, pid, file, id, n, a[1], a[2]);
         }
         let name = self.read_name(tid, pid, a[1], a[2])?.ok_or(EINVAL)?;
         let target = self.lookup_name(&name)?;
@@ -723,6 +746,9 @@ impl<S: UserSpace> Linux<S> {
         let (_, id) = self.sock_of(pid, fd)?;
         if how > 2 {
             return Err(EINVAL);
+        }
+        if let Some(r) = self.sock(id)?.prov {
+            return self.prov_shutdown(id, r, how);
         }
         let s = self.sock_mut(id)?;
         let peer = match s.state {
@@ -831,11 +857,18 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// `sendto(fd, buf, len, flags, addr, addrlen)`.
-    pub(crate) fn sys_sendto(&mut self, tid: Id, pid: Id, n: u64, a: [u64; 6]) -> SysResult {
+    pub(crate) fn sys_sendto<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        pid: Id,
+        n: u64,
+        a: [u64; 6],
+    ) -> SysResult {
         let (_, id) = self.sock_of(pid, a[0] as i32)?;
         let fam = self.sock(id)?.family;
         let to = if a[4] != 0 { self.read_addr(tid, pid, fam, a[4], a[5])? } else { None };
-        match self.sock_send(tid, pid, a[0] as i32, &[(a[1], a[2] as usize)], a[3], to, Vec::new())? {
+        match self.sock_send(host, tid, pid, a[0] as i32, &[(a[1], a[2] as usize)], a[3], to, Vec::new())? {
             Some(k) => Ok(Ret::Val(k as i64)),
             None => Ok(Ret::Block(Pending { nr: n, deadline: None, wait: Wait::Other })),
         }
@@ -891,7 +924,14 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// `sendmsg(fd, msg, flags)`.
-    pub(crate) fn sys_sendmsg(&mut self, tid: Id, pid: Id, n: u64, a: [u64; 6]) -> SysResult {
+    pub(crate) fn sys_sendmsg<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        pid: Id,
+        n: u64,
+        a: [u64; 6],
+    ) -> SysResult {
         let (h, iov) = self.read_msghdr(tid, a[1])?;
         let (name, namelen) = (rd_u64(&h, 0), u64::from(u32::from_le_bytes(h[8..12].try_into().expect("4"))));
         let (_, id) = self.sock_of(pid, a[0] as i32)?;
@@ -902,7 +942,7 @@ impl<S: UserSpace> Linux<S> {
         if fam == Family::Inet && !fds.is_empty() {
             return Err(EINVAL);
         }
-        match self.sock_send(tid, pid, a[0] as i32, &iov, a[2], to, fds)? {
+        match self.sock_send(host, tid, pid, a[0] as i32, &iov, a[2], to, fds)? {
             Some(k) => Ok(Ret::Val(k as i64)),
             None => Ok(Ret::Block(Pending { nr: n, deadline: None, wait: Wait::Other })),
         }
@@ -912,13 +952,20 @@ impl<S: UserSpace> Linux<S> {
     /// back. Only the first message may block (a block or an error after
     /// one was sent ends the call with the count so far: a blocked call is
     /// dispatched again from the start, so nothing sent may be sent twice).
-    pub(crate) fn sys_sendmmsg(&mut self, tid: Id, pid: Id, n: u64, a: [u64; 6]) -> SysResult {
+    pub(crate) fn sys_sendmmsg<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        pid: Id,
+        n: u64,
+        a: [u64; 6],
+    ) -> SysResult {
         let (vec, vlen) = (a[1], (a[2] as u32).min(UIO_MAXIOV));
         let mut done = 0u32;
         while done < vlen {
             let at = vec + u64::from(done) * MMSGHDR;
             let flags = if done == 0 { a[3] } else { a[3] | msg::DONTWAIT };
-            match self.sys_sendmsg(tid, pid, n, [a[0], at, flags, 0, 0, 0]) {
+            match self.sys_sendmsg(host, tid, pid, n, [a[0], at, flags, 0, 0, 0]) {
                 Ok(Ret::Val(k)) => {
                     self.mm(tid)?.copy_out(at + MMSG_LEN_AT, &(k as u32).to_le_bytes())?;
                     done += 1;
@@ -1010,8 +1057,9 @@ impl<S: UserSpace> Linux<S> {
     /// `fd`; `Ok(None)`: would block (waiter registered). References to
     /// `fds` are taken only when the message is queued.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sock_send(
+    pub(crate) fn sock_send<H: Host<Space = S>>(
         &mut self,
+        host: &mut H,
         tid: Id,
         pid: Id,
         fd: i32,
@@ -1033,7 +1081,22 @@ impl<S: UserSpace> Linux<S> {
                 if s.shut_wr {
                     return Err(EPIPE);
                 }
-                return self.inet_send(tid, id, iov, len, to);
+                let dst = match to {
+                    Some(b) => b,
+                    None => s.remote.clone().ok_or(EDESTADDRREQ)?,
+                };
+                let (ip, port) = crate::inet::parse(&dst);
+                let ip = crate::inet::dest(ip);
+                if crate::inet::loopback(ip) {
+                    return self.inet_send(tid, id, iov, len, Some(dst));
+                }
+                if port == 0 {
+                    return Err(EINVAL);
+                }
+                return self.prov_send_dgram(host, tid, pid, id, iov, len, (ip, port), nonblock);
+            }
+            if s.prov.is_some() {
+                return self.prov_send(tid, id, iov, len, nonblock);
             }
         }
         let s = self.sock(id)?;
@@ -1136,6 +1199,9 @@ impl<S: UserSpace> Linux<S> {
             return Err(e);
         }
         let s = self.sock(id)?;
+        if s.prov.is_some() && s.rx.is_empty() {
+            return self.prov_recv(tid, id, iov, peek, nonblock);
+        }
         if matches!(s.state, State::Listening { .. }) {
             return Err(ENOTCONN);
         }
@@ -1144,7 +1210,7 @@ impl<S: UserSpace> Linux<S> {
         }
         if s.rx.is_empty() {
             if s.shut_rd || s.peer_gone || s.peer_shut_wr {
-                return Ok(Some(Received { n: 0, full: 0, flags: 0, from: None, fds: Vec::new() }));
+                return Ok(Some(Received::empty()));
             }
             if nonblock {
                 return Err(EAGAIN);
@@ -1301,6 +1367,9 @@ impl<S: UserSpace> Linux<S> {
         let Some(s) = self.unix.socks.remove(&id) else { return };
         if s.family == Family::Inet {
             self.inet_unbind(id, &s);
+            if let Some(r) = s.prov {
+                self.prov_close(r);
+            }
         } else if let Some(n) = &s.name
             && self.unix.names.get(n) == Some(&id)
         {
@@ -1343,6 +1412,9 @@ impl<S: UserSpace> Linux<S> {
     /// Readiness bits of socket `id`.
     pub(crate) fn sock_readiness(&self, id: u64) -> u32 {
         let Some(s) = self.unix.socks.get(&id) else { return ev::NVAL };
+        if let Some(r) = s.prov {
+            return self.prov_readiness(id, r);
+        }
         match &s.state {
             State::Listening { queue, .. } => {
                 if queue.is_empty() {

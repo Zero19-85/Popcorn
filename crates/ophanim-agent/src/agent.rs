@@ -159,6 +159,10 @@ pub enum Object {
     /// identified uniquely and holds a log partition; the files' blocks are
     /// the only USB blocks anything can write.
     Logs(u64),
+    /// The Ring-3 network provider seat (`/dev/aetherion-inet`: EXECUTE =
+    /// register as the provider that carries every non-loopback `AF_INET`
+    /// socket of the Linux personality).
+    InetProvider(u64),
 }
 
 /// Lifecycle of a live agent.
