@@ -49,6 +49,7 @@ pub(crate) mod asig;
 pub mod attest;
 pub mod bus;
 pub mod caps;
+pub mod datadev;
 pub mod dirsnap;
 pub mod drm;
 pub mod elf;

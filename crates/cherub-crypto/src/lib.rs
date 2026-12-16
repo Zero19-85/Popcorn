@@ -1,6 +1,9 @@
 //! Aetherion cryptography: pure safe Rust, `no_std` + `alloc`, no
 //! dependencies.
 //!
+//! * [`chacha20`]: ChaCha20 (RFC 8439), the AetherionFS `/data` cipher.
+//! * [`blake2b`] (RFC 7693) and [`argon2`]: Argon2id (RFC 9106), the
+//!   `/data` passphrase hash.
 //! * [`blake3`]: BLAKE3 hash, keyed hash (MAC) and key derivation (the
 //!   AetherionFS Merkle tree, KV-cache cold-tier digests, key derivation).
 //! * [`sha2`]: SHA-256 (TPM 2.0 PCR banks and the measurement log).
@@ -23,7 +26,10 @@
 
 extern crate alloc;
 
+pub mod argon2;
+pub mod blake2b;
 pub mod blake3;
+pub mod chacha20;
 pub mod mldsa;
 pub mod mlkem;
 pub mod rand;

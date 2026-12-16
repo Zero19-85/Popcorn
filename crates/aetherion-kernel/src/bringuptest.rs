@@ -269,7 +269,7 @@ fn logs() {
 /// counts the boots there (a reader may only read).
 fn data() {
     assert_eq!(usb::data_state(), Some(Ok(())), "selftest: no data partition served");
-    assert!(crate::data::mounted(), "selftest: /data not mounted");
+    assert!(crate::data::locked(), "selftest: the encrypted /data is not locked at boot");
     let d = usb::data_part().expect("selftest: no data partition");
     let boot = usb::boot_disk().expect("boot disk");
     assert_eq!(d.disk(), boot.info.id, "selftest: the data window is not the boot disk's");
@@ -323,6 +323,18 @@ fn data() {
         probes.len()
     );
 
+    // Ring 3 unlocks it (a wrong passphrase first, refused and backed off).
+    let pid = linux::spawn(
+        "/bin/lxtest",
+        &["lxtest", "unlock", DATA_WRONG_PASSPHRASE, DATA_PASSPHRASE],
+        ENV,
+        Rights::READ | Rights::WRITE,
+    )
+    .expect("selftest: spawn lxtest unlock");
+    assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: lxtest unlock failed");
+    assert_eq!(crate::data::status(), (crate::data::state::UNLOCKED, 0, 0), "selftest: /data not unlocked");
+    data_tamper();
+
     // Ring 3: a writer and a reader.
     let pid = linux::spawn("/bin/lxtest", &["lxtest", "data"], ENV, Rights::READ | Rights::WRITE)
         .expect("selftest: spawn lxtest data");
@@ -342,5 +354,43 @@ fn data() {
         core::str::from_utf8(&count).unwrap_or("?").trim(),
         w,
         f
+    );
+}
+
+/// The self-test stick's `/data` passphrase (xtask writes the same).
+const DATA_PASSPHRASE: &str = "aetherion self-test data passphrase";
+/// A passphrase one letter off.
+const DATA_WRONG_PASSPHRASE: &str = "aetherion self-test data passphrasE";
+
+/// A flipped ciphertext bit of `/README`'s extent on the stick reads as
+/// corrupt (the block MAC, checked before decrypting); put back, it reads.
+fn data_tamper() {
+    use cherub_fs::BlockDevice;
+    let out = crate::data::with(|v, _| {
+        let fs = v.fs();
+        let obj = fs.lookup("/README").expect("selftest: /data/README");
+        let want = fs.read_file("/README").expect("selftest: read /data/README");
+        let (block, _) = fs.locate(obj, 0).expect("locate").expect("an extent");
+        let mut b = alloc::vec![0u8; cherub_fs::BLOCK_SIZE];
+        fs.device_mut().read_blocks(block, &mut b).expect("selftest: raw read");
+        assert!(!b.windows(9).any(|w| w == b"Aetherion"), "selftest: /data/README in clear on the stick");
+        let saved = b.clone();
+        b[7] ^= 0x10;
+        fs.device_mut().write_blocks(block, &b).expect("selftest: raw write");
+        fs.drop_caches();
+        let tampered = fs.read_file("/README");
+        fs.device_mut().write_blocks(block, &saved).expect("selftest: raw write back");
+        fs.device_mut().flush().expect("selftest: flush");
+        fs.drop_caches();
+        let back = fs.read_file("/README");
+        (block, tampered, back.ok() == Some(want))
+    })
+    .expect("selftest: /data gone");
+    let (block, tampered, restored) = out;
+    assert_eq!(tampered, Err(cherub_fs::FsError::Corrupt { block }), "selftest: a tampered /data block read");
+    assert!(restored, "selftest: /data/README did not read back once restored");
+    kprintln!(
+        "selftest: /data tamper: a flipped ciphertext bit in /README's extent (block {}) reads Corrupt; restored, it reads back",
+        block
     );
 }

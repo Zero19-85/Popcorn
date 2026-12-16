@@ -37,6 +37,7 @@ extern crate alloc;
 /// BLAKE3 lives in `cherub-crypto`; re-exported so `cherub_fs::blake3` keeps working.
 pub use cherub_crypto::blake3;
 pub mod block;
+pub mod crypt;
 pub mod format;
 mod fs;
 pub mod service;
@@ -101,6 +102,17 @@ pub enum FsError {
     /// Too many symbolic links followed resolving a path (more than
     /// [`fs::MAX_HOPS`]), or a link where a regular file was required.
     Loop,
+    /// The volume is encrypted: it mounts only with its key
+    /// ([`AetherionFs::unlock`], [`AetherionFs::mount_unlocked`]).
+    Locked,
+    /// The passphrase (or key) is not this volume's.
+    WrongKey,
+    /// A lock header asks for a cost outside the limits
+    /// ([`crypt::MAX_M_KIB`], [`crypt::MAX_T`], [`crypt::MAX_P`]), or the
+    /// passphrase is longer than [`crypt::MAX_PASSPHRASE`].
+    LockParams,
+    /// Not enough memory for the passphrase hash.
+    NoMemory,
 }
 
 impl FsError {
@@ -129,6 +141,10 @@ impl FsError {
             Self::Tampered => -1,
             Self::InvalidMove => -22,
             Self::Loop => -40,
+            Self::Locked => -126,
+            Self::WrongKey => -129,
+            Self::LockParams => -22,
+            Self::NoMemory => -12,
         }
     }
 }

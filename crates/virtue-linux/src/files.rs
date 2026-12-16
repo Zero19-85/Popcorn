@@ -522,6 +522,9 @@ impl<S: UserSpace> Linux<S> {
                     self.open_netdev(host, pid)?
                 } else if d == Dev::Bus {
                     self.open_bus_node()?
+                } else if d == Dev::Data {
+                    self.open_data_dev(host, pid)?;
+                    Obj::Dev(d, rdev)
                 } else if d == Dev::Inet {
                     self.open_inet_dev(host, pid)?
                 } else if d == Dev::Kmsg {
@@ -668,6 +671,7 @@ impl<S: UserSpace> Linux<S> {
                 return if at.is_some() { Err(ESPIPE) } else { self.inet_dev_read(tid, t, iov, nonblock) };
             }
             Obj::Kmsg => return if at.is_some() { Err(ESPIPE) } else { self.kmsg_read(host, tid, id, iov, nonblock) },
+            Obj::Dev(Dev::Data, _) => self.data_dev_read(host, len)?,
             Obj::BusNode(_) => return if at.is_some() { Err(ESPIPE) } else { self.bus_node_read(tid, id, iov) },
             Obj::EventFd(_) | Obj::TimerFd(_) => {
                 let total = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1));
@@ -868,8 +872,15 @@ impl<S: UserSpace> Linux<S> {
             // Ring 3 adds no kernel records.
             return Err(EPERM);
         }
-        let data = self.gather(tid, iov, len)?;
+        let mut data = self.gather(tid, iov, len)?;
         let f = self.files.get(&id).ok_or(EBADF)?;
+        if matches!(f.obj, Obj::Dev(Dev::Data, _)) {
+            // One command per write; the passphrase in it is wiped here.
+            let whole = len >= data.len() && iov.iter().fold(0usize, |a, v| a.saturating_add(v.1)) == data.len();
+            let r = if whole { self.data_dev_write(host, pid, &data) } else { Err(EINVAL) };
+            cherub_crypto::secret::Wipe::wipe(&mut data);
+            return r.map(Some);
+        }
         if matches!(f.obj, Obj::AttestDev { .. }) {
             if at.is_some() {
                 return Err(ESPIPE);
@@ -1102,7 +1113,7 @@ impl<S: UserSpace> Linux<S> {
                     }
                     // `/data` is a mount point whether or not the root
                     // volume holds a directory of that name.
-                    if self.cfg.data.is_some() {
+                    if self.data_visible() {
                         l.retain(|e| e.name != "data");
                         l.push(Dirent { ino: cherub_fs::ROOT_OBJECT, kind: Kind::Dir, name: "data".into() });
                     }

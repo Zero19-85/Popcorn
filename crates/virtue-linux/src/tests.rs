@@ -65,6 +65,12 @@ struct TestHost {
     klog: (u64, Vec<(u8, u64, Vec<u8>)>),
     /// The persistent `/data` volume (volume 2), when a test mounts one.
     data: Option<Volume<MemDisk>>,
+    /// An encrypted `/data` volume still locked (`/dev/aetherion-data`):
+    /// its disk, wrong passphrases so far, and whether the next attempt
+    /// must wait.
+    data_locked: Option<MemDisk>,
+    data_failures: u32,
+    data_backoff: bool,
 }
 
 /// What the test host's `sys.status` answers.
@@ -168,7 +174,41 @@ impl Host for TestHost {
         Some(f(v, &mut self.reg))
     }
     fn data_volume(&self) -> Option<u64> {
-        self.data.as_ref().map(|v| v.id())
+        self.data.as_ref().map(|v| v.id()).or(self.data_locked.as_ref().map(|_| 2))
+    }
+    fn data_status(&self) -> (u32, u32, u64) {
+        use crate::datadev::state;
+        match (&self.data, &self.data_locked) {
+            (_, Some(_)) => (state::LOCKED, self.data_failures, if self.data_backoff { 1000 } else { 0 }),
+            // Unlocked by a test, or a plain volume from the start.
+            (Some(_), None) if self.data_failures == u32::MAX => (state::PLAIN, 0, 0),
+            (Some(_), None) => (state::UNLOCKED, 0, 0),
+            _ => (state::NONE, 0, 0),
+        }
+    }
+    fn data_unlock(&mut self, agent: AgentId, cap: CapId, passphrase: &[u8]) -> Result<(), Errno> {
+        if !matches!(self.reg.lookup(agent, cap, Rights::EXECUTE), Ok(Object::Volume(2))) {
+            return Err(EACCES);
+        }
+        let disk = self.data_locked.as_mut().ok_or(if self.data.is_some() { EALREADY } else { ENODEV })?;
+        if self.data_backoff {
+            return Err(EAGAIN);
+        }
+        match AetherionFs::unlock(disk, passphrase, &mut || {}) {
+            Ok(vk) => {
+                let disk = self.data_locked.take().expect("locked");
+                let fs = AetherionFs::mount_unlocked(disk, &vk).map_err(|_| EIO)?;
+                self.data = Some(Volume::new(2, fs));
+                self.data_failures = 0;
+                Ok(())
+            }
+            Err(cherub_fs::FsError::WrongKey) => {
+                self.data_failures += 1;
+                self.data_backoff = true;
+                Err(EKEYREJECTED)
+            }
+            Err(_) => Err(EINVAL),
+        }
     }
     fn data<R>(&mut self, f: impl FnOnce(&mut Volume<MemDisk>, &mut Registry) -> R) -> Option<R> {
         let v = self.data.as_mut()?;
@@ -524,6 +564,9 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         bus,
         klog: (0, Vec::new()),
         data: None,
+        data_locked: None,
+        data_failures: 0,
+        data_backoff: false,
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }

@@ -58,6 +58,7 @@ mod game;
 mod logs;
 mod snap;
 mod sysinfo;
+mod unlock;
 
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -111,6 +112,8 @@ fn main() -> ExitCode {
         "ramroot" => ramroot(rest),
         "logs" => logs::run(rest),
         "data" => data::run(rest),
+        "unlock" => unlock::run(rest),
+        "unlock-child" => unlock::child(),
         "cputime" => report("cputime", cputime()),
         "overflow" => events::overflow(),
         "sysinfo" => sysinfo::run(rest),

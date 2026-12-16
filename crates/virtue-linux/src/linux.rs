@@ -187,6 +187,19 @@ pub trait Host {
         let _ = (agent, cap, file, off, data);
         Err(ENODEV)
     }
+    /// (state, wrong passphrases since the last unlock, milliseconds before
+    /// the next attempt) of the `/data` volume (`crate::datadev::state`).
+    /// Cheap: called with the personality lock held.
+    fn data_status(&self) -> (u32, u32, u64) {
+        (crate::datadev::state::NONE, 0, 0)
+    }
+    /// Unlock the encrypted `/data` volume with `passphrase` through
+    /// `agent`'s kind-14 capability `cap` (EXECUTE), and mount it. Only
+    /// from jobs (in the kernel: Argon2id, then the mount).
+    fn data_unlock(&mut self, agent: AgentId, cap: CapId, passphrase: &[u8]) -> Result<(), Errno> {
+        let _ = (agent, cap, passphrase);
+        Err(ENODEV)
+    }
     /// Intent-bus work for `/dev/aetherion-bus` ([`crate::bus::run`] over the
     /// kernel's bus and registry). Only from jobs and deferred work.
     fn bus(&mut self, job: crate::bus::BusJob) -> Result<crate::bus::BusVal, Errno> {
@@ -842,6 +855,8 @@ pub struct Linux<S: UserSpace> {
     pub(crate) hw: crate::sysfs::Inventory,
     /// Log record files (`/dev/aetherion-logs`): name, bytes.
     pub(crate) log_files: Vec<(String, u64)>,
+    /// The `/data` volume is encrypted and still locked ([`crate::datadev`]).
+    pub(crate) data_locked: bool,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Linux<S> {
@@ -899,6 +914,7 @@ impl<S: UserSpace> Linux<S> {
             input: Default::default(),
             hw: Default::default(),
             log_files: Vec::new(),
+            data_locked: false,
             ptys: Default::default(),
             net: Default::default(),
             ibus: Default::default(),

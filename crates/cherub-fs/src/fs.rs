@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use crate::FsError;
 use crate::blake3::{self, Digest, Hasher};
 use crate::block::{BLOCK_SIZE, BlockDevice};
+use crate::crypt::{self, Keys};
 use crate::format::{
     self, DirEntry, EXTENT_SIZE, Inode, Key, MAX_NAME, MAX_XATTR_VALUE, Node, ObjectKind, Ptr, ROOT_OBJECT,
     SnapshotRecord, Superblock, XattrRecord, kind,
@@ -229,6 +230,8 @@ pub struct AetherionFs<D: BlockDevice> {
     dedup: BTreeMap<Digest, Ptr>,
     stale_digests: BTreeSet<u64>,
     mac_key: [u8; 32],
+    /// Encrypted volumes: every key of the volume (`crate::crypt`).
+    pub(crate) crypt: Option<Keys>,
     pub(crate) dirty: bool,
     poisoned: bool,
     pub(crate) stats: FsStats,
@@ -291,6 +294,15 @@ impl<D: BlockDevice> AetherionFs<D> {
     /// Write an empty filesystem (root directory only) to `dev`. Any
     /// previous AetherionFS on it is invalidated.
     pub fn format(dev: &mut D, uuid: [u8; 16]) -> Result<Superblock, FsError> {
+        Self::format_with(dev, uuid, None, None)
+    }
+
+    fn format_with(
+        dev: &mut D,
+        uuid: [u8; 16],
+        keys: Option<&Keys>,
+        lock: Option<format::LockHeader>,
+    ) -> Result<Superblock, FsError> {
         let total = dev.block_count();
         if total < 16 {
             return Err(FsError::TooSmall);
@@ -299,10 +311,10 @@ impl<D: BlockDevice> AetherionFs<D> {
         let root =
             Inode { kind: ObjectKind::Dir, mode: 0, size: 0, created: 1, modified: 1, digest: empty_dir, mtime: 0 };
         let leaf: Node<Ptr> = Node::Leaf(alloc::vec![(inode_key(ROOT_OBJECT), root.encode())]);
-        let bytes = format::encode_node(&leaf);
+        let mut bytes = format::encode_node(&leaf, keys.is_some());
         let block = format::RESERVED_BLOCKS;
+        let fs_root = seal_with(keys, block, 0, &mut bytes);
         dev.write_blocks(block, &bytes).map_err(FsError::Io)?;
-        let fs_root = Ptr { block, len: BLOCK_SIZE as u32, level: 0, hash: blake3::hash(&bytes) };
         let sb = Superblock {
             generation: 1,
             total_blocks: total,
@@ -311,22 +323,90 @@ impl<D: BlockDevice> AetherionFs<D> {
             fs_root,
             snap_root: Ptr::default(),
             uuid,
-            features: 0,
+            features: if lock.is_some() { format::FEATURE_ENCRYPTED } else { 0 },
+            lock,
         };
         dev.write_blocks(0, &[0; BLOCK_SIZE]).map_err(FsError::Io)?;
         dev.flush().map_err(FsError::Io)?;
-        dev.write_blocks(sb.slot(), &sb.encode()).map_err(FsError::Io)?;
+        dev.write_blocks(sb.slot(), &sb.encode(keys.map(Keys::sb))).map_err(FsError::Io)?;
         dev.flush().map_err(FsError::Io)?;
         Ok(sb)
     }
 
-    /// The valid superblocks on `dev`, newest first.
-    fn superblocks(dev: &mut D) -> Result<Vec<Superblock>, FsError> {
+    /// Write an empty *encrypted* filesystem (format version 3) to `dev`:
+    /// its key is `vk` (random, chosen by the caller), wrapped for
+    /// `passphrase` under Argon2id with `params` and `salt` (random too).
+    /// `between` runs between Argon2id segments (a kernel lets other work
+    /// run there). Any previous AetherionFS on `dev` is invalidated.
+    pub fn format_encrypted(
+        dev: &mut D,
+        uuid: [u8; 16],
+        vk: &[u8; 32],
+        passphrase: &[u8],
+        params: crate::crypt::Params,
+        salt: [u8; 16],
+        between: &mut dyn FnMut(),
+    ) -> Result<Superblock, FsError> {
+        let lock = crypt::wrap(vk, passphrase, params, salt, &uuid, between)?;
+        let keys = Keys::new(vk);
+        Self::format_with(dev, uuid, Some(&keys), Some(lock))
+    }
+
+    /// The lock headers of an encrypted volume on `dev`, newest slot first
+    /// (unverified: only the key one of them unwraps can check the
+    /// superblock), duplicates left out. Empty: no encrypted volume.
+    pub fn lock_headers(dev: &mut D) -> Result<Vec<([u8; 16], format::LockHeader)>, FsError> {
         let mut found = Vec::new();
         for slot in 0..format::RESERVED_BLOCKS {
             let mut b = alloc::vec![0u8; BLOCK_SIZE];
             dev.read_blocks(slot, &mut b).map_err(FsError::Io)?;
-            if let Some(sb) = Superblock::decode(&b).filter(|s| s.slot() == slot) {
+            if let Some((generation, uuid, lock)) = Superblock::peek_lock(&b).filter(|s| s.0 % 2 == slot) {
+                found.push((generation, uuid, lock));
+            }
+        }
+        found.sort_by_key(|s| core::cmp::Reverse(s.0));
+        let mut out: Vec<([u8; 16], format::LockHeader)> = Vec::new();
+        for (_, uuid, lock) in found {
+            if !out.contains(&(uuid, lock)) {
+                out.push((uuid, lock));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Unwrap the key of the encrypted volume on `dev` with `passphrase`
+    /// (Argon2id under the volume's lock header; `between` runs between
+    /// its segments). [`FsError::WrongKey`]: not this volume's passphrase;
+    /// [`FsError::NotFormatted`]: no encrypted volume. Mount with
+    /// [`Self::mount_unlocked`].
+    pub fn unlock(dev: &mut D, passphrase: &[u8], between: &mut dyn FnMut()) -> Result<crate::crypt::Key32, FsError> {
+        let locks = Self::lock_headers(dev)?;
+        if locks.is_empty() {
+            return Err(FsError::NotFormatted);
+        }
+        let mut err = FsError::WrongKey;
+        // Both slots normally hold the same header: one Argon2id run.
+        for (uuid, lock) in &locks {
+            match crypt::unwrap(lock, passphrase, uuid, between) {
+                Ok(vk) => return Ok(vk),
+                Err(FsError::WrongKey) => {}
+                Err(e) => err = e,
+            }
+        }
+        Err(err)
+    }
+
+    /// The valid superblocks on `dev`, newest first.
+    fn superblocks(dev: &mut D, keys: Option<&Keys>) -> Result<Vec<Superblock>, FsError> {
+        let mut found = Vec::new();
+        for slot in 0..format::RESERVED_BLOCKS {
+            let mut b = alloc::vec![0u8; BLOCK_SIZE];
+            dev.read_blocks(slot, &mut b).map_err(FsError::Io)?;
+            // An encrypted volume mounts only encrypted superblocks (a plain
+            // one written over a slot is a downgrade, never mounted).
+            let key = keys.map(Keys::sb);
+            if let Some(sb) = Superblock::decode(&b, key).filter(|s| s.slot() == slot && s.encrypted() == key.is_some())
+            {
                 found.push(sb);
             }
         }
@@ -337,8 +417,49 @@ impl<D: BlockDevice> AetherionFs<D> {
     /// Mount: pick the newest valid superblock, mark every live block
     /// (both superblocks' trees and all snapshots) and index extents for
     /// deduplication. `mac_key` authenticates extended attributes.
+    /// An encrypted volume is [`FsError::Locked`]: see [`Self::unlock`].
     pub fn mount(mut dev: D, mac_key: [u8; 32]) -> Result<Self, FsError> {
-        let sbs = Self::superblocks(&mut dev)?;
+        if !Self::lock_headers(&mut dev)?.is_empty() {
+            return Err(FsError::Locked);
+        }
+        let mac_key = blake3::derive_key("aetherion-fs 2026-12 volume mac key", &mac_key);
+        Self::mount_with(dev, mac_key, None)
+    }
+
+    /// Mount the encrypted volume on `dev` whose key is `vk` (from
+    /// [`Self::unlock`]). Extended attributes are authenticated with a key
+    /// of the volume's own, so they verify on any machine that unlocks it.
+    pub fn mount_unlocked(dev: D, vk: &crate::crypt::Key32) -> Result<Self, FsError> {
+        let keys = Keys::new(vk);
+        let mac_key = *keys.xattr();
+        Self::mount_with(dev, mac_key, Some(keys))
+    }
+
+    /// Whether this volume is encrypted.
+    pub fn encrypted(&self) -> bool {
+        self.crypt.is_some()
+    }
+
+    /// Wide pointers (an encrypted volume's carry their tags).
+    pub(crate) fn wide(&self) -> bool {
+        self.crypt.is_some()
+    }
+
+    /// The pointer to `data` (a node or extent about to be written at
+    /// `block`), encrypted in place on an encrypted volume.
+    pub(crate) fn seal(&self, block: u64, level: u8, data: &mut [u8]) -> Ptr {
+        seal_with(self.crypt.as_ref(), block, level, data)
+    }
+
+    /// What identifies a block's content for deduplication and file
+    /// digests: its BLAKE3, or on an encrypted volume its synthetic tag (a
+    /// keyed digest of the plaintext; the MAC depends on where it lives).
+    fn content_id(&self, p: &Ptr) -> Digest {
+        content_id(p, self.wide())
+    }
+
+    fn mount_with(mut dev: D, mac_key: [u8; 32], keys: Option<Keys>) -> Result<Self, FsError> {
+        let sbs = Self::superblocks(&mut dev, keys.as_ref())?;
         let sb = *sbs.first().ok_or(FsError::NotFormatted)?;
         if sb.total_blocks > dev.block_count() || sb.total_blocks < 16 {
             return Err(FsError::TooSmall);
@@ -356,7 +477,8 @@ impl<D: BlockDevice> AetherionFs<D> {
             alloc: Allocator::new(sb.total_blocks),
             dedup: BTreeMap::new(),
             stale_digests: BTreeSet::new(),
-            mac_key: blake3::derive_key("aetherion-fs 2026-12 volume mac key", &mac_key),
+            mac_key,
+            crypt: keys,
             dirty: false,
             poisoned: false,
             stats: FsStats::default(),
@@ -471,7 +593,7 @@ impl<D: BlockDevice> AetherionFs<D> {
             features: self.features,
             ..self.sb
         };
-        self.dev.write_blocks(sb.slot(), &sb.encode()).map_err(FsError::Io)?;
+        self.dev.write_blocks(sb.slot(), &sb.encode(self.crypt.as_ref().map(Keys::sb))).map_err(FsError::Io)?;
         self.dev.flush().map_err(FsError::Io)?;
         self.prev = Some(self.sb);
         self.sb = sb;
@@ -1009,15 +1131,18 @@ impl<D: BlockDevice> AetherionFs<D> {
 
     fn extent_in(&mut self, root: Option<Child>, obj: u64, index: u64) -> Result<Option<Ptr>, FsError> {
         match self.tree_get(root, Key::new(obj, kind::EXTENT, index))? {
-            Some(v) => Ok(Some(Ptr::decode(&mut format::Reader::new(&v, 0))?)),
+            Some(v) => Ok(Some(Ptr::decode(&mut format::Reader::new(&v, 0), self.wide())?)),
             None => Ok(None),
         }
     }
 
     /// Store `content` as an extent: reuse an identical one if it exists.
     fn store_extent(&mut self, content: &[u8]) -> Result<Ptr, FsError> {
-        let hash = blake3::hash(content);
-        if let Some(p) = self.dedup.get(&hash) {
+        let id = match &self.crypt {
+            Some(k) => tag_id(&k.tag(content)),
+            None => blake3::hash(content),
+        };
+        if let Some(p) = self.dedup.get(&id) {
             self.stats.dedup_hits += 1;
             return Ok(*p);
         }
@@ -1025,16 +1150,16 @@ impl<D: BlockDevice> AetherionFs<D> {
         let start = self.alloc_blocks(blocks)?;
         let mut buf = alloc::vec![0u8; blocks as usize * BLOCK_SIZE];
         buf[..content.len()].copy_from_slice(content);
+        let p = self.seal(start, 0, &mut buf[..content.len()]);
         self.dev.write_blocks(start, &buf).map_err(FsError::Io)?;
-        let p = Ptr { block: start, len: content.len() as u32, level: 0, hash };
-        self.dedup.insert(hash, p);
+        self.dedup.insert(id, p);
         self.stats.extents_written += 1;
         Ok(p)
     }
 
     fn put_extent(&mut self, obj: u64, index: u64, p: &Ptr) -> Result<(), FsError> {
-        let mut v = Vec::with_capacity(48);
-        p.encode(&mut v);
+        let mut v = Vec::with_capacity(format::ptr_len(true));
+        p.encode(&mut v, self.wide());
         self.tree_insert(TreeId::Fs, Key::new(obj, kind::EXTENT, index), v).map(|_| ())
     }
 
@@ -1226,8 +1351,8 @@ impl<D: BlockDevice> AetherionFs<D> {
         let mut h = Hasher::new_derive_key(FILE_DIGEST);
         h.update(&size.to_le_bytes());
         for (k, v) in self.tree_range(root, Key::new(obj, kind::EXTENT, 0), Key::new(obj, kind::EXTENT + 1, 0))? {
-            let p = Ptr::decode(&mut format::Reader::new(&v, 0))?;
-            h.update(&k.off.to_le_bytes()).update(&p.len.to_le_bytes()).update(&p.hash.0);
+            let p = Ptr::decode(&mut format::Reader::new(&v, 0), self.wide())?;
+            h.update(&k.off.to_le_bytes()).update(&p.len.to_le_bytes()).update(&self.content_id(&p).0);
         }
         Ok(h.finalize())
     }
@@ -1317,7 +1442,10 @@ impl<D: BlockDevice> AetherionFs<D> {
 
     fn snapshot_records(&mut self) -> Result<Vec<SnapshotRecord>, FsError> {
         let (lo, hi) = snapshot_range();
-        self.tree_range(self.snap_root, lo, hi)?.into_iter().map(|(_, v)| SnapshotRecord::decode(&v)).collect()
+        self.tree_range(self.snap_root, lo, hi)?
+            .into_iter()
+            .map(|(_, v)| SnapshotRecord::decode(&v, self.wide()))
+            .collect()
     }
 
     fn find_snapshot(&mut self, name: &str) -> Result<SnapshotRecord, FsError> {
@@ -1340,7 +1468,7 @@ impl<D: BlockDevice> AetherionFs<D> {
         };
         self.change(|fs| {
             fs.next_snapshot += 1;
-            fs.tree_insert(TreeId::Snap, Key::new(0, kind::SNAPSHOT, rec.id), rec.encode())?;
+            fs.tree_insert(TreeId::Snap, Key::new(0, kind::SNAPSHOT, rec.id), rec.encode(fs.wide()))?;
             Ok(())
         })?;
         self.commit()?;
@@ -1548,7 +1676,7 @@ impl<D: BlockDevice> AetherionFs<D> {
             stack.extend(children.into_iter().map(|c| (c, snap)));
             for (k, v) in &entries {
                 if snap && k.kind == kind::SNAPSHOT {
-                    let rec = SnapshotRecord::decode(v)?;
+                    let rec = SnapshotRecord::decode(v, self.wide())?;
                     stack.extend(Child::from_ptr(rec.root).map(|c| (c, false)));
                 }
                 on_leaf(self, k, v, snap)?;
@@ -1568,11 +1696,12 @@ impl<D: BlockDevice> AetherionFs<D> {
         let mut nodes = Vec::new();
         let mut extents = Vec::new();
         let mut unreadable = 0;
+        let wide = self.wide();
         self.reach(
             |p| nodes.push(*p),
             |_, k, v, snap| {
                 if !snap && k.kind == kind::EXTENT {
-                    extents.push(Ptr::decode(&mut format::Reader::new(v, 0))?);
+                    extents.push(Ptr::decode(&mut format::Reader::new(v, 0), wide)?);
                 }
                 Ok(())
             },
@@ -1591,7 +1720,7 @@ impl<D: BlockDevice> AetherionFs<D> {
         // Bulk-built from sorted input (`collect`), the index's shape depends
         // only on its length, not on the digests' order in the tree walk: a
         // file whose content changes leaves the heap footprint unchanged.
-        self.dedup = extents.into_iter().map(|p| (p.hash, p)).collect();
+        self.dedup = extents.into_iter().map(|p| (content_id(&p, wide), p)).collect();
         self.stats.gc_runs += 1;
         Ok(GcReport { live, freed: before.saturating_sub(live), unreadable })
     }
@@ -1608,11 +1737,12 @@ impl<D: BlockDevice> AetherionFs<D> {
         let mut nodes = 0;
         let mut corrupt = Vec::new();
         let mut extents = Vec::new();
+        let wide = self.wide();
         self.reach(
             |_| nodes += 1,
             |_, k, v, snap| {
                 if !snap && k.kind == kind::EXTENT {
-                    extents.push(Ptr::decode(&mut format::Reader::new(v, 0))?);
+                    extents.push(Ptr::decode(&mut format::Reader::new(v, 0), wide)?);
                 }
                 Ok(())
             },
@@ -1696,4 +1826,29 @@ impl<D: BlockDevice> AetherionFs<D> {
     pub fn superblock(&self) -> Superblock {
         self.sb
     }
+}
+
+/// The pointer to `data` at `block` (see [`AetherionFs::seal`]).
+fn seal_with(keys: Option<&Keys>, block: u64, level: u8, data: &mut [u8]) -> Ptr {
+    let len = data.len() as u32;
+    match keys {
+        Some(k) => {
+            let tag = k.tag(data);
+            let hash = k.seal(block, level, &tag, data);
+            Ptr { block, len, level, hash, tag }
+        }
+        None => Ptr { block, len, level, hash: blake3::hash(data), tag: [0; 16] },
+    }
+}
+
+/// A synthetic tag as a content id.
+fn tag_id(tag: &[u8; 16]) -> Digest {
+    let mut d = [0; 32];
+    d[..16].copy_from_slice(tag);
+    Digest(d)
+}
+
+/// See [`AetherionFs::content_id`].
+fn content_id(p: &Ptr, wide: bool) -> Digest {
+    if wide { tag_id(&p.tag) } else { p.hash }
 }

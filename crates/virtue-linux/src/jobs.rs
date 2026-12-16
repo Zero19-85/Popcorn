@@ -192,6 +192,9 @@ pub(crate) enum HostJob {
     LogWrite { agent: AgentId, cap: CapId, file: u32, off: u64, data: Vec<u8> },
     /// `membarrier`: a full barrier on every online CPU.
     Membarrier,
+    /// Unlock the encrypted `/data` volume (`/dev/aetherion-data`) through
+    /// `agent`'s kind-14 capability `cap` (EXECUTE).
+    DataUnlock { agent: AgentId, cap: CapId, pass: crate::datadev::Passphrase },
 }
 
 /// What host work produced (`M`: shared memory).
@@ -928,6 +931,7 @@ fn run_host<H: Host>(host: &mut H, j: HostJob) -> HostResult<H::Space> {
         HostJob::LogWrite { agent, cap, file, off, data } => {
             host.log_write(agent, cap, file, off, &data).map(|()| HostVal::Unit)
         }
+        HostJob::DataUnlock { agent, cap, pass } => host.data_unlock(agent, cap, pass.bytes()).map(|()| HostVal::Unit),
         HostJob::Membarrier => {
             host.membarrier();
             Ok(HostVal::Unit)

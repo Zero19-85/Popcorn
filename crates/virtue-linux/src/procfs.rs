@@ -102,7 +102,7 @@ pub(crate) fn open<S: UserSpace, H: Host<Space = S>>(
         }
         "version" => format!("Linux version {RELEASE} (aetherion@aetherion) {VERSION}\n"),
         "mounts" => {
-            let data = if l.cfg.data.is_some() { "aetherionfs /data aetherionfs rw 0 0\n" } else { "" };
+            let data = if l.data_visible() { "aetherionfs /data aetherionfs rw 0 0\n" } else { "" };
             format!(
                 "aetherionfs / aetherionfs rw 0 0\n{data}proc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n"
             )

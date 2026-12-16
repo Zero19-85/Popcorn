@@ -111,6 +111,8 @@ fn vma_kind(c: u8) -> Result<VmaKind, Errno> {
 fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
     Some(match obj {
         Obj::Vol { path, .. } => (kind::VOL, path.as_str()),
+        // Unlocking `/data` is authorised at open: never re-created.
+        Obj::Dev(crate::vfs::Dev::Data, _) => return None,
         Obj::Dev(..) => (kind::DEV, ""),
         Obj::PipeR(_) => (kind::PIPE_R, ""),
         Obj::PipeW(_) => (kind::PIPE_W, ""),

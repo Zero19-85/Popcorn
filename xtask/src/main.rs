@@ -90,6 +90,17 @@ options:
   --data         (usb-image, run --usb) add a `SOVDATA` partition after those:
                  a fresh 32 MiB AetherionFS volume the kernel mounts as the
                  persistent /data (written in place; never formatted by it)
+  --passphrase-file F
+                 (usb-image, run --usb; with --data) encrypt the SOVDATA volume
+                 (AetherionFS format 3) under the passphrase in F (one trailing
+                 newline dropped): /data stays locked until a process unlocks
+                 it through /dev/aetherion-data. The key is random: such an
+                 image is never reproducible
+  --data-argon2 M_KIB,T
+                 (with --passphrase-file) the Argon2id cost: memory in KiB and
+                 passes (default 65536,3: 64 MiB, 3 passes, 1 lane; the kernel
+                 refuses more than 262144 KiB or 10 passes). Smaller values are
+                 for QEMU tests only
   -- <args>      (run) extra arguments passed straight to QEMU
 
 environment overrides:
@@ -120,6 +131,10 @@ struct Opts {
     logs: bool,
     /// (USB image) Add the `SOVDATA` data partition (a fresh AetherionFS).
     data: bool,
+    /// (USB image) Encrypt it under the passphrase in this file.
+    passphrase_file: Option<PathBuf>,
+    /// (USB image) Its Argon2id cost (KiB, passes) instead of the default.
+    data_argon2: Option<(u32, u32)>,
     /// (repro) Keep both build trees.
     keep: bool,
     positional: Vec<String>,
@@ -147,6 +162,23 @@ fn main() -> ExitCode {
             Some("--logs") => opts.logs = true,
             Some("--data") => opts.data = true,
             Some("--keep") => opts.keep = true,
+            Some("--passphrase-file") => match args.next() {
+                Some(p) => opts.passphrase_file = Some(PathBuf::from(p)),
+                None => {
+                    eprintln!("--passphrase-file needs a file\n\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Some("--data-argon2") => match args.next().and_then(|a| a.into_string().ok()).and_then(|a| {
+                let (m, t) = a.split_once(',')?;
+                Some((m.trim().parse().ok()?, t.trim().parse().ok()?))
+            }) {
+                Some(c) => opts.data_argon2 = Some(c),
+                None => {
+                    eprintln!("--data-argon2 needs M_KIB,T (e.g. 65536,3)\n\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
             Some("--rootfs-image") => match args.next() {
                 Some(p) => opts.rootfs_image = Some(PathBuf::from(p)),
                 None => {
@@ -610,6 +642,25 @@ fn usb_image(opts: &Opts, img: &Path) -> Result {
     usb_image_with(opts, img, &[])
 }
 
+/// The `/data` encryption `--passphrase-file` / `--data-argon2` ask for.
+fn data_lock(opts: &Opts) -> Result<Option<disk::DataLock>> {
+    let Some(f) = &opts.passphrase_file else {
+        if opts.data_argon2.is_some() {
+            return Err("--data-argon2 needs --passphrase-file".into());
+        }
+        return Ok(None);
+    };
+    if !opts.data {
+        return Err("--passphrase-file needs --data".into());
+    }
+    let mut params = cherub_fs::crypt::DEFAULT_PARAMS;
+    if let Some((m, t)) = opts.data_argon2 {
+        params.m_kib = m;
+        params.t = t;
+    }
+    disk::DataLock::from_file(f, params).map(Some)
+}
+
 /// [`usb_image`] with `extra` files on the ESP (another GPT disk GUID: the
 /// GUIDs are derived from the contents).
 fn usb_image_with(opts: &Opts, img: &Path, extra: &[(&'static str, Vec<u8>)]) -> Result {
@@ -630,7 +681,8 @@ fn usb_image_with(opts: &Opts, img: &Path, extra: &[(&'static str, Vec<u8>)]) ->
     }
     files.extend(extra.iter().cloned());
     let logs = opts.logs.then(|| usb::LogSpec::records(LOG_PART_MIB, LOG_RECORDS, LOG_RECORD_BYTES));
-    let data = opts.data.then(|| disk::make_data_volume(DATA_PART_MIB)).transpose()?;
+    let lock = data_lock(opts)?;
+    let data = opts.data.then(|| disk::make_data_volume(DATA_PART_MIB, lock.as_ref())).transpose()?;
     let bytes = usb::build_image_with(&files, USB_IMAGE_MIB, logs.as_ref(), data.as_deref())?;
     if let Some(parent) = img.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -641,7 +693,11 @@ fn usb_image_with(opts: &Opts, img: &Path, extra: &[(&'static str, Vec<u8>)]) ->
         parts += &format!(" + {} ({LOG_RECORDS} x {} KiB record files)", usb::LOG_PART_NAME, LOG_RECORD_BYTES >> 10);
     }
     if opts.data {
-        parts += &format!(" + {} ({DATA_PART_MIB} MiB AetherionFS)", usb::DATA_PART_NAME);
+        let how = match &lock {
+            Some(l) => format!(", encrypted: Argon2id {} KiB, t = {}, p = {}", l.params.m_kib, l.params.t, l.params.p),
+            None => String::new(),
+        };
+        parts += &format!(" + {} ({DATA_PART_MIB} MiB AetherionFS{how})", usb::DATA_PART_NAME);
     }
     println!("xtask: image  {} ({} MiB, {parts}, UEFI only)", img.display(), bytes.len() >> 20);
     Ok(())
@@ -1999,7 +2055,7 @@ macro_rules! usb_expect {
             "ns1 holds no AetherionFS volume (not formatting): not an Aetherion disk, left untouched (never written)",
             "rootfs.img in RAM (volatile, ",
             ", logs cap -> /dev/aetherion-logs",
-            "  data        aetherionfs mounted /data on the boot disk's SOVDATA (partition #3, 32.0 MiB): generation ",
+            "  data        SOVDATA partition #3 (32.0 MiB) holds an encrypted AetherionFS volume (Argon2id 8 MiB, t = 2, p = 1): locked until /dev/aetherion-data unlocks it",
             "selftest: boot disk found by GPT GUIDs",
             "selftest: SOVLOGS write window = 8 record files, 4096 blocks in ",
             "12 writes to the GPT, ESP, FATs and root directory refused before any command",
@@ -2009,6 +2065,12 @@ macro_rules! usb_expect {
             "all inside the window; 13 writes outside it refused",
             "selftest: SOVDATA write window = partition #3, LBA ",
             "(65536 blocks of 512 B); 8 writes beside it and to the GPT, ESP and SOVLOGS refused before any command",
+            "): /data unlock refused (errno 129)",
+            "  data        aetherionfs unlocked /data (SOVDATA partition #3): generation ",
+            "): /data unlocked",
+            "lxtest-unlock: /data absent while locked; a forked child EACCES; a wrong passphrase EKEYREJECTED (1 failure(s)), EAGAIN during the 1 s wait; unlocked after it, then EALREADY; /data/README reads back",
+            "selftest: /data tamper: a flipped ciphertext bit in /README's extent (block ",
+            "reads Corrupt; restored, it reads back",
             concat!("lxtest-data: boot ", $n, ": /data/boots counts ", $n, " on its own volume (st_dev 0x802, / 0x801)", $counted, ", ", $n, " history file(s); rename across the mount EXDEV both ways, an absolute link and /data/.. lead to the root"),
             concat!("lxtest-data: reader: /data/boots reads ", $n, "; a write open and a create are EACCES"),
             concat!("selftest: /data/boots reads ", $n, " through the volume; "),
@@ -2018,7 +2080,7 @@ macro_rules! usb_expect {
             "  cores       ",
             "  iommu       AMD-Vi default-deny on 1 unit(s)",
             "  boot        USB ",
-            "; /data SOVDATA #3 32.0 MiB",
+            "; /data SOVDATA #3 32.0 MiB (encrypted)",
             " found by GUID; writes: SOVLOGS #2 records + SOVDATA #3 only; 1 other USB disk(s) never written",
             "  tpm         no TPM 2.0 table",
             "  virt        AMD-V (SVM)",
@@ -2857,7 +2919,18 @@ fn expected_record(n: u64, size: usize) -> Vec<u8> {
 /// back (through the host's own FAT reader) what the last boot wrote, every
 /// other record is untouched, and the `/data` volume (mounted here with
 /// cherub-fs) counts `boots` in `/boots`.
-fn check_log_writes(before: &[u8], after: &[u8], boots: u64) -> std::result::Result<String, String> {
+/// The self-test stick's `/data` passphrase (the kernel's self-test gives
+/// the same to `lxtest unlock`).
+const SELFTEST_DATA_PASSPHRASE: &str = "aetherion self-test data passphrase";
+/// The self-test stick's Argon2id cost (KiB, passes): small for QEMU.
+const SELFTEST_DATA_ARGON2: (u32, u32) = (8192, 2);
+
+fn check_log_writes(
+    before: &[u8],
+    after: &[u8],
+    boots: u64,
+    passphrase: Option<&[u8]>,
+) -> std::result::Result<String, String> {
     if before.len() != after.len() {
         return Err(format!("{} bytes became {}", before.len(), after.len()));
     }
@@ -2905,16 +2978,27 @@ fn check_log_writes(before: &[u8], after: &[u8], boots: u64) -> std::result::Res
         }
     }
     let vol = &after[data.0 as usize..(data.0 + data.1) as usize];
-    let count = disk::read_volume_file(vol, "/boots").map_err(|e| format!("SOVDATA: {e}"))?;
+    let count = disk::read_volume_file(vol, "/boots", passphrase).map_err(|e| format!("SOVDATA: {e}"))?;
     if count != format!("{boots}\n").as_bytes() {
         return Err(format!("/data/boots reads {:?} after boot {boots}", String::from_utf8_lossy(&count)));
     }
-    if disk::read_volume_file(vol, "/README")? != disk::DATA_README.as_bytes() {
+    if disk::read_volume_file(vol, "/README", passphrase)? != disk::DATA_README.as_bytes() {
         return Err("/data/README changed".into());
     }
+    let mut how = "mounts";
+    if passphrase.is_some() {
+        if vol.windows(disk::DATA_README.len()).any(|w| w == disk::DATA_README.as_bytes()) {
+            return Err("/data/README in clear on the stick".into());
+        }
+        if disk::read_volume_file(vol, "/README", Some(b"not the passphrase")).is_ok() {
+            return Err("SOVDATA unlocks with a wrong passphrase".into());
+        }
+        how = "unlocks (and refuses a wrong passphrase) and mounts";
+    }
     Ok(format!(
-        "boot stick: {changed} bytes changed in RECORD00.LOG (from LBA {}), which reads \"aetherion-log v1 boot {boots}\" on the host, and {data_changed} inside SOVDATA, whose AetherionFS mounts on the host with /boots = {boots}; GPT, ESP and FAT metadata byte-identical",
-        first.map_or(0, |o| o / 512)
+        "boot stick: {changed} bytes changed in RECORD00.LOG (from LBA {}), which reads \"aetherion-log v1 boot {boots}\" on the host, and {data_changed} inside SOVDATA, whose AetherionFS {how} on the host with /boots = {boots}{}; GPT, ESP and FAT metadata byte-identical",
+        first.map_or(0, |o| o / 512),
+        if passphrase.is_some() { ", no plaintext README on the stick" } else { "" }
     ))
 }
 
@@ -3001,10 +3085,20 @@ fn selftest(opts: &Opts) -> Result {
         } else {
             None
         };
+        // The stick's `/data` is encrypted (cheaply: QEMU).
+        let passphrase_file = case
+            .logs
+            .then(|| {
+                let f = logs.join(format!("{}-passphrase.txt", case.name));
+                fs::write(&f, format!("{SELFTEST_DATA_PASSPHRASE}\n")).map(|()| f).map_err(|e| e.to_string())
+            })
+            .transpose()?;
         let case_opts = Opts {
             rootfs_image: rootfs.clone(),
             logs: case.logs,
             data: case.logs,
+            passphrase_file,
+            data_argon2: case.logs.then_some(SELFTEST_DATA_ARGON2),
             release: opts.release,
             headless: true,
             no_kvm: opts.no_kvm,
@@ -3116,7 +3210,10 @@ fn selftest(opts: &Opts) -> Result {
             && problems.is_empty()
         {
             let boots = if case.reboot_expect.is_empty() { 1 } else { 2 };
-            match fs::read(p).map_err(|e| e.to_string()).and_then(|after| check_log_writes(before, &after, boots)) {
+            match fs::read(p)
+                .map_err(|e| e.to_string())
+                .and_then(|after| check_log_writes(before, &after, boots, Some(SELFTEST_DATA_PASSPHRASE.as_bytes())))
+            {
                 Ok(note) => notes.push(note),
                 Err(e) => problems.push(format!("boot stick: {e}")),
             }
@@ -3307,7 +3404,10 @@ mod log_check_tests {
     #[test]
     fn only_record_bytes_may_change() {
         let spec = usb::LogSpec::records(LOG_PART_MIB, LOG_RECORDS, LOG_RECORD_BYTES);
-        let vol = disk::make_data_volume(4).unwrap();
+        let pass = SELFTEST_DATA_PASSPHRASE.as_bytes();
+        let lock =
+            disk::DataLock { passphrase: pass.to_vec(), params: cherub_fs::crypt::Params { m_kib: 64, t: 1, p: 1 } };
+        let vol = disk::make_data_volume(4, Some(&lock)).unwrap();
         let files = [("boot/aetherion-kernel", vec![9; 4096])];
         let before = usb::build_image_with(&files, 64, Some(&spec), Some(&vol)).unwrap();
         let (data_at, data_len) = usb::partition_range(&before, usb::DATA_PART_NAME, usb::DATA_TYPE).unwrap();
@@ -3317,7 +3417,8 @@ mod log_check_tests {
             let mut d = cherub_fs::MemDisk::new(blocks);
             use cherub_fs::BlockDevice;
             d.write_blocks(0, &img[data_at as usize..(data_at + data_len) as usize]).unwrap();
-            let mut fs = cherub_fs::AetherionFs::mount(d, [0; 32]).unwrap();
+            let vk = cherub_fs::AetherionFs::unlock(&mut d, pass, &mut || {}).unwrap();
+            let mut fs = cherub_fs::AetherionFs::mount_unlocked(d, &vk).unwrap();
             fs.write_file("/boots", format!("{n}\n").as_bytes()).unwrap();
             fs.commit().unwrap();
             let d = fs.unmount().unwrap();
@@ -3331,28 +3432,30 @@ mod log_check_tests {
         };
         let mut after = before.clone();
         write(&mut after, 2);
-        assert!(check_log_writes(&before, &after, 2).unwrap_err().contains("/boots"), "no count on /data");
+        assert!(check_log_writes(&before, &after, 2, Some(pass)).unwrap_err().contains("/boots"), "no count on /data");
         count(&mut after, 1);
-        assert!(check_log_writes(&before, &after, 2).unwrap_err().contains("/data/boots reads"));
+        assert!(check_log_writes(&before, &after, 2, Some(pass)).unwrap_err().contains("/data/boots reads"));
         count(&mut after, 2);
-        let note = check_log_writes(&before, &after, 2).unwrap();
+        let note = check_log_writes(&before, &after, 2, Some(pass)).unwrap();
         assert!(note.contains("in RECORD00.LOG") && note.contains("boot 2") && note.contains("/boots = 2"), "{note}");
-        assert!(check_log_writes(&before, &after, 1).is_err(), "boot 1's record expected");
-        assert!(check_log_writes(&before, &before, 1).is_err(), "nothing written");
+        assert!(note.contains("no plaintext README"), "{note}");
+        assert!(check_log_writes(&before, &after, 2, Some(b"wrong")).is_err(), "the wrong passphrase");
+        assert!(check_log_writes(&before, &after, 1, Some(pass)).is_err(), "boot 1's record expected");
+        assert!(check_log_writes(&before, &before, 1, Some(pass)).is_err(), "nothing written");
         // A byte anywhere else is caught: the ESP, the GPT, a FAT, another record.
         for off in [600u64, 2048 * 512 + 100, at - 1, at + len] {
             let mut bad = after.clone();
             bad[off as usize] ^= 1;
-            assert!(check_log_writes(&before, &bad, 2).is_err(), "byte {off}");
+            assert!(check_log_writes(&before, &bad, 2, Some(pass)).is_err(), "byte {off}");
         }
         let fat = usb::log_records(&before).unwrap()[0].ranges[0].0 - 1;
         let mut bad = after.clone();
         bad[fat as usize] ^= 0x80;
-        assert!(check_log_writes(&before, &bad, 2).is_err(), "byte before the data area");
+        assert!(check_log_writes(&before, &bad, 2, Some(pass)).is_err(), "byte before the data area");
         // The SOVDATA entry itself is metadata: a byte of it is caught.
         let mut bad = after.clone();
         bad[1024 + 256 + 60] ^= 1;
-        assert!(check_log_writes(&before, &bad, 2).is_err(), "SOVDATA's GPT entry");
+        assert!(check_log_writes(&before, &bad, 2, Some(pass)).is_err(), "SOVDATA's GPT entry");
         // The foreign drive names its blocks.
         let d = foreign_disk(1);
         assert!(d.starts_with(b"FOREIGN DRIVE, NOT AETHERION: LBA 0\n") && d.len() == 1 << 20);

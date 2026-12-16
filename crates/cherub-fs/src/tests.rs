@@ -1024,3 +1024,250 @@ fn symlinks_walk_like_linux_and_upgrade_the_format() {
     fs.gc().unwrap();
     fs.scrub().unwrap();
 }
+
+// ----------------------------------------------------------------------
+// Encryption at rest (format version 3)
+// ----------------------------------------------------------------------
+
+const VK: [u8; 32] = [0x5a; 32];
+const PASS: &[u8] = b"correct horse battery staple";
+/// Cheap Argon2id for tests (the cost is the header's, checked elsewhere).
+const CHEAP: crate::crypt::Params = crate::crypt::Params { m_kib: 64, t: 1, p: 1 };
+
+fn fresh_encrypted(blocks: u64) -> AetherionFs<MemDisk> {
+    let mut disk = MemDisk::new(blocks);
+    AetherionFs::format_encrypted(&mut disk, [7; 16], &VK, PASS, CHEAP, [3; 16], &mut || {}).unwrap();
+    open_encrypted(disk)
+}
+
+fn open_encrypted(mut disk: MemDisk) -> AetherionFs<MemDisk> {
+    let vk = AetherionFs::unlock(&mut disk, PASS, &mut || {}).unwrap();
+    AetherionFs::mount_unlocked(disk, &vk).unwrap()
+}
+
+/// Whether `needle` appears anywhere on the disk.
+fn on_disk(disk: &MemDisk, needle: &[u8]) -> bool {
+    (0..disk.block_count()).any(|b| disk.block(b).windows(needle.len()).any(|w| w == needle))
+}
+
+#[test]
+fn encrypted_volume_round_trips_and_shows_no_plaintext() {
+    let mut fs = fresh_encrypted(512);
+    assert!(fs.encrypted());
+    let secret = b"the treasure is under the third oak tree, forty paces north";
+    let mut big = data(11, 200 * 1024);
+    big[..secret.len()].copy_from_slice(secret);
+    fs.mkdir("/notes").unwrap();
+    fs.write_file("/notes/secret.txt", secret).unwrap();
+    fs.write_file("/notes/big.bin", &big).unwrap();
+    fs.symlink("/notes/link", "secret.txt").unwrap();
+    // Enough entries for inner nodes (wide pointers: fewer children).
+    for i in 0..300 {
+        fs.write_file(&format!("/notes/f{i}"), &data(i, 100)).unwrap();
+    }
+    let before = tree_state(&mut fs);
+    let disk = fs.unmount().unwrap();
+    assert!(!on_disk(&disk, secret), "plaintext on disk");
+    assert!(!on_disk(&disk, b"secret.txt"), "a name on disk");
+    assert!(!on_disk(&disk, &VK), "the volume key on disk");
+    // A plain mount is refused, not attempted.
+    assert_eq!(AetherionFs::mount(disk.clone(), KEY).err(), Some(FsError::Locked));
+    let mut fs = open_encrypted(disk);
+    assert_eq!(tree_state(&mut fs), before);
+    assert!(fs.tree_shape().unwrap().depth >= 2);
+    assert_eq!(fs.scrub().unwrap().corrupt, Vec::<u64>::new());
+    assert_eq!(fs.superblock().features & crate::format::FEATURE_ENCRYPTED, crate::format::FEATURE_ENCRYPTED);
+}
+
+#[test]
+fn wrong_passphrase_and_bad_lock_headers_are_refused() {
+    let mut fs = fresh_encrypted(128);
+    fs.write_file("/a", b"x").unwrap();
+    let mut disk = fs.unmount().unwrap();
+    assert_eq!(AetherionFs::unlock(&mut disk, b"wrong", &mut || {}).err(), Some(FsError::WrongKey));
+    assert_eq!(AetherionFs::unlock(&mut disk, b"", &mut || {}).err(), Some(FsError::WrongKey));
+    let long = alloc::vec![b'a'; crate::crypt::MAX_PASSPHRASE + 1];
+    assert_eq!(AetherionFs::unlock(&mut disk, &long, &mut || {}).err(), Some(FsError::LockParams));
+    // Argon2id runs: every segment calls back.
+    let mut calls = 0;
+    AetherionFs::unlock(&mut disk, PASS, &mut || calls += 1).unwrap();
+    assert!(calls >= 4);
+    // A plain volume has nothing to unlock.
+    let mut plain = MemDisk::new(64);
+    AetherionFs::format(&mut plain, [1; 16]).unwrap();
+    assert_eq!(AetherionFs::unlock(&mut plain, PASS, &mut || {}).err(), Some(FsError::NotFormatted));
+    assert!(AetherionFs::lock_headers(&mut plain).unwrap().is_empty());
+
+    // The lock header's layout: magic, m, t, p, salt, wrapped, mac.
+    let (_, lock) = AetherionFs::lock_headers(&mut disk).unwrap()[0];
+    let gen_slot = |d: &MemDisk| {
+        (0..2)
+            .map(|s| (s, crate::format::Superblock::peek_lock(&d.block(s))))
+            .filter(|x| x.1.is_some())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(gen_slot(&disk).len(), 2);
+    let lock_at = |d: &MemDisk, slot: u64| d.block(slot).windows(4).position(|w| w == b"PLK1").unwrap();
+    // A flipped bit in the wrapped key or the salt (both slots): WrongKey.
+    for field in [16usize, 4 + 12 + 16 + 3] {
+        let mut d = disk.clone();
+        for slot in 0..2 {
+            let at = lock_at(&d, slot) + field;
+            d.corrupt(slot, at, 0x01);
+        }
+        assert_eq!(AetherionFs::unlock(&mut d, PASS, &mut || {}).err(), Some(FsError::WrongKey), "field {field}");
+    }
+    // A cost over the caps is refused before any work.
+    let mut d = disk.clone();
+    for slot in 0..2 {
+        let at = lock_at(&d, slot) + 4;
+        let mut b = d.block(slot);
+        b[at..at + 4].copy_from_slice(&(crate::crypt::MAX_M_KIB + 1).to_le_bytes());
+        d.write_blocks(slot, &b).unwrap();
+    }
+    let mut calls = 0;
+    assert_eq!(AetherionFs::unlock(&mut d, PASS, &mut || calls += 1).err(), Some(FsError::LockParams));
+    assert_eq!(calls, 0);
+    assert!(lock.m_kib == CHEAP.m_kib && lock.t == CHEAP.t && lock.p == CHEAP.p);
+    // The older slot's header damaged: the newest unlocks and mounts.
+    let peek = |d: &MemDisk, s| crate::format::Superblock::peek_lock(&d.block(s)).unwrap().0;
+    let older = if peek(&disk, 0) < peek(&disk, 1) { 0 } else { 1 };
+    let mut d = disk.clone();
+    let at = lock_at(&d, older) + 40;
+    d.corrupt(older, at, 0x80);
+    let vk = AetherionFs::unlock(&mut d, PASS, &mut || {}).unwrap();
+    let mut fs = AetherionFs::mount_unlocked(d, &vk).unwrap();
+    assert_eq!(fs.read_file("/a").unwrap(), b"x");
+}
+
+#[test]
+fn encrypted_tampering_is_detected() {
+    let mut fs = fresh_encrypted(256);
+    let content = data(5, 70 * 1024);
+    let obj = fs.write_file("/f", &content).unwrap();
+    fs.commit().unwrap();
+    let (block, _) = fs.locate(obj, 0).unwrap().unwrap();
+    let root = fs.superblock().fs_root.block;
+    let disk = fs.unmount().unwrap();
+
+    // A ciphertext bit of an extent: the read fails, nothing else does.
+    let mut d = disk.clone();
+    d.corrupt(block, 100, 0x04);
+    let mut fs = open_encrypted(d);
+    assert_eq!(fs.read_file("/f").err(), Some(FsError::Corrupt { block }));
+    assert!(fs.stats().corrupt_detected >= 1);
+
+    // A bit of the root node: nothing under it reads.
+    let mut d = disk.clone();
+    d.corrupt(root, 7, 0x01);
+    let vk = AetherionFs::unlock(&mut d, PASS, &mut || {}).unwrap();
+    let mut fs = AetherionFs::mount_unlocked(d, &vk).unwrap();
+    assert!(fs.read_file("/f").is_err());
+
+    // An extent copied to another file's place (a valid ciphertext at the
+    // wrong block) fails its MAC, which binds the block number.
+    let mut fs = open_encrypted(disk.clone());
+    let other = fs.write_file("/g", &data(6, 70 * 1024)).unwrap();
+    fs.commit().unwrap();
+    let (gb, _) = fs.locate(other, 0).unwrap().unwrap();
+    let mut d = fs.unmount().unwrap();
+    for i in 0..16 {
+        let b = d.block(block + i);
+        d.write_blocks(gb + i, &b).unwrap();
+    }
+    let mut fs = open_encrypted(d);
+    assert_eq!(fs.read_file("/f").unwrap(), content);
+    assert_eq!(fs.read_file("/g").err(), Some(FsError::Corrupt { block: gb }));
+
+    // Both superblocks' MACs: nothing mounts; one: the other slot does.
+    let vk = AetherionFs::unlock(&mut disk.clone(), PASS, &mut || {}).unwrap();
+    let mut d = disk.clone();
+    d.corrupt(0, 30, 0x01);
+    d.corrupt(1, 30, 0x01);
+    assert!(AetherionFs::mount_unlocked(d, &vk).is_err());
+    let newest = disk.clone();
+    let slot = crate::format::Superblock::peek_lock(&newest.block(0))
+        .unwrap()
+        .0
+        .max(crate::format::Superblock::peek_lock(&newest.block(1)).unwrap().0)
+        % 2;
+    let mut d = disk.clone();
+    d.corrupt(slot, 30, 0x01);
+    let mut fs = AetherionFs::mount_unlocked(d, &vk).unwrap();
+    assert!(fs.info().generation < AetherionFs::mount_unlocked(disk.clone(), &vk).unwrap().info().generation);
+    let _ = fs.readdir("/").unwrap();
+
+    // A plain superblock written over a slot (a downgrade) is never
+    // mounted by the unlocked mount, and the plain mount says Locked.
+    let mut plain = MemDisk::new(256);
+    AetherionFs::format(&mut plain, [7; 16]).unwrap();
+    let mut d = disk.clone();
+    let other = 1 - slot;
+    d.write_blocks(other, &plain.block(other)).unwrap();
+    assert_eq!(AetherionFs::mount(d.clone(), KEY).err(), Some(FsError::Locked));
+    let fs = AetherionFs::mount_unlocked(d, &vk).unwrap();
+    assert!(fs.superblock().encrypted());
+
+    // A different key (another volume's) mounts nothing.
+    let wrong = crate::crypt::Key32::new([1; 32]);
+    assert_eq!(AetherionFs::mount_unlocked(disk, &wrong).err(), Some(FsError::NotFormatted));
+}
+
+#[test]
+fn encrypted_dedup_snapshots_gc_and_xattrs() {
+    let mut fs = fresh_encrypted(1024);
+    let content = data(9, 3 * 64 * 1024);
+    fs.write_file("/a", &content).unwrap();
+    let hits = fs.stats().dedup_hits;
+    fs.write_file("/b", &content).unwrap();
+    assert_eq!(fs.stats().dedup_hits, hits + 3, "identical extents shared");
+    fs.commit().unwrap();
+    let da = fs.stat("/a").unwrap();
+    let db = fs.stat("/b").unwrap();
+    assert_eq!(da.digest, db.digest, "file digests from content ids");
+    let obj = fs.lookup("/a").unwrap();
+    fs.set_xattr(obj, "user.tag", b"v").unwrap();
+    fs.snapshot("s1").unwrap();
+    fs.write_file("/a", b"changed").unwrap();
+    fs.unlink("/b").unwrap();
+    fs.commit().unwrap();
+    assert_eq!(fs.read_snapshot_file("s1", "/a").unwrap(), content);
+    let before = fs.tree_digest(Some("s1"), "/").unwrap();
+    fs.rollback("s1").unwrap();
+    assert_eq!(fs.tree_digest(None, "/").unwrap(), before);
+    assert_eq!(fs.read_file("/b").unwrap(), content);
+    fs.delete_snapshot("s1").unwrap();
+    fs.commit().unwrap();
+    fs.gc().unwrap();
+    // The attribute verifies after a remount with the unlocked key (no
+    // machine key involved: the stick works anywhere).
+    let mut fs = open_encrypted(fs.unmount().unwrap());
+    let obj = fs.lookup("/a").unwrap();
+    assert_eq!(fs.get_xattr(obj, "user.tag").unwrap().value, b"v");
+    // Rewriting the same content after a gc still deduplicates.
+    let hits = fs.stats().dedup_hits;
+    fs.write_file("/c", &content).unwrap();
+    assert_eq!(fs.stats().dedup_hits, hits + 3);
+    assert_eq!(fs.scrub().unwrap().corrupt, Vec::<u64>::new());
+}
+
+#[test]
+fn equal_plaintexts_differ_across_volumes() {
+    // The tag key is the volume's: the same block on two volumes gives
+    // two ciphertexts (no cross-volume dedup oracle).
+    let mut a = MemDisk::new(128);
+    let mut b = MemDisk::new(128);
+    AetherionFs::format_encrypted(&mut a, [7; 16], &VK, PASS, CHEAP, [3; 16], &mut || {}).unwrap();
+    AetherionFs::format_encrypted(&mut b, [7; 16], &[0x5b; 32], PASS, CHEAP, [3; 16], &mut || {}).unwrap();
+    let blk = data(1, 4096);
+    let mut fa = open_encrypted(a);
+    let mut fb = open_encrypted(b);
+    let oa = fa.write_file("/x", &blk).unwrap();
+    let ob = fb.write_file("/x", &blk).unwrap();
+    fa.commit().unwrap();
+    fb.commit().unwrap();
+    let (ba, _) = fa.locate(oa, 0).unwrap().unwrap();
+    let (bb, _) = fb.locate(ob, 0).unwrap().unwrap();
+    assert_ne!(fa.device().block(ba), fb.device().block(bb));
+    assert_ne!(fa.device().block(ba), blk);
+}

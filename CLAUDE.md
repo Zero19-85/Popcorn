@@ -455,6 +455,19 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   for one volume operation (`data::with`: `DATA`, then `USB`, then the registry), so no sleeping
   lock is ever taken under the registry spinlock (xHCI waits spin on the TSC clock with interrupts
   off, as NVMe root I/O does under the registry). Power transitions commit the root, then `/data`.
+  **Encrypted `/data` (#27c-2):** a partition whose superblock slots carry a format-3 lock header
+  (`AetherionFs::lock_headers`) is served **locked** (`data::locked()`, logged `holds an encrypted
+  AetherionFS volume (Argon2id M MiB, t = T, p = P): locked until /dev/aetherion-data unlocks it`):
+  the kind-14 capability is minted as for a plain volume, but `data::with` has no volume (the
+  personality's `/data` paths answer `ENOENT`). `data::unlock(passphrase)` (the personality's
+  `/dev/aetherion-data` job, `LINUX` dropped) holds `DATA` (one attempt at a time), reads the lock
+  headers with the `USB` guard lent, **gives `USB` back** for Argon2id (input keeps flowing; between
+  its segments the thread blocks for a tick, so the CPU takes interrupts and shootdowns), unwraps
+  the volume key (`cherub_fs::crypt::unwrap`, caps m <= 256 MiB, t <= 10, p <= 8), then lends `USB`
+  again for `mount_unlocked`. A wrong passphrase doubles the wait before the next attempt (1 s ..
+  256 s, `data::status()`: state, failures, retry ms; lock-free). The attribute key of an encrypted
+  volume is its own (not the machine key's), so the stick works on any machine. Never unlocked by the
+  kernel itself, never formatted, never re-keyed.
 - `gpu::init` (after storage) attaches the first modern VirtIO-GPU (1AF4:1050) behind the IOMMU
   (`seraph_gpu::hw::attach`: refused without an enforcing IOMMU or without
   `VIRTIO_F_ACCESS_PLATFORM`, fresh domain *before* bus mastering, controlq completion on an MSI-X
@@ -603,7 +616,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     (`LINUX`, nothing else held) and echoes. `DATA` (the `/data` volume) is taken only by personality
     jobs, deferred work and power transitions (`LINUX` dropped), never with `STORAGE` or any other
     sleeping mutex but `USB`, which it takes *after* itself (`DATA` before `USB` before the
-    registry); nothing takes `DATA` while holding `USB`. `net-keeper` takes `LINUX` (Ring-3 lane wake-ups) only with
+    registry); nothing takes `DATA` while holding `USB`; an unlock holds `DATA` across Argon2id
+    with `USB` *not* held (taken only around the header reads and the mount). `net-keeper` takes `LINUX` (Ring-3 lane wake-ups) only with
     `NET` dropped; `net.rs`'s `USER_CLAIMS` spinlock is a leaf.
   - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` / `ADAPT` / `HV` / `NET` before the registry, `BUS`, `RINGS` and
     `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
@@ -656,11 +670,13 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `snap-keeper`, `adapt-keeper`, `hv-keeper`, `net-keeper`, `usb-keeper`) or a role name
   (`kv-governor`, `accel`). A Ring-3 network program is a "user-space network service".
 - Ring-3 interfaces of our own carry the project name: `/dev/aetherion-bus`, `/dev/aetherion-net`,
-  `/dev/aetherion-attest`, `/dev/aetherion-logs`, `/dev/aetherion-inet`, `PR_AETHERION_CAPS`, `docs/abi/aetherion-*.md`. Standard Linux
+  `/dev/aetherion-attest`, `/dev/aetherion-logs`, `/dev/aetherion-inet`, `/dev/aetherion-data`,
+  `PR_AETHERION_CAPS`, `docs/abi/aetherion-*.md`. Standard Linux
   interfaces (`/dev/dri`, `/dev/ntsync`, `/dev/input`, `/proc`, `/sys`, `/sbin/init`, syscall
   numbers) keep their Linux names.
 - Format identifiers follow the same names and are part of the on-disk / wire / crypto format:
-  the AetherionFS superblock magic `AETHERFS` and `aetherion-fs 2026-12 ...` contexts, signing
+  the AetherionFS superblock magic `AETHERFS` and `aetherion-fs 2026-12 ...` contexts (format 3:
+  the lock header magic `PLK1`, the Argon2id associated data and the key / wrap / MAC labels), signing
   contexts `ophanim-attest/quote/v1`, `ophanim-attest/hid/v1`, `virtue-adapt/bundle/v1`, the
   `aetherion ...` / `<crate> ...` key-derivation and DRBG labels, the PCR 8 event name and PCR 10
   statements, the Wasm host-import module `aetherion`, the hypervisor CPUID signature
@@ -779,7 +795,14 @@ crates/cherub-fs        safe AetherionFS: pure-Rust BLAKE3 (hash/keyed/derive_ke
                         bytes, so old images read "unset"; not in the content digests); wall-clock
                         mtimes (`set_clock`, `set_mtime`; `FEATURE_MTIME`: an inode carries a trailing
                         `u64 mtime` only when it is non-zero, and a superblock with features is format
-                        version 2, which v4.1 readers refuse; not in the content digests); service.rs =
+                        version 2, which v4.1 readers refuse; not in the content digests); crypt.rs =
+                        encryption at rest (`FEATURE_ENCRYPTED`, format version 3: a random volume key
+                        wrapped in a `PLK1` lock header in every superblock (Argon2id KEK, ChaCha20 wrap,
+                        keyed-BLAKE3 MAC over cost/salt/UUID), per-block ChaCha20 under a synthetic nonce
+                        (tag = keyed BLAKE3 of the plaintext), 64-byte wide pointers carrying tag + keyed
+                        BLAKE3 MAC of (block, len, level, tag, ciphertext) checked before decrypting,
+                        MAC'd superblocks, dedup + file digests by tag (per volume), `format_encrypted` /
+                        `lock_headers` / `unlock` / `mount_unlocked`; `mount` answers `Locked`); service.rs =
                         Object::Volume/Object::File capabilities + file.* intents, directory-scoped
                         `Object::VolumeDir` checked by object (`AetherionFs::beneath`, `Volume::check`);
                         MemDisk with write cache +
@@ -820,7 +843,9 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         bus.rs (/dev/aetherion-bus: record wire format, BusJob/BusHost = the kernel
                         side, BusState = descriptors, served intents, calls), caps.rs (PR_AETHERION_CAPS:
                         LIST/RESTRICT/child scopes), dirsnap.rs ('P' directory-snapshot ioctls),
-                        power.rs (reboot), logs.rs (/dev/aetherion-logs: the boot stick's record files,
+                        power.rs (reboot), datadev.rs (/dev/aetherion-data: status read, UNLOCK write
+                        as a job, `Passphrase` wiped on drop, kind-14 EXECUTE, `data_locked`), logs.rs
+                        (/dev/aetherion-logs: the boot stick's record files,
                         in place only, Object::Logs-gated jobs), tests_data.rs (`/data`: routing,
                         EXDEV, DATA_OBJ, kind 14, Landlock), sysfs.rs (/sys hardware inventory + /proc/cpuinfo: Inventory,
                         CPUID decoding with Ring-3-unusable flags masked); Linux<S>::syscall is the
@@ -844,7 +869,11 @@ crates/cherub-crypto    safe no_std crypto, zero dependencies (host-tested, Open
                         (FIPS 204: keygen/sign/verify, contexts, hedged signing), EntropyPool (RDRAND/jitter/
                         TPM, SHAKE256) + Drbg (ratcheting), ct_eq/ct_select; secret.rs = `Wipe` + `Secret<T>`
                         (zero-on-drop wrapper, `Key32`; Keccak state, Drbg key, ML-KEM decapsulation and
-                        ML-DSA secret keys and their intermediates wiped on drop)
+                        ML-DSA secret keys and their intermediates wiped on drop); chacha20.rs (RFC 8439
+                        block function + keystream XOR), blake2b.rs (RFC 7693, keyed, 1..=64-byte digests),
+                        argon2.rs (Argon2id v0x13, RFC 9106: H', BlaMka, data-independent first half pass,
+                        fallible memory (`Error::Memory`, never a panic), a `between` callback after every
+                        segment, memory + intermediates wiped), all integer-only (no SSE: kernel-usable)
 crates/ophanim-attest   safe attestation (host-tested): pcr.rs = software PCR bank (SHA-256, PCRs 8-11) +
                         measurement log (IMA-style templates, PCL1 encoding, replay); quote.rs = PCQ1 quotes
                         (nonce, boot id, AK fingerprint, PCRs + digest, log length/digest, SecurityState, TSC,
@@ -995,7 +1024,7 @@ crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock
                         sleeping mutex: xHCI attach, usb-keeper thread, HID_QUEUE for attest's UsbHid source,
                         console echo / live key test; selftests usbtest.rs, hubtest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, setsid, family, suite, cputime, drm, game, enclave, intruder,
-                        desktop, hub, sysinfo, logs, data, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
+                        desktop, hub, sysinfo, logs, data, unlock, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
                         workspace's ophanim-attest (no `service`) + cherub-crypto by path for `lxtest
@@ -1047,7 +1076,8 @@ xtask                   host build runner (std + workspace cherub-fs, cherub-cry
                         periodic blob, target/user-big) for x86_64-unknown-linux-musl, user/musl-dyn as a
                         dynamic PIE against the host's musl libc.so (target/user-dyn; `musl_libc`: MUSL_LIB or
                         the distribution's path, shipped as /lib/ld-musl-x86_64.so.1), and writes
-                        AetherionFS images; dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust,
+                        AetherionFS images (the `SOVDATA` volume plain or encrypted: `DataLock`, volume key
+                        and salt from /dev/urandom); dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust,
                         optionally with the `SOVLOGS` log partition (preallocated record files), and reads
                         its records back (`log_records`) (host-tested, including an independent FAT reader);
                         frame_refs.rs = the seraph-frame reference allowlist + its unsafe-block scanner
@@ -1083,6 +1113,10 @@ cargo xtask usb-image [PATH]   # target/aetherion/aetherion-usb.img: raw 64 MiB 
                                # each, zeroed): Ring 3 writes them in place via /dev/aetherion-logs.
                                # --data (also `run --usb`): add a 32 MiB `SOVDATA` partition after them
                                # (Aetherion data type, a fresh AetherionFS holding /README): mounted as /data.
+                               # --passphrase-file F (with --data): encrypt it (format 3, random key and
+                               # salt: never reproducible) under F's passphrase; /data stays locked until
+                               # /dev/aetherion-data unlocks it. --data-argon2 M_KIB,T: the Argon2id cost
+                               # (default 65536,3 = 64 MiB, 3 passes, 1 lane; smaller only for QEMU tests).
 cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--no-x2apic] [--smp 4] [--usb] [-- <qemu args>]
                                # QEMU q35 + OVMF pflash, serial on stdio (--usb: boot the USB image
                                # from a usb-storage stick on qemu-xhci instead of the ISO; --no-x2apic:
@@ -1139,6 +1173,12 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # SOVDATA planning (type, name, alignment, size, overlaps), /data in the
                                # personality (a second volume: routing, st_dev, EXDEV, links across the mount,
                                # objects never mixed, kind 14 attenuation, Landlock scopes into /data),
+                               # ChaCha20/BLAKE2b/Argon2id RFC + OpenSSL vectors, encrypted AetherionFS
+                               # (no plaintext on disk, wrong passphrase, lock header / superblock / node /
+                               # extent / misplaced-block tampering, downgrade slot refused, dedup + snapshots
+                               # + gc + xattrs, per-volume tags), /dev/aetherion-data (locked /data absent,
+                               # status, malformed commands, EKEYREJECTED + EAGAIN backoff, forked child
+                               # EACCES, unlock, EALREADY, plain volume ENODEV),
                                # xHCI driver vs. a simulated controller + IOMMU model (handoff incl. forced,
                                # enumeration of keyboard/mouse/hub/combo/storage, EP0 size fix-up, stall
                                # recovery, ring wraps, hot plug, rogue DMA, wedged controller, shutdown; USB2
@@ -1329,13 +1369,18 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # write window is checked against the GPT and the log volume's own boot
                                # sector, 12 writes to the MBR/GPT/ESP/FATs/root directory are refused before
                                # any command, `lxtest logs` writes boot N's record from Ring 3 (`ro`: EACCES);
-                               # both sticks also carry `SOVDATA` (--data): the boot stick's is mounted as
-                               # /data, its window = the partition (GPT-checked), 8 writes beside it and to the
-                               # GPT/ESP/SOVLOGS refused, `lxtest data` counts boot N in /data/boots (st_dev
-                               # 0x802, EXDEV both ways, links out of /data; `ro`: EACCES);
-                               # booted twice: boot 2 finds boot 1's record and count; afterwards every changed
-                               # byte of the boot stick lies in RECORD00.LOG, which the host's FAT reader reads
-                               # as boot 2, or in SOVDATA, whose AetherionFS the host mounts (/boots = 2), and
+                               # both sticks also carry an *encrypted* `SOVDATA` (--data --passphrase-file,
+                               # Argon2id 8 MiB t = 2): the boot stick's is locked at boot, its window = the
+                               # partition (GPT-checked), 8 writes beside it and to the GPT/ESP/SOVLOGS
+                               # refused; `lxtest unlock` sees no /data, a forked child EACCES on
+                               # /dev/aetherion-data, a wrong passphrase EKEYREJECTED then EAGAIN, unlocks
+                               # after the wait (then EALREADY); a flipped ciphertext bit of /README's extent
+                               # on the stick reads Corrupt, restored it reads; `lxtest data` counts boot N in
+                               # /data/boots (st_dev 0x802, EXDEV both ways, links out of /data; `ro`: EACCES);
+                               # booted twice (unlocked again): boot 2 finds boot 1's record and count;
+                               # afterwards every changed byte of the boot stick lies in RECORD00.LOG, which
+                               # the host's FAT reader reads as boot 2, or in SOVDATA, which the host unlocks
+                               # (a wrong passphrase refused) and mounts (/boots = 2, no plaintext README), and
                                # the decoy stick + NVMe drive are byte-identical; hardware inventory lines checked)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
@@ -1921,6 +1966,23 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `Config::data`), and `RESTRICT(14)` narrows only those. **Deviation:** a Win32 file handle on
   `/data` derives from the process's root volume capability (opening it is still gated by kind 14).
   Without a data partition no kind-14 capability exists and `/data` is whatever the root holds there.
+- **`/dev/aetherion-data`** (`linux-abi/datadev.rs`, misc 10:245, issue #27c-2; the complete Ring-3
+  ABI and the format-3 key layout are `docs/abi/aetherion-data.md`, self-contained: keep it in step
+  with every change): unlocks an encrypted `/data`. While locked (`Linux::set_data_locked`, from
+  `data::locked()`) `cfg.data` and the kind-14 capabilities exist but `/data` paths answer `ENOENT`
+  (the host has no volume to run on), `ls /` and `/proc/mounts` leave it out (`data_visible`).
+  Opening needs **EXECUTE on the process's kind-14 capability**, which only kernel-started writers
+  hold: `child_limits` strips EXECUTE from kind 14 for every forked child (so children also cannot
+  snapshot `/data` directories). `read` (>= 16 bytes) = state (0 none, 1 locked, 2 unlocked, 3 plain),
+  failures, retry ms (`Host::data_status`, lock-free). `write` = one command `u32 1, u32 n,
+  passphrase` (1..=1024 bytes, exact length, else `EINVAL`), capability re-checked, then quick
+  `EAGAIN` / `EALREADY` / `ENODEV` (skipped on the replay that serves the job, whose attempt changed
+  the status), then `HostJob::DataUnlock` (`Host::data_unlock`, `LINUX` dropped): `EKEYREJECTED`,
+  `EAGAIN`, `ENOMEM`, `EINVAL` (lock header over the caps), `EIO` (does not mount). The passphrase is a
+  `datadev::Passphrase` (wiped on drop, redacted `Debug`, constant-time `Eq`) in the job, and the
+  gathered write buffer is wiped. Every attempt past the capability check is audited
+  (`DataUnlocked` / `DataUnlockDenied`) in the caller's and the personality's chains. Success sets
+  `data_locked = false` after the job (the call's last).
 - **`reboot`** (`linux-abi/power.rs`): magic checked first (`EINVAL`), then EXECUTE on the
   process's `Object::Power` (`EPERM`, logged); RESTART/HALT/POWER_OFF run as a job: the kernel
   commits the volume (a failed commit refuses with `EIO`), then `frame::power` (soft-off with the

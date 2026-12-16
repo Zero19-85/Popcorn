@@ -254,3 +254,117 @@ fn landlock_scopes_reach_into_data() {
     w.pump();
     w.assert_no_leaks();
 }
+
+const PASS: &[u8] = b"open sesame, data";
+
+impl World {
+    /// Serve an *encrypted* `/data` volume holding `/keep`, still locked
+    /// (as the kernel does when the partition is format version 3).
+    fn mount_data_locked(&mut self) {
+        let mut disk = MemDisk::new(1024);
+        let cheap = cherub_fs::crypt::Params { m_kib: 64, t: 1, p: 1 };
+        AetherionFs::format_encrypted(&mut disk, [2; 16], &[0x77; 32], PASS, cheap, [5; 16], &mut || {}).unwrap();
+        let vk = AetherionFs::unlock(&mut disk, PASS, &mut || {}).unwrap();
+        let mut fs = AetherionFs::mount_unlocked(disk, &vk).unwrap();
+        fs.write_file("/keep", b"kept encrypted\n").unwrap();
+        let disk = fs.unmount().unwrap();
+        let cap = self.h.reg.grant_original(self.me, ophanim_agent::Object::Volume(2), Rights::ALL).unwrap();
+        self.h.data_locked = Some(disk);
+        self.l.cfg.data = Some(cap);
+        self.l.set_data_locked(true);
+        self.caps0 += 1;
+    }
+
+    /// `/dev/aetherion-data`'s status: (state, failures, wait in ms).
+    fn dd_status(&mut self, pid: Id, fd: i64) -> (u32, u32, u64) {
+        let buf = self.scratch(pid, 64);
+        assert_eq!(self.call(pid, nr::READ, &[fd as u64, buf, 64]), 16);
+        let b = self.peek(pid, buf, 16);
+        (g32(&b, 0), g32(&b, 4), g64(&b, 8))
+    }
+
+    /// An unlock command with `pass`.
+    fn dd_unlock(&mut self, pid: Id, fd: i64, pass: &[u8]) -> i64 {
+        let mut cmd = crate::datadev::CMD_UNLOCK.to_le_bytes().to_vec();
+        cmd.extend_from_slice(&(pass.len() as u32).to_le_bytes());
+        cmd.extend_from_slice(pass);
+        self.write_str(pid, fd, &cmd)
+    }
+}
+
+#[test]
+fn an_encrypted_data_volume_is_unlocked_through_its_device() {
+    use crate::datadev::state;
+    let mut w = world();
+    w.mount_data_locked();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    // Locked: `/data` is not there.
+    assert!(!w.ls(pid, "/").iter().any(|n| n == "data"));
+    assert_eq!(w.dt_stat(pid, "/data/keep"), Err(-ENOENT));
+    assert_eq!(w.open(pid, "/data/keep", 0), -ENOENT);
+    assert!(!w.slurp(pid, "/proc/mounts").windows(5).any(|x| x == b"/data"));
+    // A reader may not open the device; a writer may.
+    let reader = w.start("/bin/prog", &["prog"], Rights::READ);
+    assert_eq!(w.open(reader, "/dev/aetherion-data", 2), -EACCES);
+    w.exit(reader, 0);
+    let fd = w.open(pid, "/dev/aetherion-data", 2);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(w.dd_status(pid, fd), (state::LOCKED, 0, 0));
+    let short = w.scratch(pid, 64);
+    assert_eq!(w.call(pid, nr::READ, &[fd as u64, short, 15]), -EINVAL);
+    // Malformed commands.
+    assert_eq!(w.write_str(pid, fd, b"\x01\0\0\0"), -EINVAL);
+    assert_eq!(w.write_str(pid, fd, b"\x02\0\0\0\x01\0\0\0x"), -EINVAL);
+    assert_eq!(w.write_str(pid, fd, b"\x01\0\0\0\x02\0\0\0x"), -EINVAL);
+    assert_eq!(w.write_str(pid, fd, b"\x01\0\0\0\0\0\0\0"), -EINVAL);
+    assert_eq!(w.dd_unlock(pid, fd, &[b'a'; crate::datadev::MAX_PASSPHRASE + 1]), -EINVAL);
+    // A wrong passphrase: refused, counted, and the next attempt waits.
+    assert_eq!(w.dd_unlock(pid, fd, b"open sesame, date"), -EKEYREJECTED);
+    assert_eq!(w.dd_status(pid, fd), (state::LOCKED, 1, 1000));
+    assert_eq!(w.dd_unlock(pid, fd, PASS), -EAGAIN);
+    assert_eq!(w.dt_stat(pid, "/data/keep"), Err(-ENOENT));
+    w.h.data_backoff = false;
+    // A forked child cannot unlock (its `/data` capability lacks EXECUTE),
+    // nor can it snapshot `/data` directories; it still reads and writes.
+    let child = w.call(pid, nr::FORK, &[]) as Id;
+    assert!(w.dt_list(child).iter().any(|&(k, r)| k == kind::DATA_VOLUME && r & 7 == 3));
+    assert_eq!(w.open(child, "/dev/aetherion-data", 2), -EACCES);
+    assert_eq!(w.dd_unlock(child, fd, PASS), -EACCES);
+    // The right one: `/data` appears for every process.
+    let cmd_len = 8 + PASS.len() as i64;
+    assert_eq!(w.dd_unlock(pid, fd, PASS), cmd_len);
+    assert_eq!(w.dd_status(pid, fd), (state::UNLOCKED, 0, 0));
+    assert_eq!(w.dd_unlock(pid, fd, PASS), -EALREADY);
+    assert_eq!(w.slurp(pid, "/data/keep"), b"kept encrypted\n");
+    assert_eq!(w.slurp(child, "/data/keep"), b"kept encrypted\n");
+    assert_eq!(w.dt_put(child, "/data/new", b"written by a child"), 0);
+    assert_eq!(w.slurp(pid, "/data/new"), b"written by a child");
+    assert_eq!(w.ls(pid, "/").iter().filter(|n| *n == "data").count(), 1);
+    assert_eq!(w.call(pid, nr::CLOSE, &[fd as u64]), 0);
+    w.exit(child, 0);
+    w.exit(pid, 0);
+    w.pump();
+    w.assert_no_leaks();
+}
+
+#[test]
+fn the_data_device_without_an_encrypted_volume() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    assert_eq!(w.open(pid, "/dev/aetherion-data", 2), -ENODEV);
+    w.exit(pid, 0);
+    w.pump();
+    // A plain `/data`: the device opens, reports it, and has nothing to unlock.
+    let mut w = world();
+    w.mount_data();
+    w.h.data_failures = u32::MAX;
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let fd = w.open(pid, "/dev/aetherion-data", 2);
+    assert!(fd >= 0);
+    assert_eq!(w.dd_status(pid, fd).0, crate::datadev::state::PLAIN);
+    assert_eq!(w.dd_unlock(pid, fd, PASS), -ENODEV);
+    assert_eq!(w.call(pid, nr::CLOSE, &[fd as u64]), 0);
+    w.exit(pid, 0);
+    w.pump();
+    w.assert_no_leaks();
+}

@@ -252,24 +252,91 @@ pub const DATA_README: &str = "Aetherion /data: the persistent volume of this st
 
 /// A fresh `mib`-MiB AetherionFS volume for the `SOVDATA` partition
 /// (`--data`): only `/README`. Deterministic (fixed UUID, no clock).
-pub fn make_data_volume(mib: u64) -> Result<Vec<u8>> {
+pub fn make_data_volume(mib: u64, lock: Option<&DataLock>) -> Result<Vec<u8>> {
     let blocks = (mib << 20) / BLOCK_SIZE as u64;
     let mut disk = cherub_fs::MemDisk::new(blocks);
     let uuid: [u8; 16] = *cherub_fs::blake3::hash(b"aetherion data volume").as_bytes().first_chunk().unwrap();
-    AetherionFs::format(&mut disk, uuid).map_err(|e| format!("format: {e:?}"))?;
-    let mut fs = AetherionFs::mount(disk, [0; 32]).map_err(|e| format!("mount: {e:?}"))?;
+    let mut fs = match lock {
+        None => {
+            AetherionFs::format(&mut disk, uuid).map_err(|e| format!("format: {e:?}"))?;
+            AetherionFs::mount(disk, [0; 32]).map_err(|e| format!("mount: {e:?}"))?
+        }
+        Some(l) => {
+            // The volume key and the salt are random: an encrypted image is
+            // never reproducible (and must not be).
+            let mut secret = [0u8; 48];
+            fs::File::open("/dev/urandom")
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut secret))
+                .map_err(|e| format!("/dev/urandom: {e}"))?;
+            let vk: [u8; 32] = *secret.first_chunk().unwrap();
+            let salt: [u8; 16] = *secret.last_chunk().unwrap();
+            secret.fill(0);
+            AetherionFs::format_encrypted(&mut disk, uuid, &vk, &l.passphrase, l.params, salt, &mut || {})
+                .map_err(|e| format!("format (encrypted): {e:?}"))?;
+            let vk = cherub_fs::crypt::Key32::new(vk);
+            AetherionFs::mount_unlocked(disk, &vk).map_err(|e| format!("mount: {e:?}"))?
+        }
+    };
     fs.write_file("/README", DATA_README.as_bytes()).map_err(|e| format!("/README: {e:?}"))?;
     fs.commit().map_err(|e| format!("commit: {e:?}"))?;
     let disk = fs.unmount().map_err(|e| format!("unmount: {e:?}"))?;
     Ok((0..blocks).flat_map(|b| disk.block(b)).collect())
 }
 
-/// Read `path` from an AetherionFS volume image (the self-test's host side).
-pub fn read_volume_file(img: &[u8], path: &str) -> Result<Vec<u8>> {
+/// How `usb-image --data` encrypts the `/data` volume: the passphrase (from
+/// `--passphrase-file`, one trailing newline dropped) and the Argon2id cost.
+#[derive(Clone)]
+pub struct DataLock {
+    pub passphrase: Vec<u8>,
+    pub params: cherub_fs::crypt::Params,
+}
+
+impl std::fmt::Debug for DataLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DataLock({} bytes, {:?})", self.passphrase.len(), self.params)
+    }
+}
+
+impl DataLock {
+    /// Read the passphrase from `path`; `params` is the cost (the default
+    /// unless overridden for QEMU).
+    pub fn from_file(path: &Path, params: cherub_fs::crypt::Params) -> Result<Self> {
+        let mut passphrase = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if passphrase.last() == Some(&b'\n') {
+            passphrase.pop();
+            if passphrase.last() == Some(&b'\r') {
+                passphrase.pop();
+            }
+        }
+        if passphrase.is_empty() || passphrase.len() > cherub_fs::crypt::MAX_PASSPHRASE {
+            return Err(format!(
+                "{}: a passphrase of 1..={} bytes, not {}",
+                path.display(),
+                cherub_fs::crypt::MAX_PASSPHRASE,
+                passphrase.len()
+            ));
+        }
+        let p = params;
+        if p.m_kib > cherub_fs::crypt::MAX_M_KIB || p.t > cherub_fs::crypt::MAX_T || p.p > cherub_fs::crypt::MAX_P {
+            return Err(format!("Argon2id {p:?} is beyond what the kernel accepts"));
+        }
+        Ok(Self { passphrase, params })
+    }
+}
+
+/// Read `path` from an AetherionFS volume image (the self-test's host side),
+/// unlocking it with `passphrase` if it is encrypted.
+pub fn read_volume_file(img: &[u8], path: &str, passphrase: Option<&[u8]>) -> Result<Vec<u8>> {
     let blocks = img.len() as u64 / BLOCK_SIZE as u64;
     let mut disk = cherub_fs::MemDisk::new(blocks);
     disk.write_blocks(0, &img[..(blocks as usize) * BLOCK_SIZE]).map_err(|e| format!("{e:?}"))?;
-    let mut fs = AetherionFs::mount(disk, [0; 32]).map_err(|e| format!("mount: {e:?}"))?;
+    let mut fs = match passphrase {
+        None => AetherionFs::mount(disk, [0; 32]).map_err(|e| format!("mount: {e:?}"))?,
+        Some(p) => {
+            let vk = AetherionFs::unlock(&mut disk, p, &mut || {}).map_err(|e| format!("unlock: {e:?}"))?;
+            AetherionFs::mount_unlocked(disk, &vk).map_err(|e| format!("mount: {e:?}"))?
+        }
+    };
     fs.read_file(path).map_err(|e| format!("{path}: {e:?}"))
 }
 
@@ -338,15 +405,27 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DATA_README, elf_kind, make_data_volume, read_volume_file};
+    use super::{DATA_README, DataLock, elf_kind, make_data_volume, read_volume_file};
 
     #[test]
     fn data_volume_round_trip() {
-        let img = make_data_volume(4).unwrap();
+        let img = make_data_volume(4, None).unwrap();
         assert_eq!(img.len(), 4 << 20);
-        assert_eq!(read_volume_file(&img, "/README").unwrap(), DATA_README.as_bytes());
-        assert!(read_volume_file(&img, "/boots").is_err());
-        assert_eq!(make_data_volume(4).unwrap(), img, "deterministic");
+        assert_eq!(read_volume_file(&img, "/README", None).unwrap(), DATA_README.as_bytes());
+        assert!(read_volume_file(&img, "/boots", None).is_err());
+        assert_eq!(make_data_volume(4, None).unwrap(), img, "deterministic");
+        // Encrypted: unlocks with its passphrase only, nothing in clear, and
+        // a fresh random key every time.
+        let lock = DataLock {
+            passphrase: b"pass phrase".to_vec(),
+            params: cherub_fs::crypt::Params { m_kib: 64, t: 1, p: 1 },
+        };
+        let enc = make_data_volume(4, Some(&lock)).unwrap();
+        assert_eq!(read_volume_file(&enc, "/README", Some(b"pass phrase")).unwrap(), DATA_README.as_bytes());
+        assert!(read_volume_file(&enc, "/README", Some(b"pass phrasE")).is_err());
+        assert!(read_volume_file(&enc, "/README", None).is_err(), "a plain mount");
+        assert!(!enc.windows(DATA_README.len()).any(|w| w == DATA_README.as_bytes()));
+        assert_ne!(make_data_volume(4, Some(&lock)).unwrap(), enc, "random key and salt");
     }
 
     #[test]

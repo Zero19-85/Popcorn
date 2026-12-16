@@ -616,7 +616,7 @@ fn superblock_uuid(disk: &mut impl BlockDevice) -> Option<[u8; 16]> {
     let mut b = alloc::vec![0u8; BLOCK_SIZE];
     for slot in 0..cherub_fs::format::RESERVED_BLOCKS {
         disk.read_blocks(slot, &mut b).ok()?;
-        if let Some(sb) = cherub_fs::format::Superblock::decode(&b)
+        if let Some(sb) = cherub_fs::format::Superblock::decode(&b, None)
             && best.is_none_or(|x| sb.generation > x.generation)
         {
             best = Some(sb);

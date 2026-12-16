@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::block::{BLOCK_SIZE, BlockDevice};
-use crate::format::{self, Key, MAX_CHILDREN, Node, Ptr};
+use crate::format::{self, Key, Node, Ptr};
 use crate::{AetherionFs, FsError, blake3};
 
 /// A child reference: on disk (verified by digest) or in the arena.
@@ -221,7 +221,8 @@ impl<D: BlockDevice> AetherionFs<D> {
         }
     }
 
-    /// Read `p.blocks()` blocks and check their digest.
+    /// Read `p.blocks()` blocks and check their digest (on an encrypted
+    /// volume: check the MAC, decrypt, check the tag).
     pub(crate) fn read_verified(&mut self, p: &Ptr) -> Result<Vec<u8>, FsError> {
         let mut buf = alloc::vec![0u8; p.blocks() as usize * BLOCK_SIZE];
         if p.block < format::RESERVED_BLOCKS || p.block.saturating_add(p.blocks()) > self.alloc.total() {
@@ -229,7 +230,11 @@ impl<D: BlockDevice> AetherionFs<D> {
         }
         self.dev.read_blocks(p.block, &mut buf).map_err(FsError::Io)?;
         buf.truncate(p.len as usize);
-        if blake3::hash(&buf) != p.hash {
+        let ok = match &self.crypt {
+            Some(k) => k.open(p, &mut buf),
+            None => blake3::hash(&buf) == p.hash,
+        };
+        if !ok {
             self.stats.corrupt_detected += 1;
             return Err(FsError::Corrupt { block: p.block });
         }
@@ -246,7 +251,7 @@ impl<D: BlockDevice> AetherionFs<D> {
             return Err(FsError::Corrupt { block: p.block });
         }
         let b = self.read_verified(p)?;
-        let n = Arc::new(format::decode_node(&b, p.block, p.level)?);
+        let n = Arc::new(format::decode_node(&b, p.block, p.level, self.wide())?);
         self.cache.put(p, n.clone());
         Ok(n)
     }
@@ -396,6 +401,7 @@ impl<D: BlockDevice> AetherionFs<D> {
         };
         let (j, child) = descend;
         let (ci, old, split) = self.insert_rec(child, key, value)?;
+        let max = format::max_children(self.wide());
         let Node::Inner { level, children } = self.arena.get_mut(i) else { unreachable!("inner node") };
         let level = *level;
         children[j].1 = Child::Mem(ci);
@@ -405,7 +411,7 @@ impl<D: BlockDevice> AetherionFs<D> {
         if let Some((sk, si)) = split {
             children.insert(j + 1, (sk, Child::Mem(si)));
         }
-        if children.len() <= MAX_CHILDREN {
+        if children.len() <= max {
             return Ok((i, old, None));
         }
         let right = children.split_off(children.len() / 2);
@@ -518,10 +524,10 @@ impl<D: BlockDevice> AetherionFs<D> {
                     .collect(),
             },
         };
-        let bytes = format::encode_node(&node);
+        let mut bytes = format::encode_node(&node, self.wide());
         let block = self.alloc_blocks(1)?;
+        let p = self.seal(block, node.level(), &mut bytes);
         self.dev.write_blocks(block, &bytes).map_err(FsError::Io)?;
-        let p = Ptr { block, len: BLOCK_SIZE as u32, level: node.level(), hash: blake3::hash(&bytes) };
         self.arena.take(i);
         self.cache.put(&p, Arc::new(node));
         self.stats.nodes_written += 1;

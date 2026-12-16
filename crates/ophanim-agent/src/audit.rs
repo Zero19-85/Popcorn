@@ -158,6 +158,11 @@ pub enum AuditKind {
     StreamRejected,
     /// The agent closed a stream (a = stream id, b = frames sent).
     StreamClosed,
+    /// The agent unlocked an encrypted volume (a = volume id, b = pid).
+    DataUnlocked,
+    /// An unlock of an encrypted volume was refused (a = volume id, b = errno | pid << 16;
+    /// a wrong passphrase is `EKEYREJECTED`).
+    DataUnlockDenied,
 }
 
 /// One immutable log record.

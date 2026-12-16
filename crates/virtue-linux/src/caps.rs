@@ -185,6 +185,9 @@ impl Proc {
             s.0[kind::VOLUME as usize] = self.rights & self.scope.get(kind::VOLUME);
             s.0[kind::DATA_VOLUME as usize] = self.rights & self.scope.get(kind::DATA_VOLUME);
         }
+        // Unlocking `/data` (`/dev/aetherion-data`) is for processes the
+        // kernel starts: a child's `/data` capability never carries EXECUTE.
+        s.0[kind::DATA_VOLUME as usize] = s.0[kind::DATA_VOLUME as usize].without(Rights::EXECUTE);
         let intents = if self.intents.is_empty() { Rights::NONE } else { Rights::EXECUTE };
         s.0[kind::INTENT as usize] = intents & self.scope.get(kind::INTENT);
         s

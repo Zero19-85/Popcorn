@@ -6,6 +6,12 @@
 //! block 0, 1   superblock slots A/B (generation g lives in slot g % 2)
 //! block 2..    tree nodes and data extents, allocated copy-on-write
 //! ```
+//!
+//! An encrypted volume ([`FEATURE_ENCRYPTED`], format version 3) has the
+//! same layout: every node and extent is ChaCha20 ciphertext, pointers are
+//! *wide* (they carry the block's synthetic tag, [`Ptr::tag`]), and each
+//! superblock carries the [`LockHeader`] and a keyed MAC instead of the
+//! checksum (`crate::crypt`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,8 +34,15 @@ pub const FEATURE_MTIME: u64 = 1;
 /// Feature: symbolic links ([`ObjectKind::Symlink`], [`kind::LINK`]
 /// records). Set by the first link created; never cleared.
 pub const FEATURE_SYMLINK: u64 = 2;
+/// Feature: the volume is encrypted (`crate::crypt`): format version 3,
+/// wide pointers, a [`LockHeader`] in every superblock. Set at format time
+/// only; never set or cleared later.
+pub const FEATURE_ENCRYPTED: u64 = 4;
+/// Format version of an encrypted volume: readers without encryption
+/// refuse it.
+pub const VERSION_ENCRYPTED: u32 = 3;
 /// Every feature this reader understands.
-pub const KNOWN_FEATURES: u64 = FEATURE_MTIME | FEATURE_SYMLINK;
+pub const KNOWN_FEATURES: u64 = FEATURE_MTIME | FEATURE_SYMLINK | FEATURE_ENCRYPTED;
 /// Longest symbolic-link target (Linux's `PATH_MAX - 1`).
 pub const MAX_LINK: usize = 4095;
 /// Bytes of a link target per [`kind::LINK`] record (offsets 0, 1, ...).
@@ -51,8 +64,22 @@ const NODE_MAGIC: [u8; 4] = *b"PBT1";
 const NODE_HEADER: usize = 8;
 const KEY_LEN: usize = 17;
 const PTR_LEN: usize = 48;
+/// A wide pointer (encrypted volumes): the plain one and its 16-byte tag.
+const PTR_WIDE_LEN: usize = PTR_LEN + 16;
 /// Most children of an internal node.
 pub const MAX_CHILDREN: usize = (BLOCK_SIZE - NODE_HEADER) / (KEY_LEN + PTR_LEN);
+/// Most children of an internal node of an encrypted volume.
+pub const MAX_CHILDREN_WIDE: usize = (BLOCK_SIZE - NODE_HEADER) / (KEY_LEN + PTR_WIDE_LEN);
+
+/// Most children of an internal node, for plain or wide pointers.
+pub const fn max_children(wide: bool) -> usize {
+    if wide { MAX_CHILDREN_WIDE } else { MAX_CHILDREN }
+}
+
+/// Encoded length of a pointer.
+pub const fn ptr_len(wide: bool) -> usize {
+    if wide { PTR_WIDE_LEN } else { PTR_LEN }
+}
 
 /// A pointer to a node or extent: where it lives, how long it is, and the
 /// BLAKE3 digest of its contents (verified on every read).
@@ -64,8 +91,13 @@ pub struct Ptr {
     pub len: u32,
     /// Node level (0 = leaf) or 0 for extents.
     pub level: u8,
-    /// BLAKE3 of the content.
+    /// BLAKE3 of the content; on an encrypted volume the keyed BLAKE3
+    /// MAC of (block, length, level, tag, ciphertext).
     pub hash: Digest,
+    /// Encrypted volumes: the synthetic tag (keyed BLAKE3 of the plaintext,
+    /// 128 bits), whose first 96 bits are the ChaCha20 nonce. Zero (and not
+    /// stored) on plain volumes.
+    pub tag: [u8; 16],
 }
 
 impl Ptr {
@@ -79,20 +111,26 @@ impl Ptr {
         self.block == 0
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    /// Serialize; a `wide` pointer (encrypted volume) adds its tag.
+    pub(crate) fn encode(&self, out: &mut Vec<u8>, wide: bool) {
         out.extend_from_slice(&self.block.to_le_bytes());
         out.extend_from_slice(&self.len.to_le_bytes());
         out.push(self.level);
         out.extend_from_slice(&[0; 3]);
         out.extend_from_slice(&self.hash.0);
+        if wide {
+            out.extend_from_slice(&self.tag);
+        }
     }
 
-    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, FsError> {
+    pub(crate) fn decode(r: &mut Reader<'_>, wide: bool) -> Result<Self, FsError> {
         let block = r.u64()?;
         let len = r.u32()?;
         let level = r.u8()?;
         r.skip(3)?;
-        Ok(Self { block, len, level, hash: Digest(r.array()?) })
+        let hash = Digest(r.array()?);
+        let tag = if wide { r.array()? } else { [0; 16] };
+        Ok(Self { block, len, level, hash, tag })
     }
 }
 
@@ -242,7 +280,7 @@ pub fn leaf_size(entries: &[(Key, Vec<u8>)]) -> usize {
 }
 
 /// Serialize a node whose children are all on disk.
-pub fn encode_node(node: &Node<Ptr>) -> Vec<u8> {
+pub fn encode_node(node: &Node<Ptr>, wide: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(BLOCK_SIZE);
     out.extend_from_slice(&NODE_MAGIC);
     out.push(node.level());
@@ -259,7 +297,7 @@ pub fn encode_node(node: &Node<Ptr>) -> Vec<u8> {
         Node::Inner { children, .. } => {
             for (k, p) in children {
                 k.encode(&mut out);
-                p.encode(&mut out);
+                p.encode(&mut out, wide);
             }
         }
     }
@@ -270,7 +308,7 @@ pub fn encode_node(node: &Node<Ptr>) -> Vec<u8> {
 
 /// Parse a node block (already hash-verified). Also checks structure:
 /// keys strictly increasing, sizes in bounds, expected level.
-pub fn decode_node(b: &[u8], block: u64, level: u8) -> Result<Node<Ptr>, FsError> {
+pub fn decode_node(b: &[u8], block: u64, level: u8, wide: bool) -> Result<Node<Ptr>, FsError> {
     let mut r = Reader::new(b, block);
     if r.array::<4>()? != NODE_MAGIC || r.u8()? != level {
         return Err(r.corrupt());
@@ -289,7 +327,7 @@ pub fn decode_node(b: &[u8], block: u64, level: u8) -> Result<Node<Ptr>, FsError
         let mut children = Vec::with_capacity(count);
         for _ in 0..count {
             let k = Key::decode(&mut r)?;
-            let p = Ptr::decode(&mut r)?;
+            let p = Ptr::decode(&mut r, wide)?;
             if p.level + 1 != level || p.len as usize != BLOCK_SIZE {
                 return Err(r.corrupt());
             }
@@ -331,6 +369,49 @@ pub struct Superblock {
     /// Format features in use (`FEATURE_*`; 0 for a version-1 volume). It
     /// sits in what was zero padding, so a version-1 superblock reads 0.
     pub features: u64,
+    /// Encrypted volumes: how the passphrase unwraps the volume key.
+    pub lock: Option<LockHeader>,
+}
+
+/// How a passphrase unwraps an encrypted volume's key (`crate::crypt`):
+/// the Argon2id cost and salt, the wrapped key and the MAC that binds them
+/// (and the volume's UUID) to the key the passphrase derives. Stored in
+/// clear in every superblock of an encrypted volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockHeader {
+    /// Argon2id memory in KiB.
+    pub m_kib: u32,
+    /// Argon2id passes.
+    pub t: u32,
+    /// Argon2id lanes.
+    pub p: u32,
+    /// Argon2id salt.
+    pub salt: [u8; 16],
+    /// The volume key, ChaCha20-encrypted under the passphrase's wrap key.
+    pub wrapped: [u8; 32],
+    /// Keyed BLAKE3 (wrap MAC key) of the cost, salt, UUID and `wrapped`.
+    pub mac: [u8; 32],
+}
+
+const LOCK_MAGIC: [u8; 4] = *b"PLK1";
+
+impl LockHeader {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&LOCK_MAGIC);
+        for w in [self.m_kib, self.t, self.p] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&self.wrapped);
+        out.extend_from_slice(&self.mac);
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, FsError> {
+        if r.array::<4>()? != LOCK_MAGIC {
+            return Err(r.corrupt());
+        }
+        Ok(Self { m_kib: r.u32()?, t: r.u32()?, p: r.u32()?, salt: r.array()?, wrapped: r.array()?, mac: r.array()? })
+    }
 }
 
 const SB_CHECKSUM_AT: usize = BLOCK_SIZE - 32;
@@ -342,30 +423,82 @@ impl Superblock {
         self.generation % 2
     }
 
-    /// Serialize (with checksum).
-    pub fn encode(&self) -> Vec<u8> {
+    /// Whether this is an encrypted volume's superblock.
+    pub fn encrypted(&self) -> bool {
+        self.features & FEATURE_ENCRYPTED != 0
+    }
+
+    /// Serialize with its checksum, or, on an encrypted volume, with the
+    /// keyed MAC under `key` (the superblock key).
+    ///
+    /// # Panics
+    /// If an encrypted volume's superblock has no key or no lock header.
+    pub fn encode(&self, key: Option<&[u8; 32]>) -> Vec<u8> {
         let mut out = Vec::with_capacity(BLOCK_SIZE);
         out.extend_from_slice(&MAGIC);
-        let version = if self.features == 0 { VERSION } else { VERSION_FEATURES };
+        let wide = self.encrypted();
+        let version = if wide {
+            VERSION_ENCRYPTED
+        } else if self.features == 0 {
+            VERSION
+        } else {
+            VERSION_FEATURES
+        };
         out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
         out.extend_from_slice(&self.total_blocks.to_le_bytes());
         out.extend_from_slice(&self.next_object.to_le_bytes());
         out.extend_from_slice(&self.next_snapshot.to_le_bytes());
-        self.fs_root.encode(&mut out);
-        self.snap_root.encode(&mut out);
+        self.fs_root.encode(&mut out, wide);
+        self.snap_root.encode(&mut out, wide);
         out.extend_from_slice(&self.uuid);
         out.extend_from_slice(&self.features.to_le_bytes());
+        if wide {
+            self.lock.expect("an encrypted volume's lock header").encode(&mut out);
+        }
         out.resize(SB_CHECKSUM_AT, 0);
-        let sum = blake3::derive_key(SB_CONTEXT, &out);
+        let sum = if wide {
+            *blake3::keyed_hash(key.expect("the superblock key"), &out).as_bytes()
+        } else {
+            blake3::derive_key(SB_CONTEXT, &out)
+        };
         out.extend_from_slice(&sum);
         out
     }
 
-    /// Parse and verify; `None` if the slot holds no valid superblock.
-    pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() != BLOCK_SIZE || blake3::derive_key(SB_CONTEXT, &b[..SB_CHECKSUM_AT]) != b[SB_CHECKSUM_AT..] {
+    /// The generation, UUID and lock header of an encrypted volume's
+    /// superblock slot, *unverified* (the MAC needs the key the header
+    /// unwraps).
+    pub fn peek_lock(b: &[u8]) -> Option<(u64, [u8; 16], LockHeader)> {
+        if b.len() != BLOCK_SIZE {
+            return None;
+        }
+        let mut r = Reader::new(b, 0);
+        if r.array::<8>().ok()? != MAGIC || r.u32().ok()? != VERSION_ENCRYPTED || r.u32().ok()? as usize != BLOCK_SIZE {
+            return None;
+        }
+        let generation = r.u64().ok()?;
+        r.skip(24 + 2 * PTR_WIDE_LEN).ok()?;
+        let uuid = r.array().ok()?;
+        r.skip(8).ok()?;
+        Some((generation, uuid, LockHeader::decode(&mut r).ok()?))
+    }
+
+    /// Parse and verify; `None` if the slot holds no valid superblock. An
+    /// encrypted volume's verifies only under its superblock `key`.
+    pub fn decode(b: &[u8], key: Option<&[u8; 32]>) -> Option<Self> {
+        if b.len() != BLOCK_SIZE {
+            return None;
+        }
+        let version = u32::from_le_bytes(b[8..12].try_into().ok()?);
+        let ok = if version == VERSION_ENCRYPTED {
+            let k = key?;
+            cherub_crypto::ct_eq(blake3::keyed_hash(k, &b[..SB_CHECKSUM_AT]).as_bytes(), &b[SB_CHECKSUM_AT..])
+        } else {
+            blake3::derive_key(SB_CONTEXT, &b[..SB_CHECKSUM_AT]) == b[SB_CHECKSUM_AT..]
+        };
+        if !ok {
             return None;
         }
         let mut r = Reader::new(b, 0);
@@ -376,21 +509,30 @@ impl Superblock {
         if r.u32().ok()? as usize != BLOCK_SIZE {
             return None;
         }
-        let sb = Self {
+        let wide = version == VERSION_ENCRYPTED;
+        let mut sb = Self {
             generation: r.u64().ok()?,
             total_blocks: r.u64().ok()?,
             next_object: r.u64().ok()?,
             next_snapshot: r.u64().ok()?,
-            fs_root: Ptr::decode(&mut r).ok()?,
-            snap_root: Ptr::decode(&mut r).ok()?,
+            fs_root: Ptr::decode(&mut r, wide).ok()?,
+            snap_root: Ptr::decode(&mut r, wide).ok()?,
             uuid: r.array().ok()?,
             features: r.u64().ok()?,
+            lock: None,
         };
+        if wide {
+            sb.lock = Some(LockHeader::decode(&mut r).ok()?);
+        }
         // Version 1 has no features; version 2 has some, all of them known
-        // (an unknown one means records this reader cannot parse).
+        // (an unknown one means records this reader cannot parse) but not
+        // encryption, which is version 3 and only that.
         let ok = match version {
             VERSION => sb.features == 0,
-            VERSION_FEATURES => sb.features != 0 && sb.features & !KNOWN_FEATURES == 0,
+            VERSION_FEATURES => {
+                sb.features != 0 && sb.features & !KNOWN_FEATURES == 0 && sb.features & FEATURE_ENCRYPTED == 0
+            }
+            VERSION_ENCRYPTED => sb.features & FEATURE_ENCRYPTED != 0 && sb.features & !KNOWN_FEATURES == 0,
             _ => false,
         };
         ok.then_some(sb)
@@ -602,22 +744,22 @@ pub struct SnapshotRecord {
 
 impl SnapshotRecord {
     /// Serialize.
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self, wide: bool) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
-        self.root.encode(&mut out);
+        self.root.encode(&mut out, wide);
         out.push(self.name.len() as u8);
         out.extend_from_slice(self.name.as_bytes());
         out
     }
 
     /// Parse.
-    pub fn decode(b: &[u8]) -> Result<Self, FsError> {
+    pub fn decode(b: &[u8], wide: bool) -> Result<Self, FsError> {
         let mut r = Reader::new(b, 0);
         let id = r.u64()?;
         let generation = r.u64()?;
-        let root = Ptr::decode(&mut r)?;
+        let root = Ptr::decode(&mut r, wide)?;
         let n = usize::from(r.u8()?);
         let name = core::str::from_utf8(r.bytes(n)?).map_err(|_| r.corrupt())?.into();
         Ok(Self { id, name, generation, root })
@@ -629,29 +771,82 @@ mod tests {
     use super::*;
 
     fn ptr(block: u64, level: u8) -> Ptr {
-        Ptr { block, len: BLOCK_SIZE as u32, level, hash: blake3::hash(&block.to_le_bytes()) }
+        Ptr { block, len: BLOCK_SIZE as u32, level, hash: blake3::hash(&block.to_le_bytes()), tag: [0; 16] }
     }
 
     #[test]
     fn nodes_round_trip_and_reject_damage() {
         let leaf: Node<Ptr> =
             Node::Leaf(alloc::vec![(Key::new(1, 1, 0), alloc::vec![1, 2, 3]), (Key::new(1, 4, 9), alloc::vec![])]);
-        let b = encode_node(&leaf);
+        let b = encode_node(&leaf, false);
         assert_eq!(b.len(), BLOCK_SIZE);
-        assert_eq!(decode_node(&b, 7, 0), Ok(leaf));
-        assert_eq!(decode_node(&b, 7, 1), Err(FsError::Corrupt { block: 7 }), "wrong level");
+        assert_eq!(decode_node(&b, 7, 0, false), Ok(leaf));
+        assert_eq!(decode_node(&b, 7, 1, false), Err(FsError::Corrupt { block: 7 }), "wrong level");
         let inner: Node<Ptr> = Node::Inner {
             level: 1,
             children: alloc::vec![(Key::new(0, 0, 0), ptr(5, 0)), (Key::new(9, 1, 0), ptr(6, 0))],
         };
-        assert_eq!(decode_node(&encode_node(&inner), 3, 1), Ok(inner));
+        assert_eq!(decode_node(&encode_node(&inner, false), 3, 1, false), Ok(inner));
         let unsorted: Node<Ptr> =
             Node::Leaf(alloc::vec![(Key::new(2, 1, 0), alloc::vec![]), (Key::new(1, 1, 0), alloc::vec![])]);
-        assert!(decode_node(&encode_node(&unsorted), 1, 0).is_err());
-        let mut truncated = encode_node(&Node::<Ptr>::Leaf(alloc::vec![(Key::new(1, 1, 0), alloc::vec![7; 10])]));
+        assert!(decode_node(&encode_node(&unsorted, false), 1, 0, false).is_err());
+        let mut truncated =
+            encode_node(&Node::<Ptr>::Leaf(alloc::vec![(Key::new(1, 1, 0), alloc::vec![7; 10])]), false);
         truncated[6] = 200; // claims 200 entries
-        assert!(decode_node(&truncated, 1, 0).is_err());
+        assert!(decode_node(&truncated, 1, 0, false).is_err());
         assert_eq!(MAX_CHILDREN, 62);
+        // Wide pointers (encrypted volumes) carry their tag.
+        let mut tagged = ptr(5, 0);
+        tagged.tag = [0xA5; 16];
+        let inner = Node::Inner { level: 1, children: alloc::vec![(Key::new(1, 1, 0), tagged)] };
+        let wide = encode_node(&inner, true);
+        assert_eq!(decode_node(&wide, 3, 1, true), Ok(inner.clone()));
+        assert_ne!(decode_node(&wide, 3, 1, false), Ok(inner), "read narrow, the tag is lost or garbage");
+        assert_eq!(MAX_CHILDREN_WIDE, 50);
+        let full = Node::Inner {
+            level: 1,
+            children: (0..MAX_CHILDREN_WIDE as u64).map(|i| (Key::new(i, 1, 0), tagged)).collect(),
+        };
+        assert_eq!(encode_node(&full, true).len(), BLOCK_SIZE, "a full wide node fits");
+    }
+
+    #[test]
+    fn encrypted_superblocks_are_macd_and_carry_the_lock() {
+        let lock = LockHeader { m_kib: 65536, t: 3, p: 1, salt: [1; 16], wrapped: [2; 32], mac: [3; 32] };
+        let mut root = ptr(10, 2);
+        root.tag = [7; 16];
+        let sb = Superblock {
+            generation: 8,
+            total_blocks: 1000,
+            next_object: 42,
+            next_snapshot: 3,
+            fs_root: root,
+            snap_root: Ptr::default(),
+            uuid: [9; 16],
+            features: FEATURE_ENCRYPTED | FEATURE_MTIME,
+            lock: Some(lock),
+        };
+        let key = [0x42; 32];
+        let b = sb.encode(Some(&key));
+        assert_eq!(&b[8..12], &VERSION_ENCRYPTED.to_le_bytes());
+        assert_eq!(Superblock::decode(&b, Some(&key)), Some(sb));
+        assert_eq!(Superblock::decode(&b, None), None, "no key, no superblock");
+        assert_eq!(Superblock::decode(&b, Some(&[0x43; 32])), None, "another key");
+        assert_eq!(Superblock::peek_lock(&b), Some((8, [9; 16], lock)), "the lock header reads without the key");
+        let mut t = b.clone();
+        t[60] ^= 1;
+        assert_eq!(Superblock::decode(&t, Some(&key)), None, "the MAC catches a flipped bit");
+        // A plain checksum over version 3 is no superblock; version 2 with
+        // the encryption feature neither.
+        let mut forged = b.clone();
+        reseal(&mut forged);
+        assert_eq!(Superblock::decode(&forged, Some(&key)), None);
+        assert_eq!(Superblock::decode(&forged, None), None);
+        let mut v2 = b;
+        v2[8..12].copy_from_slice(&VERSION_FEATURES.to_le_bytes());
+        reseal(&mut v2);
+        assert_eq!(Superblock::decode(&v2, None), None);
+        assert_eq!(Superblock::peek_lock(&sb.encode(Some(&key))[..100]), None);
     }
 
     #[test]
@@ -665,13 +860,14 @@ mod tests {
             snap_root: Ptr::default(),
             uuid: [9; 16],
             features: 0,
+            lock: None,
         };
-        let mut b = sb.encode();
-        assert_eq!(Superblock::decode(&b), Some(sb));
+        let mut b = sb.encode(None);
+        assert_eq!(Superblock::decode(&b, None), Some(sb));
         assert_eq!(sb.slot(), 1);
         b[100] ^= 1;
-        assert_eq!(Superblock::decode(&b), None, "checksum catches a flipped bit");
-        assert_eq!(Superblock::decode(&[0; BLOCK_SIZE]), None);
+        assert_eq!(Superblock::decode(&b, None), None, "checksum catches a flipped bit");
+        assert_eq!(Superblock::decode(&[0; BLOCK_SIZE], None), None);
     }
 
     /// Re-seal a superblock image after editing it.
@@ -691,14 +887,15 @@ mod tests {
             snap_root: Ptr::default(),
             uuid: [9; 16],
             features: 0,
+            lock: None,
         };
         // No features: the version-1 bytes, the feature word still zero.
-        let v1 = base.encode();
+        let v1 = base.encode(None);
         assert_eq!(&v1[8..12], &VERSION.to_le_bytes());
         let mtime = Superblock { features: FEATURE_MTIME, ..base };
-        let v2 = mtime.encode();
+        let v2 = mtime.encode(None);
         assert_eq!(&v2[8..12], &VERSION_FEATURES.to_le_bytes(), "a v4.1 reader refuses it");
-        assert_eq!(Superblock::decode(&v2), Some(mtime));
+        assert_eq!(Superblock::decode(&v2, None), Some(mtime));
         // Exactly the version and the feature word differ.
         let diff: Vec<usize> = (0..SB_CHECKSUM_AT).filter(|&i| v1[i] != v2[i]).collect();
         assert_eq!(diff.len(), 2, "{diff:?}");
@@ -706,17 +903,17 @@ mod tests {
         let mut b = v2.clone();
         b[8..12].copy_from_slice(&VERSION.to_le_bytes());
         reseal(&mut b);
-        assert_eq!(Superblock::decode(&b), None, "version 1 with features");
+        assert_eq!(Superblock::decode(&b, None), None, "version 1 with features");
         let mut b = v1.clone();
         b[8..12].copy_from_slice(&VERSION_FEATURES.to_le_bytes());
         reseal(&mut b);
-        assert_eq!(Superblock::decode(&b), None, "version 2 without features");
+        assert_eq!(Superblock::decode(&b, None), None, "version 2 without features");
         let unknown = Superblock { features: FEATURE_MTIME | 1 << 40, ..base };
-        assert_eq!(Superblock::decode(&unknown.encode()), None, "an unknown feature");
+        assert_eq!(Superblock::decode(&unknown.encode(None), None), None, "an unknown feature");
         let mut b = v1;
-        b[8..12].copy_from_slice(&3u32.to_le_bytes());
+        b[8..12].copy_from_slice(&4u32.to_le_bytes());
         reseal(&mut b);
-        assert_eq!(Superblock::decode(&b), None, "a future version");
+        assert_eq!(Superblock::decode(&b, None), None, "a future version");
     }
 
     #[test]
@@ -770,7 +967,7 @@ mod tests {
         };
         assert_eq!(XattrRecord::decode(&x.encode()), Ok(x));
         let s = SnapshotRecord { id: 2, name: "pristine".into(), generation: 9, root: ptr(44, 1) };
-        assert_eq!(SnapshotRecord::decode(&s.encode()), Ok(s));
+        assert_eq!(SnapshotRecord::decode(&s.encode(false), false), Ok(s));
         assert!(Inode::decode(&[3, 0, 0]).is_err());
     }
 }

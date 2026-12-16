@@ -224,7 +224,37 @@ impl Host for KernelHost {
     }
 
     fn data_volume(&self) -> Option<u64> {
-        crate::data::mounted().then_some(crate::data::DATA_VOLUME)
+        // Served while locked too: its paths then answer `ENOENT` (`data`
+        // has no volume to run on), and `/dev/aetherion-data` unlocks it.
+        crate::data::served().then_some(crate::data::DATA_VOLUME)
+    }
+
+    fn data_status(&self) -> (u32, u32, u64) {
+        crate::data::status()
+    }
+
+    fn data_unlock(
+        &mut self,
+        agent: ophanim_agent::AgentId,
+        cap: cherub_cap::CapId,
+        passphrase: &[u8],
+    ) -> Result<(), Errno> {
+        let allowed = with_registry(|r| {
+            matches!(r.lookup(agent, cap, Rights::EXECUTE), Ok(Object::Volume(crate::data::DATA_VOLUME)))
+        });
+        if !allowed {
+            return Err(errno::EACCES);
+        }
+        use crate::data::UnlockError as U;
+        crate::data::unlock(passphrase).map_err(|e| match e {
+            U::NoVolume => errno::ENODEV,
+            U::Already => errno::EALREADY,
+            U::Backoff => errno::EAGAIN,
+            U::WrongKey => errno::EKEYREJECTED,
+            U::Params => errno::EINVAL,
+            U::NoMemory => errno::ENOMEM,
+            U::Io => errno::EIO,
+        })
     }
 
     fn data<R>(&mut self, f: impl FnOnce(&mut Volume<RootDisk>, &mut Registry) -> R) -> Option<R> {
@@ -798,6 +828,7 @@ pub fn init() -> bool {
     // `GPU` (sleeping) is taken inside, `LINUX` is not held yet.
     linux.set_inventory(inventory());
     linux.set_log_files(crate::usb::log_files());
+    linux.set_data_locked(crate::data::locked());
     *LINUX.lock() = Some(linux);
     crate::usb::attach_tty_if_keyboard();
     sched::install_idle_hook();
