@@ -452,14 +452,17 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn prov_reach<H: Host<Space = S>>(&self, host: &mut H, pid: Id) -> Result<(), Errno> {
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
         let agent = p.agent;
+        // No provider (or the caller is the provider): the network is
+        // unreachable whatever the caller holds, as before any provider existed.
+        match self.inetp.reg {
+            Some(r) if r.pid != pid => {}
+            _ => return Err(ENETUNREACH),
+        }
         let net = p.net.ok_or(EACCES)?;
         if !host.registry(|r| matches!(r.lookup(agent, net, Rights::WRITE), Ok(Object::Net(_)))) {
             return Err(EACCES);
         }
-        match self.inetp.reg {
-            Some(r) if r.pid != pid => Ok(()),
-            _ => Err(ENETUNREACH),
-        }
+        Ok(())
     }
 
     /// Give socket `id` a region and announce it (`CONNECT` to `to` for a

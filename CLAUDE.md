@@ -1571,8 +1571,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   stack on a raw lane). Registering = opening the device with EXECUTE on the process's
   `Object::InetProvider` (capability kind 12; writers only; a second registration `EBUSY`); the
   last close unregisters (connected streams `ECONNRESET`, connecting ones `ENETUNREACH`, every
-  region dropped). Leaving loopback needs WRITE on the caller's `Object::Net` (`EACCES`) and a
-  provider (`ENETUNREACH`); the provider's own sockets never reach it (`ENETUNREACH`). Each
+  region dropped). Leaving loopback needs a provider (`ENETUNREACH`, checked first) and WRITE on
+  the caller's `Object::Net` (`EACCES`); the provider's own sockets never reach it (`ENETUNREACH`). Each
   carried socket gets one 33-page `SharedMemory` region (header page with four free-running
   indices, 64 KiB transmit + 64 KiB receive ring; streams = bytes, datagrams = 8-byte-header
   records) mapped rw-, never executable, at `n << 20` of the provider's descriptor; the kernel

@@ -46,10 +46,10 @@ errno values used here (x86-64 Linux numbering):
   time: another open, by anyone, is `EBUSY`. Its last close unregisters it
   (section 6).
 * **Leaving loopback.** `connect`, `sendto`, `sendmsg` and `sendmmsg` to an
-  address outside `127.0.0.0/8` need WRITE on the caller's `NET` capability
-  (kind 8; writers have it, readers have READ only), else `EACCES`. With no
-  provider registered they fail with `ENETUNREACH`, as before any provider
-  existed.
+  address outside `127.0.0.0/8` fail with `ENETUNREACH` while no provider is
+  registered, as before any provider existed (checked first). With one, they
+  need WRITE on the caller's `NET` capability (kind 8; writers have it,
+  readers have READ only), else `EACCES`.
 * **The provider's own sockets** reach loopback like every other process's,
   and never the provider (`ENETUNREACH`): it speaks to the network through
   its own lane.
