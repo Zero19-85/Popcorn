@@ -384,9 +384,23 @@ fn t_drm() -> Outcome {
     io("SETCRTC", card.set_crtc(crtc, Some(fbs[0]), (0, 0), &[con.handle()], Some(mode)))?;
 
     // A flip completes on the vblank clock: epoll first, then the event.
-    let t0 = Instant::now();
+    let mut t0 = Instant::now();
     io("PAGE_FLIP", card.page_flip(crtc, fbs[1], PageFlipFlags::EVENT, None))?;
-    let again = card.page_flip(crtc, fbs[0], PageFlipFlags::EVENT, None);
+    let mut again = card.page_flip(crtc, fbs[0], PageFlipFlags::EVENT, None);
+    if again.is_ok() {
+        // The first flip was due at the next vblank boundary, which came
+        // before the second call (it can be microseconds away), so that call
+        // queued a flip of its own. Let both complete, then try again right
+        // after a boundary: the first flip then has a whole frame to go.
+        let mut events = 0;
+        while events < 2 {
+            check!(readable(card.as_fd(), 1000)?, "epoll: {events} of 2 flips completed");
+            events += io("read events", card.receive_events())?.filter(|e| matches!(e, Event::PageFlip(_))).count();
+        }
+        t0 = Instant::now();
+        io("PAGE_FLIP", card.page_flip(crtc, fbs[1], PageFlipFlags::EVENT, None))?;
+        again = card.page_flip(crtc, fbs[0], PageFlipFlags::EVENT, None);
+    }
     check!(again.as_ref().err().and_then(|e| e.raw_os_error()) == Some(16), "second flip while pending: {again:?}");
     check!(readable(card.as_fd(), 1000)?, "epoll: the card never became readable after PAGE_FLIP");
     let flip_ms = t0.elapsed().as_secs_f64() * 1000.0;
