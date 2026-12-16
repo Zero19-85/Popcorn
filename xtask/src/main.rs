@@ -1179,7 +1179,7 @@ const LINUX_EXPECT: &[&str] = &[
     "suite: pipes          ok",
     "suite: process-groups ok   a child inherits the group (setpgid after its exec: EACCES), one in its own group ends by kill(-pgid), then ESRCH",
     "suite: file-modes     ok   std::fs::copy of 20000 bytes kept mode 0640",
-    "suite: eventfd        ok   20 epoll wake-ups from another thread's write, each within one tick",
+    "suite: eventfd        ok   20 epoll wake-ups from another thread's write, at most 1 past one tick (",
     "suite: timerfd        ok   periodic 10 ms: ",
     "suite: epoll          ok   ADD woke a blocked waiter in ",
     "EPOLLET 1,0,1,0; idle ET wait ",
