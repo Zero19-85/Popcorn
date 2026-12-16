@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v4.0.1
+## Status: v4.1.0
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -75,7 +75,15 @@ and CPUID identifiers carry the new names, so AetherionFS volumes, quotes and sh
 earlier versions are not compatible. v4.0.1 fixes USB mice that send report-protocol reports
 (gaming and wireless mice, often with a leading report ID and 12- or 16-bit axes): a mouse is now
 read through its HID report descriptor, and only one without a usable descriptor falls back to the
-boot layout. What exists today:
+boot layout. v4.1.0 hardens the kernel for bare metal: the Realtek RTL8125D comes up from
+whatever state the firmware left it in (ASPM off, AMD-Vi DMA aliases), AMD-Vi interrupt remapping
+aborts every interrupt a device has not been given, VT-d invalidates through its queue, freed RAM
+is always scrubbed and secrets are wiped when dropped, Ring 3 returns only through checked paths
+(UMIP on, the top user page reserved), kernel stack depth is bounded at build time, the boot
+stick is found by its GPT GUIDs and keeps a flight recorder in its `SOVLOGS` record files, AF_UNIX
+sockets pass sockets, `FUTEX_WAKE_OP` works, real musl dynamic programs run through ld-musl, and
+release builds are reproducible with a published PCR 8 (`cargo xtask repro`,
+`docs/reproducible-builds.md`). What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -93,9 +101,9 @@ boot layout. What exists today:
 
 Every change must pass:
 
-- **577 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **646 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA.
-- **60/60 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
+- **61/61 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
   workload (most of them three times) and require **zero leaks** between runs: frames, page tables, heap blocks,
   capabilities, threads, rings, IOMMU mappings and budgets must all return to the same counts.
@@ -173,7 +181,7 @@ cargo xtask repro                   # two release builds at different paths must
                                     # writes the digests and the PCR 8 value to publish
 ```
 
-A successful boot prints its version and commit (`aetherion   v4.0.1 (<commit>)`) under the banner
+A successful boot prints its version and commit (`aetherion   v4.1.0 (<commit>)`) under the banner
 and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.

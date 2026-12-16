@@ -18,7 +18,7 @@ time to release a fix before disclosing publicly.
 ### Supported versions
 
 Aetherion is pre-1.0 research software. Fixes go to the `master` branch and the latest release tag
-(currently `v4.0.1`). Older tags are not maintained.
+(currently `v4.1.0`). Older tags are not maintained.
 
 ## The trusted computing base
 
