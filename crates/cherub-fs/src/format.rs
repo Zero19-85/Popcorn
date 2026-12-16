@@ -25,8 +25,15 @@ pub const VERSION_FEATURES: u32 = 2;
 /// Feature: inodes may carry a wall-clock modification time
 /// ([`Inode::mtime`]). Set by the first inode written with one; never cleared.
 pub const FEATURE_MTIME: u64 = 1;
+/// Feature: symbolic links ([`ObjectKind::Symlink`], [`kind::LINK`]
+/// records). Set by the first link created; never cleared.
+pub const FEATURE_SYMLINK: u64 = 2;
 /// Every feature this reader understands.
-pub const KNOWN_FEATURES: u64 = FEATURE_MTIME;
+pub const KNOWN_FEATURES: u64 = FEATURE_MTIME | FEATURE_SYMLINK;
+/// Longest symbolic-link target (Linux's `PATH_MAX - 1`).
+pub const MAX_LINK: usize = 4095;
+/// Bytes of a link target per [`kind::LINK`] record (offsets 0, 1, ...).
+pub const LINK_CHUNK: usize = 1024;
 /// Blocks reserved at the start of the device (two superblock slots).
 pub const RESERVED_BLOCKS: u64 = 2;
 /// Logical size covered by one extent key; an extent stores 1..=16 blocks.
@@ -144,6 +151,8 @@ pub mod kind {
     pub const XATTR: u8 = 3;
     /// One data extent.
     pub const EXTENT: u8 = 4;
+    /// Part of a symbolic link's target (offset = chunk index).
+    pub const LINK: u8 = 5;
     /// A snapshot (snapshot tree only).
     pub const SNAPSHOT: u8 = 10;
 }
@@ -395,6 +404,30 @@ pub enum ObjectKind {
     File,
     /// Directory.
     Dir,
+    /// Symbolic link ([`FEATURE_SYMLINK`]): its target is held inline in
+    /// [`kind::LINK`] records, its size is the target's length.
+    Symlink,
+}
+
+impl ObjectKind {
+    /// On-disk code (inodes and directory entries).
+    pub fn code(self) -> u8 {
+        match self {
+            ObjectKind::File => 1,
+            ObjectKind::Dir => 2,
+            ObjectKind::Symlink => 3,
+        }
+    }
+
+    /// Parse an on-disk code.
+    pub fn from_code(c: u8) -> Option<Self> {
+        match c {
+            1 => Some(ObjectKind::File),
+            2 => Some(ObjectKind::Dir),
+            3 => Some(ObjectKind::Symlink),
+            _ => None,
+        }
+    }
 }
 
 /// Bit of [`Inode::mode`] marking the permission bits as set (an inode
@@ -406,7 +439,7 @@ pub const MODE_BITS: u16 = 0o7777;
 
 /// Inode record.
 ///
-/// Encoding (little-endian): `u8 kind` (1 file, 2 dir), `u16 mode`
+/// Encoding (little-endian): `u8 kind` (1 file, 2 dir, 3 symlink), `u16 mode`
 /// ([`MODE_SET`] | permission bits, or 0 when unset), `u8 0`, `u64 size`,
 /// `u64 created`, `u64 modified`, `[u8; 32] digest`, then, only when it is
 /// not 0, `u64 mtime` ([`FEATURE_MTIME`]). The mode sits in what were zero
@@ -436,10 +469,7 @@ impl Inode {
     /// Serialize.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
-        out.push(match self.kind {
-            ObjectKind::File => 1,
-            ObjectKind::Dir => 2,
-        });
+        out.push(self.kind.code());
         out.extend_from_slice(&self.mode.to_le_bytes());
         out.push(0);
         out.extend_from_slice(&self.size.to_le_bytes());
@@ -455,11 +485,7 @@ impl Inode {
     /// Parse.
     pub fn decode(b: &[u8]) -> Result<Self, FsError> {
         let mut r = Reader::new(b, 0);
-        let kind = match r.u8()? {
-            1 => ObjectKind::File,
-            2 => ObjectKind::Dir,
-            _ => return Err(r.corrupt()),
-        };
+        let kind = ObjectKind::from_code(r.u8()?).ok_or_else(|| r.corrupt())?;
         let mode = r.u16()?;
         if mode != 0 && (mode & MODE_SET == 0 || mode & !(MODE_SET | MODE_BITS) != 0) {
             return Err(r.corrupt());
@@ -502,7 +528,7 @@ pub fn encode_dirents(entries: &[DirEntry]) -> Vec<u8> {
     out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
     for e in entries {
         out.extend_from_slice(&e.obj.to_le_bytes());
-        out.push(if e.kind == ObjectKind::Dir { 2 } else { 1 });
+        out.push(e.kind.code());
         out.push(e.name.len() as u8);
         out.extend_from_slice(e.name.as_bytes());
     }
@@ -516,7 +542,7 @@ pub fn decode_dirents(b: &[u8]) -> Result<Vec<DirEntry>, FsError> {
     let mut out = Vec::with_capacity(usize::from(n));
     for _ in 0..n {
         let obj = r.u64()?;
-        let kind = if r.u8()? == 2 { ObjectKind::Dir } else { ObjectKind::File };
+        let kind = ObjectKind::from_code(r.u8()?).ok_or_else(|| r.corrupt())?;
         let len = usize::from(r.u8()?);
         let name = core::str::from_utf8(r.bytes(len)?).map_err(|_| r.corrupt())?;
         out.push(DirEntry { name: name.into(), obj, kind });

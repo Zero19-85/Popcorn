@@ -737,7 +737,9 @@ crates/seraph-nvme      safe NVMe driver: spec encoding, admin + per-CPU I/O que
 crates/cherub-fs        safe AetherionFS: pure-Rust BLAKE3 (hash/keyed/derive_key), CoW Merkle B+tree (digest-
                         carrying pointers, verify on every read), content-addressed deduplicated extents,
                         A/B superblocks, O(1) snapshots + rollback, mark-and-sweep GC, content-bound MAC'd
-                        xattrs; rename (noreplace / exchange, no directory into itself); restore_subtree
+                        xattrs; rename (noreplace / exchange, no directory into itself); symbolic links
+                        (kind 3, target inline in `LINK` records, `FEATURE_SYMLINK`; `walk`: Linux's
+                        component-by-component resolution, mount points, `Loop` after 40); restore_subtree
                         (rewind one directory from a snapshot) + tree_digest
                         (content digest of a directory, depth <= MAX_TREE_DEPTH); per-inode permission
                         bits (`set_mode`; `u16` with `MODE_SET` in what were the inode's zero padding
@@ -976,7 +978,8 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         client on a /dev/aetherion-net raw lane (src/net.rs, safe) + the policy ioctls,
                         `net ro`: the refusals, `provider`: the same stack as the /dev/aetherion-inet
                         provider carrying an `inet-remote` child's std TcpStream/UdpSocket to slirp and a
-                        reader child refused (src/net/provider.rs, safe), `kmsg`: /dev/kmsg records in order +
+                        reader child refused (src/net/provider.rs, safe), `links`: symbolic links (src/links.rs,
+                        safe), `kmsg`: /dev/kmsg records in order +
                         syslog READ_ALL, `kmsg ro` refused (src/kmsg.rs, safe), `scope`: directory snapshot + rollback of /tmp/scope,
                         child scopes + RESTRICT, /dev/aetherion-bus kernel intents + a PUBLIC intent served
                         to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
@@ -1042,14 +1045,15 @@ cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland:
 cargo xtask disk [PATH]        # build user/linux-test + user/nt-test + user/musl-dyn, write target/aetherion/linux.img
                                # (AetherionFS: /bin/lxtest = /sbin/init = /bin/sh, /bin/nt-test, /bin/ntbig
                                # (128 MiB, a few deduplicated extents), /bin/musl-dyn + /lib/ld-musl-x86_64.so.1
-                               # (the host's musl libc.so), /etc/rc, /etc/motd, /etc/hosts, /tmp, /var)
+                               # (the host's musl libc.so; /lib/libc.musl-x86_64.so.1 a symbolic link to it),
+                               # /etc/rc, /etc/motd, /etc/hosts, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
                                # AetherionFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
-                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), memfd + MAP_SHARED write-back, evdev +
+                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
@@ -1139,7 +1143,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # in any Linux self-test log); `nt-test inet` 3 runs (AF_INET loopback:
                                # TCP echo with a child via epoll, non-blocking connect, UDP, localhost,
                                # ENETUNREACH; no socket, port or epoll watch left; the third leaving every
-                               # count as the second); `/bin/musl-dyn`
+                               # count as the second); `nt-test links` 3 runs (an install run and
+                               # renamed through its link, physical `..`, ELOOP, musl's libc.musl alias
+                               # running /bin/musl-dyn; the third leaving every count as the second); `/bin/musl-dyn`
                                # 3 runs through the real ld-musl (load addresses, TLS in 9 threads,
                                # catch_unwind, files, a dynamic child, ld-musl as the program mapping it
                                # itself; the third leaving every count as the second); `ntbig big`
@@ -1503,7 +1509,26 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     `UTIME_OMIT`, a null path names the descriptor; WRITE on the volume (as `chmod`), `/proc` and
     `/sys` `EPERM`, devices without effect, before 1970 `EINVAL`. A volume is upgraded to format
     version 2 (`FEATURE_MTIME`) by its first stamped inode: v4.1 kernels then refuse to mount it.
-    Images xtask writes have no clock and stay version 1.
+    Images xtask writes have no clock, but their musl alias link makes them version 2
+    (`FEATURE_SYMLINK`, next bullet).
+- **Symbolic links** (issue #30; `cherub-fs` `symlink` / `readlink` / `walk`, `files.rs` `path_at`):
+  an AetherionFS inode kind (3) whose target (<= 4095 bytes, stored verbatim, never resolved at
+  creation: it may dangle) lives in inline `LINK` records; the first link sets `FEATURE_SYMLINK`
+  (format version 2, refused by kernels that predate it). Every path syscall resolves a volume path
+  with `Linux::path_at`: one `FsJob::Walk` (READ) walks it a component at a time as Linux does
+  (`..` physically, so `a/link/..` is the parent of the target; absolute targets from the root;
+  `ELOOP` after 40 links; a trailing `/` follows), stops at the mount points `/proc`, `/sys`, `/dev`
+  (the rest is resolved lexically there), and returns the canonical path the operation then uses
+  (cwd and directory descriptors keep canonical paths). A path that never touches the volume (no
+  `..`, under a mount point) takes no job. The last component is followed except by `lstat`,
+  `AT_SYMLINK_NOFOLLOW`, `O_NOFOLLOW` (`ELOOP` on a link), `O_CREAT|O_EXCL` (`EEXIST`), `readlink`,
+  `symlink`, `mkdir` (`EEXIST`), `unlink` / `rmdir` (`ENOTDIR`) and `rename` (the link itself moves);
+  `O_CREAT` through a dangling link creates its target; `fchmodat(AT_SYMLINK_NOFOLLOW)` on a link
+  `EOPNOTSUPP`. `execve` and `PT_INTERP` follow links inside the load job. `symlink(at)` needs WRITE on
+  the volume (committed at once; `/proc` / `/sys` `EPERM`, `/dev` names `EEXIST`); `readlink(at)` of a
+  non-link `EINVAL`. `lstat` reports `S_IFLNK | 0777` with the target's length, `getdents` `DT_LNK`.
+  Snapshots, subtree restores and `tree_digest` carry links as links. No hard links (`link` /
+  `linkat` stay `ENOSYS`; callers fall back to `rename`).
   - `MemTotal` / `sysinfo` `totalram` = the memory map's usable RAM
     (`MemoryStats::ram_total`), not the frame bitmap's span (holes included).
 - **File modes and ownership** (`files.rs` `chmod_path` / `chmod_fd`, AetherionFS `set_mode`): permission

@@ -48,6 +48,7 @@ fn tree_state<D: BlockDevice>(fs: &mut AetherionFs<D>) -> Vec<(String, Option<Ve
                     dirs.push(p);
                 }
                 ObjectKind::File => out.push((p.clone(), Some(fs.read_file(&p).unwrap()))),
+                ObjectKind::Symlink => out.push((p.clone(), Some(fs.readlink(&p).unwrap().into_bytes()))),
             }
         }
     }
@@ -890,5 +891,115 @@ fn mtimes_need_a_clock_upgrade_the_format_once_and_leave_digests_alone() {
     assert_eq!(fs.stat("/scope/a").unwrap().mtime, 0);
     assert_eq!(fs.features(), FEATURE_MTIME);
     assert_eq!(fs.set_mtime(9999, 1), Err(FsError::NotFound));
+    fs.scrub().unwrap();
+}
+
+#[test]
+fn symlinks_walk_like_linux_and_upgrade_the_format() {
+    use crate::Walked;
+    use crate::format::{FEATURE_SYMLINK, VERSION_FEATURES};
+    let mut fs = fresh(1024);
+    fs.mkdir("/usr").unwrap();
+    fs.mkdir("/usr/lib").unwrap();
+    fs.write_file("/usr/lib/libc.so", b"elf").unwrap();
+    fs.mkdir("/lib").unwrap();
+    fs.commit().unwrap();
+    assert_eq!(fs.features(), 0, "no link yet");
+    // Relative and absolute targets; a link to a directory.
+    fs.symlink("/lib/ld.so", "../usr/lib/libc.so").unwrap();
+    fs.symlink("/lib/abs", "/usr/lib/libc.so").unwrap();
+    fs.symlink("/ulib", "usr/lib").unwrap();
+    fs.symlink("/dangling", "/nowhere/at/all").unwrap();
+    fs.symlink("/loop1", "loop2").unwrap();
+    fs.symlink("/loop2", "/loop1").unwrap();
+    fs.symlink("/procself", "/proc/self/exe").unwrap();
+    assert_eq!(fs.features(), FEATURE_SYMLINK);
+    assert_eq!(fs.symlink("/lib/ld.so", "x"), Err(FsError::Exists));
+    assert_eq!(fs.symlink("/lib/empty", ""), Err(FsError::NotFound));
+    assert_eq!(fs.symlink("/lib/long", &"a".repeat(4096)), Err(FsError::NameTooLong));
+    let long = "b/".repeat(2047) + "c"; // 4095 bytes, four records
+    fs.symlink("/lib/long", &long).unwrap();
+    assert_eq!(fs.readlink("/lib/long").unwrap(), long);
+    assert_eq!(fs.readlink("/lib/ld.so").unwrap(), "../usr/lib/libc.so");
+    assert_eq!(fs.readlink("/usr/lib/libc.so"), Err(FsError::BadName), "not a link: EINVAL");
+    let st = fs.stat("/lib/ld.so").unwrap();
+    assert_eq!((st.kind, st.size), (ObjectKind::Symlink, 18));
+    let ld = st.obj;
+    let libc = fs.lookup("/usr/lib/libc.so").unwrap();
+
+    let mounts = |n: &str| n == "proc" || n == "dev";
+    let walk = |fs: &mut AetherionFs<MemDisk>, p: &str, follow: bool| {
+        let mut hops = 0;
+        fs.walk(p, follow, &mounts, &mut hops).map(|w| (w, hops))
+    };
+    let here = |p: &str, f: Option<(u64, ObjectKind)>| Walked::Here { path: p.into(), found: f };
+    assert_eq!(
+        walk(&mut fs, "/lib/ld.so", true).unwrap(),
+        (here("/usr/lib/libc.so", Some((libc, ObjectKind::File))), 1)
+    );
+    assert_eq!(walk(&mut fs, "/lib/abs", true).unwrap().0, here("/usr/lib/libc.so", Some((libc, ObjectKind::File))));
+    assert_eq!(walk(&mut fs, "/lib/ld.so", false).unwrap(), (here("/lib/ld.so", Some((ld, ObjectKind::Symlink))), 0));
+    // `..` after a link is the parent of its target, not of the link.
+    let usr = fs.lookup("/usr").unwrap();
+    assert_eq!(walk(&mut fs, "/ulib/..", false).unwrap().0, here("/usr", Some((usr, ObjectKind::Dir))));
+    assert_eq!(
+        walk(&mut fs, "/ulib/./libc.so", false).unwrap().0,
+        here("/usr/lib/libc.so", Some((libc, ObjectKind::File)))
+    );
+    // A trailing slash follows a last link.
+    let lib = fs.lookup("/usr/lib").unwrap();
+    assert_eq!(walk(&mut fs, "/ulib/", false).unwrap().0, here("/usr/lib", Some((lib, ObjectKind::Dir))));
+    // A missing last component is reported with its canonical parent (a
+    // create target), through a link too; a missing middle one is NotFound.
+    assert_eq!(walk(&mut fs, "/ulib/new", true).unwrap().0, here("/usr/lib/new", None));
+    assert_eq!(
+        walk(&mut fs, "/dangling", false).unwrap().0,
+        here("/dangling", Some((fs.lookup("/dangling").unwrap(), ObjectKind::Symlink)))
+    );
+    assert_eq!(walk(&mut fs, "/dangling", true), Err(FsError::NotFound));
+    assert_eq!(walk(&mut fs, "/usr/lib/libc.so/x", true), Err(FsError::NotDir));
+    assert_eq!(walk(&mut fs, "/usr/lib/libc.so/..", true), Err(FsError::NotDir));
+    // Loops: ELOOP after 40 hops.
+    assert_eq!(walk(&mut fs, "/loop1", true), Err(FsError::Loop));
+    assert_eq!(walk(&mut fs, "/loop1", false).unwrap().1, 0, "not followed");
+    // Mount points end the walk, also through a link and after `..`.
+    assert_eq!(walk(&mut fs, "/procself", true).unwrap().0, Walked::Mount { path: "/proc/self/exe".into() });
+    assert_eq!(walk(&mut fs, "/usr/../dev/null", true).unwrap().0, Walked::Mount { path: "/dev/null".into() });
+    assert_eq!(walk(&mut fs, "/usr/dev", true).unwrap().0, here("/usr/dev", None), "only at the top");
+    assert_eq!(walk(&mut fs, "/", true).unwrap().0, here("/", Some((ROOT_OBJECT, ObjectKind::Dir))));
+    assert_eq!(walk(&mut fs, "/..", true).unwrap().0, here("/", Some((ROOT_OBJECT, ObjectKind::Dir))));
+
+    // A link is not a file: no data access through it.
+    assert_eq!(fs.read(ld, 0, &mut [0; 4]), Err(FsError::Loop));
+    assert_eq!(fs.readdir("/lib").unwrap().iter().find(|e| e.name == "ld.so").unwrap().kind, ObjectKind::Symlink);
+
+    // Durable; the format is version 2 with the feature.
+    fs.commit().unwrap();
+    assert_eq!(newest_version(&mut fs), VERSION_FEATURES);
+    let mut fs = remount(fs);
+    assert_eq!(fs.features(), FEATURE_SYMLINK);
+    assert_eq!(fs.readlink("/lib/abs").unwrap(), "/usr/lib/libc.so");
+
+    // Snapshots and subtree restores carry links as links; the subtree
+    // digest covers the target.
+    let d0 = fs.tree_digest(None, "/lib").unwrap();
+    fs.snapshot("s").unwrap();
+    fs.unlink("/lib/ld.so").unwrap();
+    fs.symlink("/lib/abs2", "/x").unwrap();
+    fs.rename("/lib/abs", "/lib/abs3", false, false).unwrap();
+    assert_eq!(fs.readlink("/lib/abs3").unwrap(), "/usr/lib/libc.so", "rename moves the link itself");
+    assert_ne!(fs.tree_digest(None, "/lib").unwrap(), d0);
+    fs.restore_subtree("s", "/lib").unwrap();
+    assert_eq!(fs.tree_digest(None, "/lib").unwrap(), d0);
+    assert_eq!(fs.readlink("/lib/ld.so").unwrap(), "../usr/lib/libc.so");
+    assert_eq!(fs.lookup("/lib/abs2"), Err(FsError::NotFound));
+    // A link replaces a file and back; never a directory.
+    fs.write_file("/lib/plain", b"x").unwrap();
+    assert_eq!(fs.rename("/lib/ld.so", "/usr", false, false), Err(FsError::IsDir));
+    fs.rename("/lib/ld.so", "/lib/plain", false, false).unwrap();
+    assert_eq!(fs.readlink("/lib/plain").unwrap(), "../usr/lib/libc.so");
+    fs.unlink("/lib/plain").unwrap();
+    fs.commit().unwrap();
+    fs.gc().unwrap();
     fs.scrub().unwrap();
 }

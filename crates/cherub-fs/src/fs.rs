@@ -18,6 +18,52 @@ const FILE_DIGEST: &str = "aetherion-fs 2026-12 file content digest";
 const DIR_DIGEST: &str = "aetherion-fs 2026-12 directory digest";
 const XATTR_MAC: &str = "aetherion-fs 2026-12 xattr binding";
 const TREE_DIGEST: &str = "aetherion-fs 2026-12 subtree digest";
+const LINK_DIGEST: &str = "aetherion-fs 2026-12 symlink digest";
+
+/// Most symbolic links one path resolution follows (Linux's `MAXSYMLINKS`).
+pub const MAX_HOPS: u32 = 40;
+
+/// Where [`AetherionFs::walk`] ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Walked {
+    /// On this volume: the canonical path (absolute, no `.`, `..` or empty
+    /// component, no link but possibly the last one when it was not
+    /// followed), the object there and its kind (`None`: the last
+    /// component does not exist, its parent directory does).
+    Here {
+        /// Canonical path.
+        path: String,
+        /// Object and kind, if it exists.
+        found: Option<(u64, ObjectKind)>,
+    },
+    /// The walk reached a top-level name the caller called a mount point:
+    /// `/<name>` and the rest of the path, components joined as they came
+    /// (`..` and `.` included), for the caller to resolve.
+    Mount {
+        /// Path from the mount point on.
+        path: String,
+    },
+}
+
+fn link_digest(target: &[u8]) -> Digest {
+    Hasher::new_derive_key(LINK_DIGEST).update(target).finalize()
+}
+
+fn join_path(at: &[(String, u64)], last: Option<&str>) -> String {
+    let mut out = String::new();
+    for (name, _) in at {
+        out.push('/');
+        out.push_str(name);
+    }
+    if let Some(l) = last {
+        out.push('/');
+        out.push_str(l);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
 
 /// Deepest directory nesting [`AetherionFs::tree_digest`] descends.
 pub const MAX_TREE_DEPTH: usize = 64;
@@ -427,6 +473,9 @@ impl<D: BlockDevice> AetherionFs<D> {
         if inode.mtime != 0 {
             self.features |= format::FEATURE_MTIME;
         }
+        if inode.kind == ObjectKind::Symlink {
+            self.features |= format::FEATURE_SYMLINK;
+        }
         self.tree_insert(TreeId::Fs, inode_key(obj), inode.encode()).map(|_| ())
     }
 
@@ -518,7 +567,7 @@ impl<D: BlockDevice> AetherionFs<D> {
         self.list_in(self.fs_root, obj)
     }
 
-    fn create_object(&mut self, path: &str, kind: ObjectKind) -> Result<u64, FsError> {
+    fn create_object(&mut self, path: &str, kind: ObjectKind, target: &[u8]) -> Result<u64, FsError> {
         let (dirs, name) = split_parent(path)?;
         let root = self.fs_root;
         let parent = self.walk_dirs(root, &dirs)?;
@@ -533,9 +582,14 @@ impl<D: BlockDevice> AetherionFs<D> {
             let digest = match kind {
                 ObjectKind::Dir => Hasher::new_derive_key(DIR_DIGEST).finalize(),
                 ObjectKind::File => Hasher::new_derive_key(FILE_DIGEST).update(&0u64.to_le_bytes()).finalize(),
+                ObjectKind::Symlink => link_digest(target),
             };
             let mtime = fs.now().unwrap_or(0);
-            fs.put_inode(obj, &Inode { kind, mode: 0, size: 0, created: g, modified: g, digest, mtime })?;
+            let size = target.len() as u64;
+            fs.put_inode(obj, &Inode { kind, mode: 0, size, created: g, modified: g, digest, mtime })?;
+            for (i, chunk) in target.chunks(format::LINK_CHUNK).enumerate() {
+                fs.tree_insert(TreeId::Fs, Key::new(obj, kind::LINK, i as u64), chunk.to_vec())?;
+            }
             let mut list = fs.dirents(fs.fs_root, parent, name)?;
             list.push(DirEntry { name: name.into(), obj, kind });
             fs.tree_insert(
@@ -550,12 +604,126 @@ impl<D: BlockDevice> AetherionFs<D> {
 
     /// Create directory `path` (its parent must exist).
     pub fn mkdir(&mut self, path: &str) -> Result<u64, FsError> {
-        self.create_object(path, ObjectKind::Dir)
+        self.create_object(path, ObjectKind::Dir, &[])
     }
 
     /// Create an empty file at `path`.
     pub fn create(&mut self, path: &str) -> Result<u64, FsError> {
-        self.create_object(path, ObjectKind::File)
+        self.create_object(path, ObjectKind::File, &[])
+    }
+
+    /// Create a symbolic link at `path` pointing to `target` (stored as
+    /// given, never resolved here: it may dangle). An empty target is
+    /// `NotFound` (Linux's `ENOENT`), one longer than
+    /// [`format::MAX_LINK`] `NameTooLong`, a NUL `BadName`. The first link
+    /// sets [`format::FEATURE_SYMLINK`].
+    pub fn symlink(&mut self, path: &str, target: &str) -> Result<u64, FsError> {
+        if target.is_empty() {
+            return Err(FsError::NotFound);
+        }
+        if target.len() > format::MAX_LINK {
+            return Err(FsError::NameTooLong);
+        }
+        if target.bytes().any(|b| b == 0) {
+            return Err(FsError::BadName);
+        }
+        self.create_object(path, ObjectKind::Symlink, target.as_bytes())
+    }
+
+    /// Target of the link at `path` (the link itself, never followed;
+    /// `BadName` when it is not a link: Linux's `EINVAL`).
+    pub fn readlink(&mut self, path: &str) -> Result<String, FsError> {
+        let (obj, ino) = self.resolve_in(self.fs_root, path)?;
+        if ino.kind != ObjectKind::Symlink {
+            return Err(FsError::BadName);
+        }
+        let t = self.link_target_in(self.fs_root, obj)?;
+        String::from_utf8(t).map_err(|_| FsError::Corrupt { block: 0 })
+    }
+
+    fn link_target_in(&mut self, root: Option<Child>, obj: u64) -> Result<Vec<u8>, FsError> {
+        let mut out = Vec::new();
+        for (_, v) in self.tree_range(root, Key::new(obj, kind::LINK, 0), Key::new(obj, kind::LINK + 1, 0))? {
+            out.extend_from_slice(&v);
+        }
+        if out.is_empty() || out.len() > format::MAX_LINK {
+            return Err(FsError::Corrupt { block: 0 });
+        }
+        Ok(out)
+    }
+
+    /// Resolve `path` (absolute; a relative one starts at the root) one
+    /// component at a time, as Linux's path walk does: `..` is the parent
+    /// of the directory reached so far (so `a/link/..` is the parent of
+    /// the link's target, not `a`), every symbolic link met on the way is
+    /// followed (absolute targets from the root), the last one only with
+    /// `follow` (or a trailing `/`). More than [`MAX_HOPS`] links in all
+    /// (`hops` carries the count across calls) is `Loop`; a missing
+    /// component before the last is `NotFound`, a file there `NotDir`.
+    /// A top-level name for which `is_mount` holds ends the walk at that
+    /// mount point ([`Walked::Mount`]). Reads only; never changes anything.
+    pub fn walk(
+        &mut self,
+        path: &str,
+        follow: bool,
+        is_mount: &dyn Fn(&str) -> bool,
+        hops: &mut u32,
+    ) -> Result<Walked, FsError> {
+        let root = self.fs_root;
+        let follow = follow || path.ends_with('/');
+        let mut todo: Vec<String> = path.split('/').filter(|c| !c.is_empty()).rev().map(String::from).collect();
+        let mut at: Vec<(String, u64)> = Vec::new();
+        while let Some(c) = todo.pop() {
+            if c == "." {
+                continue;
+            }
+            if c == ".." {
+                at.pop();
+                continue;
+            }
+            if at.is_empty() && is_mount(&c) {
+                let mut out = String::from("/");
+                out.push_str(&c);
+                while let Some(r) = todo.pop() {
+                    out.push('/');
+                    out.push_str(&r);
+                }
+                return Ok(Walked::Mount { path: out });
+            }
+            validate_name(&c, MAX_NAME)?;
+            let dir = at.last().map_or(ROOT_OBJECT, |d| d.1);
+            let last = todo.is_empty();
+            let Some(e) = self.lookup_in(root, dir, &c)? else {
+                if last {
+                    return Ok(Walked::Here { path: join_path(&at, Some(&c)), found: None });
+                }
+                return Err(FsError::NotFound);
+            };
+            match e.kind {
+                ObjectKind::Dir => at.push((c, e.obj)),
+                ObjectKind::Symlink if last && !follow => {
+                    return Ok(Walked::Here { path: join_path(&at, Some(&c)), found: Some((e.obj, e.kind)) });
+                }
+                ObjectKind::Symlink => {
+                    *hops += 1;
+                    if *hops > MAX_HOPS {
+                        return Err(FsError::Loop);
+                    }
+                    let target = self.link_target_in(root, e.obj)?;
+                    let t = core::str::from_utf8(&target).map_err(|_| FsError::Corrupt { block: 0 })?;
+                    if t.starts_with('/') {
+                        at.clear();
+                    }
+                    todo.extend(t.split('/').filter(|p| !p.is_empty()).rev().map(String::from));
+                }
+                ObjectKind::File if last => {
+                    return Ok(Walked::Here { path: join_path(&at, Some(&c)), found: Some((e.obj, e.kind)) });
+                }
+                ObjectKind::File => return Err(FsError::NotDir),
+            }
+        }
+        let obj = at.last().map_or(ROOT_OBJECT, |d| d.1);
+        Ok(Walked::Here { path: join_path(&at, None), found: Some((obj, ObjectKind::Dir)) })
     }
 
     /// Set the permission bits of object `obj` (`mode & 0o7777`; higher
@@ -727,8 +895,8 @@ impl<D: BlockDevice> AetherionFs<D> {
                 return Err(FsError::Exists);
             }
             match (src.kind, d.kind) {
-                (ObjectKind::Dir, ObjectKind::File) => return Err(FsError::NotDir),
-                (ObjectKind::File, ObjectKind::Dir) => return Err(FsError::IsDir),
+                (ObjectKind::Dir, ObjectKind::File | ObjectKind::Symlink) => return Err(FsError::NotDir),
+                (ObjectKind::File | ObjectKind::Symlink, ObjectKind::Dir) => return Err(FsError::IsDir),
                 (ObjectKind::Dir, ObjectKind::Dir) if !self.list_in(root, d.obj)?.is_empty() => {
                     return Err(FsError::NotEmpty);
                 }
@@ -798,10 +966,11 @@ impl<D: BlockDevice> AetherionFs<D> {
 
     fn file(&mut self, root: Option<Child>, obj: u64) -> Result<Inode, FsError> {
         let i = self.inode_in(root, obj)?;
-        if i.kind != ObjectKind::File {
-            return Err(FsError::IsDir);
+        match i.kind {
+            ObjectKind::File => Ok(i),
+            ObjectKind::Dir => Err(FsError::IsDir),
+            ObjectKind::Symlink => Err(FsError::Loop),
         }
-        Ok(i)
     }
 
     /// Write `data` at `offset` of file `obj` (extending it). Each touched
@@ -959,11 +1128,12 @@ impl<D: BlockDevice> AetherionFs<D> {
         };
         let digest = match ino.kind {
             ObjectKind::File => self.file_digest_in(self.fs_root, obj, ino.size)?,
+            ObjectKind::Symlink => link_digest(&self.link_target_in(self.fs_root, obj)?),
             ObjectKind::Dir => {
                 let mut h = Hasher::new_derive_key(DIR_DIGEST);
                 for e in self.list_in(self.fs_root, obj)? {
                     h.update(&[e.name.len() as u8]).update(e.name.as_bytes()).update(&e.obj.to_le_bytes());
-                    h.update(&[if e.kind == ObjectKind::Dir { 2 } else { 1 }]);
+                    h.update(&[e.kind.code()]);
                 }
                 h.finalize()
             }
@@ -1223,8 +1393,10 @@ impl<D: BlockDevice> AetherionFs<D> {
     }
 
     fn digest_in(&mut self, root: Option<Child>, obj: u64, ino: &Inode, depth: usize) -> Result<Digest, FsError> {
-        if ino.kind == ObjectKind::File {
-            return self.file_digest_in(root, obj, ino.size);
+        match ino.kind {
+            ObjectKind::File => return self.file_digest_in(root, obj, ino.size),
+            ObjectKind::Symlink => return Ok(link_digest(&self.link_target_in(root, obj)?)),
+            ObjectKind::Dir => {}
         }
         if depth >= MAX_TREE_DEPTH {
             return Err(FsError::TooLarge);
@@ -1237,7 +1409,7 @@ impl<D: BlockDevice> AetherionFs<D> {
             }
             let d = self.digest_in(root, e.obj, &child, depth + 1)?;
             h.update(&[e.name.len() as u8]).update(e.name.as_bytes());
-            h.update(&[if e.kind == ObjectKind::Dir { 2 } else { 1 }]).update(&d.0);
+            h.update(&[e.kind.code()]).update(&d.0);
         }
         Ok(h.finalize())
     }

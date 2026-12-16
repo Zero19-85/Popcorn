@@ -228,9 +228,39 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
+    /// Lexical absolute form of `path` relative to `dirfd` (no link
+    /// followed): for names that are not looked up on the volume.
     pub(crate) fn abs_path(&self, pid: Id, dirfd: i32, path: &str) -> Result<String, Errno> {
         let base = if path.starts_with('/') { String::from("/") } else { self.base_dir(pid, dirfd)? };
         vfs::resolve(&base, path)
+    }
+
+    /// Canonical absolute form of `path` relative to `dirfd`, as Linux's
+    /// path walk finds it: on the volume one component at a time through
+    /// its symbolic links (the last only with `follow`; `..` physically,
+    /// `ELOOP` after 40 links), a job; in `/proc`, `/sys` and `/dev`
+    /// lexically. A path that never touches the volume (no `..`, under a
+    /// mount point) takes no job. The last component need not exist.
+    pub(crate) fn path_at(&mut self, pid: Id, dirfd: i32, path: &str, follow: bool) -> Result<String, Errno> {
+        let lexical = self.abs_path(pid, dirfd, path)?;
+        if !vfs::has_dotdot(path) && vfs::route(&lexical).is_ok_and(|r| r != Route::Volume) {
+            return Ok(lexical);
+        }
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        let (agent, Some(vol)) = (p.agent, p.vol) else { return Ok(lexical) };
+        let raw = if path.starts_with('/') {
+            String::from(path)
+        } else {
+            let mut b = self.base_dir(pid, dirfd)?;
+            b.push('/');
+            b.push_str(path);
+            b
+        };
+        match self.fs(FsJob::Walk { agent, vol, path: raw, follow, hops: 0 })? {
+            FsVal::Walked { path, mount: false } => Ok(path),
+            FsVal::Walked { path, mount: true } => vfs::resolve("/", &path),
+            _ => Err(EIO),
+        }
     }
 
     /// Metadata of a normalised path, as process `pid` sees it.
@@ -301,7 +331,10 @@ impl<S: UserSpace> Linux<S> {
         if flags & o::TMPFILE == o::TMPFILE {
             return Err(EOPNOTSUPP);
         }
-        let path = self.abs_path(pid, dirfd, path)?;
+        // O_NOFOLLOW and O_CREAT|O_EXCL leave a last link unfollowed (the
+        // open then fails ELOOP / EEXIST on it).
+        let follow = flags & o::NOFOLLOW == 0 && flags & (o::CREAT | o::EXCL) != (o::CREAT | o::EXCL);
+        let path = self.path_at(pid, dirfd, path, follow)?;
         let acc = flags & o::ACCMODE;
         let wants_write = acc != o::RDONLY || flags & (o::CREAT | o::TRUNC) != 0;
         let status = flags & (o::ACCMODE | o::APPEND | o::NONBLOCK);
@@ -1201,6 +1234,14 @@ impl<S: UserSpace> Linux<S> {
         match vfs::route(path)? {
             Route::Proc(rest) => procfs::readlink(self, pid, &rest),
             Route::Sys(rest) => self.sys_readlink(host, &rest),
+            Route::Volume if !self.unix.names.contains_key(path.as_bytes()) => {
+                let p = self.procs.get(&pid).ok_or(ESRCH)?;
+                let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+                match self.fs(FsJob::Readlink { agent, vol, path: path.into() })? {
+                    FsVal::Link(t) => Ok(t),
+                    _ => Err(EIO),
+                }
+            }
             _ => {
                 self.stat_path(host, pid, path)?;
                 Err(EINVAL)
@@ -1240,6 +1281,32 @@ impl<S: UserSpace> Linux<S> {
         let doomed = if op == DirOp::Unlink { self.before_removal(agent, vol, path)? } else { None };
         self.fs(FsJob::Dir { agent, vol, path: path.into(), op, mode, commit })?;
         self.after_removal(doomed);
+        Ok(())
+    }
+
+    /// `symlink` / `symlinkat`: a link at canonical `path` (its last
+    /// component unfollowed) holding `target` verbatim (never resolved: it
+    /// may dangle). WRITE on the process's volume capability; committed at
+    /// once. Outside the volume or over a socket name: `EEXIST` / `EPERM`.
+    pub(crate) fn symlink_path(&mut self, pid: Id, target: &str, path: &str) -> Result<(), Errno> {
+        if target.is_empty() {
+            return Err(ENOENT);
+        }
+        if target.len() >= vfs::PATH_MAX {
+            return Err(ENAMETOOLONG);
+        }
+        match vfs::route(path) {
+            Ok(Route::Volume) => {}
+            Ok(Route::Proc(_) | Route::Sys(_)) => return Err(EPERM),
+            _ => return Err(EEXIST),
+        }
+        if self.unix.names.contains_key(path.as_bytes()) {
+            return Err(EEXIST);
+        }
+        let p = self.procs.get(&pid).ok_or(ESRCH)?;
+        let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+        let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+        self.fs(FsJob::Symlink { agent, vol, path: path.into(), target: target.into(), commit })?;
         Ok(())
     }
 

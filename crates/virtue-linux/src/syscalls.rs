@@ -73,6 +73,7 @@ pub mod nr {
     pub const RMDIR: u64 = 84;
     pub const CREAT: u64 = 85;
     pub const UNLINK: u64 = 87;
+    pub const SYMLINK: u64 = 88;
     pub const READLINK: u64 = 89;
     pub const UMASK: u64 = 95;
     pub const GETTIMEOFDAY: u64 = 96;
@@ -126,6 +127,7 @@ pub mod nr {
     pub const NEWFSTATAT: u64 = 262;
     pub const UNLINKAT: u64 = 263;
     pub const RENAMEAT: u64 = 264;
+    pub const SYMLINKAT: u64 = 266;
     pub const READLINKAT: u64 = 267;
     pub const FACCESSAT: u64 = 269;
     pub const PPOLL: u64 = 271;
@@ -543,7 +545,8 @@ impl<S: UserSpace> Linux<S> {
                 let st = if path.is_empty() && flags & 0x1000 != 0 {
                     self.fstat_file(host, pid, dirfd)?
                 } else {
-                    let abs = self.abs_path(pid, dirfd, &path)?;
+                    let follow = n == nr::STAT || n == nr::NEWFSTATAT && flags & AT_SYMLINK_NOFOLLOW == 0;
+                    let abs = self.path_at(pid, dirfd, &path, follow)?;
                     self.stat_path(host, pid, &abs)?
                 };
                 self.put(tid, buf, &st.encode())?;
@@ -602,7 +605,7 @@ impl<S: UserSpace> Linux<S> {
             nr::CHDIR | nr::FCHDIR => {
                 let path = if n == nr::CHDIR {
                     let p = self.user_str(tid, a[0])?;
-                    self.abs_path(pid, AT_FDCWD, &p)?
+                    self.path_at(pid, AT_FDCWD, &p, true)?
                 } else {
                     self.base_dir(pid, fd0)?
                 };
@@ -617,7 +620,9 @@ impl<S: UserSpace> Linux<S> {
                 let (dirfd, p) =
                     if matches!(n, nr::MKDIRAT | nr::UNLINKAT) { (a[0] as i32, a[1]) } else { (AT_FDCWD, a[0]) };
                 let path = self.user_str(tid, p)?;
-                let path = self.abs_path(pid, dirfd, &path)?;
+                // The last component itself: mkdir over a link is EEXIST,
+                // unlink removes the link.
+                let path = self.path_at(pid, dirfd, &path, false)?;
                 let op = match n {
                     nr::MKDIR | nr::MKDIRAT => DirOp::Mkdir,
                     nr::RMDIR => DirOp::Rmdir,
@@ -644,7 +649,7 @@ impl<S: UserSpace> Linux<S> {
                     nr::FCHMODAT => (a[0] as i32, a[1], a[2] as u32, 0),
                     _ => (a[0] as i32, a[1], a[2] as u32, a[3]),
                 };
-                // AT_SYMLINK_NOFOLLOW (nothing on the volume is a link) and
+                // AT_SYMLINK_NOFOLLOW (on a link: EOPNOTSUPP, as Linux) and
                 // AT_EMPTY_PATH.
                 if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
                     return Err(EINVAL);
@@ -654,6 +659,10 @@ impl<S: UserSpace> Linux<S> {
                     self.chmod_fd(host, pid, dirfd, mode)?;
                 } else {
                     let abs = self.empty_or_abs(pid, dirfd, &path, flags)?;
+                    if flags & AT_SYMLINK_NOFOLLOW != 0 && self.stat_path(host, pid, &abs)?.mode & 0o170000 == 0o120000
+                    {
+                        return Err(EOPNOTSUPP);
+                    }
                     self.chmod_path(host, pid, &abs, mode)?;
                 }
                 v(0)
@@ -676,6 +685,7 @@ impl<S: UserSpace> Linux<S> {
                 if path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
                     self.file(pid, dirfd)?;
                 } else {
+                    let flags = if n == nr::LCHOWN { flags | AT_SYMLINK_NOFOLLOW } else { flags };
                     let abs = self.empty_or_abs(pid, dirfd, &path, flags)?;
                     self.stat_path(host, pid, &abs)?;
                 }
@@ -688,15 +698,25 @@ impl<S: UserSpace> Linux<S> {
             nr::ACCESS | nr::FACCESSAT | nr::FACCESSAT2 => {
                 let (dirfd, p) = if n == nr::ACCESS { (AT_FDCWD, a[0]) } else { (a[0] as i32, a[1]) };
                 let path = self.user_str(tid, p)?;
-                let path = self.abs_path(pid, dirfd, &path)?;
+                let follow = n != nr::FACCESSAT2 || a[3] & AT_SYMLINK_NOFOLLOW == 0;
+                let path = self.path_at(pid, dirfd, &path, follow)?;
                 self.stat_path(host, pid, &path)?;
+                v(0)
+            }
+            nr::SYMLINK | nr::SYMLINKAT => {
+                let (target, dirfd, p) =
+                    if n == nr::SYMLINK { (a[0], AT_FDCWD, a[1]) } else { (a[0], a[1] as i32, a[2]) };
+                let target = self.user_str(tid, target)?;
+                let path = self.user_str(tid, p)?;
+                let path = self.path_at(pid, dirfd, &path, false)?;
+                self.symlink_path(pid, &target, &path)?;
                 v(0)
             }
             nr::READLINK | nr::READLINKAT => {
                 let (dirfd, p, buf, len) =
                     if n == nr::READLINK { (AT_FDCWD, a[0], a[1], a[2]) } else { (a[0] as i32, a[1], a[2], a[3]) };
                 let path = self.user_str(tid, p)?;
-                let path = self.abs_path(pid, dirfd, &path)?;
+                let path = self.path_at(pid, dirfd, &path, false)?;
                 let target = self.readlink_path(host, pid, &path)?;
                 let k = target.len().min(len as usize);
                 self.put(tid, buf, &target.as_bytes()[..k])?;
@@ -709,8 +729,9 @@ impl<S: UserSpace> Linux<S> {
                     _ => (a[0] as i32, a[1], a[2] as i32, a[3], a[4] as u32),
                 };
                 let (from, to) = (self.user_str(tid, old)?, self.user_str(tid, new)?);
-                let from = self.abs_path(pid, olddir, &from)?;
-                let to = self.abs_path(pid, newdir, &to)?;
+                // Links themselves are renamed, never their targets.
+                let from = self.path_at(pid, olddir, &from, false)?;
+                let to = self.path_at(pid, newdir, &to, false)?;
                 self.rename_path(host, pid, &from, &to, flags)?;
                 v(0)
             }
@@ -734,7 +755,7 @@ impl<S: UserSpace> Linux<S> {
             }
             nr::TRUNCATE => {
                 let path = self.user_str(tid, a[0])?;
-                let path = self.abs_path(pid, AT_FDCWD, &path)?;
+                let path = self.path_at(pid, AT_FDCWD, &path, true)?;
                 self.truncate_path(host, pid, &path, a[1])?;
                 v(0)
             }
@@ -1827,7 +1848,7 @@ impl<S: UserSpace> Linux<S> {
         let path = self.user_str(tid, path)?;
         let argv = self.string_array(tid, argv)?;
         let envp = self.string_array(tid, envp)?;
-        let mut abs = self.abs_path(pid, AT_FDCWD, &path)?;
+        let mut abs = self.path_at(pid, AT_FDCWD, &path, true)?;
         if let Route::Proc(rest) = vfs::route(&abs)? {
             abs = procfs::readlink(self, pid, &rest).map_err(|_| EACCES)?;
         }
@@ -2210,13 +2231,13 @@ impl<S: crate::mm::UserSpace> Linux<S> {
     /// The absolute path a `*at` call names: an empty `path` is `ENOENT`
     /// unless `AT_EMPTY_PATH` is set, when it names `dirfd` itself (here the
     /// working directory: the caller handles real descriptors).
-    fn empty_or_abs(&self, pid: Id, dirfd: i32, path: &str, flags: u64) -> Result<String, Errno> {
+    fn empty_or_abs(&mut self, pid: Id, dirfd: i32, path: &str, flags: u64) -> Result<String, Errno> {
         if path.is_empty() {
             if flags & AT_EMPTY_PATH == 0 {
                 return Err(ENOENT);
             }
             return self.base_dir(pid, dirfd);
         }
-        self.abs_path(pid, dirfd, path)
+        self.path_at(pid, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0)
     }
 }

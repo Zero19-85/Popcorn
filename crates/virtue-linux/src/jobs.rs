@@ -81,6 +81,15 @@ pub(crate) const EDEFER: Errno = 1 << 20;
 pub(crate) enum FsJob {
     /// `stat` of a path, with the given authority.
     Stat { agent: AgentId, vol: CapId, path: String },
+    /// Resolve an absolute path through the volume's symbolic links
+    /// ([`cherub_fs::AetherionFs::walk`]; READ), the last one only with
+    /// `follow`; `hops` links were followed already.
+    Walk { agent: AgentId, vol: CapId, path: String, follow: bool, hops: u32 },
+    /// `readlink` of a canonical path (READ).
+    Readlink { agent: AgentId, vol: CapId, path: String },
+    /// `symlink`: a link at `path` to `target` with the process's
+    /// authority (WRITE), then a commit with the personality's.
+    Symlink { agent: AgentId, vol: CapId, path: String, target: String, commit: (AgentId, CapId) },
     /// `fstat` of an open file capability.
     Fstat { agent: AgentId, cap: CapId },
     /// Read up to `len` bytes at `off`.
@@ -196,10 +205,26 @@ pub(crate) enum FsVal {
     Unit,
     Stat(Stat),
     Data(Vec<u8>),
-    Wrote { n: usize, at: u64 },
-    Opened { cap: CapId, stat: Stat, dir: bool, changed: bool },
+    Wrote {
+        n: usize,
+        at: u64,
+    },
+    Opened {
+        cap: CapId,
+        stat: Stat,
+        dir: bool,
+        changed: bool,
+    },
     Entries(Vec<DirEntry>),
     Snap(crate::dirsnap::SnapOut),
+    /// Where a [`FsJob::Walk`] ended: the canonical path (or, when it
+    /// reached a mount point, the rest from there, unnormalised).
+    Walked {
+        path: String,
+        mount: bool,
+    },
+    /// A link target.
+    Link(String),
 }
 
 /// Load a program into a fresh address space.
@@ -798,8 +823,10 @@ fn run_host<H: Host>(host: &mut H, j: HostJob) -> HostResult<H::Space> {
 
 fn run_fs<H: Host>(host: &mut H, j: FsJob) -> Result<FsVal, Errno> {
     let missing = match &j {
-        FsJob::Stat { .. } | FsJob::Open { .. } => ENOENT,
-        FsJob::Dir { .. } | FsJob::Rename { .. } | FsJob::Chmod { .. } | FsJob::Snap { .. } => EROFS,
+        FsJob::Stat { .. } | FsJob::Open { .. } | FsJob::Walk { .. } | FsJob::Readlink { .. } => ENOENT,
+        FsJob::Dir { .. } | FsJob::Rename { .. } | FsJob::Chmod { .. } | FsJob::Snap { .. } | FsJob::Symlink { .. } => {
+            EROFS
+        }
         FsJob::Sync { .. } => return host.fs(|v, r| sync(v, r, &j)).unwrap_or(Ok(FsVal::Unit)),
         _ => EIO,
     };
@@ -823,6 +850,17 @@ fn fs_op<D: cherub_fs::BlockDevice>(
     let e = from_service;
     match j {
         FsJob::Stat { agent, vol, path } => v.stat(r, agent, vol, &path).map(FsVal::Stat).map_err(e),
+        FsJob::Walk { agent, vol, path, follow, mut hops } => {
+            match v.walk(r, agent, vol, &path, follow, &vfs::is_mount, &mut hops).map_err(e)? {
+                cherub_fs::Walked::Here { path, .. } => Ok(FsVal::Walked { path, mount: false }),
+                cherub_fs::Walked::Mount { path } => Ok(FsVal::Walked { path, mount: true }),
+            }
+        }
+        FsJob::Readlink { agent, vol, path } => v.readlink(r, agent, vol, &path).map(FsVal::Link).map_err(e),
+        FsJob::Symlink { agent, vol, path, target, commit } => {
+            v.symlink(r, agent, vol, &path, &target).map_err(e)?;
+            v.sync(r, commit.0, commit.1).map(|_| FsVal::Unit).map_err(e)
+        }
         FsJob::Fstat { agent, cap } => v.fstat(r, agent, cap).map(FsVal::Stat).map_err(e),
         FsJob::Read { agent, cap, off, len } => {
             let mut b = alloc::vec![0u8; len];
@@ -921,6 +959,10 @@ fn open_file<D: cherub_fs::BlockDevice>(
     };
     if exists && flags & o::CREAT != 0 && flags & o::EXCL != 0 {
         return Err(EEXIST);
+    }
+    // Only a link left unfollowed (O_NOFOLLOW) reaches here as a link.
+    if exists && v.stat(r, agent, vol, path).is_ok_and(|st| st.kind == ObjectKind::Symlink) {
+        return Err(ELOOP);
     }
     if !exists && flags & o::CREAT == 0 {
         return Err(ENOENT);
@@ -1058,6 +1100,14 @@ fn open_program<H: Host>(host: &mut H, agent: AgentId, vol: Option<CapId>, path:
     }
     let vol = vol.ok_or(ENOENT)?;
     host.fs(|v, r| {
+        // Through the volume's links (an interpreter is often one, as
+        // musl's `/lib/libc.musl-x86_64.so.1`); never into `/proc` or `/dev`.
+        let mut hops = 0;
+        let path = match v.walk(r, agent, vol, path, true, &vfs::is_mount, &mut hops).map_err(from_service)? {
+            cherub_fs::Walked::Here { path, .. } => path,
+            cherub_fs::Walked::Mount { .. } => return Err(EACCES),
+        };
+        let path = path.as_str();
         let st = v.stat(r, agent, vol, path).map_err(from_service)?;
         if st.kind != ObjectKind::File {
             return Err(EACCES);

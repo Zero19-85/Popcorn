@@ -1846,5 +1846,6 @@ pub(crate) fn kind_of(k: cherub_fs::ObjectKind) -> Kind {
     match k {
         cherub_fs::ObjectKind::Dir => Kind::Dir,
         cherub_fs::ObjectKind::File => Kind::File,
+        cherub_fs::ObjectKind::Symlink => Kind::Link,
     }
 }

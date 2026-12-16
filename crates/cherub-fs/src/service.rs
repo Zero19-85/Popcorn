@@ -137,6 +137,8 @@ pub mod op {
     pub const CHMOD: u64 = 9;
     /// Modification time set (`utimensat`).
     pub const TIMES: u64 = 10;
+    /// Symbolic link created.
+    pub const SYMLINK: u64 = 11;
 }
 
 /// A mounted volume served under capabilities.
@@ -248,6 +250,9 @@ impl<D: BlockDevice> Volume<D> {
         if st.kind == ObjectKind::Dir && rights.contains(Rights::WRITE) {
             return Err(FsError::IsDir.into());
         }
+        if st.kind == ObjectKind::Symlink {
+            return Err(FsError::Loop.into());
+        }
         if flags & open::TRUNCATE != 0 && st.size != 0 {
             self.fs.truncate(node, 0)?;
             self.modified(reg, agent, op::TRUNCATE);
@@ -318,6 +323,50 @@ impl<D: BlockDevice> Volume<D> {
     ) -> Result<Vec<DirEntry>, ServiceError> {
         self.authorize(reg, agent, vol, Rights::READ)?;
         Ok(self.fs.readdir(path)?)
+    }
+
+    /// Resolve `path` through its symbolic links (READ), see
+    /// [`AetherionFs::walk`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn walk(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        path: &str,
+        follow: bool,
+        is_mount: &dyn Fn(&str) -> bool,
+        hops: &mut u32,
+    ) -> Result<crate::Walked, ServiceError> {
+        self.authorize(reg, agent, vol, Rights::READ)?;
+        Ok(self.fs.walk(path, follow, is_mount, hops)?)
+    }
+
+    /// Create a symbolic link at `path` to `target` (WRITE).
+    pub fn symlink(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        path: &str,
+        target: &str,
+    ) -> Result<u64, ServiceError> {
+        self.authorize(reg, agent, vol, Rights::WRITE)?;
+        let n = self.fs.symlink(path, target)?;
+        self.modified(reg, agent, op::SYMLINK);
+        Ok(n)
+    }
+
+    /// Target of the link at `path` (READ).
+    pub fn readlink(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        path: &str,
+    ) -> Result<String, ServiceError> {
+        self.authorize(reg, agent, vol, Rights::READ)?;
+        Ok(self.fs.readlink(path)?)
     }
 
     /// Create directory `path` (WRITE).

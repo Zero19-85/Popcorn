@@ -48,7 +48,8 @@ pub use blake3::Digest;
 pub use block::{BLOCK_SIZE, BlockDevice, IoError, MemDisk};
 pub use format::{DirEntry, ObjectKind};
 pub use fs::{
-    AetherionFs, FsInfo, FsStats, GcReport, MAX_TREE_DEPTH, ScrubReport, SnapshotInfo, Stat, TreeShape, Xattr,
+    AetherionFs, FsInfo, FsStats, GcReport, MAX_HOPS, MAX_TREE_DEPTH, ScrubReport, SnapshotInfo, Stat, TreeShape,
+    Walked, Xattr,
 };
 
 /// Filesystem failures.
@@ -97,6 +98,9 @@ pub enum FsError {
     Poisoned,
     /// A directory would be moved below itself (`rename`).
     InvalidMove,
+    /// Too many symbolic links followed resolving a path (more than
+    /// [`fs::MAX_HOPS`]), or a link where a regular file was required.
+    Loop,
 }
 
 impl FsError {
@@ -124,6 +128,7 @@ impl FsError {
             Self::ValueTooLarge | Self::TooLarge => -27,
             Self::Tampered => -1,
             Self::InvalidMove => -22,
+            Self::Loop => -40,
         }
     }
 }

@@ -1,7 +1,8 @@
 //! Paths and the virtual filesystems: everything that is not AetherionFS.
 //!
-//! Path resolution is purely lexical (AetherionFS has no symbolic links):
-//! absolute paths are normalised (`.`, `..`, repeated `/`), relative ones
+//! Paths on the volume are resolved one component at a time through its
+//! symbolic links (`Linux::path_at`, a [`crate::jobs`] walk); paths in the
+//! kernel-backed trees lexically (`.`, `..`, repeated `/`): relative ones
 //! are taken from the working directory or a directory descriptor. The
 //! namespace is AetherionFS at `/`, with three kernel-backed trees mounted
 //! over it: `/proc` (processes and kernel state), `/sys` (CPU topology,
@@ -18,6 +19,21 @@ use crate::errno::{ENAMETOOLONG, ENOENT, Errno};
 
 /// Longest path accepted.
 pub const PATH_MAX: usize = 4096;
+
+/// Top-level names of the trees mounted over the volume's root: a path
+/// walk through the volume's links stops there ([`is_mount`]).
+pub const MOUNTS: &[&str] = &["proc", "sys", "dev"];
+
+/// Whether top-level name `name` is a mount point ([`MOUNTS`]).
+pub fn is_mount(name: &str) -> bool {
+    MOUNTS.contains(&name)
+}
+
+/// Whether `path` has a `..` component (a path walk must then resolve it
+/// physically, through the volume's links).
+pub fn has_dotdot(path: &str) -> bool {
+    path.split('/').any(|c| c == "..")
+}
 
 /// Join `path` onto `base` (absolute) and normalise.
 pub fn resolve(base: &str, path: &str) -> Result<String, Errno> {
@@ -219,7 +235,7 @@ pub enum Kind {
     Char,
     /// Pipe.
     Fifo,
-    /// Symbolic link (only in `/proc`).
+    /// Symbolic link (AetherionFS, `/proc`).
     Link,
     /// A bound `AF_UNIX` socket name.
     Sock,

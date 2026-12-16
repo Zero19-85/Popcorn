@@ -335,6 +335,31 @@ fn inet() {
     kprintln!("selftest: inet third run left every count as the second: zero leaks");
 }
 
+/// AetherionFS symbolic links from Ring 3: `nt-test links` three times (a
+/// versioned install run and moved through its link, physical `..`,
+/// `ELOOP`, musl's `libc.musl-x86_64.so.1` alias running `/bin/musl-dyn`).
+/// Run 3 must leave every count as run 2 did.
+fn links() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "links"], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn nt-test links");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test links run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: links residue");
+        kprintln!("selftest: links run {run}: nt-test links exit 0");
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: links resources leaked between runs");
+    kprintln!("selftest: links third run left every count as the second: zero leaks");
+}
+
 /// A real musl dynamic program: `/bin/musl-dyn` (a std program linked
 /// against musl's `libc.so`) three times. The kernel maps it and its
 /// `PT_INTERP`, the real ld-musl (`/lib/ld-musl-x86_64.so.1`), which
@@ -468,6 +493,7 @@ pub fn run() {
     faults();
     abi();
     inet();
+    links();
     musl_dynamic();
     big();
     kprintln!("selftest: linux OK");

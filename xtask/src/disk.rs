@@ -31,6 +31,9 @@ pub const NT_CRATE: &str = "user/nt-test";
 pub const MUSL_CRATE: &str = "user/musl-dyn";
 /// musl's dynamic loader in the image: the `PT_INTERP` `/bin/musl-dyn` names.
 pub const MUSL_LOADER: &str = "/lib/ld-musl-x86_64.so.1";
+/// musl's loader under its other name (on Linux the same file): a symbolic
+/// link to [`MUSL_LOADER`], relative as musl's installer makes it.
+pub const MUSL_ALIAS: &str = "/lib/libc.musl-x86_64.so.1";
 /// The dynamic program in the image.
 pub const MUSL_PROGRAM: &str = "/bin/musl-dyn";
 
@@ -284,6 +287,7 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     fs.write_file(crate::dynelf::PIE_PATH, &crate::dynelf::pie()).map_err(|e| fail(crate::dynelf::PIE_PATH, e))?;
     // A real musl dynamic program and musl's loader.
     fs.write_file(MUSL_LOADER, &ld_musl).map_err(|e| fail(MUSL_LOADER, e))?;
+    fs.symlink(MUSL_ALIAS, "ld-musl-x86_64.so.1").map_err(|e| fail(MUSL_ALIAS, e))?;
     fs.write_file(MUSL_PROGRAM, &musl_dyn).map_err(|e| fail(MUSL_PROGRAM, e))?;
     fs.write_file("/etc/rc", RC.as_bytes()).map_err(|e| fail("/etc/rc", e))?;
     fs.write_file("/etc/motd", MOTD.as_bytes()).map_err(|e| fail("/etc/motd", e))?;
@@ -292,7 +296,7 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     let info = fs.info();
     fs.unmount().map_err(|e| fail("unmount", e))?;
     println!(
-        "xtask: disk   {} ({} MiB AetherionFS, {} of {} blocks used; /bin/lxtest = /sbin/init = /bin/sh, {} KiB; /bin/nt-test {} KiB; /bin/ntbig {} MiB; {MUSL_PROGRAM} {} KiB + {MUSL_LOADER} {} KiB)",
+        "xtask: disk   {} ({} MiB AetherionFS, {} of {} blocks used; /bin/lxtest = /sbin/init = /bin/sh, {} KiB; /bin/nt-test {} KiB; /bin/ntbig {} MiB; {MUSL_PROGRAM} {} KiB + {MUSL_LOADER} {} KiB, {MUSL_ALIAS} -> it)",
         img.display(),
         mib,
         info.used_blocks,

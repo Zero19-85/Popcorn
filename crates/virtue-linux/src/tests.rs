@@ -3763,6 +3763,9 @@ mod pgrp;
 #[path = "tests_modes.rs"]
 mod modes;
 
+#[path = "tests_links.rs"]
+mod links;
+
 #[path = "tests_logs.rs"]
 mod logs;
 
