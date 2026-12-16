@@ -17,6 +17,10 @@
 //!   files in its root directory (one contiguous chain each). The kernel
 //!   writes only inside those files' clusters, in place (issue #27b), so the
 //!   host can read the records back with any FAT driver;
+//! * with a data volume (`--data`, issue #27c), after those (1 MiB aligned):
+//!   the `SOVDATA` partition (Aetherion data type), holding an AetherionFS
+//!   image byte for byte: the kernel mounts it as `/data` and writes only
+//!   inside it;
 //! * the last 33 sectors: backup partition entries and header.
 //!
 //! Everything is deterministic: GUIDs and the volume serial are derived from
@@ -52,6 +56,10 @@ pub const ESP_TYPE: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 pub const BASIC_DATA_TYPE: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 /// GPT name of the log partition (the kernel matches it exactly).
 pub const LOG_PART_NAME: &str = "SOVLOGS";
+/// Aetherion data partition type GUID (`seraph_hal::gpt::types::AETHERION_DATA`).
+pub const DATA_TYPE: &str = "41455448-4441-5441-A000-534F56444154";
+/// GPT name of the data partition (`seraph_hal::datapart::NAME`).
+pub const DATA_PART_NAME: &str = "SOVDATA";
 
 /// A log partition: its size and its preallocated record files.
 #[derive(Clone, Debug)]
@@ -478,6 +486,17 @@ fn gpt_entry(type_guid: &str, guid: &[u8; 16], first: u64, last: u64, name: &str
 /// `/`-separated, directories created as needed), followed by a log
 /// partition when `logs` asks for one (the image grows by its size).
 pub fn build_image(files: &[(&str, Vec<u8>)], min_mib: u64, logs: Option<&LogSpec>) -> Result<Vec<u8>> {
+    build_image_with(files, min_mib, logs, None)
+}
+
+/// [`build_image`] with a `SOVDATA` partition after the others holding
+/// `data` (an AetherionFS image, a whole number of MiB) when given.
+pub fn build_image_with(
+    files: &[(&str, Vec<u8>)],
+    min_mib: u64,
+    logs: Option<&LogSpec>,
+    data: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let mut root = Dir::default();
     let mut seed = Vec::new();
     for (path, data) in files {
@@ -502,6 +521,13 @@ pub fn build_image(files: &[(&str, Vec<u8>)], min_mib: u64, logs: Option<&LogSpe
             return Err("a log partition needs record files".into());
         }
     }
+    if let Some(data) = data {
+        if data.is_empty() || data.len() % (1 << 20) != 0 {
+            return Err(format!("a data volume of {} bytes is not a whole number of MiB", data.len()));
+        }
+        seed.extend_from_slice(b"\0SOVDATA");
+        seed.extend_from_slice(&fnv64(data, 8).to_le_bytes());
+    }
     let payload: u64 = files.iter().map(|(_, d)| (d.len() as u64).div_ceil(CLUSTER) * CLUSTER).sum();
     // Room for the payload, the FATs (~1/128 of the volume), directories
     // and the GPT/alignment margins, with slack.
@@ -512,7 +538,9 @@ pub fn build_image(files: &[(&str, Vec<u8>)], min_mib: u64, logs: Option<&LogSpe
     // last MiB is left for the backup GPT.
     let part_end = mib * mib_sectors - PART_START; // exclusive
     let log_range = logs.map(|spec| (part_end, part_end + spec.mib * mib_sectors));
-    let total = log_range.map_or(part_end, |(_, end)| end) + PART_START;
+    let after_logs = log_range.map_or(part_end, |(_, end)| end);
+    let data_range = data.map(|d| (after_logs, after_logs + d.len() as u64 / SECTOR));
+    let total = data_range.map_or(after_logs, |(_, end)| end) + PART_START;
     let part_sectors = part_end - PART_START;
     let h = fnv64(&seed, 1);
     let disk_guid = derived_guid(h, fnv64(&seed, 2));
@@ -540,6 +568,11 @@ pub fn build_image(files: &[(&str, Vec<u8>)], min_mib: u64, logs: Option<&LogSpe
         let guid = derived_guid(fnv64(&seed, 6), fnv64(&seed, 7));
         entries[128..256].copy_from_slice(&gpt_entry(BASIC_DATA_TYPE, &guid, first, end - 1, LOG_PART_NAME));
     }
+    if let Some((first, end)) = data_range {
+        let guid = derived_guid(fnv64(&seed, 9), fnv64(&seed, 10));
+        let at = if log_range.is_some() { 256 } else { 128 };
+        entries[at..at + 128].copy_from_slice(&gpt_entry(DATA_TYPE, &guid, first, end - 1, DATA_PART_NAME));
+    }
     let entries_crc = crc32(&entries);
     let last_usable = total - 2 - GPT_ENTRY_SECTORS;
     let backup_entries = total - 1 - GPT_ENTRY_SECTORS;
@@ -558,6 +591,9 @@ pub fn build_image(files: &[(&str, Vec<u8>)], min_mib: u64, logs: Option<&LogSpe
     img[s(PART_START)..s(part_end)].copy_from_slice(&fs);
     if let (Some((first, end)), Some(log_fs)) = (log_range, &log_fs) {
         img[s(first)..s(end)].copy_from_slice(log_fs);
+    }
+    if let (Some((first, end)), Some(data)) = (data_range, data) {
+        img[s(first)..s(end)].copy_from_slice(data);
     }
     Ok(img)
 }
@@ -596,6 +632,33 @@ fn le32(b: &[u8], o: usize) -> u32 {
 }
 fn le64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().expect("8 bytes"))
+}
+
+/// The byte range (offset, length) of the partition of `img` whose GPT name
+/// is `name` and whose type GUID is `type_guid` (read from the primary GPT).
+pub fn partition_range(img: &[u8], name: &str, type_guid: &str) -> Result<(u64, u64)> {
+    let get = |o: u64, n: u64| -> Result<&[u8]> {
+        img.get(o as usize..(o + n) as usize).ok_or_else(|| format!("image too short for {n} bytes at {o}"))
+    };
+    let hdr = get(SECTOR, SECTOR)?;
+    if &hdr[..8] != b"EFI PART" {
+        return Err("no primary GPT header".into());
+    }
+    let (ents_lba, count, size) = (le64(hdr, 72), u64::from(le32(hdr, 80)), u64::from(le32(hdr, 84)));
+    let ents = get(ents_lba * SECTOR, count * size)?;
+    let want: Vec<u16> = name.encode_utf16().collect();
+    let e = ents
+        .chunks(size as usize)
+        .find(|e| {
+            let n: Vec<u16> = (0..36).map(|i| le16(e, 56 + 2 * i)).take_while(|&u| u != 0).collect();
+            e[..16] != [0; 16] && n == want
+        })
+        .ok_or_else(|| format!("no {name} partition"))?;
+    if Some(e[..16].try_into().expect("16 bytes")) != guid_bytes(type_guid) {
+        return Err(format!("the {name} partition has the wrong type"));
+    }
+    let (first, last) = (le64(e, 32), le64(e, 40));
+    Ok((first * SECTOR, (last + 1 - first) * SECTOR))
 }
 
 /// The record files of `img`'s log partition (GPT name [`LOG_PART_NAME`]),
@@ -940,6 +1003,37 @@ mod tests {
         assert!(build_image(&files, 64, Some(&LogSpec::records(40, 1, 100))).is_err());
         assert!(build_image(&files, 64, Some(&LogSpec::records(40, 0, 512))).is_err());
         assert!(build_image(&files, 64, Some(&LogSpec::records(20, 1, 512))).is_err(), "too small for FAT32");
+    }
+
+    #[test]
+    fn data_partition_after_the_logs() {
+        let files: Vec<(&str, Vec<u8>)> = vec![("boot/aetherion-kernel", vec![7; 300_000])];
+        let spec = LogSpec::records(40, 8, 256 << 10);
+        let data: Vec<u8> = (0..(8u32 << 20)).map(|i| (i % 251) as u8).collect();
+        let img = build_image_with(&files, 64, Some(&spec), Some(&data)).unwrap();
+        assert_eq!(img.len(), (64 + 40 + 8) << 20);
+        let ents = &img[1024..1024 + 32 * 512];
+        assert_eq!(crc32(ents), u32_at(&img[512..604], 88));
+        let (log_last, d) = (u64_at(&ents[128..256], 40), &ents[256..384]);
+        let (first, last) = (u64_at(d, 32), u64_at(d, 40));
+        assert_eq!(first, log_last + 1, "SOVDATA follows SOVLOGS");
+        assert_eq!(first % 8, 0, "4 KiB aligned");
+        assert_eq!(&d[..16], &guid_bytes(DATA_TYPE).unwrap());
+        assert_eq!(&img[(first * SECTOR) as usize..((last + 1) * SECTOR) as usize], &data[..]);
+        assert!(last < img.len() as u64 / SECTOR - 33);
+        assert_eq!(partition_range(&img, DATA_PART_NAME, DATA_TYPE).unwrap(), (first * SECTOR, 8 << 20));
+        assert!(partition_range(&img, DATA_PART_NAME, BASIC_DATA_TYPE).is_err(), "type checked");
+        // The log records are where they were without it.
+        let without = build_image(&files, 64, Some(&spec)).unwrap();
+        assert_eq!(log_records(&img).unwrap(), log_records(&without).unwrap());
+        // Without logs it follows the ESP; another volume is another disk.
+        let alone = build_image_with(&files, 64, None, Some(&data)).unwrap();
+        let e = &alone[1024 + 128..1024 + 256];
+        assert_eq!((u64_at(e, 32), &e[..16]), (64 * 2048 - 2048, &guid_bytes(DATA_TYPE).unwrap()[..]));
+        let other = build_image_with(&files, 64, None, Some(&data[..4 << 20])).unwrap();
+        assert_ne!(&other[512 + 56..512 + 72], &alone[512 + 56..512 + 72], "disk GUID");
+        assert!(build_image_with(&files, 64, None, Some(&data[..1000])).is_err());
+        assert!(partition_range(&without, DATA_PART_NAME, DATA_TYPE).is_err());
     }
 
     #[test]

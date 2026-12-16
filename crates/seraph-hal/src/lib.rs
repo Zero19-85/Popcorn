@@ -21,6 +21,7 @@
 extern crate alloc;
 
 pub mod acpi;
+pub mod datapart;
 pub mod fat;
 pub mod fbcon;
 #[rustfmt::skip]

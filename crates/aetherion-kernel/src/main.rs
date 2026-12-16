@@ -19,6 +19,7 @@ mod attesttest;
 #[cfg(feature = "selftest-usb")]
 mod bringuptest;
 mod console;
+mod data;
 #[cfg(any(feature = "selftest-desktop", feature = "selftest-reboot"))]
 mod desktoptest;
 mod ext;
@@ -141,6 +142,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
     usb::init();
     attest::init();
     storage::init();
+    data::init();
     gpu::init();
     kv::init();
     accel::init();

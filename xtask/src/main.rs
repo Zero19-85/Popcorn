@@ -87,6 +87,9 @@ options:
                  ESP: FAT32 with 8 preallocated 256 KiB record files
                  (RECORD00.LOG..RECORD07.LOG) that the kernel writes in place
                  and Ring 3 reaches as /dev/aetherion-logs/<name>
+  --data         (usb-image, run --usb) add a `SOVDATA` partition after those:
+                 a fresh 32 MiB AetherionFS volume the kernel mounts as the
+                 persistent /data (written in place; never formatted by it)
   -- <args>      (run) extra arguments passed straight to QEMU
 
 environment overrides:
@@ -115,6 +118,8 @@ struct Opts {
     rootfs_image: Option<PathBuf>,
     /// (USB image) Add the `SOVLOGS` log partition after the ESP.
     logs: bool,
+    /// (USB image) Add the `SOVDATA` data partition (a fresh AetherionFS).
+    data: bool,
     /// (repro) Keep both build trees.
     keep: bool,
     positional: Vec<String>,
@@ -140,6 +145,7 @@ fn main() -> ExitCode {
             Some("--usb") => opts.usb = true,
             Some("--rootfs") => opts.rootfs = true,
             Some("--logs") => opts.logs = true,
+            Some("--data") => opts.data = true,
             Some("--keep") => opts.keep = true,
             Some("--rootfs-image") => match args.next() {
                 Some(p) => opts.rootfs_image = Some(PathBuf::from(p)),
@@ -593,6 +599,8 @@ const USB_IMAGE_MIB: u64 = 64;
 const LOG_PART_MIB: u64 = 40;
 const LOG_RECORDS: usize = 8;
 const LOG_RECORD_BYTES: u64 = 256 << 10;
+/// The `--data` partition's size (issue #27c).
+const DATA_PART_MIB: u64 = 32;
 
 /// Build the kernel and write a raw GPT + FAT32 ESP disk image to `img`
 /// with the same layout as the ISO: `/EFI/BOOT/BOOTX64.EFI` (Limine, the
@@ -622,20 +630,19 @@ fn usb_image_with(opts: &Opts, img: &Path, extra: &[(&'static str, Vec<u8>)]) ->
     }
     files.extend(extra.iter().cloned());
     let logs = opts.logs.then(|| usb::LogSpec::records(LOG_PART_MIB, LOG_RECORDS, LOG_RECORD_BYTES));
-    let bytes = usb::build_image(&files, USB_IMAGE_MIB, logs.as_ref())?;
+    let data = opts.data.then(|| disk::make_data_volume(DATA_PART_MIB)).transpose()?;
+    let bytes = usb::build_image_with(&files, USB_IMAGE_MIB, logs.as_ref(), data.as_deref())?;
     if let Some(parent) = img.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     fs::write(img, &bytes).map_err(|e| format!("{}: {e}", img.display()))?;
-    let parts = if opts.logs {
-        format!(
-            "GPT + FAT32 ESP + {} ({LOG_RECORDS} x {} KiB record files)",
-            usb::LOG_PART_NAME,
-            LOG_RECORD_BYTES >> 10
-        )
-    } else {
-        "GPT + FAT32 ESP".to_owned()
-    };
+    let mut parts = "GPT + FAT32 ESP".to_owned();
+    if opts.logs {
+        parts += &format!(" + {} ({LOG_RECORDS} x {} KiB record files)", usb::LOG_PART_NAME, LOG_RECORD_BYTES >> 10);
+    }
+    if opts.data {
+        parts += &format!(" + {} ({DATA_PART_MIB} MiB AetherionFS)", usb::DATA_PART_NAME);
+    }
     println!("xtask: image  {} ({} MiB, {parts}, UEFI only)", img.display(), bytes.len() >> 20);
     Ok(())
 }
@@ -1974,7 +1981,7 @@ const FOREIGN_NVME_MIB: u64 = 16;
 /// the boot disk by GUID beside a decoy stick, and the `SOVLOGS` record
 /// files written from Ring 3 (boot `$n`).
 macro_rules! usb_expect {
-    ($n:literal, $found:literal) => {
+    ($n:literal, $found:literal, $counted:literal) => {
         &[
             "selftest: rtc ",
             "selftest: wall clock follows the CMOS RTC",
@@ -1984,12 +1991,15 @@ macro_rules! usb_expect {
             " [not the boot disk]",
             " [boot disk]",
             "boot disk: ",
-            "only its SOVLOGS record files are ever written, 1 other USB disk(s) never written",
+            "only its SOVLOGS record files and SOVDATA partition are ever written, 1 other USB disk(s) never written",
             "  usb         logs SOVLOGS (partition #2, FAT32, 512 B clusters): 8 record file(s), 2.0 MiB writable in place (4096 blocks); GPT, ESP, FAT metadata and other disks never written",
             "RECORD00.LOG 256.0 KiB in 1 extent(s) from LBA ",
+            "  usb         data SOVDATA (partition #3, 32.0 MiB): LBA ",
+            "writable (65536 blocks); GPT, ESP and other partitions never written",
             "ns1 holds no AetherionFS volume (not formatting): not an Aetherion disk, left untouched (never written)",
             "rootfs.img in RAM (volatile, ",
             ", logs cap -> /dev/aetherion-logs",
+            "  data        aetherionfs mounted /data on the boot disk's SOVDATA (partition #3, 32.0 MiB): generation ",
             "selftest: boot disk found by GPT GUIDs",
             "selftest: SOVLOGS write window = 8 record files, 4096 blocks in ",
             "12 writes to the GPT, ESP, FATs and root directory refused before any command",
@@ -1997,13 +2007,19 @@ macro_rules! usb_expect {
             concat!("lxtest-logs: reader: RECORD00.LOG reads boot ", $n, "; a write open is EACCES"),
             concat!("selftest: SOVLOGS RECORD00.LOG reads back \"aetherion-log v1 boot ", $n, "\" through the driver; "),
             "all inside the window; 13 writes outside it refused",
+            "selftest: SOVDATA write window = partition #3, LBA ",
+            "(65536 blocks of 512 B); 8 writes beside it and to the GPT, ESP and SOVLOGS refused before any command",
+            concat!("lxtest-data: boot ", $n, ": /data/boots counts ", $n, " on its own volume (st_dev 0x802, / 0x801)", $counted, ", ", $n, " history file(s); rename across the mount EXDEV both ways, an absolute link and /data/.. lead to the root"),
+            concat!("lxtest-data: reader: /data/boots reads ", $n, "; a write open and a create are EACCES"),
+            concat!("selftest: /data/boots reads ", $n, " through the volume; "),
             "selftest: usb OK",
             "== hardware inventory",
             "  time        ",
             "  cores       ",
             "  iommu       AMD-Vi default-deny on 1 unit(s)",
             "  boot        USB ",
-            " found by GUID; writes: SOVLOGS #2 records only; 1 other USB disk(s) never written",
+            "; /data SOVDATA #3 32.0 MiB",
+            " found by GUID; writes: SOVLOGS #2 records + SOVDATA #3 only; 1 other USB disk(s) never written",
             "  tpm         no TPM 2.0 table",
             "  virt        AMD-V (SVM)",
             "    USB   ",
@@ -2012,8 +2028,8 @@ macro_rules! usb_expect {
         ]
     };
 }
-const USB_EXPECT: &[&str] = usb_expect!("1", "");
-const USB_REBOOT_EXPECT: &[&str] = usb_expect!("2", ", boot 1's record found");
+const USB_EXPECT: &[&str] = usb_expect!("1", "", "");
+const USB_REBOOT_EXPECT: &[&str] = usb_expect!("2", ", boot 1's record found", ", boot 1's count found");
 
 const SELFTESTS: &[SelfTest] = &[
     SelfTest {
@@ -2835,10 +2851,12 @@ fn expected_record(n: u64, size: usize) -> Vec<u8> {
 }
 
 /// The boot stick after `boots` boots of a log case: every changed byte
-/// lies inside a record file of its `SOVLOGS` partition (so the GPT, the
-/// ESP and the log volume's boot sector, FATs and directory are
-/// byte-identical), `RECORD00.LOG` reads back (through the host's own FAT
-/// reader) what the last boot wrote, and every other record is untouched.
+/// lies inside a record file of its `SOVLOGS` partition or inside its
+/// `SOVDATA` partition (so the GPT, the ESP and the log volume's boot
+/// sector, FATs and directory are byte-identical), `RECORD00.LOG` reads
+/// back (through the host's own FAT reader) what the last boot wrote, every
+/// other record is untouched, and the `/data` volume (mounted here with
+/// cherub-fs) counts `boots` in `/boots`.
 fn check_log_writes(before: &[u8], after: &[u8], boots: u64) -> std::result::Result<String, String> {
     if before.len() != after.len() {
         return Err(format!("{} bytes became {}", before.len(), after.len()));
@@ -2847,7 +2865,12 @@ fn check_log_writes(before: &[u8], after: &[u8], boots: u64) -> std::result::Res
     if usb::log_records(after)? != records {
         return Err("the SOVLOGS directory or a cluster chain changed".into());
     }
-    let (mut changed, mut first) = (0u64, None);
+    let data = usb::partition_range(before, usb::DATA_PART_NAME, usb::DATA_TYPE)?;
+    if usb::partition_range(after, usb::DATA_PART_NAME, usb::DATA_TYPE)? != data {
+        return Err("the SOVDATA partition entry changed".into());
+    }
+    let in_data = |off: u64| off >= data.0 && off < data.0 + data.1;
+    let (mut changed, mut first, mut data_changed) = (0u64, None, 0u64);
     for (c, (a, b)) in before.chunks(4096).zip(after.chunks(4096)).enumerate() {
         if a == b {
             continue;
@@ -2855,8 +2878,15 @@ fn check_log_writes(before: &[u8], after: &[u8], boots: u64) -> std::result::Res
         for (i, (x, y)) in a.iter().zip(b).enumerate() {
             if x != y {
                 let off = (c * 4096 + i) as u64;
+                if in_data(off) {
+                    data_changed += 1;
+                    continue;
+                }
                 if !records.iter().any(|r| r.covers(off, 1)) {
-                    return Err(format!("byte {off} (LBA {}) changed outside every SOVLOGS record file", off / 512));
+                    return Err(format!(
+                        "byte {off} (LBA {}) changed outside every SOVLOGS record file and SOVDATA",
+                        off / 512
+                    ));
                 }
                 changed += 1;
                 first.get_or_insert(off);
@@ -2874,8 +2904,16 @@ fn check_log_writes(before: &[u8], after: &[u8], boots: u64) -> std::result::Res
             return Err(format!("{} changed", r.name));
         }
     }
+    let vol = &after[data.0 as usize..(data.0 + data.1) as usize];
+    let count = disk::read_volume_file(vol, "/boots").map_err(|e| format!("SOVDATA: {e}"))?;
+    if count != format!("{boots}\n").as_bytes() {
+        return Err(format!("/data/boots reads {:?} after boot {boots}", String::from_utf8_lossy(&count)));
+    }
+    if disk::read_volume_file(vol, "/README")? != disk::DATA_README.as_bytes() {
+        return Err("/data/README changed".into());
+    }
     Ok(format!(
-        "boot stick: {changed} bytes changed, all inside RECORD00.LOG (from LBA {}), which reads \"aetherion-log v1 boot {boots}\" on the host; GPT, ESP and FAT metadata byte-identical",
+        "boot stick: {changed} bytes changed in RECORD00.LOG (from LBA {}), which reads \"aetherion-log v1 boot {boots}\" on the host, and {data_changed} inside SOVDATA, whose AetherionFS mounts on the host with /boots = {boots}; GPT, ESP and FAT metadata byte-identical",
         first.map_or(0, |o| o / 512)
     ))
 }
@@ -2966,6 +3004,7 @@ fn selftest(opts: &Opts) -> Result {
         let case_opts = Opts {
             rootfs_image: rootfs.clone(),
             logs: case.logs,
+            data: case.logs,
             release: opts.release,
             headless: true,
             no_kvm: opts.no_kvm,
@@ -3268,7 +3307,23 @@ mod log_check_tests {
     #[test]
     fn only_record_bytes_may_change() {
         let spec = usb::LogSpec::records(LOG_PART_MIB, LOG_RECORDS, LOG_RECORD_BYTES);
-        let before = usb::build_image(&[("boot/aetherion-kernel", vec![9; 4096])], 64, Some(&spec)).unwrap();
+        let vol = disk::make_data_volume(4).unwrap();
+        let files = [("boot/aetherion-kernel", vec![9; 4096])];
+        let before = usb::build_image_with(&files, 64, Some(&spec), Some(&vol)).unwrap();
+        let (data_at, data_len) = usb::partition_range(&before, usb::DATA_PART_NAME, usb::DATA_TYPE).unwrap();
+        // What `lxtest data` leaves on the volume after boot `n`.
+        let count = |img: &mut Vec<u8>, n: u64| {
+            let blocks = data_len / cherub_fs::BLOCK_SIZE as u64;
+            let mut d = cherub_fs::MemDisk::new(blocks);
+            use cherub_fs::BlockDevice;
+            d.write_blocks(0, &img[data_at as usize..(data_at + data_len) as usize]).unwrap();
+            let mut fs = cherub_fs::AetherionFs::mount(d, [0; 32]).unwrap();
+            fs.write_file("/boots", format!("{n}\n").as_bytes()).unwrap();
+            fs.commit().unwrap();
+            let d = fs.unmount().unwrap();
+            let bytes: Vec<u8> = (0..blocks).flat_map(|b| d.block(b)).collect();
+            img[data_at as usize..(data_at + data_len) as usize].copy_from_slice(&bytes);
+        };
         let rec = usb::log_records(&before).unwrap().into_iter().find(|r| r.name == "RECORD00.LOG").unwrap();
         let (at, len) = rec.ranges[0];
         let write = |img: &mut Vec<u8>, n: u64| {
@@ -3276,8 +3331,12 @@ mod log_check_tests {
         };
         let mut after = before.clone();
         write(&mut after, 2);
+        assert!(check_log_writes(&before, &after, 2).unwrap_err().contains("/boots"), "no count on /data");
+        count(&mut after, 1);
+        assert!(check_log_writes(&before, &after, 2).unwrap_err().contains("/data/boots reads"));
+        count(&mut after, 2);
         let note = check_log_writes(&before, &after, 2).unwrap();
-        assert!(note.contains("inside RECORD00.LOG") && note.contains("boot 2"), "{note}");
+        assert!(note.contains("in RECORD00.LOG") && note.contains("boot 2") && note.contains("/boots = 2"), "{note}");
         assert!(check_log_writes(&before, &after, 1).is_err(), "boot 1's record expected");
         assert!(check_log_writes(&before, &before, 1).is_err(), "nothing written");
         // A byte anywhere else is caught: the ESP, the GPT, a FAT, another record.
@@ -3290,6 +3349,10 @@ mod log_check_tests {
         let mut bad = after.clone();
         bad[fat as usize] ^= 0x80;
         assert!(check_log_writes(&before, &bad, 2).is_err(), "byte before the data area");
+        // The SOVDATA entry itself is metadata: a byte of it is caught.
+        let mut bad = after.clone();
+        bad[1024 + 256 + 60] ^= 1;
+        assert!(check_log_writes(&before, &bad, 2).is_err(), "SOVDATA's GPT entry");
         // The foreign drive names its blocks.
         let d = foreign_disk(1);
         assert!(d.starts_with(b"FOREIGN DRIVE, NOT AETHERION: LBA 0\n") && d.len() == 1 << 20);

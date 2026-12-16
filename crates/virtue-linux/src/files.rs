@@ -14,11 +14,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cherub_cap::Rights;
+use cherub_cap::{CapId, Rights};
 
 use crate::errno::*;
-use crate::jobs::{FsJob, FsVal, WriteAt};
-use crate::linux::{Fd, Host, Id, Linux, Obj, OpenFile, PIPE_BUF_BYTES, Pipe, kind_of};
+use crate::jobs::{FsJob, FsVal, WalkEnd, WriteAt};
+use crate::linux::{Fd, Host, Id, Linux, Obj, OpenFile, PIPE_BUF_BYTES, Pipe, Proc, kind_of};
 use crate::mm::UserSpace;
 use crate::procfs;
 use crate::tty::Ctty;
@@ -67,7 +67,15 @@ pub const AT_FDCWD: i32 = -100;
 const MAX_IO: usize = 1 << 20;
 /// Device number of AetherionFS / the virtual trees in `stat`.
 const DEV_VOLUME: u64 = 0x0801;
+/// Device number of the `/data` volume.
+const DEV_DATA: u64 = 0x0802;
 const DEV_PROC: u64 = 0x0004;
+
+/// `stat`'s device and inode of volume object `obj` (the personality's
+/// numbering, [`crate::jobs::DATA_OBJ`] marking `/data`).
+fn vol_ino(obj: u64) -> (u64, u64) {
+    if obj & crate::jobs::DATA_OBJ != 0 { (DEV_DATA, obj & !crate::jobs::DATA_OBJ) } else { (DEV_VOLUME, obj) }
+}
 
 impl<S: UserSpace> Linux<S> {
     pub(crate) fn fd(&self, pid: Id, fd: i32) -> Result<u64, Errno> {
@@ -254,9 +262,7 @@ impl<S: UserSpace> Linux<S> {
         if !vfs::has_dotdot(path) && vfs::route(&lexical).is_ok_and(|r| r != Route::Volume) {
             return Ok(lexical);
         }
-        let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        let (agent, Some(vol)) = (p.agent, p.vol) else { return Ok(lexical) };
-        let raw = if path.starts_with('/') {
+        let mut raw = if path.starts_with('/') {
             String::from(path)
         } else {
             let mut b = self.base_dir(pid, dirfd)?;
@@ -264,13 +270,52 @@ impl<S: UserSpace> Linux<S> {
             b.push_str(path);
             b
         };
-        match self.fs(FsJob::Walk { agent, vol, path: raw, follow, hops: 0 })? {
-            FsVal::Walked { path, mount: false } => Ok(path),
-            FsVal::Walked { path, mount: true } => vfs::resolve("/", &path),
-            _ => Err(EIO),
+        // One walk per volume the path passes through: the root's ends at
+        // the `/data` mount point, `/data`'s where a link or `..` leaves it
+        // (the links followed so far carry over).
+        let mut hops = 0;
+        for _ in 0..=cherub_fs::MAX_HOPS + 1 {
+            let on_data = self.cfg.data.is_some().then(|| data_first(&raw)).flatten();
+            if let Some(d) = on_data.clone() {
+                raw = d;
+            }
+            let p = self.procs.get(&pid).ok_or(ESRCH)?;
+            let Some(vol) = self.walk_cap(p, on_data.is_some()) else { return vfs::resolve("/", &raw) };
+            let agent = p.agent;
+            match self.fs(FsJob::Walk { agent, vol, path: core::mem::take(&mut raw), follow, hops })? {
+                FsVal::Walked { path, end: WalkEnd::Here, .. } => return Ok(path),
+                FsVal::Walked { path, end: WalkEnd::Mount, hops: h }
+                    if self.cfg.data.is_some() && data_first(&path).is_some() =>
+                {
+                    (raw, hops) = (path, h);
+                }
+                FsVal::Walked { path, end: WalkEnd::Mount, .. } => return vfs::resolve("/", &path),
+                FsVal::Walked { path, end: WalkEnd::Escape, hops: h } => (raw, hops) = (path, h),
+                _ => return Err(EIO),
+            }
         }
+        Err(ELOOP)
     }
 
+    /// The capability a path walk of process `p` presents on the root
+    /// volume or (`data`) the `/data` volume: its own, or a directory scope
+    /// of that volume (any: walking is metadata).
+    pub(crate) fn walk_cap(&self, p: &Proc, data: bool) -> Option<CapId> {
+        if p.scopes.is_empty() {
+            return if data { p.data } else { p.vol };
+        }
+        p.scopes.iter().find(|s| crate::jobs::data_rel(&s.path).is_some() == data).map(|s| s.cap)
+    }
+}
+
+/// `raw` (absolute, unnormalised) as a `/data/...` path when its first
+/// component is `data` (the walk then starts on the `/data` volume).
+fn data_first(raw: &str) -> Option<String> {
+    let rest = raw.trim_start_matches('/').strip_prefix("data")?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| alloc::format!("/data{rest}"))
+}
+
+impl<S: UserSpace> Linux<S> {
     /// Metadata of a normalised path, as process `pid` sees it.
     pub(crate) fn stat_path<H: Host<Space = S>>(
         &mut self,
@@ -285,10 +330,11 @@ impl<S: UserSpace> Linux<S> {
                     return Ok(StatBuf::new(DEV_PROC + 7, sock, Kind::Sock, 0));
                 }
                 let p = self.procs.get(&pid).ok_or(ESRCH)?;
-                let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+                let (agent, vol) = (p.agent, self.walk_cap(p, self.on_data(path)).ok_or(EACCES)?);
                 let FsVal::Stat(st) = self.fs(FsJob::Stat { agent, vol, path: path.into() })? else { return Err(EIO) };
                 let size = self.file_cache(st.obj).map_or(st.size, |c| self.shm_size(c));
-                Ok(StatBuf::new(DEV_VOLUME, st.obj, kind_of(st.kind), size).with_perm(st.mode).with_mtime(st.mtime))
+                let (dev, ino) = vol_ino(st.obj);
+                Ok(StatBuf::new(dev, ino, kind_of(st.kind), size).with_perm(st.mode).with_mtime(st.mtime))
             }
             Route::Proc(rest) => {
                 let node = procfs::lookup(self, host, pid, &rest)?;
@@ -529,7 +575,7 @@ impl<S: UserSpace> Linux<S> {
         // O_CREAT: the new file's mode is `mode & ~umask`.
         let umask = self.procs.get(&pid).ok_or(ESRCH)?.umask;
         let mode = (flags & o::CREAT != 0).then_some(mode & !umask & 0o7777);
-        let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
+        let (agent, vol) = (self.cfg.agent, self.own_vol(&path).ok_or(ENOENT)?);
         let FsVal::Opened { cap, stat, dir, changed } = self.fs(FsJob::Open {
             agent,
             vol,
@@ -554,10 +600,14 @@ impl<S: UserSpace> Linux<S> {
         self.install_new(host, pid, id, flags & o::CLOEXEC != 0)
     }
 
-    /// Commit AetherionFS (after directory changes and on `sync`).
+    /// Commit AetherionFS (after directory changes and on `sync`): the
+    /// root volume, then `/data`.
     pub(crate) fn commit(&mut self) -> Result<(), Errno> {
-        let (agent, Some(vol)) = (self.cfg.agent, self.cfg.vol) else { return Ok(()) };
-        self.fs(FsJob::Sync { agent, vol }).map(|_| ())
+        let agent = self.cfg.agent;
+        for vol in [self.cfg.vol, self.cfg.data].into_iter().flatten() {
+            self.fs(FsJob::Sync { agent, vol })?;
+        }
+        Ok(())
     }
 
     /// Read from `fd` into the user buffers `iov` (`(address, length)`
@@ -909,7 +959,7 @@ impl<S: UserSpace> Linux<S> {
                 let FsVal::Stat(st) = self.fs(FsJob::Fstat { agent, cap })? else { return Err(EIO) };
                 // A shared cache is the file: its size wins.
                 let size = self.file_cache(obj).map_or(st.size, |c| self.shm_size(c));
-                StatBuf::new(DEV_VOLUME, st.obj, if dir { Kind::Dir } else { Kind::File }, size)
+                StatBuf::new(vol_ino(st.obj).0, vol_ino(st.obj).1, if dir { Kind::Dir } else { Kind::File }, size)
                     .with_perm(st.mode)
                     .with_mtime(st.mtime)
             }
@@ -1029,20 +1079,32 @@ impl<S: UserSpace> Linux<S> {
         let listing = match src {
             Src::Cached(l) => l,
             Src::Vol(path, obj) => {
-                let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(EBADF)?);
+                let (agent, vol) = (self.cfg.agent, self.own_vol(&path).ok_or(EBADF)?);
                 let FsVal::Entries(entries) = self.fs(FsJob::Readdir { agent, vol, path: path.clone() })? else {
                     return Err(EIO);
                 };
+                // `d_ino` is `stat`'s inode number (untagged).
+                let ino = vol_ino(obj).1;
                 let mut l = alloc::vec![
-                    Dirent { ino: obj, kind: Kind::Dir, name: ".".into() },
-                    Dirent { ino: obj, kind: Kind::Dir, name: "..".into() },
+                    Dirent { ino, kind: Kind::Dir, name: ".".into() },
+                    Dirent { ino, kind: Kind::Dir, name: "..".into() },
                 ];
-                l.extend(entries.into_iter().map(|e| Dirent { ino: e.obj, kind: kind_of(e.kind), name: e.name }));
+                l.extend(entries.into_iter().map(|e| Dirent {
+                    ino: vol_ino(e.obj).1,
+                    kind: kind_of(e.kind),
+                    name: e.name,
+                }));
                 if path == "/" {
                     for (n, ino) in [("dev", 2), ("proc", 3), ("sys", 4)] {
                         if !l.iter().any(|e| e.name == n) {
                             l.push(Dirent { ino: 0x7000_0000 + ino, kind: Kind::Dir, name: n.into() });
                         }
+                    }
+                    // `/data` is a mount point whether or not the root
+                    // volume holds a directory of that name.
+                    if self.cfg.data.is_some() {
+                        l.retain(|e| e.name != "data");
+                        l.push(Dirent { ino: cherub_fs::ROOT_OBJECT, kind: Kind::Dir, name: "data".into() });
                     }
                 }
                 l
@@ -1254,7 +1316,7 @@ impl<S: UserSpace> Linux<S> {
             Route::Sys(rest) => self.sys_readlink(host, &rest),
             Route::Volume if !self.unix.names.contains_key(path.as_bytes()) => {
                 let p = self.procs.get(&pid).ok_or(ESRCH)?;
-                let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
+                let (agent, vol) = (p.agent, self.walk_cap(p, self.on_data(path)).ok_or(EACCES)?);
                 match self.fs(FsJob::Readlink { agent, vol, path: path.into() })? {
                     FsVal::Link(t) => Ok(t),
                     _ => Err(EIO),
@@ -1293,7 +1355,7 @@ impl<S: UserSpace> Linux<S> {
         }
         let (agent, vol) = self.vol_cap(pid, Rights::WRITE, path, true)?;
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+        let commit = (self.cfg.agent, self.own_vol(path).ok_or(EROFS)?);
         let mode = (op == DirOp::Mkdir).then_some(mode & !p.umask & 0o7777);
         // An unlinked file keeps what processes mapped of it.
         let doomed = if op == DirOp::Unlink { self.before_removal(agent, vol, path)? } else { None };
@@ -1322,7 +1384,7 @@ impl<S: UserSpace> Linux<S> {
             return Err(EEXIST);
         }
         let (agent, vol) = self.vol_cap(pid, Rights::WRITE, path, true)?;
-        let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+        let commit = (self.cfg.agent, self.own_vol(path).ok_or(EROFS)?);
         self.fs(FsJob::Symlink { agent, vol, path: path.into(), target: target.into(), commit })?;
         Ok(())
     }
@@ -1360,7 +1422,7 @@ impl<S: UserSpace> Linux<S> {
             }
             Route::Volume => {
                 let (agent, vol) = self.vol_cap(pid, Rights::WRITE, path, false)?;
-                let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+                let commit = (self.cfg.agent, self.own_vol(path).ok_or(EROFS)?);
                 let target = crate::jobs::ChmodTarget::Path(path.into());
                 self.fs(FsJob::Chmod { agent, vol, target, attr, commit }).map(|_| ())
             }
@@ -1401,10 +1463,12 @@ impl<S: UserSpace> Linux<S> {
                 let path = path.clone();
                 self.set_attr_path(host, pid, &path, attr)
             }
-            Obj::Vol { cap, .. } => {
-                let cap = *cap;
-                self.authorize(host, pid, Rights::WRITE, None)?;
-                let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+            Obj::Vol { cap, path, .. } => {
+                let (cap, path) = (*cap, path.clone());
+                // WRITE on the file's volume (the whole of it).
+                let data = self.on_data(&path);
+                self.authorize(host, pid, Rights::WRITE, data.then_some(("/data", false)))?;
+                let (agent, vol) = (self.cfg.agent, self.own_vol(&path).ok_or(EROFS)?);
                 let target = crate::jobs::ChmodTarget::File(cap);
                 self.fs(FsJob::Chmod { agent, vol, target, attr, commit: (agent, vol) }).map(|_| ())
             }
@@ -1471,7 +1535,7 @@ impl<S: UserSpace> Linux<S> {
         }
         self.authorize(host, pid, Rights::WRITE, Some((path, false)))?;
         let scope = self.scope_auth(pid, Rights::WRITE, path)?;
-        let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENOENT)?);
+        let (agent, vol) = (self.cfg.agent, self.own_vol(path).ok_or(ENOENT)?);
         let busy = self.mapped_objects(true);
         self.fs(FsJob::TruncatePath { agent, vol, path: path.into(), size, busy, scope }).map(|_| ())
     }

@@ -49,6 +49,7 @@
 
 #![forbid(unsafe_code)]
 
+mod data;
 mod desktop;
 mod drm;
 mod enclave;
@@ -109,6 +110,7 @@ fn main() -> ExitCode {
         "reboot" => desktop::reboot(rest),
         "ramroot" => ramroot(rest),
         "logs" => logs::run(rest),
+        "data" => data::run(rest),
         "cputime" => report("cputime", cputime()),
         "overflow" => events::overflow(),
         "sysinfo" => sysinfo::run(rest),

@@ -112,6 +112,11 @@ pub mod types {
     /// BIOS boot partition (GRUB).
     pub const BIOS_BOOT: Guid =
         Guid::from_fields(0x2168_6148, 0x6449, 0x6E6F, [0x74, 0x4E, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49]);
+    /// Aetherion's persistent data volume (AetherionFS, mounted at `/data`):
+    /// `41455448-4441-5441-A000-534F56444154` ("AETH" "DA" "TA" "SOVDAT").
+    /// Part of the on-disk format.
+    pub const AETHERION_DATA: Guid =
+        Guid::from_fields(0x4145_5448, 0x4441, 0x5441, [0xA0, 0x00, 0x53, 0x4F, 0x56, 0x44, 0x41, 0x54]);
 
     /// Short name of a partition type.
     pub fn name(t: &Guid) -> &'static str {
@@ -123,6 +128,7 @@ pub mod types {
             LINUX_FS => "Linux fs",
             LINUX_SWAP => "Linux swap",
             BIOS_BOOT => "BIOS boot",
+            AETHERION_DATA => "Aetherion data",
             _ => "other",
         }
     }

@@ -205,14 +205,17 @@ fn ram_range(start: u64, len: usize, count: u64) -> Result<(), IoError> {
     Ok(())
 }
 
-/// The device under the boot volume: an NVMe namespace, or the RAM copy of
-/// a boot module.
+/// The device under a served volume: for the boot volume an NVMe namespace
+/// or the RAM copy of a boot module, for `/data` the boot disk's data
+/// partition ([`crate::data`]).
 #[derive(Debug)]
 pub enum RootDisk {
     /// AetherionFS on an NVMe namespace 1 (persistent).
     Nvme(NvmeDisk),
     /// A boot module copied into RAM (volatile).
     Ram(RamDisk),
+    /// The boot disk's `SOVDATA` partition (persistent; `/data`).
+    Usb(crate::data::UsbDisk),
 }
 
 impl RootDisk {
@@ -221,7 +224,7 @@ impl RootDisk {
     pub fn nvme(&self) -> Option<&NvmeDisk> {
         match self {
             Self::Nvme(d) => Some(d),
-            Self::Ram(_) => None,
+            _ => None,
         }
     }
 
@@ -230,7 +233,7 @@ impl RootDisk {
     pub fn into_nvme(self) -> Option<NvmeDisk> {
         match self {
             Self::Nvme(d) => Some(d),
-            Self::Ram(_) => None,
+            _ => None,
         }
     }
 
@@ -238,7 +241,15 @@ impl RootDisk {
     pub fn ram(&self) -> Option<&RamDisk> {
         match self {
             Self::Ram(r) => Some(r),
-            Self::Nvme(_) => None,
+            _ => None,
+        }
+    }
+
+    /// The data partition, if this is `/data`.
+    pub fn usb_mut(&mut self) -> Option<&mut crate::data::UsbDisk> {
+        match self {
+            Self::Usb(d) => Some(d),
+            _ => None,
         }
     }
 }
@@ -248,24 +259,28 @@ impl BlockDevice for RootDisk {
         match self {
             Self::Nvme(d) => d.block_count(),
             Self::Ram(d) => d.block_count(),
+            Self::Usb(d) => d.block_count(),
         }
     }
     fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), IoError> {
         match self {
             Self::Nvme(d) => d.read_blocks(start, buf),
             Self::Ram(d) => d.read_blocks(start, buf),
+            Self::Usb(d) => d.read_blocks(start, buf),
         }
     }
     fn write_blocks(&mut self, start: u64, data: &[u8]) -> Result<(), IoError> {
         match self {
             Self::Nvme(d) => d.write_blocks(start, data),
             Self::Ram(d) => d.write_blocks(start, data),
+            Self::Usb(d) => d.write_blocks(start, data),
         }
     }
     fn flush(&mut self) -> Result<(), IoError> {
         match self {
             Self::Nvme(d) => d.flush(),
             Self::Ram(d) => d.flush(),
+            Self::Usb(d) => d.flush(),
         }
     }
 }
@@ -585,7 +600,7 @@ pub fn mount(nvme: Arc<PciNvme>) -> Result<AetherionFs<RootDisk>, (FsError, Arc<
 
 /// Mount AetherionFS on `disk` (never formatting it). The key depends on the
 /// volume's UUID: the superblocks are read first.
-fn mount_disk(mut disk: RootDisk) -> Result<AetherionFs<RootDisk>, FsError> {
+pub(crate) fn mount_disk(mut disk: RootDisk) -> Result<AetherionFs<RootDisk>, FsError> {
     let Some(uuid) = superblock_uuid(&mut disk) else {
         return Err(FsError::NotFormatted);
     };

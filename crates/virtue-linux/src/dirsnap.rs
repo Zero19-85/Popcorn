@@ -151,8 +151,9 @@ impl<S: UserSpace> Linux<S> {
     /// A `'P'` ioctl on directory description `file` (object `obj` at `path`).
     pub(crate) fn dirsnap_ioctl(&mut self, tid: Id, pid: Id, obj: u64, path: String, req: u32, arg: u64) -> SysResult {
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        let (agent, vol) = (p.agent, p.vol.ok_or(EACCES)?);
-        let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+        let data = self.on_data(&path);
+        let (agent, vol) = (p.agent, if data { p.data } else { p.vol }.ok_or(EACCES)?);
+        let commit = (self.cfg.agent, self.own_vol(&path).ok_or(EROFS)?);
         let op = match req {
             SNAP_CREATE => SnapOp::Create,
             SNAP_ROLLBACK | SNAP_DROP => {

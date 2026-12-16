@@ -1607,7 +1607,7 @@ impl<S: UserSpace> Linux<S> {
                     return Some(Err(ENODEV));
                 };
                 let path = path.clone();
-                let (agent, vol) = match self.cfg.vol {
+                let (agent, vol) = match self.own_vol(&path) {
                     Some(v) => (self.cfg.agent, v),
                     None => return Some(Err(ENODEV)),
                 };
@@ -1749,6 +1749,7 @@ impl<S: UserSpace> Linux<S> {
             logs,
             inet,
             klog,
+            data,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &limits) {
@@ -1809,6 +1810,7 @@ impl<S: UserSpace> Linux<S> {
             logs,
             inet,
             klog,
+            data,
             intents,
             scope,
             scopes: Vec::new(),
@@ -1841,10 +1843,10 @@ impl<S: UserSpace> Linux<S> {
         let scoped: Vec<crate::landlock::Entry> = self.procs[&pid]
             .scopes
             .iter()
-            .map(|s| crate::landlock::Entry {
-                path: s.path.clone(),
-                obj: s.obj,
-                rights: s.rights & limits.get(crate::caps::kind::VOLUME),
+            .map(|s| {
+                let data = self.cfg.data.is_some() && crate::jobs::data_rel(&s.path).is_some();
+                let k = if data { crate::caps::kind::DATA_VOLUME } else { crate::caps::kind::VOLUME };
+                crate::landlock::Entry { path: s.path.clone(), obj: s.obj, rights: s.rights & limits.get(k) }
             })
             .collect();
         self.procs.insert(new, child);
@@ -1891,10 +1893,11 @@ impl<S: UserSpace> Linux<S> {
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
         let scoped = !p.scopes.is_empty();
         let job = LoadJob {
-            auth: (!scoped).then_some((p.agent, p.vol)),
+            auth: (!scoped).then_some((p.agent, p.vol, p.data)),
             scopes: scoped.then(|| (p.agent, p.scopes.iter().map(|s| s.cap).collect())),
             agent: self.cfg.agent,
             vol: self.cfg.vol,
+            data: self.cfg.data,
             path: abs,
             argv,
             envp,
@@ -2211,13 +2214,17 @@ impl<S: UserSpace> Linux<S> {
             }
             return Ok(());
         }
-        // A restricted process renames within one directory scope (Landlock
-        // without `REFER`): across two, `EXDEV`.
+        // Across the root and `/data` volumes, `EXDEV`; a restricted
+        // process also renames within one directory scope (Landlock without
+        // `REFER`): across two, `EXDEV`.
+        if self.on_data(from) != self.on_data(to) {
+            return Err(EXDEV);
+        }
         let (agent, vol) = self.vol_cap(pid, cherub_cap::Rights::WRITE, from, true)?;
         if self.vol_cap(pid, cherub_cap::Rights::WRITE, to, true)?.1 != vol {
             return Err(EXDEV);
         }
-        let commit = (self.cfg.agent, self.cfg.vol.ok_or(EROFS)?);
+        let commit = (self.cfg.agent, self.own_vol(from).ok_or(EROFS)?);
         // A file renamed over keeps what processes mapped of it.
         let doomed = if flags & EXCHANGE == 0 { self.before_removal(agent, vol, to)? } else { None };
         self.fs(FsJob::Rename {

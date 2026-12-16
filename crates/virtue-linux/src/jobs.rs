@@ -234,28 +234,118 @@ pub(crate) enum FsVal {
     Entries(Vec<DirEntry>),
     Snap(crate::dirsnap::SnapOut),
     /// Where a [`FsJob::Walk`] ended: the canonical path (or, when it
-    /// reached a mount point, the rest from there, unnormalised).
+    /// reached a mount point or left the `/data` volume, the rest from
+    /// there, unnormalised) and the links followed so far.
     Walked {
         path: String,
-        mount: bool,
+        end: WalkEnd,
+        hops: u32,
     },
     /// A link target.
     Link(String),
 }
 
+/// How a [`FsJob::Walk`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalkEnd {
+    /// On a volume: the path is canonical (global: `/data/...` on the
+    /// `/data` volume).
+    Here,
+    /// At `/proc`, `/sys` or `/dev` (resolved lexically), or at `/data`
+    /// (the walk goes on there).
+    Mount,
+    /// The `/data` volume was left (an absolute link target, `..` at its
+    /// root): the walk goes on from the global root.
+    Escape,
+}
+
+/// The `/data` mount point.
+pub(crate) const DATA: &str = "/data";
+
+/// `path` on the `/data` volume, if it lies there (`/data` itself is its
+/// root).
+pub(crate) fn data_rel(path: &str) -> Option<&str> {
+    match path.strip_prefix(DATA)? {
+        "" => Some("/"),
+        r if r.starts_with('/') => Some(r),
+        _ => None,
+    }
+}
+
+/// Object numbers of the `/data` volume carry this bit in the personality
+/// (AetherionFS numbers objects per volume, from 1 up: never near it), so
+/// caches, locks, running programs and inode numbers keyed by object never
+/// mix the two volumes. Jobs strip it on the way in and set it on the way
+/// out.
+pub(crate) const DATA_OBJ: u64 = 1 << 62;
+
+/// The `/data` volume's form of the objects in a job's result.
+fn tag_data(v: FsVal) -> FsVal {
+    match v {
+        FsVal::Stat(mut s) => {
+            s.obj |= DATA_OBJ;
+            FsVal::Stat(s)
+        }
+        FsVal::Opened { cap, mut stat, dir, changed } => {
+            stat.obj |= DATA_OBJ;
+            FsVal::Opened { cap, stat, dir, changed }
+        }
+        FsVal::Entries(mut es) => {
+            for e in &mut es {
+                e.obj |= DATA_OBJ;
+            }
+            FsVal::Entries(es)
+        }
+        v => v,
+    }
+}
+
+/// The global path of `rel` on the `/data` volume.
+pub(crate) fn data_abs(rel: &str) -> String {
+    let mut p = String::from(DATA);
+    if rel != "/" {
+        p.push_str(rel);
+    }
+    p
+}
+
+/// Whether capability `cap` of `agent` names the `/data` volume (the
+/// volume, a directory scope of it or a file opened on it).
+pub(crate) fn names_data<H: Host>(host: &mut H, agent: AgentId, cap: CapId) -> bool {
+    let Some(id) = host.data_volume() else { return false };
+    host.registry(|r| {
+        matches!(r.lookup(agent, cap, Rights::NONE),
+            Ok(Object::Volume(v) | Object::VolumeDir { volume: v, .. } | Object::File { volume: v, .. }) if v == id)
+    })
+}
+
+/// Run `f` on the volume capability `cap` of `agent` names (`None`: that
+/// volume is not served).
+pub(crate) fn on_volume<H: Host, R>(
+    host: &mut H,
+    agent: AgentId,
+    cap: CapId,
+    f: impl FnOnce(&mut cherub_fs::service::Volume<H::Disk>, &mut ophanim_agent::Registry) -> R,
+) -> Option<R> {
+    if names_data(host, agent, cap) { host.data(f) } else { host.fs(f) }
+}
+
 /// Load a program into a fresh address space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LoadJob {
-    /// Checked first: the process's agent and volume capability must allow
-    /// READ (`None`: the caller already checked).
-    pub auth: Option<(AgentId, Option<CapId>)>,
+    /// Checked for every file the load reads: the process's agent and its
+    /// root and `/data` volume capabilities; the one of the file's volume
+    /// must allow READ (`None`: the caller already checked).
+    pub auth: Option<(AgentId, Option<CapId>, Option<CapId>)>,
     /// A restricted process: its agent and directory scopes; every file the
     /// load reads (program, `#!` interpreter, ELF interpreter) must be in
     /// one with READ, checked by object after its links were followed.
     pub scopes: Option<(AgentId, Vec<CapId>)>,
-    /// The personality's agent and volume (they read the file).
+    /// The personality's agent and volumes (they read the file): root and
+    /// `/data`.
     pub agent: AgentId,
     pub vol: Option<CapId>,
+    pub data: Option<CapId>,
     pub path: String,
     pub argv: Vec<Vec<u8>>,
     pub envp: Vec<Vec<u8>>,
@@ -465,7 +555,7 @@ impl<S: UserSpace> Default for JobLog<S> {
 enum Work<S: UserSpace> {
     Fs(FsJob),
     Attest(crate::attest::AttestJob),
-    Load(LoadJob, Tally),
+    Load(Box<LoadJob>, Tally),
     Fork {
         mm: u64,
         parent: Box<Mm<S>>,
@@ -617,7 +707,7 @@ pub fn run_fill_into<H: Host>(host: &mut H, req: &FillReq, bufs: &mut FillBufs) 
         buf.clear();
         buf.resize(n, 0);
         let mut got = 0;
-        host.fs(|v, r| {
+        on_volume(host, agent, cap, |v, r| {
             while got < n {
                 match v.read(r, agent, cap, lo + got as u64, &mut buf[got..]) {
                     Ok(0) => break,
@@ -641,9 +731,10 @@ pub fn run_fill_into<H: Host>(host: &mut H, req: &FillReq, bufs: &mut FillBufs) 
 /// Close work queued while the lock is held, run after it is dropped.
 #[derive(Debug)]
 pub(crate) enum Close {
-    /// Commit (if `sync` names the volume) and delete a file capability of
-    /// the personality.
-    Vol { agent: AgentId, sync: Option<CapId>, cap: CapId },
+    /// Commit (with the personality's root or `/data` capability in `sync`,
+    /// the one of the file's volume) and delete a file capability of the
+    /// personality.
+    Vol { agent: AgentId, sync: Option<(Option<CapId>, Option<CapId>)>, cap: CapId },
     /// Close a `/dev/dri` client of the KMS core (its framebuffers, buffers
     /// and scanouts go with it).
     Gpu { client: ClientId },
@@ -658,6 +749,7 @@ pub(crate) enum Close {
 /// A `MAP_SHARED` file cache to write back and drop ([`crate::shm`]).
 pub(crate) struct Writeback<M> {
     pub agent: AgentId,
+    /// The personality's capability of the file's volume (the commit).
     pub vol: Option<CapId>,
     /// The personality's read-write handle (deleted after).
     pub cap: CapId,
@@ -723,7 +815,7 @@ impl<S: UserSpace> Deferred<S> {
         for w in self.writeback {
             let mut data = alloc::vec![0u8; w.size as usize];
             crate::shm::mem_read(&w.pages, 0, &mut data);
-            host.fs(|v, r| {
+            on_volume(host, w.agent, w.cap, |v, r| {
                 let _ = v.truncate(r, w.agent, w.cap, w.size);
                 let _ = v.write(r, w.agent, w.cap, 0, &data);
                 if let Some(vol) = w.vol {
@@ -735,7 +827,9 @@ impl<S: UserSpace> Deferred<S> {
         for c in self.close {
             match c {
                 Close::Vol { agent, sync, cap } => {
-                    host.fs(|v, r| {
+                    let data = names_data(host, agent, cap);
+                    let sync = sync.and_then(|(root, d)| if data { d } else { root });
+                    on_volume(host, agent, cap, |v, r| {
                         if let Some(vol) = sync {
                             let _ = v.sync(r, agent, vol);
                         }
@@ -841,16 +935,94 @@ fn run_host<H: Host>(host: &mut H, j: HostJob) -> HostResult<H::Space> {
     }
 }
 
-fn run_fs<H: Host>(host: &mut H, j: FsJob) -> Result<FsVal, Errno> {
+impl FsJob {
+    /// The agent and capability the job acts with (it decides the volume).
+    fn authority(&self) -> (AgentId, CapId) {
+        match self {
+            Self::Stat { agent, vol, .. }
+            | Self::Walk { agent, vol, .. }
+            | Self::Readlink { agent, vol, .. }
+            | Self::Symlink { agent, vol, .. }
+            | Self::Open { agent, vol, .. }
+            | Self::Readdir { agent, vol, .. }
+            | Self::Sync { agent, vol }
+            | Self::TruncatePath { agent, vol, .. }
+            | Self::Dir { agent, vol, .. }
+            | Self::Chmod { agent, vol, .. }
+            | Self::Rename { agent, vol, .. }
+            | Self::Snap { agent, vol, .. } => (*agent, *vol),
+            Self::Fstat { agent, cap } | Self::Read { agent, cap, .. } | Self::Write { agent, cap, .. } => {
+                (*agent, *cap)
+            }
+            Self::Truncate { agent, cap, .. } => (*agent, *cap),
+        }
+    }
+
+    /// Its global paths (a link's target is not one: it is stored as given).
+    fn paths_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::Stat { path, .. }
+            | Self::Walk { path, .. }
+            | Self::Readlink { path, .. }
+            | Self::Symlink { path, .. }
+            | Self::Open { path, .. }
+            | Self::Readdir { path, .. }
+            | Self::TruncatePath { path, .. }
+            | Self::Dir { path, .. }
+            | Self::Snap { path, .. }
+            | Self::Chmod { target: ChmodTarget::Path(path), .. } => alloc::vec![path],
+            Self::Rename { from, to, .. } => alloc::vec![from, to],
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn run_fs<H: Host>(host: &mut H, mut j: FsJob) -> Result<FsVal, Errno> {
     let missing = match &j {
         FsJob::Stat { .. } | FsJob::Open { .. } | FsJob::Walk { .. } | FsJob::Readlink { .. } => ENOENT,
         FsJob::Dir { .. } | FsJob::Rename { .. } | FsJob::Chmod { .. } | FsJob::Snap { .. } | FsJob::Symlink { .. } => {
             EROFS
         }
-        FsJob::Sync { .. } => return host.fs(|v, r| sync(v, r, &j)).unwrap_or(Ok(FsVal::Unit)),
         _ => EIO,
     };
-    host.fs(|v, r| fs_op(v, r, j)).unwrap_or(Err(missing))
+    // The capability decides the volume; paths on the `/data` volume are
+    // relative to its root. A path the capability's volume does not hold
+    // is refused (the personality picks the capability by path, so this
+    // is a fail-safe, never a route).
+    let mounted = host.data_volume().is_some();
+    let (agent, cap) = j.authority();
+    let nested = names_data(host, agent, cap);
+    let walk = matches!(j, FsJob::Walk { .. });
+    for p in j.paths_mut() {
+        match (nested, data_rel(p)) {
+            (true, Some(rel)) => *p = String::from(rel),
+            (true, None) => return Err(EACCES),
+            (false, Some(_)) if mounted && !walk => return Err(EACCES),
+            _ => {}
+        }
+    }
+    // Objects: only those of this volume, in its own numbering.
+    let here = |o: &u64| (o & DATA_OBJ != 0) == nested;
+    match &mut j {
+        FsJob::Open { busy, .. } | FsJob::TruncatePath { busy, .. } => {
+            busy.retain(here);
+            busy.iter_mut().for_each(|o| *o &= !DATA_OBJ);
+        }
+        FsJob::Snap { obj, .. } => {
+            if !here(obj) {
+                return Err(EACCES);
+            }
+            *obj &= !DATA_OBJ;
+        }
+        _ => {}
+    }
+    let sync_job = matches!(j, FsJob::Sync { .. });
+    let run = |v: &mut cherub_fs::service::Volume<H::Disk>, r: &mut ophanim_agent::Registry| match j {
+        FsJob::Sync { .. } => sync(v, r, &j),
+        j => fs_op(v, r, j, nested, mounted),
+    };
+    let out = if nested { host.data(run).map(|r| r.map(tag_data)) } else { host.fs(run) };
+    out.unwrap_or(if sync_job { Ok(FsVal::Unit) } else { Err(missing) })
 }
 
 fn sync<D: cherub_fs::BlockDevice>(
@@ -862,19 +1034,31 @@ fn sync<D: cherub_fs::BlockDevice>(
     v.sync(r, *agent, *vol).map(|_| FsVal::Unit).map_err(from_service)
 }
 
+/// One volume operation. `nested`: `v` is the `/data` volume (paths are
+/// relative to its root); `mounted`: `/data` is a mount point of the root.
 fn fs_op<D: cherub_fs::BlockDevice>(
     v: &mut cherub_fs::service::Volume<D>,
     r: &mut ophanim_agent::Registry,
     j: FsJob,
+    nested: bool,
+    mounted: bool,
 ) -> Result<FsVal, Errno> {
     let e = from_service;
     match j {
         FsJob::Stat { agent, vol, path } => v.stat(r, agent, vol, &path).map(FsVal::Stat).map_err(e),
         FsJob::Walk { agent, vol, path, follow, mut hops } => {
-            match v.walk(r, agent, vol, &path, follow, &vfs::is_mount, &mut hops).map_err(e)? {
-                cherub_fs::Walked::Here { path, .. } => Ok(FsVal::Walked { path, mount: false }),
-                cherub_fs::Walked::Mount { path } => Ok(FsVal::Walked { path, mount: true }),
-            }
+            let w = if nested {
+                v.walk_nested(r, agent, vol, &path, follow, &mut hops)
+            } else {
+                v.walk(r, agent, vol, &path, follow, &|n| vfs::is_mount(n) || (mounted && n == "data"), &mut hops)
+            };
+            let (path, end) = match w.map_err(e)? {
+                cherub_fs::Walked::Here { path, .. } if nested => (data_abs(&path), WalkEnd::Here),
+                cherub_fs::Walked::Here { path, .. } => (path, WalkEnd::Here),
+                cherub_fs::Walked::Mount { path } => (path, WalkEnd::Mount),
+                cherub_fs::Walked::Escape { path } => (path, WalkEnd::Escape),
+            };
+            Ok(FsVal::Walked { path, end, hops })
         }
         FsJob::Readlink { agent, vol, path } => v.readlink(r, agent, vol, &path).map(FsVal::Link).map_err(e),
         FsJob::Symlink { agent, vol, path, target, commit } => {
@@ -1131,26 +1315,54 @@ fn close_handle<H: Host>(host: &mut H, agent: AgentId, cap: CapId) {
     });
 }
 
-/// Open an AetherionFS program for exec and read its first [`elf::HEAD`] bytes.
-fn open_program<H: Host>(
-    host: &mut H,
-    agent: AgentId,
-    vol: Option<CapId>,
-    path: &str,
-    scopes: Option<&(AgentId, Vec<CapId>)>,
-) -> Result<Program, Errno> {
-    if vfs::route(path)? != vfs::Route::Volume {
-        return Err(EACCES);
-    }
-    let vol = vol.ok_or(ENOENT)?;
-    host.fs(|v, r| {
-        // Through the volume's links (an interpreter is often one, as
-        // musl's `/lib/libc.musl-x86_64.so.1`); never into `/proc` or `/dev`.
-        let mut hops = 0;
-        let path = match v.walk(r, agent, vol, path, true, &vfs::is_mount, &mut hops).map_err(from_service)? {
-            cherub_fs::Walked::Here { path, .. } => path,
-            cherub_fs::Walked::Mount { .. } => return Err(EACCES),
+/// Follow `path`'s links (an interpreter is often one, as musl's
+/// `/lib/libc.musl-x86_64.so.1`) across the root and `/data` volumes, never
+/// into `/proc`, `/sys` or `/dev`: whether it lies on `/data` and its
+/// canonical path on that volume.
+fn program_path<H: Host>(host: &mut H, j: &LoadJob, path: &str) -> Result<(bool, String), Errno> {
+    let mounted = host.data_volume().is_some();
+    let mut path = String::from(path);
+    let mut hops = 0;
+    // Each round follows at least one link (or reaches the end), so the
+    // walk's own limit ends it; the bound only keeps the loop finite.
+    for _ in 0..=cherub_fs::MAX_HOPS + 1 {
+        if vfs::route(&path)? != vfs::Route::Volume {
+            return Err(EACCES);
+        }
+        let rel = data_rel(&path).filter(|_| mounted).map(String::from);
+        let nested = rel.is_some();
+        let vol = if nested { j.data } else { j.vol }.ok_or(ENOENT)?;
+        let agent = j.agent;
+        let walked = |v: &mut cherub_fs::service::Volume<H::Disk>, r: &mut ophanim_agent::Registry| match &rel {
+            Some(rel) => v.walk_nested(r, agent, vol, rel, true, &mut hops),
+            None => v.walk(r, agent, vol, &path, true, &|n| vfs::is_mount(n) || (mounted && n == "data"), &mut hops),
         };
+        let w = if nested { host.data(walked) } else { host.fs(walked) };
+        match w.ok_or(ENOENT)?.map_err(from_service)? {
+            cherub_fs::Walked::Here { path, .. } => return Ok((nested, path)),
+            cherub_fs::Walked::Mount { path: p } if !nested && mounted && data_rel(&p).is_some() => path = p,
+            cherub_fs::Walked::Mount { .. } => return Err(EACCES),
+            cherub_fs::Walked::Escape { path: p } => path = p,
+        }
+    }
+    Err(ELOOP)
+}
+
+/// Open an AetherionFS program for exec and read its first [`elf::HEAD`] bytes.
+fn open_program<H: Host>(host: &mut H, j: &LoadJob, path: &str) -> Result<Program, Errno> {
+    let (nested, path) = program_path(host, j, path)?;
+    let agent = j.agent;
+    let vol = if nested { j.data } else { j.vol }.ok_or(ENOENT)?;
+    // The process's capability of that volume must allow READ.
+    if let Some((pa, pvol, pdata)) = j.auth {
+        let cap = if nested { pdata } else { pvol }.ok_or(EACCES)?;
+        match host.registry(|r| r.lookup(pa, cap, Rights::READ)) {
+            Ok(Object::Volume(_)) => {}
+            _ => return Err(EACCES),
+        }
+    }
+    let scopes = j.scopes.as_ref();
+    let run = |v: &mut cherub_fs::service::Volume<H::Disk>, r: &mut ophanim_agent::Registry| {
         let path = path.as_str();
         // Landlock: executing needs READ in one of the scopes.
         if let Some((pa, caps)) = scopes
@@ -1174,8 +1386,12 @@ fn open_program<H: Host>(
                 Err(e)
             }
         }
-    })
-    .ok_or(ENOENT)?
+    };
+    let mut p = if nested { host.data(run) } else { host.fs(run) }.ok_or(ENOENT)??;
+    if nested {
+        p.obj |= DATA_OBJ;
+    }
+    Ok(p)
 }
 
 /// Read program `p` once, start to end: its SHA-256 (the measurement), the
@@ -1202,7 +1418,7 @@ fn stream_program<S: UserSpace, H: Host<Space = S>>(
         let n = ((p.size - off) as usize).min(STREAM);
         let mut buf = if keep { alloc::vec![0u8; n] } else { core::mem::take(&mut spare) };
         let chunk = &mut buf[..n];
-        host.fs(|v, r| read_exact(v, r, p.agent, p.cap, off, chunk)).ok_or(EIO)??;
+        on_volume(host, p.agent, p.cap, |v, r| read_exact(v, r, p.agent, p.cap, off, chunk)).ok_or(EIO)??;
         // The headers were parsed from the first read: the bytes measured
         // must be those.
         if off == 0 && chunk[..p.head.len()] != p.head[..] {
@@ -1232,17 +1448,9 @@ fn stream_program<S: UserSpace, H: Host<Space = S>>(
 
 /// Load `path` (following one `#!` line) into a fresh address space.
 fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob, tally: &Tally) -> Result<Loaded<S>, Errno> {
-    if let Some((agent, vol)) = j.auth {
-        let vol = vol.ok_or(EACCES)?;
-        match host.registry(|r| r.lookup(agent, vol, Rights::READ)) {
-            Ok(Object::Volume(_)) => {}
-            _ => return Err(EACCES),
-        }
-    }
-    let scopes = j.scopes.as_ref();
     let mut path = j.path.clone();
     let mut argv = j.argv.clone();
-    let mut prog = open_program(host, j.agent, j.vol, &path, scopes)?;
+    let mut prog = open_program(host, j, &path)?;
     if prog.head.starts_with(b"#!") {
         let head = &prog.head;
         let line_end = head.iter().position(|&b| b == b'\n').unwrap_or(head.len()).min(256);
@@ -1259,7 +1467,7 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob, tally: &Tal
         new_argv.extend(argv.into_iter().skip(1));
         argv = new_argv;
         path = interp;
-        prog = open_program(host, j.agent, j.vol, &path, scopes)?;
+        prog = open_program(host, j, &path)?;
     }
     let img = match elf::parse_head(&prog.head, prog.size, elf::DYN_BASE) {
         Ok(img) => img,
@@ -1276,7 +1484,7 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob, tally: &Tal
     let interp = match &img.interp {
         None => None,
         Some(ipath) => {
-            let iprog = match open_program(host, j.agent, j.vol, ipath, scopes) {
+            let iprog = match open_program(host, j, ipath) {
                 Ok(p) => p,
                 Err(e) => {
                     close_handle(host, prog.agent, prog.cap);
@@ -1595,7 +1803,7 @@ impl<S: UserSpace> Linux<S> {
         let work = match &key {
             Key::Fs(j) => Work::Fs(j.clone()),
             Key::Attest(j) => Work::Attest(j.clone()),
-            Key::Load(j) => Work::Load(j.clone(), self.tally.clone()),
+            Key::Load(j) => Work::Load(Box::new(j.clone()), self.tally.clone()),
             Key::Gpu(j) => Work::Gpu(j.clone()),
             // A lane closed or revoked meanwhile is served as EACCES.
             Key::Lane { lane, max, write } => {

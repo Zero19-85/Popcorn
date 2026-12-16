@@ -63,6 +63,8 @@ struct TestHost {
     /// The kernel's record log: (oldest sequence number, records as
     /// (level, microseconds, text)).
     klog: (u64, Vec<(u8, u64, Vec<u8>)>),
+    /// The persistent `/data` volume (volume 2), when a test mounts one.
+    data: Option<Volume<MemDisk>>,
 }
 
 /// What the test host's `sys.status` answers.
@@ -163,6 +165,13 @@ impl Host for TestHost {
     }
     fn fs<R>(&mut self, f: impl FnOnce(&mut Volume<MemDisk>, &mut Registry) -> R) -> Option<R> {
         let v = self.vol.as_mut()?;
+        Some(f(v, &mut self.reg))
+    }
+    fn data_volume(&self) -> Option<u64> {
+        self.data.as_ref().map(|v| v.id())
+    }
+    fn data<R>(&mut self, f: impl FnOnce(&mut Volume<MemDisk>, &mut Registry) -> R) -> Option<R> {
+        let v = self.data.as_mut()?;
         Some(f(v, &mut self.reg))
     }
     fn bus(&mut self, job: crate::bus::BusJob) -> Result<crate::bus::BusVal, Errno> {
@@ -471,6 +480,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         logs: None,
         inet: Some(inet_cap),
         klog: Some(klog_cap),
+        data: None,
         app: Some(app_ns),
         kintents: [Some(status_cap), None, None, None],
     });
@@ -513,6 +523,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         barriers: 0,
         bus,
         klog: (0, Vec::new()),
+        data: None,
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }
@@ -3810,3 +3821,6 @@ mod landlock;
 
 #[path = "tests_keymap.rs"]
 mod keymap;
+
+#[path = "tests_data.rs"]
+mod data;

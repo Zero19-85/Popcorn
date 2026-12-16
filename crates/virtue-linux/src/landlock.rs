@@ -239,19 +239,28 @@ pub fn pick(scopes: &[DirScope], target: &str, needed: Rights) -> Option<CapId> 
 }
 
 /// The scopes of a process as entries (an unscoped one: the root with
-/// `rights`).
-pub fn entries_of(scopes: &[DirScope], rights: Rights) -> Vec<Entry> {
+/// `rights` and, when `/data` is served, `/data` with `data`, the rights of
+/// its `/data` capability).
+pub fn entries_of(scopes: &[DirScope], rights: Rights, data: Option<Rights>) -> Vec<Entry> {
     if scopes.is_empty() {
-        return alloc::vec![Entry {
-            path: String::from("/"),
-            obj: cherub_fs::ROOT_OBJECT,
-            rights: rights & (Rights::READ | Rights::WRITE),
-        }];
+        let rw = Rights::READ | Rights::WRITE;
+        let mut v = alloc::vec![Entry { path: String::from("/"), obj: cherub_fs::ROOT_OBJECT, rights: rights & rw }];
+        if let Some(d) = data {
+            let obj = crate::jobs::DATA_OBJ | cherub_fs::ROOT_OBJECT;
+            v.push(Entry { path: String::from(crate::jobs::DATA), obj, rights: d & rw });
+        }
+        return v;
     }
     scopes.iter().map(|s| Entry { path: s.path.clone(), obj: s.obj, rights: s.rights }).collect()
 }
 
 impl<S: UserSpace> Linux<S> {
+    /// Process `p`'s scopes as entries ([`entries_of`]).
+    pub(crate) fn scope_entries(&self, p: &crate::linux::Proc) -> Vec<Entry> {
+        let data = self.cfg.data.map(|_| p.data.map_or(Rights::NONE, |c| c.rights()));
+        entries_of(&p.scopes, p.rights, data)
+    }
+
     /// `landlock_create_ruleset(attr, size, flags)`.
     pub(crate) fn landlock_create_ruleset<H: Host<Space = S>>(
         &mut self,
@@ -363,7 +372,7 @@ impl<S: UserSpace> Linux<S> {
         if p.layers >= MAX_LAYERS {
             return Err(E2BIG);
         }
-        let next = intersect(&entries_of(&p.scopes, p.rights), &new);
+        let next = intersect(&self.scope_entries(p), &new);
         self.set_scopes(host, pid, &next)?;
         let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
         p.layers += 1;
@@ -379,15 +388,28 @@ impl<S: UserSpace> Linux<S> {
         }
         let cfg = self.cfg;
         let vol = cfg.vol.ok_or(EACCES)?;
+        // `/data` is a volume of its own: it always gets a scope of its own
+        // (what the layers give it), so the deepest scope containing a path
+        // is one of the path's volume.
+        let mut set = set.to_vec();
+        if cfg.data.is_some() && !set.iter().any(|e| e.path == crate::jobs::DATA) {
+            let rights = effective(&set, crate::jobs::DATA);
+            let obj = crate::jobs::DATA_OBJ | cherub_fs::ROOT_OBJECT;
+            set.push(Entry { path: String::from(crate::jobs::DATA), obj, rights });
+        }
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        let (agent, old_vol, old) = (p.agent, p.vol, p.scopes.clone());
+        let (agent, old_vol, old_data, old) = (p.agent, p.vol, p.data, p.scopes.clone());
         let scopes = host.registry(|r| {
             let mut out: Vec<DirScope> = Vec::new();
             let mut failed = false;
-            for e in set {
-                match r.derive_scope(cfg.agent, vol, agent, e.obj, e.rights) {
-                    Ok(cap) => out.push(DirScope { path: e.path.clone(), obj: e.obj, cap, rights: e.rights }),
-                    Err(_) => failed = true,
+            for e in &set {
+                // A scope of `/data` derives from the personality's `/data`
+                // capability, with the object in that volume's numbering.
+                let data = cfg.data.is_some() && crate::jobs::data_rel(&e.path).is_some();
+                let (from, obj) = if data { (cfg.data, e.obj & !crate::jobs::DATA_OBJ) } else { (Some(vol), e.obj) };
+                match from.map(|from| r.derive_scope(cfg.agent, from, agent, obj, e.rights)) {
+                    Some(Ok(cap)) => out.push(DirScope { path: e.path.clone(), obj: e.obj, cap, rights: e.rights }),
+                    _ => failed = true,
                 }
             }
             if failed {
@@ -396,8 +418,10 @@ impl<S: UserSpace> Linux<S> {
                 }
             }
             match (old.is_empty(), old_vol) {
-                (true, Some(c)) => {
-                    let _ = r.delete(agent, c);
+                (true, old_vol) => {
+                    for c in [old_vol, old_data].into_iter().flatten() {
+                        let _ = r.delete(agent, c);
+                    }
                 }
                 _ => {
                     for s in &old {
@@ -411,12 +435,13 @@ impl<S: UserSpace> Linux<S> {
         // capability at all.
         let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
         p.narrowed = true;
+        p.data = None;
         let Some(scopes) = scopes else {
             p.vol = None;
             p.scopes = Vec::new();
             return Err(EACCES);
         };
-        p.vol = scopes.first().map(|s| s.cap);
+        p.vol = scopes.iter().find(|s| crate::jobs::data_rel(&s.path).is_none()).map(|s| s.cap);
         p.scopes = scopes;
         Ok(())
     }

@@ -142,7 +142,7 @@ impl World {
         String::from_utf8(self.slurp(pid, path)).unwrap()
     }
 
-    fn ls(&mut self, pid: Id, path: &str) -> Vec<String> {
+    pub(crate) fn ls(&mut self, pid: Id, path: &str) -> Vec<String> {
         let d = self.open(pid, path, O_DIRECTORY);
         assert!(d >= 0, "open {path}: {d}");
         let buf = self.scratch(pid, 8192);

@@ -123,9 +123,10 @@ fn memory_line(boot: &BootInfo) {
 /// Where the root volume came from (a RAM root from a boot module is
 /// volatile: say so).
 fn root_line() {
+    let data = crate::data::describe().map_or(String::new(), |d| alloc::format!("; {d}"));
     match crate::storage::root_source() {
-        Some(src) => kprintln!("  root        AetherionFS on {}", src),
-        None => kprintln!("  root        \x1b[93mno AetherionFS volume (no /sbin/init)\x1b[0m"),
+        Some(src) => kprintln!("  root        AetherionFS on {}{}", src, data),
+        None => kprintln!("  root        \x1b[93mno AetherionFS volume (no /sbin/init)\x1b[0m{}", data),
     }
 }
 
@@ -153,9 +154,12 @@ fn boot_line() {
                     guid,
                     part.map_or(0, |p| p.index),
                     part.map_or("?", |p| p.kind()),
-                    match usb::logs() {
-                        Some(l) => alloc::format!("writes: SOVLOGS #{} records only", l.plan.index),
-                        None => String::from("read-only"),
+                    match (usb::logs(), usb::data_part()) {
+                        (Some(l), None) => alloc::format!("writes: SOVLOGS #{} records only", l.plan.index),
+                        (Some(l), Some(d)) =>
+                            alloc::format!("writes: SOVLOGS #{} records + SOVDATA #{} only", l.plan.index, d.plan.index),
+                        (None, Some(d)) => alloc::format!("writes: SOVDATA #{} only", d.plan.index),
+                        (None, None) => String::from("read-only"),
                     },
                     others
                 )

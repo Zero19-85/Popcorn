@@ -49,6 +49,16 @@ pub trait Host {
     /// the personality lock (in the kernel this takes the storage lock, a
     /// sleeping mutex, and may wait for the disk).
     fn fs<R>(&mut self, f: impl FnOnce(&mut Volume<Self::Disk>, &mut Registry) -> R) -> Option<R>;
+    /// The persistent `/data` volume's id (`Object::Volume(id)`), if the
+    /// kernel serves one.
+    fn data_volume(&self) -> Option<u64> {
+        None
+    }
+    /// Run `f` on the `/data` volume (`None`: not served).
+    fn data<R>(&mut self, f: impl FnOnce(&mut Volume<Self::Disk>, &mut Registry) -> R) -> Option<R> {
+        let _ = f;
+        None
+    }
     /// Run `f` on the agent registry.
     fn registry<R>(&mut self, f: impl FnOnce(&mut Registry) -> R) -> R;
     /// Run `f` on the GPU's KMS core (`None`: no GPU). Like [`fs`](Self::fs),
@@ -281,6 +291,9 @@ pub struct Config {
     /// The kernel's record log (`Object::KernelLog`, READ | GRANT) behind
     /// `/dev/kmsg` and `syslog`.
     pub klog: Option<CapId>,
+    /// The persistent `/data` volume (`Object::Volume`, READ | WRITE |
+    /// EXECUTE | GRANT; capability kind 14), if the kernel serves one.
+    pub data: Option<CapId>,
     /// Kernel intents (`Object::Intent`, EXECUTE | GRANT) every process may
     /// call through `/dev/aetherion-bus` (`sys.status`, `agent.query`,
     /// `net.status`).
@@ -674,6 +687,9 @@ pub(crate) struct Proc {
     pub inet: Option<CapId>,
     /// The kernel's record log (`/dev/kmsg`, READ).
     pub klog: Option<CapId>,
+    /// The `/data` volume (READ / WRITE / EXECUTE as the root volume's;
+    /// `None` while directory scopes stand in for it).
+    pub data: Option<CapId>,
     /// Intents it may call (EXECUTE): the kernel's, granted and public ones.
     pub intents: Vec<CapId>,
     /// Masks for the capabilities of the processes it forks
@@ -1105,6 +1121,8 @@ impl<S: UserSpace> Linux<S> {
             // The kernel log: writers only (it names devices and addresses).
             let klog =
                 give(cfg.klog, kind::KERNEL_LOG, if writer { Rights::READ } else { Rights::NONE }).ok().flatten();
+            // The `/data` volume: the same rights as the root volume.
+            let data = give(cfg.data, kind::DATA_VOLUME, vol_rights).ok().flatten();
             let mut intents = Vec::new();
             for c in cfg.kintents.iter().copied() {
                 if let Ok(Some(c)) = give(c, kind::INTENT, Rights::EXECUTE) {
@@ -1128,6 +1146,7 @@ impl<S: UserSpace> Linux<S> {
                 logs,
                 inet,
                 klog,
+                data,
                 intents,
             })
         })
@@ -1194,8 +1213,11 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn vol_cap(&self, pid: Id, needed: Rights, path: &str, entry: bool) -> Result<(AgentId, CapId), Errno> {
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
         if p.scopes.is_empty() {
-            return Ok((p.agent, p.vol.ok_or(EACCES)?));
+            let cap = if self.on_data(path) { p.data } else { p.vol };
+            return Ok((p.agent, cap.ok_or(EACCES)?));
         }
+        // Scopes are global paths: the deepest containing one is of the
+        // path's own volume (`set_scopes` gives `/data` a scope of its own).
         let target = if entry { crate::landlock::parent(path) } else { path };
         Ok((p.agent, crate::landlock::pick(&p.scopes, target, needed).ok_or(EACCES)?))
     }
@@ -1288,6 +1310,7 @@ impl<S: UserSpace> Linux<S> {
             scopes: None,
             agent: self.cfg.agent,
             vol: self.cfg.vol,
+            data: self.cfg.data,
             path: path.into(),
             argv: argv.iter().map(|s| s.as_bytes().to_vec()).collect(),
             envp: envp.iter().map(|s| s.as_bytes().to_vec()).collect(),
@@ -1312,6 +1335,7 @@ impl<S: UserSpace> Linux<S> {
             logs,
             inet,
             klog,
+            data,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &crate::caps::Scope::default()) {
@@ -1347,6 +1371,7 @@ impl<S: UserSpace> Linux<S> {
             logs,
             inet,
             klog,
+            data,
             intents,
             scope: crate::caps::Scope::default(),
             scopes: Vec::new(),
@@ -1924,6 +1949,7 @@ pub(crate) struct NewAgent {
     pub logs: Option<CapId>,
     pub inet: Option<CapId>,
     pub klog: Option<CapId>,
+    pub data: Option<CapId>,
     pub intents: Vec<CapId>,
     /// The process's rights (READ / WRITE) after the limits.
     pub rights: Rights,
@@ -1932,8 +1958,24 @@ pub(crate) struct NewAgent {
 /// Queue the close of a volume file capability (committed first if it was
 /// written).
 impl<S: UserSpace> Linux<S> {
+    /// Whether `path` (canonical) lies on the served `/data` volume.
+    pub(crate) fn on_data(&self, path: &str) -> bool {
+        self.cfg.data.is_some() && crate::jobs::data_rel(path).is_some()
+    }
+
+    /// The personality's capability of the volume holding `path`.
+    pub(crate) fn own_vol(&self, path: &str) -> Option<CapId> {
+        if self.on_data(path) { self.cfg.data } else { self.cfg.vol }
+    }
+
+    /// The personality's capability of the volume holding object `obj`
+    /// (the personality's numbering: [`crate::jobs::DATA_OBJ`]).
+    pub(crate) fn own_vol_of(&self, obj: u64) -> Option<CapId> {
+        if obj & crate::jobs::DATA_OBJ != 0 { self.cfg.data } else { self.cfg.vol }
+    }
+
     pub(crate) fn close_vol(&mut self, cap: CapId, written: bool) {
-        let sync = if written { self.cfg.vol } else { None };
+        let sync = written.then_some((self.cfg.vol, self.cfg.data));
         self.deferred.close.push(Close::Vol { agent: self.cfg.agent, sync, cap });
     }
 }

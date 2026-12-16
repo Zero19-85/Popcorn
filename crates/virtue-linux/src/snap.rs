@@ -802,6 +802,7 @@ impl<S: UserSpace> Linux<S> {
             logs,
             inet,
             klog,
+            data,
             intents,
             rights: _,
         } = match self.new_agent(host, &inst.proc.comm, inst.proc.rights, &crate::caps::Scope::default()) {
@@ -840,6 +841,7 @@ impl<S: UserSpace> Linux<S> {
             logs,
             inet,
             klog,
+            data,
             intents,
             scope: crate::caps::Scope::default(),
             scopes: Vec::new(),

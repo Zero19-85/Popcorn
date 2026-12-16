@@ -422,6 +422,21 @@ impl<D: BlockDevice> Volume<D> {
         Ok(self.fs.walk(path, follow, is_mount, hops)?)
     }
 
+    /// [`walk`](Self::walk) on a volume mounted below the global root (READ),
+    /// see [`AetherionFs::walk_nested`].
+    pub fn walk_nested(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        path: &str,
+        follow: bool,
+        hops: &mut u32,
+    ) -> Result<crate::Walked, ServiceError> {
+        self.authorize_meta(reg, agent, vol)?;
+        Ok(self.fs.walk_nested(path, follow, hops)?)
+    }
+
     /// Create a symbolic link at `path` to `target` (WRITE).
     pub fn symlink(
         &mut self,

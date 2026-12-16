@@ -257,7 +257,8 @@ impl<S: UserSpace, H: Host<Space = S>> Env for LxEnv<'_, S, H> {
         }
         self.lx.authorize(self.host, self.pid, needed, Some((&abs, false))).map_err(st)?;
         let scope = self.lx.scope_auth(self.pid, needed, &abs).map_err(st)?;
-        let (agent, vol) = (self.lx.cfg.agent, self.lx.cfg.vol.ok_or(Fail::Status(status::DEVICE_NOT_CONNECTED))?);
+        let (agent, vol) =
+            (self.lx.cfg.agent, self.lx.own_vol(&abs).ok_or(Fail::Status(status::DEVICE_NOT_CONNECTED))?);
         // Whether it exists decides CREATED vs OPENED / OVERWRITTEN.
         let exists = match self.lx.fs(FsJob::Stat { agent, vol, path: abs.clone() }) {
             Ok(_) => true,

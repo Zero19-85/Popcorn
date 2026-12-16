@@ -411,7 +411,7 @@ impl<S: UserSpace> Linux<S> {
             return Ok(id);
         }
         let (obj, cap, path) = (*obj, *cap, path.clone());
-        let (agent, vol) = (self.cfg.agent, self.cfg.vol.ok_or(ENODEV)?);
+        let (agent, vol) = (self.cfg.agent, self.own_vol(&path).ok_or(ENODEV)?);
         let FsVal::Stat(st) = self.fs(FsJob::Fstat { agent, cap })? else { return Err(EIO) };
         if st.size > MAX_OBJECT {
             return Err(ENOMEM);
@@ -478,7 +478,7 @@ impl<S: UserSpace> Linux<S> {
         let size = o.size;
         self.fs(FsJob::Truncate { agent, cap: b.cap, size })?;
         self.fs(FsJob::Write { agent, cap: b.cap, at: crate::jobs::WriteAt::At(0), data })?;
-        if let Some(vol) = self.cfg.vol {
+        if let Some(vol) = self.own_vol_of(b.obj) {
             self.fs(FsJob::Sync { agent, vol })?;
         }
         if let Some(o) = self.shm.objs.get_mut(&id) {
@@ -581,7 +581,7 @@ impl<S: UserSpace> Linux<S> {
                 if o.dirty || o.wmapped {
                     self.deferred.writeback.push(crate::jobs::Writeback {
                         agent: self.cfg.agent,
-                        vol: self.cfg.vol,
+                        vol: self.own_vol_of(b.obj),
                         cap: b.cap,
                         size: o.size,
                         pages: o.pages,

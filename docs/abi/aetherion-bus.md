@@ -77,6 +77,7 @@ it (a *reader*); a capability is only given if the machine has the object
 | 11   | `LOGS`          | READ, WRITE          | READ         | `/dev/aetherion-logs` (the boot stick's record files) |
 | 12   | `INET_PROVIDER` | EXECUTE              | —            | registering as the `/dev/aetherion-inet` network provider |
 | 13   | `KERNEL_LOG`    | READ                 | —            | `/dev/kmsg` and `syslog(2)` (the kernel's record log, read-only) |
+| 14   | `DATA_VOLUME`   | READ, WRITE, EXECUTE | READ         | files under `/data` (the boot stick's persistent volume, when it has one); EXECUTE: directory snapshots there |
 | 16   | `INTENT`        | EXECUTE              | EXECUTE      | calling one intent (one capability per intent) |
 
 A process starts with one `INTENT` capability per kernel intent
@@ -330,9 +331,9 @@ ignored.
 | op | name              | `a`              | `b`                | returns |
 |----|-------------------|------------------|--------------------|---------|
 | 1  | `LIST`            | buffer address   | capacity (entries, ≤ 4096) | number of capabilities held |
-| 2  | `RESTRICT`        | kind (1..=13)    | rights to keep     | 0 |
-| 3  | `SET_CHILD_SCOPE` | kind (1..=13, 16), or 0 = every kind | rights mask | 0 |
-| 4  | `GET_CHILD_SCOPE` | kind (1..=13, 16) | —                 | the mask |
+| 2  | `RESTRICT`        | kind (1..=14)    | rights to keep     | 0 |
+| 3  | `SET_CHILD_SCOPE` | kind (1..=14, 16), or 0 = every kind | rights mask | 0 |
+| 4  | `GET_CHILD_SCOPE` | kind (1..=14, 16) | —                 | the mask |
 | 5  | `RESTRICT_DIRS`   | entries address  | count (1..=64)     | 0 |
 | 6  | `SCOPE_PATH`      | scope handle     | buffer address; `c` = its length | path length |
 
@@ -344,12 +345,13 @@ the process holds (which may be more than `capacity`):
 | offset | size | field |
 |--------|------|-------|
 | 0      | 4    | `kind` (section 2) |
-| 4      | 4    | `rights` (READ 1, WRITE 2, EXECUTE 4); bit 8 (`0x100`) set: a directory scope of the volume |
+| 4      | 4    | `rights` (READ 1, WRITE 2, EXECUTE 4); bit 8 (`0x100`) set: a directory scope of the volume (`VOLUME`) or of `/data` (`DATA_VOLUME`) |
 | 8      | 8    | `handle`: the capability's handle in the process's table (stable while it lives) |
 
 Entries come in kind order, `INTENT` entries last. A process restricted to
 directories (`RESTRICT_DIRS`, or Linux's Landlock) lists one `VOLUME` entry
-per directory scope, each marked with bit 8, instead of the whole-volume one. Only live capabilities are
+per directory scope, each marked with bit 8, instead of the whole-volume one
+(a scope under `/data` is a `DATA_VOLUME` entry). Only live capabilities are
 listed (one the kernel revoked, or an intent whose handler retired it, is
 not).
 
@@ -357,14 +359,15 @@ not).
 one with `rights & keep`, irreversibly (a later `RESTRICT` can only remove
 more; asking for more is a successful no-op). `keep` = 0 drops the
 capability. Descriptors opened before keep the rights they were opened
-with. Errors: `EINVAL` (kind outside 1..=13, or bits other than 1, 2, 4),
+with. Errors: `EINVAL` (kind outside 1..=14, or bits other than 1, 2, 4),
 `ENOENT` (not held), `EBUSY` (something is derived from it, e.g. a Win32
 handle; close those first). Restricting `VOLUME` to drop WRITE makes the
 process a reader for every later check. A restricted process cannot be
 checkpointed (`EOPNOTSUPP`).
 
 On a process restricted to directories, `RESTRICT(VOLUME, keep)` keeps at
-most `keep` in every scope.
+most `keep` in every scope of the root volume, `RESTRICT(DATA_VOLUME, keep)`
+in every scope under `/data`.
 
 **`RESTRICT_DIRS(entries, count)`** confines the process's volume to
 directories (or single files), irreversibly. Each entry is 8 bytes: `i32
@@ -379,7 +382,12 @@ its directory when it is renamed); creating, removing or renaming an entry
 needs its *parent* in scope, so the scope's own directory is never moved or
 removed through it. `rename` or a link between two scopes fails `EXDEV`.
 Path lookups and `stat` work anywhere on the volume. `/proc`, `/sys` and
-`/dev` are not scoped (their own capabilities decide). It stacks: a path
+`/dev` are not scoped (their own capabilities decide). `/data` is a volume
+of its own: an entry at or under it scopes `DATA_VOLUME`, and the process
+always gets a `/data` scope with what the restriction allows at `/data`
+itself (as for any directory: an entry on `/` reaches it, and an access
+class the restriction does not handle stays open), so the deepest scope of
+a path is always one of the path's volume. It stacks: a path
 keeps the intersection of what every restriction gave it (the rights of
 the deepest entry containing it, which include its ancestors'). The same
 mechanism serves Linux's Landlock (ABI 3, filesystem rules:
@@ -408,6 +416,16 @@ kind, bits other than 1, 2, 4). The default scope is 7 for every kind.
 **`GET_CHILD_SCOPE(kind)`** returns the mask.
 
 `execve` keeps the process's capabilities and scope.
+
+**`/data`.** When the boot stick carries an Aetherion data partition, its
+AetherionFS volume is mounted at `/data` (listed in `/proc/mounts`, `st_dev`
+`0x0802` where the root volume's is `0x0801`, inode numbers of its own).
+`DATA_VOLUME` gates it as `VOLUME` gates the root: a writer gets READ,
+WRITE and EXECUTE, a reader READ. `rename` between the two volumes fails
+`EXDEV`; a symbolic link on one may name a path on the other (an absolute
+target, or `..` at the root of `/data`, continues on the root volume).
+Without a data partition `/data` is whatever the root volume holds there and
+no `DATA_VOLUME` capability is given.
 
 ## 5. Directory snapshots: `'P'` ioctls on a directory descriptor
 
@@ -440,6 +458,8 @@ struct aetherion_snap_entry {    /* 48 bytes, at buf */
 
 Semantics:
 
+* A directory under `/data` snapshots the `/data` volume (`DATA_VOLUME`
+  rights); its ids are that volume's.
 * A snapshot belongs to the **directory object** the descriptor names (its
   *scope*); other directories neither list nor roll back to it. If the
   directory is no longer at the path it was opened by, every request →

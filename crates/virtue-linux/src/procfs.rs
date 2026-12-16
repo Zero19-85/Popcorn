@@ -101,7 +101,12 @@ pub(crate) fn open<S: UserSpace, H: Host<Space = S>>(
             format!("{}.{:02} 0.00\n", cs / 100, cs % 100)
         }
         "version" => format!("Linux version {RELEASE} (aetherion@aetherion) {VERSION}\n"),
-        "mounts" => "aetherionfs / aetherionfs rw 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n".into(),
+        "mounts" => {
+            let data = if l.cfg.data.is_some() { "aetherionfs /data aetherionfs rw 0 0\n" } else { "" };
+            format!(
+                "aetherionfs / aetherionfs rw 0 0\n{data}proc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n"
+            )
+        }
         "filesystems" => "\taetherionfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\n".into(),
         "loadavg" => {
             let ([a, b, c], _) = host.load();

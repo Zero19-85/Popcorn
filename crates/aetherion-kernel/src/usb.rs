@@ -34,10 +34,22 @@
 //! a command is sent. The GPT, the ESP, the FAT32 metadata and every other
 //! disk are never written: no window names them.
 //!
+//! **The data partition, a second window (issue #27c-1).** On the same
+//! uniquely identified boot disk, the GPT partition named `SOVDATA` with the
+//! Aetherion data type (`seraph_hal::datapart`) becomes the second and last
+//! [`WriteWindow`] ([`DataPart`]): exactly the partition's whole 4 KiB
+//! blocks, checked inside the GPT's usable range and outside the boot
+//! partition and every other partition. It carries the persistent `/data`
+//! AetherionFS volume ([`crate::data`]), which reads and writes it through
+//! [`data_read`] / [`data_write`] / [`data_flush`] with the controllers
+//! borrowed for one volume operation ([`Borrowed`]).
+//!
 //! Lock order: `USB` (sleeping mutex) is never held with another sleeping
-//! mutex and never taken under a spinlock; `HID_QUEUE`, `TAP`, `DISKS` and
-//! `LOGS` are leaves (never held across anything else; `attest_keeper`
-//! drains `HID_QUEUE` under `ATTEST`).
+//! mutex but `DATA`, which takes it first (the `/data` volume borrows the
+//! controllers for one operation); it is never taken under a spinlock;
+//! `HID_QUEUE`, `TAP`, `DISKS`, `LOGS` and `DATA_PART` are leaves (never
+//! held across anything else; `attest_keeper` drains `HID_QUEUE` under
+//! `ATTEST`).
 #![cfg_attr(not(feature = "selftest-xhci"), allow(dead_code))] // inspection API: first user is the xHCI self-test
 
 use alloc::boxed::Box;
@@ -53,6 +65,7 @@ use seraph_frame::boot::{BootMedium, MediaKind};
 use seraph_frame::cpu;
 use seraph_frame::pci::PciAddress;
 use seraph_frame::sync::SpinLock;
+use seraph_hal::datapart::{self, DataError, DataPlan};
 use seraph_hal::gpt::{self, BootMatch, Gpt, GptError, Guid};
 use seraph_hal::hid::{HidSource, RawInput};
 use seraph_hal::logpart::{self, LogError, LogPlan};
@@ -175,6 +188,107 @@ pub fn window_probe(lba: u64) -> (Result<(), UsbError>, u64, u64) {
     })
     .and_then(|r| r);
     (r, counts.0, counts.1)
+}
+
+/// The boot disk's data partition: the persistent `/data` volume's blocks
+/// and the second (and last) write window the kernel builds.
+#[derive(Debug)]
+pub struct DataPart {
+    /// The boot disk's controller.
+    pub ctrl: PciAddress,
+    /// The partition as AetherionFS blocks over disk LBAs.
+    pub plan: DataPlan,
+    window: WriteWindow,
+}
+
+impl DataPart {
+    /// The boot disk's driver id (the window's disk).
+    pub fn disk(&self) -> u32 {
+        self.window.disk()
+    }
+
+    /// The write window's extent (LBA, blocks).
+    #[cfg_attr(not(feature = "selftest-usb"), allow(dead_code))]
+    pub fn window_extents(&self) -> &[(u64, u64)] {
+        self.window.extents()
+    }
+}
+
+/// The data partition, if the boot disk has one (written once by [`init`]).
+static DATA_PART: SpinLock<Option<Arc<DataPart>>> = SpinLock::new(None);
+/// How the data partition search ended, for the boot log and inventory.
+static DATA_STATE: SpinLock<Option<Result<(), DataError>>> = SpinLock::new(None);
+
+/// The controllers, borrowed by the `/data` volume for one operation: taken
+/// (`USB`) before the registry spinlock, so no sleeping lock is ever taken
+/// under it; given back on drop.
+pub type Borrowed = ophanim_agent::sync::MutexGuard<'static, Option<Usb>>;
+
+/// Borrow the controllers (sleeping: never under a spinlock).
+pub fn borrow() -> Borrowed {
+    USB.lock()
+}
+
+/// Self-test: send one block of zeroes to `lba` through the data window,
+/// which must refuse it before any command (`lba` must lie outside it).
+/// Returns the driver's answer and its (blocks written, writes refused).
+#[cfg(feature = "selftest-usb")]
+pub fn data_window_probe(lba: u64) -> (Result<(), UsbError>, u64, u64) {
+    let d = data_part().expect("selftest: no data partition");
+    assert!(!d.window.allows(lba, 1), "selftest: probe LBA {} lies inside the data window", lba);
+    let zero = alloc::vec![0u8; d.plan.block_size as usize];
+    let mut g = USB.lock();
+    let Some(c) = g.as_mut().and_then(|u| u.ctrls.iter_mut().find(|c| c.binding.addr() == d.ctrl)) else {
+        return (Err(UsbError::NoDevice), 0, 0);
+    };
+    let r = c.x.write_blocks(&d.window, lba, &zero);
+    let st = c.x.stats();
+    (r, st.blocks_written, st.writes_refused)
+}
+
+/// The data partition, if served.
+pub fn data_part() -> Option<Arc<DataPart>> {
+    DATA_PART.lock().clone()
+}
+
+/// How the data partition search ended (`None`: no boot disk identified).
+pub fn data_state() -> Option<Result<(), DataError>> {
+    *DATA_STATE.lock()
+}
+
+fn data_ctrl<'a>(usb: &'a mut Borrowed, d: &DataPart) -> Result<&'a mut HwXhci, UsbError> {
+    let u = usb.as_mut().ok_or(UsbError::NoDevice)?;
+    Ok(&mut u.ctrls.iter_mut().find(|c| c.binding.addr() == d.ctrl).ok_or(UsbError::NoDevice)?.x)
+}
+
+/// Read AetherionFS blocks `first..` of the data partition into `buf`
+/// (whole 4 KiB blocks), with the controllers borrowed.
+pub fn data_read(usb: &mut Borrowed, d: &DataPart, first: u64, buf: &mut [u8]) -> Result<(), UsbError> {
+    let lba = data_lba(d, first, buf.len())?;
+    data_ctrl(usb, d)?.read_blocks(d.disk(), lba, buf)
+}
+
+/// Write AetherionFS blocks `first..` of the data partition: through the
+/// data window only (the driver refuses anything outside it before a
+/// command).
+pub fn data_write(usb: &mut Borrowed, d: &DataPart, first: u64, data: &[u8]) -> Result<(), UsbError> {
+    let lba = data_lba(d, first, data.len())?;
+    data_ctrl(usb, d)?.write_blocks(&d.window, lba, data)
+}
+
+/// Make the data partition's completed writes durable (SYNCHRONIZE CACHE).
+pub fn data_flush(usb: &mut Borrowed, d: &DataPart) -> Result<(), UsbError> {
+    data_ctrl(usb, d)?.sync_cache(&d.window)
+}
+
+/// The LBA of AetherionFS block `first`, the whole range checked.
+fn data_lba(d: &DataPart, first: u64, len: usize) -> Result<u64, UsbError> {
+    let n = (len as u64).div_ceil(datapart::FS_BLOCK);
+    if len == 0 || !(len as u64).is_multiple_of(datapart::FS_BLOCK) {
+        return Err(UsbError::OutOfRange);
+    }
+    first.checked_add(n).filter(|&e| e <= d.plan.fs_blocks).ok_or(UsbError::OutOfRange)?;
+    d.plan.lba(first).ok_or(UsbError::OutOfRange)
 }
 
 /// The log partition, if the boot disk has one (written once by [`init`]).
@@ -381,6 +495,7 @@ fn find_boot_disk(usb: &mut Usb) {
     // Writes exist only for a uniquely identified boot disk.
     if let BootSearch::Found(i) = search {
         plan_logs(usb, &disks[i]);
+        plan_data(&disks[i]);
     }
     match (search, medium) {
         (BootSearch::Found(i), Some(m)) => {
@@ -397,7 +512,7 @@ fn find_boot_disk(usb: &mut Usb) {
                 } else {
                     ", \x1b[93mpartition number differs\x1b[0m"
                 },
-                if logs().is_some() { "only its SOVLOGS record files are ever written" } else { "read-only" },
+                written(),
                 disks.len() - 1
             );
         }
@@ -421,6 +536,52 @@ fn find_boot_disk(usb: &mut Usb) {
         _ => {}
     }
     *DISKS.lock() = (disks, Some(search));
+}
+
+/// What of the boot disk is ever written.
+fn written() -> &'static str {
+    match (logs().is_some(), data_part().is_some()) {
+        (true, true) => "only its SOVLOGS record files and SOVDATA partition are ever written",
+        (true, false) => "only its SOVLOGS record files are ever written",
+        (false, true) => "only its SOVDATA partition is ever written",
+        (false, false) => "read-only",
+    }
+}
+
+/// Find the boot disk's data partition and build the second write window
+/// over exactly its blocks (nothing is read or written here).
+fn plan_data(d: &Disk) {
+    let Ok(g) = &d.gpt else { return };
+    let boot = d.boot_partition().map(|p| (p.first_lba, p.last_lba));
+    let usable = (g.header.first_usable, g.header.last_usable);
+    let r = datapart::plan(&g.partitions, d.info.block_size, usable, boot);
+    let plan = match r {
+        Ok(p) => p,
+        Err(e) => {
+            if e == DataError::Missing {
+                kprintln!("  usb         no data partition on the boot disk ({})", e);
+            } else {
+                kprintln!("  usb         \x1b[93mdata partition not served: {}\x1b[0m", e);
+            }
+            *DATA_STATE.lock() = Some(Err(e));
+            return;
+        }
+    };
+    let Some(window) = WriteWindow::new(d.info.id, alloc::vec![plan.extent()]) else {
+        *DATA_STATE.lock() = Some(Err(DataError::Outside(plan.index)));
+        return;
+    };
+    kprintln!(
+        "  usb         data {} (partition #{}, {}): LBA {}..={} writable ({} blocks); GPT, ESP and other partitions never written",
+        datapart::NAME,
+        plan.index,
+        cherub_mm::Bytes(plan.fs_blocks * datapart::FS_BLOCK),
+        plan.first_lba,
+        plan.last_lba,
+        window.blocks()
+    );
+    *DATA_PART.lock() = Some(Arc::new(DataPart { ctrl: d.ctrl, plan, window }));
+    *DATA_STATE.lock() = Some(Ok(()));
 }
 
 /// Read the boot disk's log partition and build the write window over its

@@ -247,6 +247,32 @@ pub fn build_musl_dyn() -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((program, loader))
 }
 
+/// `/README` of a fresh data volume.
+pub const DATA_README: &str = "Aetherion /data: the persistent volume of this stick (SOVDATA).\n";
+
+/// A fresh `mib`-MiB AetherionFS volume for the `SOVDATA` partition
+/// (`--data`): only `/README`. Deterministic (fixed UUID, no clock).
+pub fn make_data_volume(mib: u64) -> Result<Vec<u8>> {
+    let blocks = (mib << 20) / BLOCK_SIZE as u64;
+    let mut disk = cherub_fs::MemDisk::new(blocks);
+    let uuid: [u8; 16] = *cherub_fs::blake3::hash(b"aetherion data volume").as_bytes().first_chunk().unwrap();
+    AetherionFs::format(&mut disk, uuid).map_err(|e| format!("format: {e:?}"))?;
+    let mut fs = AetherionFs::mount(disk, [0; 32]).map_err(|e| format!("mount: {e:?}"))?;
+    fs.write_file("/README", DATA_README.as_bytes()).map_err(|e| format!("/README: {e:?}"))?;
+    fs.commit().map_err(|e| format!("commit: {e:?}"))?;
+    let disk = fs.unmount().map_err(|e| format!("unmount: {e:?}"))?;
+    Ok((0..blocks).flat_map(|b| disk.block(b)).collect())
+}
+
+/// Read `path` from an AetherionFS volume image (the self-test's host side).
+pub fn read_volume_file(img: &[u8], path: &str) -> Result<Vec<u8>> {
+    let blocks = img.len() as u64 / BLOCK_SIZE as u64;
+    let mut disk = cherub_fs::MemDisk::new(blocks);
+    disk.write_blocks(0, &img[..(blocks as usize) * BLOCK_SIZE]).map_err(|e| format!("{e:?}"))?;
+    let mut fs = AetherionFs::mount(disk, [0; 32]).map_err(|e| format!("mount: {e:?}"))?;
+    fs.read_file(path).map_err(|e| format!("{path}: {e:?}"))
+}
+
 /// Write a fresh `mib`-MiB image at `img` holding the Linux userland.
 pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     let bin = build_user()?;
@@ -312,7 +338,16 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::elf_kind;
+    use super::{DATA_README, elf_kind, make_data_volume, read_volume_file};
+
+    #[test]
+    fn data_volume_round_trip() {
+        let img = make_data_volume(4).unwrap();
+        assert_eq!(img.len(), 4 << 20);
+        assert_eq!(read_volume_file(&img, "/README").unwrap(), DATA_README.as_bytes());
+        assert!(read_volume_file(&img, "/boots").is_err());
+        assert_eq!(make_data_volume(4).unwrap(), img, "deterministic");
+    }
 
     #[test]
     fn elf_kind_reads_type_and_interpreter() {

@@ -88,8 +88,11 @@ pub mod kind {
     pub const INET_PROVIDER: u32 = 12;
     /// The kernel's record log (`/dev/kmsg`, `syslog`).
     pub const KERNEL_LOG: u32 = 13;
+    /// The persistent `/data` volume (a second AetherionFS volume on the
+    /// boot disk's data partition).
+    pub const DATA_VOLUME: u32 = 14;
     /// The last capability kind (kinds are `VOLUME..=LAST`).
-    pub const LAST: u32 = KERNEL_LOG;
+    pub const LAST: u32 = DATA_VOLUME;
     /// An intent (EXECUTE invokes it).
     pub const INTENT: u32 = 16;
 }
@@ -99,7 +102,7 @@ pub const ENTRY: usize = 16;
 /// The rights the ABI names.
 const MASK: u8 = 0b111;
 
-/// Per-kind rights masks (index = kind; 0 and 13..=15 unused).
+/// Per-kind rights masks (index = kind; 0 and 15 unused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scope(pub [Rights; 17]);
 
@@ -128,7 +131,7 @@ fn abi_rights(bits: u64) -> Result<Rights, Errno> {
 }
 
 impl Proc {
-    /// The capability of `kind` (1..=12).
+    /// The capability of `kind` (1..=14).
     pub(crate) fn cap_of(&self, kind: u32) -> Option<CapId> {
         match kind {
             kind::VOLUME => self.vol,
@@ -144,6 +147,7 @@ impl Proc {
             kind::LOGS => self.logs,
             kind::INET_PROVIDER => self.inet,
             kind::KERNEL_LOG => self.klog,
+            kind::DATA_VOLUME => self.data,
             _ => None,
         }
     }
@@ -163,6 +167,7 @@ impl Proc {
             kind::LOGS => &mut self.logs,
             kind::INET_PROVIDER => &mut self.inet,
             kind::KERNEL_LOG => &mut self.klog,
+            kind::DATA_VOLUME => &mut self.data,
             _ => return None,
         })
     }
@@ -178,6 +183,7 @@ impl Proc {
         // scopes are inherited apart ([`crate::landlock`]).
         if !self.scopes.is_empty() {
             s.0[kind::VOLUME as usize] = self.rights & self.scope.get(kind::VOLUME);
+            s.0[kind::DATA_VOLUME as usize] = self.rights & self.scope.get(kind::DATA_VOLUME);
         }
         let intents = if self.intents.is_empty() { Rights::NONE } else { Rights::EXECUTE };
         s.0[kind::INTENT as usize] = intents & self.scope.get(kind::INTENT);
@@ -242,7 +248,7 @@ impl<S: UserSpace> Linux<S> {
         ptr: u64,
         count: u64,
     ) -> Result<(), Errno> {
-        use crate::landlock::{Entry, entries_of, intersect, normalize};
+        use crate::landlock::{Entry, intersect, normalize};
         if count == 0 || count > crate::landlock::MAX_SCOPES as u64 {
             return Err(EINVAL);
         }
@@ -260,7 +266,7 @@ impl<S: UserSpace> Linux<S> {
             }
         }
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        let next = intersect(&entries_of(&p.scopes, p.rights), &normalize(layer));
+        let next = intersect(&self.scope_entries(p), &normalize(layer));
         self.set_scopes(host, pid, &next)
     }
 
@@ -271,8 +277,12 @@ impl<S: UserSpace> Linux<S> {
             .filter(|&k| k != kind::VOLUME || p.scopes.is_empty())
             .filter_map(|k| p.cap_of(k).map(|c| (k, c)))
             .collect();
-        // A restricted process: every directory scope, marked.
-        held.extend(p.scopes.iter().map(|s| (kind::VOLUME, s.cap)));
+        // A restricted process: every directory scope, marked (`/data`'s as
+        // that volume's kind).
+        held.extend(p.scopes.iter().map(|s| {
+            let data = self.cfg.data.is_some() && crate::jobs::data_rel(&s.path).is_some();
+            (if data { kind::DATA_VOLUME } else { kind::VOLUME }, s.cap)
+        }));
         let scoped: alloc::vec::Vec<CapId> = p.scopes.iter().map(|s| s.cap).collect();
         held.extend(p.intents.iter().map(|&c| (kind::INTENT, c)));
         // Only live capabilities (an intent its handler retired is gone).
@@ -312,17 +322,25 @@ impl<S: UserSpace> Linux<S> {
             kind::LOGS => cfg.logs,
             kind::INET_PROVIDER => cfg.inet,
             kind::KERNEL_LOG => cfg.klog,
+            kind::DATA_VOLUME => cfg.data,
             _ => cfg.app,
         };
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
-        if k == kind::VOLUME && !p.scopes.is_empty() {
-            // Directory scopes: every one keeps at most `keep`.
-            use crate::landlock::{Entry, entries_of, intersect};
-            let all = Entry { path: "/".into(), obj: cherub_fs::ROOT_OBJECT, rights: keep };
-            let next = intersect(&entries_of(&p.scopes, p.rights), &[all]);
-            self.set_scopes(host, pid, &next)?;
-            let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
-            p.rights = p.rights & keep;
+        if (k == kind::VOLUME || k == kind::DATA_VOLUME) && !p.scopes.is_empty() {
+            // Directory scopes: every one of that volume keeps at most `keep`.
+            use crate::landlock::normalize;
+            let on_data = |path: &str| cfg.data.is_some() && crate::jobs::data_rel(path).is_some();
+            let mut next = self.scope_entries(p);
+            for e in &mut next {
+                if on_data(&e.path) == (k == kind::DATA_VOLUME) {
+                    e.rights = e.rights & keep;
+                }
+            }
+            self.set_scopes(host, pid, &normalize(next))?;
+            if k == kind::VOLUME {
+                let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+                p.rights = p.rights & keep;
+            }
             return Ok(());
         }
         let (agent, to) = (p.agent, p.to_agent);

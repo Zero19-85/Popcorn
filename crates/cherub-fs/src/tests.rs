@@ -969,6 +969,27 @@ fn symlinks_walk_like_linux_and_upgrade_the_format() {
     assert_eq!(walk(&mut fs, "/", true).unwrap().0, here("/", Some((ROOT_OBJECT, ObjectKind::Dir))));
     assert_eq!(walk(&mut fs, "/..", true).unwrap().0, here("/", Some((ROOT_OBJECT, ObjectKind::Dir))));
 
+    // Mounted below the global root (`/data`): no mount points, and an
+    // absolute target or `..` at the root escapes with the rest of the path.
+    let nested = |fs: &mut AetherionFs<MemDisk>, p: &str, follow: bool| {
+        let mut hops = 0;
+        fs.walk_nested(p, follow, &mut hops).map(|w| (w, hops))
+    };
+    let esc = |p: &str| Walked::Escape { path: p.into() };
+    assert_eq!(
+        nested(&mut fs, "/lib/ld.so", true).unwrap().0,
+        here("/usr/lib/libc.so", Some((libc, ObjectKind::File)))
+    );
+    assert_eq!(nested(&mut fs, "/lib/abs", true).unwrap(), (esc("/usr/lib/libc.so"), 1));
+    assert_eq!(
+        nested(&mut fs, "/lib/abs", false).unwrap().0,
+        here("/lib/abs", Some((fs.lookup("/lib/abs").unwrap(), ObjectKind::Symlink)))
+    );
+    assert_eq!(nested(&mut fs, "/..", true).unwrap().0, esc("/"));
+    assert_eq!(nested(&mut fs, "/usr/../../etc/./x/", true).unwrap().0, esc("/etc/./x/"));
+    assert_eq!(nested(&mut fs, "/procself", true).unwrap(), (esc("/proc/self/exe"), 1));
+    assert_eq!(nested(&mut fs, "/usr/lib", true).unwrap().0, here("/usr/lib", Some((lib, ObjectKind::Dir))));
+
     // A link is not a file: no data access through it.
     assert_eq!(fs.read(ld, 0, &mut [0; 4]), Err(FsError::Loop));
     assert_eq!(fs.readdir("/lib").unwrap().iter().find(|e| e.name == "ld.so").unwrap().kind, ObjectKind::Symlink);

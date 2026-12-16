@@ -223,6 +223,14 @@ impl Host for KernelHost {
         with_registry(f)
     }
 
+    fn data_volume(&self) -> Option<u64> {
+        crate::data::mounted().then_some(crate::data::DATA_VOLUME)
+    }
+
+    fn data<R>(&mut self, f: impl FnOnce(&mut Volume<RootDisk>, &mut Registry) -> R) -> Option<R> {
+        crate::data::with(f)
+    }
+
     fn gpu<R>(&mut self, f: impl FnOnce(&mut seraph_gpu::kms::Kms<KGpu>) -> R) -> Option<R> {
         let mut g = GPU.lock();
         let kms = g.kms.as_mut()?;
@@ -393,6 +401,11 @@ fn power(cmd: virtue_linux::power::PowerCmd) -> Result<(), Errno> {
     };
     if let Some(Err(e)) = committed {
         kprintln!("  power       volume commit failed: {:?}; refusing", e);
+        return Err(errno::EIO);
+    }
+    // `/data` after the root (`STORAGE` dropped: never both).
+    if let Some(Err(e)) = crate::data::commit() {
+        kprintln!("  power       /data commit failed: {:?}; refusing", e);
         return Err(errno::EIO);
     }
     if ram {
@@ -675,6 +688,8 @@ pub fn init() -> bool {
     };
     let init = ipc::init_agent();
     let init_gpu = crate::gpu::cap();
+    // `DATA` (sleeping) before the registry.
+    let data_cap = crate::data::init_cap();
     let cfg = with_registry(|r| {
         let auth = r.agent(init).expect("init").self_cap();
         let half = u64::MAX / 2;
@@ -735,6 +750,14 @@ pub fn init() -> bool {
         // keeps the original.
         let init_klog = r.grant_original(init, Object::KernelLog(1), Rights::ALL)?;
         let klog = Some(r.delegate(init, init_klog, to_linux, Rights::READ | Rights::GRANT)?);
+        // The persistent `/data` volume (capability kind 14), when the boot
+        // disk's data partition is mounted; `init` keeps the original.
+        let data = match data_cap {
+            Some(c) => {
+                Some(r.delegate(init, c, to_linux, Rights::READ | Rights::WRITE | Rights::EXECUTE | Rights::GRANT)?)
+            }
+            None => None,
+        };
         // The bus (`/dev/aetherion-bus`): WRITE on `app` (writers register
         // `app.*` intents) and EXECUTE on the kernel's own intents.
         let mut app = None;
@@ -763,6 +786,7 @@ pub fn init() -> bool {
             logs,
             inet,
             klog,
+            data,
             kintents,
         })
     })

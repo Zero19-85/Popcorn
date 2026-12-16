@@ -43,6 +43,29 @@ pub enum Walked {
         /// Path from the mount point on.
         path: String,
     },
+    /// A volume mounted below the global root
+    /// ([`AetherionFs::walk_nested`]) was left: an absolute link target, or
+    /// `..` at its root. The rest of the walk is this global path (the
+    /// target or `/`, then the components still to resolve, a trailing `/`
+    /// kept), for the caller to resolve from the global root.
+    Escape {
+        /// Global path still to resolve.
+        path: String,
+    },
+}
+
+/// `out` then `todo`'s components in walk order (a trailing `/` if `slash`).
+fn rest_path(mut out: String, todo: &mut Vec<String>, slash: bool) -> String {
+    while let Some(r) = todo.pop() {
+        if !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(&r);
+    }
+    if slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
 }
 
 fn link_digest(target: &[u8]) -> Digest {
@@ -693,8 +716,29 @@ impl<D: BlockDevice> AetherionFs<D> {
         is_mount: &dyn Fn(&str) -> bool,
         hops: &mut u32,
     ) -> Result<Walked, FsError> {
+        self.walk_in(path, follow, is_mount, hops, false)
+    }
+
+    /// [`walk`](Self::walk) on a volume mounted below the global root (at
+    /// `/data`): `path` is relative to this volume's root, no name is a
+    /// mount point, and an absolute link target or a `..` at the root ends
+    /// the walk as [`Walked::Escape`] (the caller resolves the rest
+    /// globally, with the same `hops`).
+    pub fn walk_nested(&mut self, path: &str, follow: bool, hops: &mut u32) -> Result<Walked, FsError> {
+        self.walk_in(path, follow, &|_| false, hops, true)
+    }
+
+    fn walk_in(
+        &mut self,
+        path: &str,
+        follow: bool,
+        is_mount: &dyn Fn(&str) -> bool,
+        hops: &mut u32,
+        nested: bool,
+    ) -> Result<Walked, FsError> {
         let root = self.fs_root;
-        let follow = follow || path.ends_with('/');
+        let slash = path.ends_with('/');
+        let follow = follow || slash;
         let mut todo: Vec<String> = path.split('/').filter(|c| !c.is_empty()).rev().map(String::from).collect();
         let mut at: Vec<(String, u64)> = Vec::new();
         while let Some(c) = todo.pop() {
@@ -702,6 +746,9 @@ impl<D: BlockDevice> AetherionFs<D> {
                 continue;
             }
             if c == ".." {
+                if nested && at.is_empty() {
+                    return Ok(Walked::Escape { path: rest_path(String::from("/"), &mut todo, slash) });
+                }
                 at.pop();
                 continue;
             }
@@ -736,6 +783,9 @@ impl<D: BlockDevice> AetherionFs<D> {
                     let target = self.link_target_in(root, e.obj)?;
                     let t = core::str::from_utf8(&target).map_err(|_| FsError::Corrupt { block: 0 })?;
                     if t.starts_with('/') {
+                        if nested {
+                            return Ok(Walked::Escape { path: rest_path(String::from(t), &mut todo, slash) });
+                        }
                         at.clear();
                     }
                     todo.extend(t.split('/').filter(|p| !p.is_empty()).rev().map(String::from));

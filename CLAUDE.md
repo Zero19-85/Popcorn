@@ -404,6 +404,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   GPT, the ESP, the log volume's boot sector / FSInfo / FATs / directories and every other disk are
   never written: no window names them. Logged as `usb         logs SOVLOGS (...)` and on the
   inventory's `boot` line (`writes: SOVLOGS #N records only`); every other USB disk stays read-only.
+  **Persistent `/data` (#27c-1): the second and last window.** On the same uniquely found boot disk
+  (and only there), `seraph_hal::datapart::plan` looks for exactly one partition named `SOVDATA`
+  with the Aetherion data type `41455448-4441-5441-A000-534F56444154` (`gpt::types::AETHERION_DATA`),
+  block size 512..=4096 dividing 4 KiB, a 4 KiB-aligned start, at least 1 MiB, inside the GPT usable
+  range and outside the boot partition and every other partition (a trailing partial 4 KiB block
+  is left out). The kernel then builds a second `WriteWindow` of exactly that one extent
+  (`usb::DataPart`, `usb::data_part()`), logged as `usb         data SOVDATA (partition #N, size):
+  LBA a..=b writable`. Two sticks with the boot disk's GUID, a missing / doubled / mistyped /
+  misaligned partition: no window, nothing written. The GPT, the ESP, `SOVLOGS`' metadata, every
+  other partition and every other disk (USB or NVMe) remain unwritable by construction.
   Then `attest::init` (before storage: the volume key derives from the machine key): TPM probe,
   entropy (RDRAND, TSC jitter, TPM `GetRandom`), the **machine key** (TPM NV index
   `attest::NV_MACHINE_SEED`, created once; without persistent NV a per-boot key), the ML-DSA-65
@@ -435,6 +445,16 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (`storage::KV_NSID`), if present, is reserved raw as the KV-cache cold tier
   (`Storage::kv_cold`, an `NvmeLanes` only `kv.rs` uses).
   Lock order: `STORAGE` before `RINGS` / `BUS` before the agent registry (`with_registry`).
+  Then `data::init`: if the boot disk's `SOVDATA` window exists, its AetherionFS volume is mounted
+  as volume 2 (`data::DATA_VOLUME`; `RootDisk::Usb(UsbDisk)`, reads and writes through
+  `usb::data_read` / `data_write` / `data_flush`, so every write is checked against the window
+  first) and served as `/data`; `init` holds the original `Object::Volume(2)` capability (kind 14
+  `DataVolume` in Ring 3). **It is never formatted by the kernel**: a partition without a valid
+  superblock is logged (`holds no AetherionFS volume ... never formatted`) and left alone. The
+  volume key derives from the machine key as the root's does. Its device borrows the `USB` guard
+  for one volume operation (`data::with`: `DATA`, then `USB`, then the registry), so no sleeping
+  lock is ever taken under the registry spinlock (xHCI waits spin on the TSC clock with interrupts
+  off, as NVMe root I/O does under the registry). Power transitions commit the root, then `/data`.
 - `gpu::init` (after storage) attaches the first modern VirtIO-GPU (1AF4:1050) behind the IOMMU
   (`seraph_gpu::hw::attach`: refused without an enforcing IOMMU or without
   `VIRTIO_F_ACCESS_PLATFORM`, fresh domain *before* bus mastering, controlq completion on an MSI-X
@@ -470,7 +490,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (`usb::logs()`) it gets READ|WRITE|GRANT on `Object::Logs(1)` (`/dev/aetherion-logs`, the record
   files from `usb::log_files`; `init` keeps the original). It always gets EXECUTE|GRANT on
   `Object::InetProvider(1)` (`/dev/aetherion-inet`) and READ|GRANT on `Object::KernelLog(1)`
-  (`/dev/kmsg`, `syslog`; `init` keeps both originals). The mesh starts later, so `linux::attach_net` (right
+  (`/dev/kmsg`, `syslog`; `init` keeps both originals). When `/data` is mounted it gets
+  READ|WRITE|EXECUTE|GRANT on `Object::Volume(2)` (`Config::data`; `init` keeps the original). The mesh starts later, so `linux::attach_net` (right
   after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` and
   READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/aetherion-net`, `Linux::set_net`) and
   hands it the NIC list (`Linux::set_nics`). `linux::init` also hands over the hardware inventory
@@ -478,8 +499,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   from `platform::cpu_records`, the PCI functions with their subsystem IDs, the NVMe controller
   holding the volume from `storage::served_nvme`, `gpu::card`), taking `GPU` before `LINUX`.
   Processes get attenuated copies at spawn: Input READ; Power EXECUTE, Net READ|WRITE|EXECUTE,
-  NetPolicy READ|WRITE, Logs READ|WRITE, InetProvider EXECUTE, KernelLog READ, volume READ|WRITE|EXECUTE and `app` WRITE only for
-  processes that may write the volume (Net READ, NetPolicy READ and Logs READ otherwise); EXECUTE on the kernel intents for every
+  NetPolicy READ|WRITE, Logs READ|WRITE, InetProvider EXECUTE, KernelLog READ, volume and `/data`
+  (kind 14) READ|WRITE|EXECUTE and `app` WRITE only for
+  processes that may write the volume (Net READ, NetPolicy READ, Logs READ and `/data` READ otherwise); EXECUTE on the kernel intents for every
   process. A forked child gets at most its parent's rights masked by the parent's child scope
   (`PR_AETHERION_CAPS`, see the scopes bullet). Only the
   volume capability is required: a device capability that `init` has revoked is skipped, not
@@ -521,9 +543,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   - CPU vendor and brand.
   - Online cores vs. the MADT, packages, SMT, L3 domains with V-Cache, and 4/5-level paging.
   - Usable RAM and the GOP mode, format and stride.
-  - The root volume, and the boot medium: for a USB boot, the disk found by its GPT GUIDs, its boot
-    partition, whether its `SOVLOGS` record files are writable (nothing else on it is) and how many
-    other USB disks there are (read-only).
+  - The root volume (and `/data SOVDATA #N size` when mounted), and the boot medium: for a USB boot,
+    the disk found by its GPT GUIDs, its boot partition, which of its `SOVLOGS` record files and
+    `SOVDATA` partition are writable (`writes: SOVLOGS #N records + SOVDATA #M only`; nothing else
+    on it is) and how many other USB disks there are (read-only).
   - IOMMU state, TPM 2.0 status (`attest::tpm_status`), and AMD-V/VT-x with SME/SEV/SEV-SNP.
     When any DMA was blocked since boot, a `dma faults` line (the total; the fault logs are drained
     here, nothing else drains them in a normal boot) and up to two faults (source, direction,
@@ -549,7 +572,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   real boot shows an `IVMD-covered` fault (a rule change, decided explicitly).
 - **Lock order** (kernel; also in `kernel/linux.rs`):
   - Sleeping mutexes (`ophanim_agent::sync::Mutex`: may block, held with interrupts on):
-    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`, `USB`. Never taken under any spinlock,
+    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`, `DATA`, `USB`. Never taken under any spinlock,
     never from IRQ context, and never held together with `LINUX`. `ATTEST` is never held with any other sleeping
     mutex (the personality reaches it only from jobs and deferred work, `Host::attest`; signing runs
     under it with no spinlock held). `STORAGE` and `GPU` are never nested in each other.
@@ -575,9 +598,12 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     run the `power-ext` filter hook (`EXT`) on every packet, then settles the round under it.
     The session DRBG is seeded once at init from `attest`, so `ATTEST` is never taken under
     `NET`. Lane setup / teardown takes `RINGS` then the registry, under `NET` or with it dropped.
-    `USB` (the xHCI controllers) is never held with another sleeping mutex: `usb-keeper` services the
+    `USB` (the xHCI controllers) is never held with another sleeping mutex but `DATA`: `usb-keeper` services the
     controllers under it, **drops it**, then queues the stamped input, hands it to the personality
-    (`LINUX`, nothing else held) and echoes. `net-keeper` takes `LINUX` (Ring-3 lane wake-ups) only with
+    (`LINUX`, nothing else held) and echoes. `DATA` (the `/data` volume) is taken only by personality
+    jobs, deferred work and power transitions (`LINUX` dropped), never with `STORAGE` or any other
+    sleeping mutex but `USB`, which it takes *after* itself (`DATA` before `USB` before the
+    registry); nothing takes `DATA` while holding `USB`. `net-keeper` takes `LINUX` (Ring-3 lane wake-ups) only with
     `NET` dropped; `net.rs`'s `USER_CLAIMS` spinlock is a leaf.
   - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` / `ADAPT` / `HV` / `NET` before the registry, `BUS`, `RINGS` and
     `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
@@ -671,7 +697,9 @@ crates/seraph-hal       safe device services: framebuffer console + font (intege
                         reader: spec cluster-count rule, mirrored FATs, root-directory record files that are
                         preallocated (exact chains, block-multiple sizes), cross-links refuse the volume),
                         logpart.rs (`plan`: the `SOVLOGS` partition's record files as disk-LBA extents,
-                        checked inside its data area and outside every other partition),
+                        checked inside its data area and outside every other partition), datapart.rs
+                        (`plan`: the one `SOVDATA` partition of the Aetherion data type as whole 4 KiB
+                        blocks over disk LBAs, inside the usable range, outside every other partition),
                         PCI enumeration, hid.rs (HidSource trait, monotonic TSC Stamper (`tick` is the
                         shared clamp: HID stamps and mesh frame timestamps), `poll_timed` (sources that
                         queue input report each event's arrival TSC: USB), SimulatedHid:
@@ -793,7 +821,8 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         side, BusState = descriptors, served intents, calls), caps.rs (PR_AETHERION_CAPS:
                         LIST/RESTRICT/child scopes), dirsnap.rs ('P' directory-snapshot ioctls),
                         power.rs (reboot), logs.rs (/dev/aetherion-logs: the boot stick's record files,
-                        in place only, Object::Logs-gated jobs), sysfs.rs (/sys hardware inventory + /proc/cpuinfo: Inventory,
+                        in place only, Object::Logs-gated jobs), tests_data.rs (`/data`: routing,
+                        EXDEV, DATA_OBJ, kind 14, Landlock), sysfs.rs (/sys hardware inventory + /proc/cpuinfo: Inventory,
                         CPUID decoding with Ring-3-unusable flags masked); Linux<S>::syscall is the
                         dispatcher, Host is the kernel side
 crates/dominion-npu     safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
@@ -938,7 +967,8 @@ crates/seraph-console   safe lock-free MPSC crash ring buffer + non-blocking dra
                         without colour escapes; seqlock-style lock-free readers; oldest dropped first)
 crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock: init_rtc/realtime_ns/utc_now),
                         inventory.rs (the boot-time hardware inventory screen), IPC objects (ipc.rs), storage
-                        (storage.rs: NVMe attach, NvmeDisk block device, volume service), trap policy (red register dump),
+                        (storage.rs: NVMe attach, NvmeDisk block device, volume service; data.rs: the persistent
+                        `/data` volume on the boot stick's SOVDATA window, DATA sleeping mutex), trap policy (red register dump),
                         panic, selftests (selftest.rs; SMP/IOMMU in hwtest.rs, ring/bus in ipctest.rs,
                         Ring 3 in usertest.rs, NVMe/AetherionFS in storagetest.rs, Linux in linuxtest.rs,
                         Windows primitives in wintest.rs, bare-metal bring-up in bringuptest.rs; NvmeLanes
@@ -965,7 +995,7 @@ crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock
                         sleeping mutex: xHCI attach, usb-keeper thread, HID_QUEUE for attest's UsbHid source,
                         console echo / live key test; selftests usbtest.rs, hubtest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, setsid, family, suite, cputime, drm, game, enclave, intruder,
-                        desktop, hub, sysinfo, logs, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
+                        desktop, hub, sysinfo, logs, data, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
                         workspace's ophanim-attest (no `service`) + cherub-crypto by path for `lxtest
@@ -1051,6 +1081,8 @@ cargo xtask usb-image [PATH]   # target/aetherion/aetherion-usb.img: raw 64 MiB 
                                # `iso` and `run` take both options too. --logs (also `run --usb`): add the
                                # 40 MiB `SOVLOGS` partition after the ESP (FAT32, RECORD00..07.LOG, 256 KiB
                                # each, zeroed): Ring 3 writes them in place via /dev/aetherion-logs.
+                               # --data (also `run --usb`): add a 32 MiB `SOVDATA` partition after them
+                               # (Aetherion data type, a fresh AetherionFS holding /README): mounted as /data.
 cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--no-x2apic] [--smp 4] [--usb] [-- <qemu args>]
                                # QEMU q35 + OVMF pflash, serial on stdio (--usb: boot the USB image
                                # from a usb-storage stick on qemu-xhci instead of the ISO; --no-x2apic:
@@ -1103,7 +1135,10 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # short writes, missing SYNCHRONIZE CACHE), FAT32 record files + `SOVLOGS`
                                # planning (cross-links, chains, wrong type/name, extents outside),
                                # /dev/aetherion-logs (in place, ENOSPC/EPERM/EROFS, capability decides),
-                               # the SOVLOGS image builder + the self-test's byte-diff check,
+                               # the SOVLOGS + SOVDATA image builder + the self-test's byte-diff check,
+                               # SOVDATA planning (type, name, alignment, size, overlaps), /data in the
+                               # personality (a second volume: routing, st_dev, EXDEV, links across the mount,
+                               # objects never mixed, kind 14 attenuation, Landlock scopes into /data),
                                # xHCI driver vs. a simulated controller + IOMMU model (handoff incl. forced,
                                # enumeration of keyboard/mouse/hub/combo/storage, EP0 size fix-up, stall
                                # recovery, ring wraps, hot plug, rogue DMA, wedged controller, shutdown; USB2
@@ -1294,10 +1329,14 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # write window is checked against the GPT and the log volume's own boot
                                # sector, 12 writes to the MBR/GPT/ESP/FATs/root directory are refused before
                                # any command, `lxtest logs` writes boot N's record from Ring 3 (`ro`: EACCES);
-                               # booted twice: boot 2 finds boot 1's record; afterwards every changed byte of
-                               # the boot stick lies in RECORD00.LOG, which the host's FAT reader reads as
-                               # boot 2, and the decoy stick + NVMe drive are byte-identical; hardware
-                               # inventory lines checked)
+                               # both sticks also carry `SOVDATA` (--data): the boot stick's is mounted as
+                               # /data, its window = the partition (GPT-checked), 8 writes beside it and to the
+                               # GPT/ESP/SOVLOGS refused, `lxtest data` counts boot N in /data/boots (st_dev
+                               # 0x802, EXDEV both ways, links out of /data; `ro`: EACCES);
+                               # booted twice: boot 2 finds boot 1's record and count; afterwards every changed
+                               # byte of the boot stick lies in RECORD00.LOG, which the host's FAT reader reads
+                               # as boot 2, or in SOVDATA, whose AetherionFS the host mounts (/boots = 2), and
+                               # the decoy stick + NVMe drive are byte-identical; hardware inventory lines checked)
 cargo xtask run --headless -- -device intel-iommu -device edu   # boot with an emulated IOMMU
 cargo xtask run --headless -- -device intel-iommu -drive file=disk.img,if=none,id=nvm,format=raw \
     -device nvme,serial=aetherion0,drive=nvm   # NVMe (mounts an AetherionFS volume, e.g. a selftest image)
@@ -1863,6 +1902,25 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   whole process is restricted, `/proc` `/sys` `/dev` are not scoped, descriptors opened before
   keep their access, an `O_PATH` open needs READ in scope. Restricted processes are `narrowed`
   (not checkpointable).
+- **Persistent `/data`** (issue #27c-1; `jobs.rs` `run_fs`, `files.rs` `path_at`, `tests_data.rs`): when
+  the kernel serves the boot stick's `SOVDATA` volume (`Host::data_volume` / `Host::data`), `/data` is
+  a fixed mount of a **second AetherionFS volume**. The personality holds `Config::data`, each process
+  `Proc::data` (capability kind 14 `DataVolume`, delegated as the volume's: READ|WRITE|EXECUTE for
+  writers, READ for readers, masked by the child scope). Jobs route by the capability's object
+  (`names_data`: a `Volume`/`VolumeDir`/`File` of the data volume), strip the `/data` prefix, and a
+  non-nested job naming a `/data` path is refused (`EACCES`) as a fail-safe. Object numbers of `/data`
+  carry `jobs::DATA_OBJ` (bit 62) inside the personality, so caches, record locks, busy maps and
+  backings never mix the volumes; `stat` reports `st_dev` 0x0802 (root 0x0801) and untagged inode
+  numbers, `getdents` the same numbers; `ls /` lists `data`, `/proc/mounts` the mount. `path_at`
+  walks across the mount: on the root `data` is a mount point; on `/data` an absolute link target or
+  `..` at its root escapes (`Walked::Escape`, cherub-fs `walk_nested`) and the walk continues on the
+  root (at most 40 links in all). `rename` across the volumes -> `EXDEV`; `sync` / `syncfs` and power
+  transitions commit both; programs run from `/data` (READ on the process's kind-14 capability);
+  directory snapshots there snapshot the `/data` volume. Landlock and `RESTRICT_DIRS` always give
+  `/data` a scope of its own (what the layers allow at `/data`; scopes under it derive from
+  `Config::data`), and `RESTRICT(14)` narrows only those. **Deviation:** a Win32 file handle on
+  `/data` derives from the process's root volume capability (opening it is still gated by kind 14).
+  Without a data partition no kind-14 capability exists and `/data` is whatever the root holds there.
 - **`reboot`** (`linux-abi/power.rs`): magic checked first (`EINVAL`), then EXECUTE on the
   process's `Object::Power` (`EPERM`, logged); RESTART/HALT/POWER_OFF run as a job: the kernel
   commits the volume (a failed commit refuses with `EIO`), then `frame::power` (soft-off with the
@@ -2186,7 +2244,9 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     `sync_cache` SYNCHRONIZE CACHE(10), ILLEGAL REQUEST there counts as synchronized; no FUA): the
     range must lie inside one extent before anything is sent, a short write or residue gives the
     disk up. The kernel builds exactly one window, for the uniquely identified boot disk's `SOVLOGS`
-    record files (see `usb::init` above); never widen it to metadata, another partition or disk.
+    record files (see `usb::init` above), and a second one for its `SOVDATA` partition (exactly the
+    partition's whole 4 KiB blocks, `/data`); never widen either to metadata, another partition or
+    disk, and never add a third.
   - **Hubs (USB 2.0 class 9):** a device is keyed by `Topo` (root port + 20-bit route string, 4 bits
     per tier, at most five tiers; hub ports 1..=15 only: a hub with more powers and uses 1..=15 and
     logs the rest unpowered; a sixth tier is `TooDeep`). Bring-up order (real hubs stall class

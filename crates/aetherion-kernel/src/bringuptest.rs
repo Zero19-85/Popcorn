@@ -15,6 +15,13 @@
 //! boots twice and then checks the images byte for byte: every changed
 //! byte lies inside the boot stick's record files, the decoy stick and the
 //! foreign NVMe drive are unchanged.
+//!
+//! Issue #27c-1: the boot stick also carries a `SOVDATA` partition holding
+//! an AetherionFS volume, mounted as the persistent `/data`. Its write
+//! window is exactly the partition (checked against the GPT here), blocks
+//! just outside it and every metadata block are refused before any
+//! command, and `lxtest data` counts the boots in `/data/boots`; xtask
+//! mounts the volume on the host after both boots and reads 2.
 
 use alloc::vec::Vec;
 
@@ -43,6 +50,7 @@ pub fn run() {
     xhci();
     boot_disk();
     logs();
+    data();
     kprintln!("selftest: usb OK");
 }
 
@@ -249,6 +257,89 @@ fn logs() {
     kprintln!(
         "selftest: SOVLOGS RECORD00.LOG reads back \"{}\" through the driver; {} blocks written, all inside the window; {} writes outside it refused",
         core::str::from_utf8(line).unwrap_or("?"),
+        w,
+        f
+    );
+}
+
+/// The boot disk's `SOVDATA` partition: the second write window is exactly
+/// the partition's whole 4 KiB blocks (against the GPT read here), the
+/// driver refuses the blocks on either side of it and the disk's metadata
+/// before anything is sent, the volume is mounted as `/data`, and Ring 3
+/// counts the boots there (a reader may only read).
+fn data() {
+    assert_eq!(usb::data_state(), Some(Ok(())), "selftest: no data partition served");
+    assert!(crate::data::mounted(), "selftest: /data not mounted");
+    let d = usb::data_part().expect("selftest: no data partition");
+    let boot = usb::boot_disk().expect("boot disk");
+    assert_eq!(d.disk(), boot.info.id, "selftest: the data window is not the boot disk's");
+    let g = boot.gpt.as_ref().expect("boot GPT");
+    let esp = boot.boot_partition().expect("ESP");
+    let part = g.partitions.iter().find(|p| p.index == d.plan.index).expect("selftest: SOVDATA not in the GPT");
+    assert_eq!(part.type_guid, gpt::types::AETHERION_DATA);
+    assert_eq!(part.name(), seraph_hal::datapart::NAME);
+    let logs = usb::logs().expect("selftest: no log partition");
+    assert_ne!(part.index, logs.plan.index);
+    let bs = u64::from(boot.info.block_size);
+    let per = seraph_hal::datapart::FS_BLOCK / bs;
+    let window = d.window_extents();
+    assert_eq!(window, &[(part.first_lba, d.plan.fs_blocks * per)], "selftest: data window != SOVDATA");
+    let end = part.first_lba + d.plan.fs_blocks * per;
+    assert!(end <= part.last_lba + 1 && part.last_lba + 1 - end < per, "selftest: data window short of SOVDATA");
+    assert!(part.first_lba >= g.header.first_usable && end <= g.header.last_usable + 1);
+    assert!(end <= esp.first_lba || part.first_lba > esp.last_lba, "selftest: data window inside the ESP");
+    for p in g.partitions.iter().filter(|p| p.index != part.index) {
+        assert!(end <= p.first_lba || part.first_lba > p.last_lba, "selftest: data window overlaps #{}", p.index);
+    }
+
+    // The blocks on either side of it and the disk's metadata, refused
+    // before any command.
+    let probes = [
+        ("protective MBR", 0),
+        ("primary GPT header", 1),
+        ("GPT entries", g.header.entries_lba),
+        ("ESP boot sector", esp.first_lba),
+        ("SOVLOGS boot sector", logs.plan.first_lba),
+        ("block before SOVDATA", part.first_lba - 1),
+        ("block after SOVDATA", end),
+        ("backup GPT header", boot.info.blocks - 1),
+    ];
+    let (mut written, mut refused) = (0, 0);
+    for (i, &(what, lba)) in probes.iter().enumerate() {
+        let (r, w, f) = usb::data_window_probe(lba);
+        assert_eq!(r, Err(UsbError::NotWritable), "selftest: write to the {} (LBA {}) not refused", what, lba);
+        if i == 0 {
+            (written, refused) = (w, f);
+        }
+        assert_eq!((w, f), (written, refused + i as u64), "selftest: counters after the {} probe", what);
+    }
+    kprintln!(
+        "selftest: SOVDATA write window = partition #{}, LBA {}..{} ({} blocks of {} B); {} writes beside it and to the GPT, ESP and SOVLOGS refused before any command",
+        part.index,
+        part.first_lba,
+        end,
+        end - part.first_lba,
+        bs,
+        probes.len()
+    );
+
+    // Ring 3: a writer and a reader.
+    let pid = linux::spawn("/bin/lxtest", &["lxtest", "data"], ENV, Rights::READ | Rights::WRITE)
+        .expect("selftest: spawn lxtest data");
+    assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: lxtest data failed");
+    let pid = linux::spawn("/bin/lxtest", &["lxtest", "data", "ro"], ENV, Rights::READ)
+        .expect("selftest: spawn lxtest data ro");
+    assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: lxtest data ro failed");
+    crate::selftest::wait_threads_gone();
+
+    // The counter on the volume, through the kernel.
+    let count = crate::data::with(|v, _| v.fs().read_file("/boots")).expect("selftest: /data gone");
+    let count = count.expect("selftest: /data/boots");
+    let (_, w, f) = usb::data_window_probe(0);
+    assert!(w > written, "selftest: lxtest data wrote nothing");
+    kprintln!(
+        "selftest: /data/boots reads {} through the volume; {} blocks written in all, {} writes outside the windows refused",
+        core::str::from_utf8(&count).unwrap_or("?").trim(),
         w,
         f
     );
