@@ -87,10 +87,19 @@ static BACKLOG: AtomicU64 = AtomicU64::new(0);
 static WRITERS: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 
-/// A kernel writer: console lines as fast as the console takes them until
-/// told to stop. Two of them on two CPUs keep one CPU draining for as long
-/// as they run (the drain token's holder flushes what the other appends),
-/// like a boot log still draining when a desktop takes the screen.
+/// A kernel writer: console lines in bursts until told to stop. Two of them
+/// on two CPUs append faster than serial drains (about a line per
+/// millisecond), so one CPU keeps draining for as long as they run (the
+/// drain token's holder flushes what the other appends), like a boot log
+/// still draining when a desktop takes the screen.
+///
+/// Each burst ends by *blocking* until the next tick, never by yielding
+/// alone (CLAUDE.md: a background kernel thread must block): kernel threads
+/// run with interrupts off, so a writer that only yields never acknowledges
+/// a TLB shootdown. A CPU freeing a dead thread's stack meanwhile would then
+/// wait for it while holding the paging lock, and the BSP, which needs that
+/// lock to spawn the other writer or allocate the client's buffer, would
+/// never get to stop the writers.
 fn backlog(writer: usize) {
     let mut n = 0u32;
     while !STOP.load(Ordering::Acquire) {
@@ -98,7 +107,7 @@ fn backlog(writer: usize) {
         n += 1;
         BACKLOG.fetch_add(1, Ordering::Relaxed);
         if n.is_multiple_of(8) {
-            sched::yield_now();
+            sched::block(Some(platform::now_ns() + 1));
         }
     }
     WRITERS.fetch_sub(1, Ordering::AcqRel);

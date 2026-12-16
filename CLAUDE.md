@@ -1671,7 +1671,10 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   an open CPU and put back at release. Open CPUs do not steal a reserved CPU's foreground thread
   unless that CPU has two or more queued (`cores::keeps`). `GamingStats::bg_reserved` must stay 0.
   Kernel threads are cooperative: a background kernel thread must block, not only yield, or it
-  starves its CPU's home context.
+  starves its CPU's home context. Kernel threads also run with interrupts off, so a thread that
+  only yields never acknowledges a TLB shootdown: any CPU unmapping meanwhile (freeing a dead
+  thread's stack) waits for it while holding `VM`, and so does every CPU that then needs `VM`
+  (the desktop self-test's backlog writers once hung the screen test that way).
 - **Measured boot + attestation (`ophanim-attest` + `kernel/attest.rs`):**
   - PCR 8 = kernel image, 9 = Ring-3 programs (each distinct (path, SHA-256) once, measured by the
     personality's load job *before* the program runs), 10 = security invariants (fixed statement
