@@ -3761,5 +3761,8 @@ mod sysfs;
 #[path = "tests_exec.rs"]
 mod exec;
 
+#[path = "tests_inet.rs"]
+mod inet;
+
 #[path = "tests_calls.rs"]
 mod calls;

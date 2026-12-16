@@ -53,6 +53,10 @@
 //!   `preadv2`/`pwritev2`, `utimensat`, `membarrier`, `close_range`,
 //!   `epoll_pwait2`, `sendmmsg`/`recvmmsg`, MDWE) with Linux's results
 //!   (`abi.rs`, safe).
+//! * `nt-test inet`: `AF_INET` loopback (a TCP echo with a child on an
+//!   ephemeral port via epoll, non-blocking connect, UDP with
+//!   `sendmmsg`/`recvmmsg`, `localhost`) and, without a network provider,
+//!   `ENETUNREACH` (`inet.rs`, safe).
 //! * `ntbig big` (built with the `big` feature, `/bin/ntbig`): a 128 MiB
 //!   program paged in on demand (`big.rs`, safe).
 //!
@@ -89,6 +93,7 @@ type R = Result<(), ()>;
 mod abi;
 #[cfg(feature = "big")]
 mod big;
+mod inet;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -106,6 +111,8 @@ fn main() -> ExitCode {
         Some("net") => net::run(),
         Some("scope") => scope::run(),
         Some("abi") => abi::run(args.get(2).and_then(|a| a.parse().ok())),
+        Some("inet") => inet::run(),
+        Some("inet-peer") => inet::peer(args.get(2).map_or("-", String::as_str)),
         Some("faults") if args.get(2).is_some_and(|a| a == "nested") => faults_nested(),
         Some("faults") if args.get(2).is_some_and(|a| a == "top") => faults_top(),
         Some("faults") => faults(),
@@ -116,7 +123,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | scope | faults | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | scope | faults | abi | inet | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

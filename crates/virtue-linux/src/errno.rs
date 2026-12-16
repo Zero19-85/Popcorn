@@ -58,6 +58,9 @@ pub const ESOCKTNOSUPPORT: Errno = 94;
 pub const EOPNOTSUPP: Errno = 95;
 pub const EAFNOSUPPORT: Errno = 97;
 pub const EADDRINUSE: Errno = 98;
+pub const EADDRNOTAVAIL: Errno = 99;
+pub const ENETUNREACH: Errno = 101;
+pub const ECONNABORTED: Errno = 103;
 pub const ENOBUFS: Errno = 105;
 /// Too many references (a socket carried in flight would hold another).
 pub const ETOOMANYREFS: Errno = 109;
@@ -66,6 +69,9 @@ pub const ENOTCONN: Errno = 107;
 pub const ECONNREFUSED: Errno = 111;
 pub const ECONNRESET: Errno = 104;
 pub const ETIMEDOUT: Errno = 110;
+pub const EHOSTUNREACH: Errno = 113;
+pub const EALREADY: Errno = 114;
+pub const EINPROGRESS: Errno = 115;
 pub const EOWNERDEAD: Errno = 130;
 
 /// Map an AetherionFS error to an errno.

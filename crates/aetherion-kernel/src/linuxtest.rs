@@ -308,6 +308,33 @@ fn abi() {
     kprintln!("selftest: abi third run left every count as the second: zero leaks");
 }
 
+/// `AF_INET` loopback from Ring 3 three times (`nt-test inet`): a TCP echo
+/// with a child process on an ephemeral port woken through epoll, a
+/// non-blocking connect, UDP with `sendmmsg`/`recvmmsg`, `localhost` from
+/// `/etc/hosts`, and `ENETUNREACH` with no network provider. No socket,
+/// name or port may be left; run 3 must leave every count as run 2 did.
+fn inet() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "inet"], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn nt-test inet");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test inet run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: inet residue");
+        assert_eq!((snap.sockets, snap.epolls), ((0, 0), 0), "selftest: inet left a socket, port or epoll watch");
+        kprintln!("selftest: inet run {run}: nt-test inet exit 0, no socket, port or epoll watch left");
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: inet resources leaked between runs");
+    kprintln!("selftest: inet third run left every count as the second: zero leaks");
+}
+
 /// A real musl dynamic program: `/bin/musl-dyn` (a std program linked
 /// against musl's `libc.so`) three times. The kernel maps it and its
 /// `PT_INTERP`, the real ld-musl (`/lib/ld-musl-x86_64.so.1`), which
@@ -440,6 +467,7 @@ pub fn run() {
     scope();
     faults();
     abi();
+    inet();
     musl_dynamic();
     big();
     kprintln!("selftest: linux OK");

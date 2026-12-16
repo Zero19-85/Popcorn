@@ -1041,12 +1041,12 @@ impl<S: UserSpace> Linux<S> {
                 let write = n == nr::PROCESS_VM_WRITEV;
                 self.process_vm(host, tid, pid, a[0] as Id, (a[1], a[2]), (a[3], a[4]), a[5], write)
             }
-            // ---- AF_UNIX sockets ----------------------------------------
+            // ---- AF_UNIX and AF_INET sockets -------------------------------
             nr::SOCKET => self.sys_socket(host, pid, a),
             nr::SOCKETPAIR => self.sys_socketpair(host, tid, pid, a),
             nr::BIND => self.sys_bind(host, tid, pid, a),
             nr::LISTEN => self.sys_listen(pid, fd0, a[1] as i32),
-            nr::CONNECT => self.sys_connect(tid, pid, a),
+            nr::CONNECT => self.sys_connect(tid, pid, n, a),
             nr::ACCEPT => self.sys_accept(host, tid, pid, n, [a[0], a[1], a[2], 0, 0, 0]),
             nr::ACCEPT4 => self.sys_accept(host, tid, pid, n, a),
             nr::SHUTDOWN => self.sys_shutdown(pid, fd0, a[1]),

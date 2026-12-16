@@ -598,7 +598,7 @@ pub struct Snapshot {
     pub lanes: (usize, usize),
     /// Native Win32 (processes with state, handles).
     pub win32: (usize, usize),
-    /// AF_UNIX (sockets, bound names).
+    /// AF_UNIX and AF_INET (sockets, bound names and ports).
     pub sockets: (usize, usize),
     /// Shared memory (memfds and file caches, pages).
     pub shm: (usize, usize),

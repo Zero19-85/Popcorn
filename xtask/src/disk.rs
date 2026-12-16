@@ -11,7 +11,7 @@
 //! `/lib/ld-aetherion-x86_64.so.1` (`dynelf.rs`), the real-musl dynamic
 //! program `user/musl-dyn` as `/bin/musl-dyn` with the host's musl `libc.so`
 //! as its interpreter `/lib/ld-musl-x86_64.so.1` (see [`build_musl_dyn`]),
-//! plus `/etc/rc`, `/etc/motd` and empty `/tmp`, `/var`.
+//! plus `/etc/rc`, `/etc/motd`, `/etc/hosts` and empty `/tmp`, `/var`.
 
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
@@ -45,6 +45,8 @@ ps
 ";
 
 const MOTD: &str = "Welcome to Aetherion: unmodified Linux binaries on a framekernel.\n";
+/// `/etc/hosts`: `localhost` is loopback (musl's resolver reads it first).
+const HOSTS: &str = "127.0.0.1\tlocalhost\n";
 
 /// A raw image file as an AetherionFS block device.
 struct FileDisk {
@@ -285,6 +287,7 @@ pub fn make_linux_disk(img: &Path, mib: u64) -> Result<()> {
     fs.write_file(MUSL_PROGRAM, &musl_dyn).map_err(|e| fail(MUSL_PROGRAM, e))?;
     fs.write_file("/etc/rc", RC.as_bytes()).map_err(|e| fail("/etc/rc", e))?;
     fs.write_file("/etc/motd", MOTD.as_bytes()).map_err(|e| fail("/etc/motd", e))?;
+    fs.write_file("/etc/hosts", HOSTS.as_bytes()).map_err(|e| fail("/etc/hosts", e))?;
     fs.commit().map_err(|e| fail("commit", e))?;
     let info = fs.info();
     fs.unmount().map_err(|e| fail("unmount", e))?;

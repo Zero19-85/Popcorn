@@ -119,7 +119,7 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    fn code(self) -> u64 {
+    pub(crate) fn code(self) -> u64 {
         match self {
             Kind::Stream => SOCK_STREAM,
             Kind::Dgram => SOCK_DGRAM,
@@ -141,39 +141,57 @@ pub(crate) enum State {
 /// One queued message (a stream segment or a datagram).
 #[derive(Debug, Default)]
 pub(crate) struct Msg {
-    data: Vec<u8>,
+    pub(crate) data: Vec<u8>,
     /// Open file descriptions in flight (one reference each).
-    fds: Vec<u64>,
+    pub(crate) fds: Vec<u64>,
     /// The sender's bound name (datagrams).
-    from: Option<Vec<u8>>,
+    pub(crate) from: Option<Vec<u8>>,
+}
+
+/// Address family of a socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Family {
+    Unix,
+    /// `AF_INET` (loopback in the personality; see [`crate::inet`]).
+    Inet,
 }
 
 #[derive(Debug)]
 pub(crate) struct Sock {
-    kind: Kind,
-    name: Option<Vec<u8>>,
-    state: State,
+    pub(crate) kind: Kind,
+    pub(crate) family: Family,
+    /// `AF_UNIX`: the bound name; `AF_INET`: the local `sockaddr_in`.
+    pub(crate) name: Option<Vec<u8>>,
+    pub(crate) state: State,
     /// The connected peer closed.
     peer_gone: bool,
     /// The peer shut its write side (or is gone): reads end at the queue's end.
     peer_shut_wr: bool,
-    shut_rd: bool,
+    pub(crate) shut_rd: bool,
     shut_wr: bool,
-    rx: VecDeque<Msg>,
-    rx_bytes: usize,
+    pub(crate) rx: VecDeque<Msg>,
+    pub(crate) rx_bytes: usize,
     /// Threads waiting for any change of this socket (readers, writers
     /// blocked on this queue, pollers, acceptors). Read edges: data, a
     /// connection or a hang-up for this socket; write edges: room in its
     /// queue (for whoever writes into it).
-    wq: Waitq,
+    pub(crate) wq: Waitq,
     /// Process that created it, and its peer's (`SO_PEERCRED`).
-    owner: Id,
-    peer_pid: Id,
+    pub(crate) owner: Id,
+    pub(crate) peer_pid: Id,
     /// A connected datagram socket's destination.
     dgram_peer: Option<u64>,
     passcred: bool,
     /// An unaccepted server end: the listener whose backlog holds it.
-    acceptor: Option<u64>,
+    pub(crate) acceptor: Option<u64>,
+    /// `AF_INET`: the pending error (`SO_ERROR`; taken by the next call).
+    pub(crate) error: Option<Errno>,
+    /// `AF_INET` datagrams: the connected destination (`sockaddr_in`).
+    pub(crate) remote: Option<Vec<u8>>,
+    /// `AF_INET`: a non-blocking `connect` answered `EINPROGRESS`.
+    pub(crate) connecting: bool,
+    /// `AF_INET` boolean options (`crate::inet::opt`).
+    pub(crate) opts: u32,
 }
 
 impl Sock {
@@ -182,9 +200,10 @@ impl Sock {
         self.rx_bytes
     }
 
-    fn new(kind: Kind, owner: Id) -> Self {
+    pub(crate) fn new(kind: Kind, family: Family, owner: Id) -> Self {
         Self {
             kind,
+            family,
             name: None,
             state: State::Idle,
             peer_gone: false,
@@ -199,6 +218,10 @@ impl Sock {
             dgram_peer: None,
             passcred: false,
             acceptor: None,
+            error: None,
+            remote: None,
+            connecting: false,
+            opts: 0,
         }
     }
 
@@ -221,6 +244,10 @@ pub(crate) struct Sockets {
     autobind: u32,
     /// Sockets whose description is in flight -> queued references to it.
     inflight: BTreeMap<u64, u32>,
+    /// `AF_INET` bound ports: (protocol, port) -> socket.
+    pub(crate) ports: BTreeMap<(u8, u16), u64>,
+    /// The next ephemeral port to try.
+    pub(crate) next_port: u16,
 }
 
 impl Sockets {
@@ -242,8 +269,12 @@ fn is_path(name: &[u8]) -> bool {
     name.first().is_some_and(|&b| b != 0)
 }
 
-/// Encode `name` as a `sockaddr_un` (with its length).
-fn encode_addr(name: Option<&[u8]>) -> Vec<u8> {
+/// Encode `name` as a `sockaddr_un` (`AF_INET`: the `sockaddr_in` it is,
+/// or the unbound `0.0.0.0:0`).
+fn encode_addr(fam: Family, name: Option<&[u8]>) -> Vec<u8> {
+    if fam == Family::Inet {
+        return name.map_or_else(|| crate::inet::sin(0, 0), <[u8]>::to_vec);
+    }
     let mut b = Vec::with_capacity(SOCKADDR_UN);
     b.extend_from_slice(&(AF_UNIX as u16).to_le_bytes());
     if let Some(n) = name {
@@ -285,15 +316,15 @@ impl<S: UserSpace> Linux<S> {
         }
     }
 
-    fn sock(&self, id: u64) -> Result<&Sock, Errno> {
+    pub(crate) fn sock(&self, id: u64) -> Result<&Sock, Errno> {
         self.unix.socks.get(&id).ok_or(EBADF)
     }
 
-    fn sock_mut(&mut self, id: u64) -> Result<&mut Sock, Errno> {
+    pub(crate) fn sock_mut(&mut self, id: u64) -> Result<&mut Sock, Errno> {
         self.unix.socks.get_mut(&id).ok_or(EBADF)
     }
 
-    fn wake_sock(&mut self, id: u64, edge: Edge) {
+    pub(crate) fn wake_sock(&mut self, id: u64, edge: Edge) {
         if let Some(s) = self.unix.socks.get_mut(&id) {
             let w = s.wq.wake(edge);
             self.wake_all(w);
@@ -387,9 +418,25 @@ impl<S: UserSpace> Linux<S> {
         Ok(Some(self.abs_path(pid, AT_FDCWD, p)?.into_bytes()))
     }
 
+    /// Read a destination address for a socket of family `fam` (`AF_INET`:
+    /// the `sockaddr_in`, `None` for `AF_UNSPEC`).
+    fn read_addr(&mut self, tid: Id, pid: Id, fam: Family, addr: u64, len: u64) -> Result<Name, Errno> {
+        match fam {
+            Family::Unix => self.read_name(tid, pid, addr, len),
+            Family::Inet => Ok(self.read_sin(tid, addr, len)?.map(|(ip, port)| crate::inet::sin(ip, port))),
+        }
+    }
+
     /// Copy a `sockaddr_un` for `name` to `(addr, *lenp)` (truncated to
     /// the caller's room; the full length is written back).
-    fn write_name(&mut self, tid: Id, addr: u64, lenp: u64, name: Option<&[u8]>) -> Result<(), Errno> {
+    pub(crate) fn write_name(
+        &mut self,
+        tid: Id,
+        addr: u64,
+        lenp: u64,
+        fam: Family,
+        name: Option<&[u8]>,
+    ) -> Result<(), Errno> {
         if addr == 0 || lenp == 0 {
             return Ok(());
         }
@@ -397,7 +444,7 @@ impl<S: UserSpace> Linux<S> {
         if (room as i32) < 0 {
             return Err(EINVAL);
         }
-        let b = encode_addr(name);
+        let b = encode_addr(fam, name);
         let k = b.len().min(room as usize);
         self.mm(tid)?.copy_out(addr, &b[..k])?;
         self.mm(tid)?.write_u32(lenp, b.len() as u32)
@@ -416,28 +463,31 @@ impl<S: UserSpace> Linux<S> {
 
     /// `socket(domain, type, protocol)`.
     pub(crate) fn sys_socket<H: Host<Space = S>>(&mut self, host: &mut H, pid: Id, a: [u64; 6]) -> SysResult {
-        let kind = self.socket_kind(a[0], a[1], a[2])?;
+        let (fam, kind) = self.socket_kind(a[0], a[1], a[2])?;
         let id = self.alloc_obj();
-        self.unix.socks.insert(id, Sock::new(kind, pid));
+        self.unix.socks.insert(id, Sock::new(kind, fam, pid));
         let nb = a[1] as u32 & o::NONBLOCK;
         let file = self.new_file(Obj::Unix(id), o::RDWR | nb);
         Ok(Ret::Val(i64::from(self.install_new(host, pid, file, a[1] as u32 & o::CLOEXEC != 0)?)))
     }
 
-    fn socket_kind(&self, domain: u64, ty: u64, proto: u64) -> Result<Kind, Errno> {
-        if domain != AF_UNIX {
+    fn socket_kind(&self, domain: u64, ty: u64, proto: u64) -> Result<(Family, Kind), Errno> {
+        if domain != AF_UNIX && domain != crate::inet::AF_INET {
             return Err(EAFNOSUPPORT);
         }
         if ty as u32 & !(0xf | o::NONBLOCK | o::CLOEXEC) != 0 || ty >> 32 != 0 {
             return Err(EINVAL);
         }
+        if domain == crate::inet::AF_INET {
+            return Ok((Family::Inet, crate::inet::kind(ty, proto)?));
+        }
         if proto != 0 && proto != AF_UNIX {
             return Err(EPROTONOSUPPORT);
         }
         match ty & 0xf {
-            SOCK_STREAM => Ok(Kind::Stream),
-            SOCK_DGRAM => Ok(Kind::Dgram),
-            SOCK_SEQPACKET => Ok(Kind::SeqPacket),
+            SOCK_STREAM => Ok((Family::Unix, Kind::Stream)),
+            SOCK_DGRAM => Ok((Family::Unix, Kind::Dgram)),
+            SOCK_SEQPACKET => Ok((Family::Unix, Kind::SeqPacket)),
             _ => Err(ESOCKTNOSUPPORT),
         }
     }
@@ -450,10 +500,13 @@ impl<S: UserSpace> Linux<S> {
         pid: Id,
         a: [u64; 6],
     ) -> SysResult {
-        let kind = self.socket_kind(a[0], a[1], a[2])?;
+        let (fam, kind) = self.socket_kind(a[0], a[1], a[2])?;
+        if fam != Family::Unix {
+            return Err(EOPNOTSUPP);
+        }
         let (x, y) = (self.alloc_obj(), self.alloc_obj());
-        let mut sx = Sock::new(kind, pid);
-        let mut sy = Sock::new(kind, pid);
+        let mut sx = Sock::new(kind, fam, pid);
+        let mut sy = Sock::new(kind, fam, pid);
         sx.peer_pid = pid;
         sy.peer_pid = pid;
         if kind == Kind::Dgram {
@@ -498,6 +551,9 @@ impl<S: UserSpace> Linux<S> {
     /// `bind(fd, addr, len)`.
     pub(crate) fn sys_bind<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, pid: Id, a: [u64; 6]) -> SysResult {
         let (_, id) = self.sock_of(pid, a[0] as i32)?;
+        if self.sock(id)?.family == Family::Inet {
+            return self.inet_bind(tid, id, a[1], a[2]);
+        }
         if self.sock(id)?.name.is_some() {
             return Err(EINVAL);
         }
@@ -548,6 +604,9 @@ impl<S: UserSpace> Linux<S> {
     /// `listen(fd, backlog)`.
     pub(crate) fn sys_listen(&mut self, pid: Id, fd: i32, backlog: i32) -> SysResult {
         let (_, id) = self.sock_of(pid, fd)?;
+        if self.sock(id)?.family == Family::Inet {
+            self.inet_listen_bind(id)?;
+        }
         let s = self.sock_mut(id)?;
         if !s.kind.connected_type() {
             return Err(EOPNOTSUPP);
@@ -565,8 +624,11 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// `connect(fd, addr, len)`.
-    pub(crate) fn sys_connect(&mut self, tid: Id, pid: Id, a: [u64; 6]) -> SysResult {
-        let (_, id) = self.sock_of(pid, a[0] as i32)?;
+    pub(crate) fn sys_connect(&mut self, tid: Id, pid: Id, n: u64, a: [u64; 6]) -> SysResult {
+        let (file, id) = self.sock_of(pid, a[0] as i32)?;
+        if self.sock(id)?.family == Family::Inet {
+            return self.inet_connect(tid, pid, file, id, n, a[1], a[2]);
+        }
         let name = self.read_name(tid, pid, a[1], a[2])?.ok_or(EINVAL)?;
         let target = self.lookup_name(&name)?;
         let kind = self.sock(id)?.kind;
@@ -592,7 +654,7 @@ impl<S: UserSpace> Linux<S> {
         }
         // The server end, queued on the listener until accepted.
         let server = self.alloc_obj();
-        let mut s = Sock::new(kind, owner);
+        let mut s = Sock::new(kind, Family::Unix, owner);
         s.name = tname;
         s.peer_pid = pid;
         s.state = State::Connected { peer: id };
@@ -636,7 +698,8 @@ impl<S: UserSpace> Linux<S> {
             _ => None,
         };
         // Copy the peer's address first: a bad buffer accepts nothing.
-        self.write_name(tid, a[1], a[2], peer_name.as_deref())?;
+        let fam = self.sock(id)?.family;
+        self.write_name(tid, a[1], a[2], fam, peer_name.as_deref())?;
         let f = self.new_file(Obj::Unix(server), o::RDWR | (flags & o::NONBLOCK));
         let fd = match self.install(pid, f, flags & o::CLOEXEC != 0, 0) {
             Ok(fd) => fd,
@@ -693,6 +756,9 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn sys_sockname(&mut self, tid: Id, pid: Id, a: [u64; 6], peer: bool) -> SysResult {
         let (_, id) = self.sock_of(pid, a[0] as i32)?;
         let s = self.sock(id)?;
+        if s.family == Family::Inet {
+            return self.inet_sockname(tid, id, a[1], a[2], peer);
+        }
         let name = if peer {
             let p = match s.state {
                 State::Connected { peer } => Some(peer),
@@ -703,13 +769,16 @@ impl<S: UserSpace> Linux<S> {
         } else {
             s.name.clone()
         };
-        self.write_name(tid, a[1], a[2], name.as_deref())?;
+        self.write_name(tid, a[1], a[2], Family::Unix, name.as_deref())?;
         Ok(Ret::Val(0))
     }
 
     /// `getsockopt(fd, level, name, val, lenp)`.
     pub(crate) fn sys_getsockopt(&mut self, tid: Id, pid: Id, a: [u64; 6]) -> SysResult {
         let (_, id) = self.sock_of(pid, a[0] as i32)?;
+        if self.sock(id)?.family == Family::Inet {
+            return self.inet_getsockopt(tid, id, a);
+        }
         if a[1] != SOL_SOCKET {
             return Err(ENOPROTOOPT);
         }
@@ -741,6 +810,9 @@ impl<S: UserSpace> Linux<S> {
     /// buffer, timeout, linger and reuse options are accepted and ignored.
     pub(crate) fn sys_setsockopt(&mut self, tid: Id, pid: Id, a: [u64; 6]) -> SysResult {
         let (_, id) = self.sock_of(pid, a[0] as i32)?;
+        if self.sock(id)?.family == Family::Inet {
+            return self.inet_setsockopt(tid, id, a);
+        }
         if a[1] != SOL_SOCKET {
             return Err(ENOPROTOOPT);
         }
@@ -760,7 +832,9 @@ impl<S: UserSpace> Linux<S> {
 
     /// `sendto(fd, buf, len, flags, addr, addrlen)`.
     pub(crate) fn sys_sendto(&mut self, tid: Id, pid: Id, n: u64, a: [u64; 6]) -> SysResult {
-        let to = if a[4] != 0 { self.read_name(tid, pid, a[4], a[5])? } else { None };
+        let (_, id) = self.sock_of(pid, a[0] as i32)?;
+        let fam = self.sock(id)?.family;
+        let to = if a[4] != 0 { self.read_addr(tid, pid, fam, a[4], a[5])? } else { None };
         match self.sock_send(tid, pid, a[0] as i32, &[(a[1], a[2] as usize)], a[3], to, Vec::new())? {
             Some(k) => Ok(Ret::Val(k as i64)),
             None => Ok(Ret::Block(Pending { nr: n, deadline: None, wait: Wait::Other })),
@@ -782,7 +856,13 @@ impl<S: UserSpace> Linux<S> {
         for f in r.fds {
             self.put_file(host, f);
         }
-        self.write_name(tid, a[4], a[5], r.from.as_deref())?;
+        let fam = self.sock_of(pid, a[0] as i32).and_then(|(_, id)| self.sock(id)).map_or(Family::Unix, |s| s.family);
+        if fam == Family::Unix || r.from.is_some() {
+            self.write_name(tid, a[4], a[5], fam, r.from.as_deref())?;
+        } else if a[4] != 0 && a[5] != 0 {
+            // A stream has no source address to report.
+            self.mm(tid)?.write_u32(a[5], 0)?;
+        }
         // MSG_TRUNC asked: a datagram's real length.
         Ok(Ret::Val(if a[3] & msg::TRUNC != 0 { r.full } else { r.n } as i64))
     }
@@ -814,9 +894,14 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn sys_sendmsg(&mut self, tid: Id, pid: Id, n: u64, a: [u64; 6]) -> SysResult {
         let (h, iov) = self.read_msghdr(tid, a[1])?;
         let (name, namelen) = (rd_u64(&h, 0), u64::from(u32::from_le_bytes(h[8..12].try_into().expect("4"))));
-        let to = if name != 0 && namelen != 0 { self.read_name(tid, pid, name, namelen)? } else { None };
+        let (_, id) = self.sock_of(pid, a[0] as i32)?;
+        let fam = self.sock(id)?.family;
+        let to = if name != 0 && namelen != 0 { self.read_addr(tid, pid, fam, name, namelen)? } else { None };
         let (ctl, ctl_len) = (rd_u64(&h, 32), rd_u64(&h, 40));
         let fds = self.read_rights(tid, pid, ctl, ctl_len)?;
+        if fam == Family::Inet && !fds.is_empty() {
+            return Err(EINVAL);
+        }
         match self.sock_send(tid, pid, a[0] as i32, &iov, a[2], to, fds)? {
             Some(k) => Ok(Ret::Val(k as i64)),
             None => Ok(Ret::Block(Pending { nr: n, deadline: None, wait: Wait::Other })),
@@ -939,6 +1024,19 @@ impl<S: UserSpace> Linux<S> {
         let nonblock = self.nonblocking(file, flags);
         let len = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1));
         let s = self.sock(id)?;
+        if s.family == Family::Inet {
+            if let Some(e) = self.sock_mut(id)?.error.take() {
+                return Err(e);
+            }
+            let s = self.sock(id)?;
+            if s.kind == Kind::Dgram {
+                if s.shut_wr {
+                    return Err(EPIPE);
+                }
+                return self.inet_send(tid, id, iov, len, to);
+            }
+        }
+        let s = self.sock(id)?;
         if s.shut_wr {
             return Err(EPIPE);
         }
@@ -1032,6 +1130,11 @@ impl<S: UserSpace> Linux<S> {
         let nonblock = self.nonblocking(file, flags);
         let peek = flags & msg::PEEK != 0;
         let room = iov.iter().fold(0usize, |a, v| a.saturating_add(v.1)).min(MAX_DGRAM.max(STREAM_BUF));
+        if self.sock(id)?.family == Family::Inet
+            && let Some(e) = self.sock_mut(id)?.error.take()
+        {
+            return Err(e);
+        }
         let s = self.sock(id)?;
         if matches!(s.state, State::Listening { .. }) {
             return Err(ENOTCONN);
@@ -1160,8 +1263,9 @@ impl<S: UserSpace> Linux<S> {
         }
         // msg_name / msg_namelen, msg_controllen, msg_flags.
         let (name, namelen) = (rd_u64(&h, 0), u32::from_le_bytes(h[8..12].try_into().expect("4")));
-        if name != 0 {
-            let b = encode_addr(r.from.as_deref());
+        let fam = self.sock_of(pid, a[0] as i32).and_then(|(_, id)| self.sock(id)).map_or(Family::Unix, |s| s.family);
+        if name != 0 && (fam == Family::Unix || r.from.is_some()) {
+            let b = encode_addr(fam, r.from.as_deref());
             let k = b.len().min(namelen as usize);
             self.mm(tid)?.copy_out(name, &b[..k])?;
             self.mm(tid)?.write_u32(a[1] + 8, b.len() as u32)?;
@@ -1195,7 +1299,9 @@ impl<S: UserSpace> Linux<S> {
     /// The last description of socket `id` is gone.
     pub(crate) fn close_sock<H: Host<Space = S>>(&mut self, host: &mut H, id: u64) {
         let Some(s) = self.unix.socks.remove(&id) else { return };
-        if let Some(n) = &s.name
+        if s.family == Family::Inet {
+            self.inet_unbind(id, &s);
+        } else if let Some(n) = &s.name
             && self.unix.names.get(n) == Some(&id)
         {
             // A path stays (stale) until unlinked; an abstract name goes.
@@ -1245,9 +1351,16 @@ impl<S: UserSpace> Linux<S> {
                     ev::IN
                 }
             }
-            State::Idle if s.kind.connected_type() => ev::HUP,
+            State::Idle if s.kind.connected_type() => {
+                if s.family == Family::Inet {
+                    // A fresh or refused TCP socket: writable, hung up.
+                    ev::OUT | ev::HUP | if s.error.is_some() { ev::ERR } else { 0 }
+                } else {
+                    ev::HUP
+                }
+            }
             _ => {
-                let mut r = 0;
+                let mut r = if s.error.is_some() { ev::ERR } else { 0 };
                 if !s.rx.is_empty() || s.shut_rd {
                     r |= ev::IN;
                 }
@@ -1296,10 +1409,11 @@ impl<S: UserSpace> Linux<S> {
         self.unix.names.remove(path.as_bytes()).is_some()
     }
 
-    /// Sockets (and in-flight socket counts) and names (leak accounting):
+    /// Sockets (and in-flight socket counts) and names and bound `AF_INET`
+    /// ports (leak accounting):
     /// `(0, 0)` once every process is gone.
     pub fn socket_residue(&self) -> (usize, usize) {
-        (self.unix.socks.len() + self.unix.inflight.len(), self.unix.names.len())
+        (self.unix.socks.len() + self.unix.inflight.len(), self.unix.names.len() + self.unix.ports.len())
     }
 
     /// `/proc/<pid>/fd` link text of socket `id`.

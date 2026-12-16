@@ -766,7 +766,8 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         checkpoint), win32.rs (native Win32 fast paths: WIN32_IMPORT / WIN32_CALL syscalls
                         into virtue-win32, LxEnv, soft-start blocking + sandbox containment +
                         AdaptEvents, Win32 state in checkpoints), unix.rs (AF_UNIX stream/datagram,
-                        SCM_RIGHTS), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
+                        SCM_RIGHTS), inet.rs (AF_INET loopback TCP/UDP on unix.rs's queues: ports,
+                        ephemeral binds, non-blocking connect, options), shm.rs (memfd, MAP_SHARED file caches + write-back), input.rs (evdev
                         + the console terminal), tty.rs (the line discipline, controlling terminals,
                         setsid/getsid/TIOCSCTTY, process groups: setpgid/getpgid, kill to a group /
                         everyone), pty.rs (/dev/ptmx + /dev/pts/N), netdev.rs (/dev/aetherion-net Ring-3 stream + raw lanes, NIC_INFO, policy ioctls),
@@ -974,7 +975,10 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         faulting instruction, and a fault inside a handler that kills, `abi`: the
                         v4.2.0 calls with Linux's results (madvise/msync/mincore over holes,
                         mmap_min_addr, preadv2/pwritev2, utimensat mtimes, membarrier, close_range,
-                        epoll_pwait2, sendmmsg/recvmmsg, MDWE, MemTotal; src/abi.rs, safe); the `big`
+                        epoll_pwait2, sendmmsg/recvmmsg, MDWE, MemTotal; src/abi.rs, safe), `inet`:
+                        AF_INET loopback through std::net (a TCP echo with an `inet-peer` child on an
+                        ephemeral port via epoll, non-blocking connect + SO_ERROR, UDP sendmmsg/recvmmsg,
+                        `localhost` from /etc/hosts, ENETUNREACH without a provider; src/inet.rs, safe); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1029,14 +1033,14 @@ cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland:
 cargo xtask disk [PATH]        # build user/linux-test + user/nt-test + user/musl-dyn, write target/aetherion/linux.img
                                # (AetherionFS: /bin/lxtest = /sbin/init = /bin/sh, /bin/nt-test, /bin/ntbig
                                # (128 MiB, a few deduplicated extents), /bin/musl-dyn + /lib/ld-musl-x86_64.so.1
-                               # (the host's musl libc.so), /etc/rc, /etc/motd, /tmp, /var)
+                               # (the host's musl libc.so), /etc/rc, /etc/motd, /etc/hosts, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
                                # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
                                # AetherionFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
-                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, memfd + MAP_SHARED write-back, evdev +
+                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals), memfd + MAP_SHARED write-back, evdev +
                                # tty, eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
@@ -1123,7 +1127,10 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # 3 runs (MemTotal = the memory map's usable RAM, 65 membarrier barriers
                                # acknowledged by every CPU each; the third leaving every count as the
                                # second; no "not implemented" line for 27/280/299/307/324/327/328/436/441
-                               # in any Linux self-test log); `/bin/musl-dyn`
+                               # in any Linux self-test log); `nt-test inet` 3 runs (AF_INET loopback:
+                               # TCP echo with a child via epoll, non-blocking connect, UDP, localhost,
+                               # ENETUNREACH; no socket, port or epoll watch left; the third leaving every
+                               # count as the second); `/bin/musl-dyn`
                                # 3 runs through the real ld-musl (load addresses, TLS in 9 threads,
                                # catch_unwind, files, a dynamic child, ld-musl as the program mapping it
                                # itself; the third leaving every count as the second); `ntbig big`
@@ -1511,7 +1518,25 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   of those carried, so no GC is needed and closing a holder releases its queue in one step
   (`Sockets::inflight` counts queued references per socket); a stream never merges bytes across a later
   segment that carries descriptors. `Linux::socket_residue()` must be `(0, 0)` once every
-  process is gone and every name unlinked.
+  process is gone and every name unlinked (bound `AF_INET` ports count with the names).
+- **AF_INET loopback** (`linux-abi/inet.rs`, the issue #29a ABI): `127.0.0.0/8` TCP and UDP served
+  wholly by the personality on `unix.rs`'s queues (`Sock::family`; a socket's name is its
+  `sockaddr_in`), no Ring-3 process involved. Bind `0.0.0.0` or `127/8` (else `EADDRNOTAVAIL`);
+  port 0 and an unbound connect/send/listen take an ephemeral port (32768..=60999, source
+  `127.0.0.1`); a destination `0.0.0.0` is `127.0.0.1`, anything outside `127/8` `ENETUNREACH`.
+  One socket per (protocol, port) (`Sockets::ports`): a second bind is `EADDRINUSE` whatever the
+  addresses (no per-address or `SO_REUSEPORT` sharing), and a port is free the moment its socket
+  closes (no `TIME_WAIT`; `SO_REUSEADDR` kept and reported). TCP `connect` to a listener completes
+  at once (full backlog: blocks, `EAGAIN` non-blocking), to anything else `ECONNREFUSED`; a
+  non-blocking one always answers `EINPROGRESS` (as Linux on loopback), the outcome in `SO_ERROR`
+  (`POLLERR` until read) and in a second `connect` (once; `ECONNABORTED` if `SO_ERROR` took it),
+  then `EISCONN`. UDP (<= 65507 bytes) never blocks a sender: no receiver, a full queue (256 or
+  208 KiB) or a receiver connected elsewhere drops it; a socket connected to an unbound port gets
+  `ECONNREFUSED` on its next call; `AF_UNSPEC` dissolves. `SCM_RIGHTS` on `AF_INET` -> `EINVAL`;
+  `socketpair` -> `EOPNOTSUPP`; `SOCK_RAW` -> `ESOCKTNOSUPPORT`, ping sockets `EACCES`; `AF_INET6`
+  stays `EAFNOSUPPORT` (musl's probe takes it as "no IPv6"). `SO_REUSEADDR/REUSEPORT/KEEPALIVE/
+  BROADCAST` and `TCP_NODELAY` are kept, buffer/timeout/`TCP_KEEP*`/`IP_TOS`-style options accepted
+  without effect. Images ship `/etc/hosts` (`127.0.0.1 localhost`). Not checkpointable (as AF_UNIX).
 - **eventfd / timerfd** (`linux-abi/eventfd.rs`): open file descriptions like any other (shared by
   `dup`/`fork`, `CLOEXEC`, `O_NONBLOCK` by `fcntl`, `anon_inode:[eventfd]` / `[timerfd]` in
   `/proc/<pid>/fd`), refused by checkpoints (`EOPNOTSUPP`). An eventfd is a counter (Linux's

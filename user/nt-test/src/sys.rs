@@ -1027,6 +1027,9 @@ pub fn exit_now(code: i32) -> ! {
 
 mod abi_nr {
     pub const MSYNC: u64 = 26;
+    pub const SOCKET: u64 = 41;
+    pub const CONNECT: u64 = 42;
+    pub const GETSOCKOPT: u64 = 55;
     pub const MINCORE: u64 = 27;
     pub const MADVISE: u64 = 28;
     pub const UTIMENSAT: u64 = 280;
@@ -1291,4 +1294,28 @@ pub fn recvmmsg(
     let n =
         ret(raw(abi_nr::RECVMMSG, [fd.as_raw_fd() as u64, hdrs.as_mut_ptr() as u64, hdrs.len() as u64, flags, tp, 0]))?;
     Ok(hdrs.iter().take((n as usize).min(hdrs.len())).map(|h| h[7] as u32).collect())
+}
+
+/// `socket(AF_INET, ty | SOCK_CLOEXEC, 0)`.
+pub fn inet_socket(ty: u64) -> Result<OwnedFd, Errno> {
+    ret(raw(abi_nr::SOCKET, [2, ty | 0o2_000_000, 0, 0, 0, 0])).map(adopt)
+}
+
+/// `connect(fd, { AF_INET, port, ip }, 16)`: the kernel only reads the
+/// address.
+pub fn connect_in(fd: &impl AsRawFd, ip: [u8; 4], port: u16) -> Result<u64, Errno> {
+    let mut sin = [0u8; 16];
+    sin[..2].copy_from_slice(&2u16.to_le_bytes());
+    sin[2..4].copy_from_slice(&port.to_be_bytes());
+    sin[4..8].copy_from_slice(&ip);
+    ret(raw(abi_nr::CONNECT, [fd.as_raw_fd() as u64, sin.as_ptr() as u64, 16, 0, 0, 0]))
+}
+
+/// `getsockopt(fd, SOL_SOCKET, SO_ERROR)`: the pending error (read once).
+pub fn so_error(fd: &impl AsRawFd) -> Result<i32, Errno> {
+    let mut v = 0i32;
+    let mut len = 4u32;
+    let (vp, lp) = (&raw mut v as u64, &raw mut len as u64);
+    ret(raw(abi_nr::GETSOCKOPT, [fd.as_raw_fd() as u64, 1, 4, vp, lp, 0]))?;
+    Ok(v)
 }
