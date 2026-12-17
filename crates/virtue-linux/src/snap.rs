@@ -658,14 +658,7 @@ impl<S: UserSpace> Linux<S> {
         let Some(t) = self.threads.remove(&tid) else { return };
         self.finish_jobs(tid);
         match t.pending {
-            Some(Pending { wait: Wait::Futex { key }, .. }) => {
-                if let Some(q) = self.futexes.get_mut(&key) {
-                    q.retain(|w| w.0 != tid);
-                    if q.is_empty() {
-                        self.futexes.remove(&key);
-                    }
-                }
-            }
+            Some(Pending { wait: Wait::Futex { key }, .. }) => self.futexes.leave(key, tid),
             Some(Pending { wait: Wait::NtSync { id }, .. }) => {
                 self.ntsync.finish(id);
             }

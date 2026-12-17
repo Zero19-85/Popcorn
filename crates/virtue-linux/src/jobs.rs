@@ -1885,7 +1885,7 @@ impl<S: UserSpace> Linux<S> {
         }
         self.wake_all(waiters);
         if orphan && let Some(slot) = self.mms.remove(&id) {
-            self.futexes.retain(|k, _| k.0 != id);
+            self.futexes.forget_space(id);
             if let Some(m) = slot.mm {
                 self.deferred.release.push(m);
             }

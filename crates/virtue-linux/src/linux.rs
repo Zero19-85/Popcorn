@@ -798,7 +798,7 @@ pub struct Linux<S: UserSpace> {
     /// Watched open file description -> the epoll descriptions watching it
     /// (their interest goes with the description's last close).
     pub(crate) epolls: BTreeMap<u64, BTreeSet<u64>>,
-    pub(crate) futexes: BTreeMap<(u64, u64), VecDeque<(Id, u32)>>,
+    pub(crate) futexes: crate::futex::FutexTable,
     pub(crate) next_id: Id,
     pub(crate) next_obj: u64,
     pub(crate) effects: Effects,
@@ -891,7 +891,7 @@ impl<S: UserSpace> Linux<S> {
             files: BTreeMap::new(),
             pipes: BTreeMap::new(),
             epolls: BTreeMap::new(),
-            futexes: BTreeMap::new(),
+            futexes: crate::futex::FutexTable::default(),
             next_id: 1,
             next_obj: 1,
             effects: Effects::default(),
@@ -1468,7 +1468,7 @@ impl<S: UserSpace> Linux<S> {
         };
         if last && let Some(slot) = self.mms.remove(&id) {
             // Futex waiters keyed on this space are gone with their threads.
-            self.futexes.retain(|k, _| k.0 != id);
+            self.futexes.forget_space(id);
             // Shared objects it mapped may have lost their last user.
             self.shm_note();
             if let Some(mm) = slot.mm {
@@ -1536,11 +1536,7 @@ impl<S: UserSpace> Linux<S> {
         }
         self.finish_jobs(tid);
         match t.pending {
-            Some(Pending { wait: Wait::Futex { key }, .. }) => {
-                if let Some(q) = self.futexes.get_mut(&key) {
-                    q.retain(|w| w.0 != tid);
-                }
-            }
+            Some(Pending { wait: Wait::Futex { key }, .. }) => self.futexes.leave(key, tid),
             Some(Pending { wait: Wait::NtSync { id }, .. }) => {
                 self.ntsync.finish(id);
             }
@@ -1779,20 +1775,7 @@ impl<S: UserSpace> Linux<S> {
     /// Wake up to `n` waiters on futex `(mm, addr)` whose bitset meets
     /// `mask`; returns how many.
     pub(crate) fn futex_wake(&mut self, mm: u64, addr: u64, n: u64, mask: u32) -> u64 {
-        let mut woken = Vec::new();
-        if let Some(q) = self.futexes.get_mut(&(mm, addr)) {
-            let mut i = 0;
-            while i < q.len() && (woken.len() as u64) < n {
-                if q[i].1 & mask != 0 {
-                    woken.push(q.remove(i).expect("in range").0);
-                } else {
-                    i += 1;
-                }
-            }
-            if q.is_empty() {
-                self.futexes.remove(&(mm, addr));
-            }
-        }
+        let woken = self.futexes.wake((mm, addr), n, mask);
         for &t in &woken {
             if let Some(th) = self.threads.get_mut(&t) {
                 th.futex_woken = true;

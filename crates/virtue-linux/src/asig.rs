@@ -428,14 +428,7 @@ impl<S: UserSpace> Linux<S> {
     /// Leave the queue `p` waits in (an interrupted or abandoned call).
     pub(crate) fn abandon_wait(&mut self, tid: Id, p: Pending) {
         match p.wait {
-            Wait::Futex { key } => {
-                if let Some(q) = self.futexes.get_mut(&key) {
-                    q.retain(|w| w.0 != tid);
-                    if q.is_empty() {
-                        self.futexes.remove(&key);
-                    }
-                }
-            }
+            Wait::Futex { key } => self.futexes.leave(key, tid),
             Wait::NtSync { id } => {
                 self.ntsync.finish(id);
             }

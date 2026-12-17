@@ -58,6 +58,7 @@ pub mod errno;
 mod eventfd;
 mod files;
 mod fill;
+mod futex;
 pub mod inet;
 pub mod inetp;
 pub mod input;

@@ -815,7 +815,9 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         brk/mmap/munmap/mprotect/mremap, PROT_NONE parking, fork copy, exact
                         page accounting), processes = agents holding an attenuated volume cap, threads,
                         fds/pipes/epoll/poll, futexes (incl. FUTEX_WAKE_OP over the frame's user-atomic
-                        RMW), clone/fork/vfork/execve/wait4, /proc /sys /dev,
+                        RMW; futex.rs = the wait queues, replaced by a fresh map whenever the last
+                        queue goes: a BTreeMap keeps its root node, so a first contention would stay
+                        a heap block), clone/fork/vfork/execve/wait4, /proc /sys /dev,
                         CPU time from Host::{thread_time, cpu_times, load} (getrusage self/children/
                         thread, times, CLOCK_{PROCESS,THREAD}_CPUTIME_ID, /proc/stat cpu = sum of cpuN
                         with irq/softirq/steal 0, /proc/<pid>/stat 14-17, /proc/loadavg; a reaped

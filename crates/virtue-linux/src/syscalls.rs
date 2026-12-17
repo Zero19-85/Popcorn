@@ -2012,12 +2012,7 @@ impl<S: UserSpace> Linux<S> {
                         return Ok(Ret::Val(0));
                     }
                     if p.deadline.is_some_and(|d| host.now_ns() >= d) {
-                        if let Some(q) = self.futexes.get_mut(&key) {
-                            q.retain(|w| w.0 != tid);
-                            if q.is_empty() {
-                                self.futexes.remove(&key);
-                            }
-                        }
+                        self.futexes.leave(key, tid);
                         return Err(ETIMEDOUT);
                     }
                     return Ok(Ret::Block(p));
@@ -2047,7 +2042,7 @@ impl<S: UserSpace> Linux<S> {
                 if let Some(t) = self.threads.get_mut(&tid) {
                     t.futex_woken = false;
                 }
-                self.futexes.entry((mm, uaddr)).or_default().push_back((tid, bitset));
+                self.futexes.enqueue((mm, uaddr), tid, bitset);
                 Ok(Ret::Block(Pending { nr: n, deadline, wait: Wait::Futex { key: (mm, uaddr) } }))
             }
             f::WAKE | f::WAKE_BITSET => {
@@ -2063,30 +2058,15 @@ impl<S: UserSpace> Linux<S> {
                 }
                 let woken = self.futex_wake(mm, uaddr, u64::from(val), u32::MAX);
                 let (from, to) = ((mm, uaddr), (mm, a[4]));
-                let mut moved = 0u64;
-                if from != to {
-                    let limit = a[3];
-                    let mut take = Vec::new();
-                    if let Some(q) = self.futexes.get_mut(&from) {
-                        while moved < limit {
-                            let Some(w) = q.pop_front() else { break };
-                            take.push(w);
-                            moved += 1;
-                        }
-                        if q.is_empty() {
-                            self.futexes.remove(&from);
-                        }
-                    }
-                    for w in take {
-                        if let Some(Pending { wait: Wait::Futex { key }, .. }) =
-                            self.threads.get_mut(&w.0).and_then(|t| t.pending.as_mut())
-                        {
-                            *key = to;
-                        }
-                        self.futexes.entry(to).or_default().push_back(w);
+                let moved = self.futexes.requeue(from, to, a[3]);
+                for w in &moved {
+                    if let Some(Pending { wait: Wait::Futex { key }, .. }) =
+                        self.threads.get_mut(w).and_then(|t| t.pending.as_mut())
+                    {
+                        *key = to;
                     }
                 }
-                Ok(Ret::Val((woken + moved) as i64))
+                Ok(Ret::Val((woken + moved.len() as u64) as i64))
             }
             f::WAKE_OP => {
                 // futex(uaddr, FUTEX_WAKE_OP, nr_wake, nr_wake2, uaddr2, op):
