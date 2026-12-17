@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v4.2.1
+## Status: v4.2.2
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -97,7 +97,11 @@ mappings (`MREMAP_MAYMOVE`, `MREMAP_FIXED`) carrying their pages, `MAP_SHARED | 
 memory is shared with `fork` children, shared futexes meet across processes by the memory they lie
 in (at any address), `prctl(PR_SET_NO_NEW_PRIVS)` answers as on Linux so Landlock users can confine
 themselves, `/sys/bus/usb/devices` follows the xHCI enumeration live (hubs, interfaces, hot plug),
-and a futex table no longer keeps a heap block after its last queue goes. What exists today:
+and a futex table no longer keeps a heap block after its last queue goes. v4.2.2 follows the
+first validation of v4.2.1 on a Ryzen 7 9800X3D desktop: `waitid` reaps children as shells expect
+(`P_PID`, `P_PGID`, `P_ALL`, `WNOHANG`, `WNOWAIT`, Linux's `siginfo_t` fields), and AetherionFS
+has hard links (`link`, `linkat` with `AT_SYMLINK_FOLLOW` and `AT_EMPTY_PATH`, `st_nlink`), which
+Wine prefixes and package installers create. What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -115,7 +119,7 @@ and a futex table no longer keeps a heap block after its last queue goes. What e
 
 Every change must pass:
 
-- **740 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **751 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA and RFC vectors for ChaCha20, BLAKE2b and Argon2id.
 - **61/61 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
@@ -195,7 +199,7 @@ cargo xtask repro                   # two release builds at different paths must
                                     # writes the digests and the PCR 8 value to publish
 ```
 
-A successful boot prints its version and commit (`aetherion   v4.2.1 (<commit>)`) under the banner
+A successful boot prints its version and commit (`aetherion   v4.2.2 (<commit>)`) under the banner
 and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
