@@ -71,6 +71,9 @@ struct TestHost {
     data_locked: Option<MemDisk>,
     data_failures: u32,
     data_backoff: bool,
+    /// The USB snapshot `/sys/bus/usb` reads (tests replace it to model
+    /// hot plug).
+    pub(crate) usb: crate::sysfs::UsbTree,
 }
 
 /// What the test host's `sys.status` answers.
@@ -175,6 +178,9 @@ impl Host for TestHost {
     }
     fn data_volume(&self) -> Option<u64> {
         self.data.as_ref().map(|v| v.id()).or(self.data_locked.as_ref().map(|_| 2))
+    }
+    fn usb(&self) -> crate::sysfs::UsbTree {
+        self.usb.clone()
     }
     fn data_status(&self) -> (u32, u32, u64) {
         use crate::datadev::state;
@@ -567,6 +573,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         data_locked: None,
         data_failures: 0,
         data_backoff: false,
+        usb: crate::sysfs::UsbTree::default(),
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }

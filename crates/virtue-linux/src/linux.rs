@@ -187,6 +187,11 @@ pub trait Host {
         let _ = (agent, cap, file, off, data);
         Err(ENODEV)
     }
+    /// The USB devices enumerated now (`/sys/bus/usb/devices`; hot plug
+    /// changes it). Cheap: called with the personality lock held.
+    fn usb(&self) -> crate::sysfs::UsbTree {
+        crate::sysfs::UsbTree::default()
+    }
     /// (state, wrong passphrases since the last unlock, milliseconds before
     /// the next attempt) of the `/data` volume (`crate::datadev::state`).
     /// Cheap: called with the personality lock held.

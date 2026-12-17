@@ -10,7 +10,10 @@
 //! * a NIC's `operstate` and `speed` are read live, as one host job each
 //!   (`NIC_INFO` through the personality's own mesh capability);
 //! * an NVMe controller's `serial` identifies the machine, so only a
-//!   process that may write the volume reads it (others: `EACCES`).
+//!   process that may write the volume reads it (others: `EACCES`);
+//! * `bus/usb/devices` follows hot plug: it is formatted from the kernel's
+//!   current USB snapshot ([`Host::usb`], a cheap copy taken under the
+//!   personality lock), not from the boot-time inventory.
 //!
 //! Layout (files 0444, directories 0555, everything read-only; a write open
 //! is `EACCES`):
@@ -27,12 +30,21 @@
 //! class/drm/card0-<connector>/{modes,status}
 //! class/net/ethN/{address,operstate,speed,mtu}
 //! class/input/eventN/{dev,device/name}
+//! bus/usb/devices/usbB/                                   a root hub (one USB2 + one USB3 per xHCI)
+//! bus/usb/devices/B-P[.P...]/{idVendor,idProduct,bcdDevice,bDeviceClass,bDeviceSubClass,
+//!     bDeviceProtocol,bMaxPacketSize0,bNumConfigurations,bConfigurationValue,bNumInterfaces,
+//!     bmAttributes,bMaxPower,speed,busnum,devnum,devpath,version,maxchild,[manufacturer],[product]}
+//! bus/usb/devices/B-P[.P...]:C.I/{bInterfaceNumber,bAlternateSetting,bNumEndpoints,
+//!     bInterfaceClass,bInterfaceSubClass,bInterfaceProtocol}   (also inside the device directory)
 //! kernel/{osrelease,personality}
 //! ```
 //!
 //! Directories are plain directories except `class/drm/card0/device`, the
 //! one link (followed when a path goes through it). Regular files report
-//! a size of 4096, as sysfs attributes do.
+//! a size of 4096, as sysfs attributes do. USB entries are directories, not
+//! Linux's links into `devices/pci*/usbB/...` (there is no such tree); a
+//! device has no `serial` (it would identify the machine), and `manufacturer`
+//! / `product` exist only when the device has those strings, as on Linux.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -186,6 +198,197 @@ pub struct GpuCard {
     /// Connectors: (name such as `Virtual-1`, connected, modes `WxH`).
     pub connectors: Vec<(String, bool, Vec<String>)>,
 }
+
+/// The USB devices the kernel enumerated, as of the last change (hot plug
+/// replaces the whole snapshot).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsbTree {
+    /// Root hubs, by bus number.
+    pub buses: Vec<UsbBus>,
+    /// Devices on root ports and behind hubs.
+    pub devices: Vec<UsbDevice>,
+}
+
+/// USB signalling rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsbSpeed {
+    /// Not reported.
+    #[default]
+    Unknown,
+    /// 1.5 Mb/s.
+    Low,
+    /// 12 Mb/s.
+    Full,
+    /// 480 Mb/s.
+    High,
+    /// 5 Gb/s.
+    Super,
+    /// 10 Gb/s.
+    SuperPlus,
+}
+
+impl UsbSpeed {
+    /// Linux's `speed` attribute (Mb/s).
+    pub const fn linux(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Low => "1.5",
+            Self::Full => "12",
+            Self::High => "480",
+            Self::Super => "5000",
+            Self::SuperPlus => "10000",
+        }
+    }
+}
+
+/// A root hub: Linux registers one USB2 and one USB3 bus per xHCI, in
+/// controller order (bus `2n + 1` and `2n + 2` for the n-th controller).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbBus {
+    /// Bus number (1-based).
+    pub busnum: u8,
+    /// The SuperSpeed root hub (else USB 2.0).
+    pub usb3: bool,
+    /// Its rate (`High`, `Super` or `SuperPlus`).
+    pub speed: UsbSpeed,
+    /// Root ports on this bus.
+    pub ports: u8,
+}
+
+/// A USB interface (alternate setting 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbInterface {
+    /// bInterfaceNumber.
+    pub number: u8,
+    /// bNumEndpoints.
+    pub endpoints: u8,
+    /// bInterfaceClass.
+    pub class: u8,
+    /// bInterfaceSubClass.
+    pub subclass: u8,
+    /// bInterfaceProtocol.
+    pub protocol: u8,
+}
+
+/// A USB device, as its descriptors describe it (never its serial number).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsbDevice {
+    /// Its bus.
+    pub busnum: u8,
+    /// Root-hub port, then each hub port below it (`[3, 2]` is `B-3.2`).
+    pub path: Vec<u8>,
+    /// Device number on the bus (Linux's `devnum`).
+    pub devnum: u8,
+    /// Rate.
+    pub speed: UsbSpeed,
+    /// idVendor.
+    pub vendor: u16,
+    /// idProduct.
+    pub product: u16,
+    /// bcdDevice.
+    pub release: u16,
+    /// bcdUSB.
+    pub usb: u16,
+    /// bDeviceClass.
+    pub class: u8,
+    /// bDeviceSubClass.
+    pub subclass: u8,
+    /// bDeviceProtocol.
+    pub protocol: u8,
+    /// bMaxPacketSize0.
+    pub max_packet0: u8,
+    /// bNumConfigurations.
+    pub configurations: u8,
+    /// The configuration's bConfigurationValue (0: its descriptor was not
+    /// read; no interfaces are listed then).
+    pub config: u8,
+    /// Its bmAttributes.
+    pub attributes: u8,
+    /// Its bMaxPower in mA.
+    pub max_power_ma: u32,
+    /// A hub's ports (`maxchild`; 0 for other devices).
+    pub maxchild: u8,
+    /// Manufacturer string.
+    pub manufacturer: Option<String>,
+    /// Product string.
+    pub product_name: Option<String>,
+    /// Interfaces of the configuration.
+    pub interfaces: Vec<UsbInterface>,
+}
+
+impl UsbDevice {
+    /// `devpath`: the port path below the root hub (`3.2`; a root hub's
+    /// is `0`).
+    pub fn devpath(&self) -> String {
+        if self.path.is_empty() {
+            return "0".into();
+        }
+        let mut s = String::new();
+        for (i, p) in self.path.iter().enumerate() {
+            if i > 0 {
+                s.push('.');
+            }
+            let _ = write!(s, "{p}");
+        }
+        s
+    }
+
+    /// Its directory name, `B-P[.P...]` (a root hub's `usbB`).
+    pub fn name(&self) -> String {
+        if self.path.is_empty() {
+            return format!("usb{}", self.busnum);
+        }
+        format!("{}-{}", self.busnum, self.devpath())
+    }
+
+    /// The directory name of interface `i`: `B-P[.P...]:C.I` (a root
+    /// hub's `B-0:1.0`).
+    pub fn interface_name(&self, i: &UsbInterface) -> String {
+        format!("{}-{}:{}.{}", self.busnum, self.devpath(), self.config, i.number)
+    }
+
+    /// Interfaces listed (none unless the configuration was read).
+    fn listed(&self) -> &[UsbInterface] {
+        if self.config == 0 { &[] } else { &self.interfaces }
+    }
+}
+
+impl UsbBus {
+    /// The root hub as a device: Linux's `usbB` (vendor 1d6b, the Linux
+    /// Foundation; product 2 / 3), devnum 1, devpath 0, one hub interface.
+    fn as_device(&self) -> UsbDevice {
+        UsbDevice {
+            busnum: self.busnum,
+            path: Vec::new(),
+            devnum: 1,
+            speed: self.speed,
+            vendor: 0x1d6b,
+            product: if self.usb3 { 3 } else { 2 },
+            release: ROOT_HUB_RELEASE,
+            usb: match (self.usb3, self.speed) {
+                (true, UsbSpeed::SuperPlus) => 0x0310,
+                (true, _) => 0x0300,
+                _ => 0x0200,
+            },
+            class: 9,
+            subclass: 0,
+            protocol: if self.usb3 { 3 } else { 1 },
+            max_packet0: if self.usb3 { 9 } else { 64 },
+            configurations: 1,
+            config: 1,
+            attributes: 0xe0,
+            max_power_ma: 0,
+            maxchild: self.ports,
+            manufacturer: Some(format!("Aetherion {RELEASE} xhci-hcd")),
+            product_name: Some("xHCI Host Controller".into()),
+            interfaces: vec![UsbInterface { number: 0, endpoints: 1, class: 9, subclass: 0, protocol: 0 }],
+        }
+    }
+}
+
+/// A root hub's `bcdDevice`: the release's major.minor (`6.6` -> `0606`),
+/// as Linux reports its own version there.
+const ROOT_HUB_RELEASE: u16 = 0x0606;
 
 /// A NIC (link state is read live).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,7 +777,127 @@ fn hex16(v: u16) -> String {
     format!("0x{v:04x}\n")
 }
 
-fn node(hw: &Inventory, online: usize, rest: &str) -> Option<SysNode> {
+/// Every USB device of `usb`, root hubs first (bus order), then the rest.
+fn usb_all(usb: &UsbTree) -> Vec<UsbDevice> {
+    let mut all: Vec<UsbDevice> = usb.buses.iter().map(UsbBus::as_device).collect();
+    all.extend(usb.devices.iter().cloned());
+    all
+}
+
+/// Attributes of a USB device directory (`manufacturer` / `product` only
+/// when the device has them).
+fn usb_device_dir(d: &UsbDevice) -> SysNode {
+    let mut names = vec![
+        "bConfigurationValue",
+        "bDeviceClass",
+        "bDeviceProtocol",
+        "bDeviceSubClass",
+        "bMaxPacketSize0",
+        "bMaxPower",
+        "bNumConfigurations",
+        "bNumInterfaces",
+        "bcdDevice",
+        "bmAttributes",
+        "busnum",
+        "devnum",
+        "devpath",
+        "idProduct",
+        "idVendor",
+        "maxchild",
+        "speed",
+        "version",
+    ];
+    if d.manufacturer.is_some() {
+        names.push("manufacturer");
+    }
+    if d.product_name.is_some() {
+        names.push("product");
+    }
+    let mut e = entries(&names, Kind::File);
+    e.extend(d.listed().iter().map(|i| (d.interface_name(i), Kind::Dir)));
+    SysNode::Dir(e)
+}
+
+/// A USB device attribute, formatted as Linux's `drivers/usb/core/sysfs.c`.
+fn usb_device_attr(d: &UsbDevice, attr: &str) -> Option<String> {
+    Some(match attr {
+        "idVendor" => format!("{:04x}\n", d.vendor),
+        "idProduct" => format!("{:04x}\n", d.product),
+        "bcdDevice" => format!("{:04x}\n", d.release),
+        "bDeviceClass" => format!("{:02x}\n", d.class),
+        "bDeviceSubClass" => format!("{:02x}\n", d.subclass),
+        "bDeviceProtocol" => format!("{:02x}\n", d.protocol),
+        "bMaxPacketSize0" => format!("{}\n", d.max_packet0),
+        "bNumConfigurations" => format!("{}\n", d.configurations),
+        // Empty without an active configuration, as on Linux.
+        "bConfigurationValue" if d.config == 0 => "\n".into(),
+        "bConfigurationValue" => format!("{}\n", d.config),
+        "bNumInterfaces" if d.config == 0 => "\n".into(),
+        "bNumInterfaces" => format!("{:2}\n", d.listed().len()),
+        "bmAttributes" if d.config == 0 => "\n".into(),
+        "bmAttributes" => format!("{:2x}\n", d.attributes),
+        "bMaxPower" if d.config == 0 => "\n".into(),
+        "bMaxPower" => format!("{}mA\n", d.max_power_ma),
+        "speed" => format!("{}\n", d.speed.linux()),
+        "busnum" => format!("{}\n", d.busnum),
+        "devnum" => format!("{}\n", d.devnum),
+        "devpath" => format!("{}\n", d.devpath()),
+        "version" => format!("{:2x}.{:02x}\n", d.usb >> 8, d.usb & 0xff),
+        "maxchild" => format!("{}\n", d.maxchild),
+        "manufacturer" => format!("{}\n", d.manufacturer.as_ref()?),
+        "product" => format!("{}\n", d.product_name.as_ref()?),
+        _ => return None,
+    })
+}
+
+/// A USB interface directory or attribute (`more` below it).
+fn usb_interface(i: &UsbInterface, more: &[&str]) -> Option<SysNode> {
+    let text = |s: String| Some(SysNode::File(s));
+    match more {
+        [] => Some(SysNode::Dir(entries(
+            &[
+                "bAlternateSetting",
+                "bInterfaceClass",
+                "bInterfaceNumber",
+                "bInterfaceProtocol",
+                "bInterfaceSubClass",
+                "bNumEndpoints",
+            ],
+            Kind::File,
+        ))),
+        ["bInterfaceNumber"] => text(format!("{:02x}\n", i.number)),
+        ["bAlternateSetting"] => text(format!("{:2}\n", 0)),
+        ["bNumEndpoints"] => text(format!("{:02x}\n", i.endpoints)),
+        ["bInterfaceClass"] => text(format!("{:02x}\n", i.class)),
+        ["bInterfaceSubClass"] => text(format!("{:02x}\n", i.subclass)),
+        ["bInterfaceProtocol"] => text(format!("{:02x}\n", i.protocol)),
+        _ => None,
+    }
+}
+
+/// `bus/usb/devices/<name>/<more>`.
+fn usb_node(usb: &UsbTree, name: &str, more: &[&str]) -> Option<SysNode> {
+    let all = usb_all(usb);
+    if let Some(d) = all.iter().find(|d| d.name() == name) {
+        return match more {
+            [] => Some(usb_device_dir(d)),
+            [attr] => match d.listed().iter().find(|i| d.interface_name(i) == *attr) {
+                Some(i) => usb_interface(i, &[]),
+                None => usb_device_attr(d, attr).map(SysNode::File),
+            },
+            [iface, rest @ ..] => {
+                let i = d.listed().iter().find(|i| d.interface_name(i) == *iface)?;
+                usb_interface(i, rest)
+            }
+        };
+    }
+    all.iter().find_map(|d| {
+        let i = d.listed().iter().find(|i| d.interface_name(i) == name)?;
+        usb_interface(i, more)
+    })
+}
+
+fn node(hw: &Inventory, usb: &UsbTree, online: usize, rest: &str) -> Option<SysNode> {
     use SysNode::*;
     let parts: Vec<&str> = if rest.is_empty() { Vec::new() } else { rest.split('/').collect() };
     let dir = |names: &[&str]| Some(Dir(entries(names, Kind::Dir)));
@@ -657,7 +980,17 @@ fn node(hw: &Inventory, online: usize, rest: &str) -> Option<SysNode> {
                 _ => None,
             }
         }
-        ["bus"] => dir(&["pci"]),
+        ["bus"] => dir(&["pci", "usb"]),
+        ["bus", "usb"] => dir(&["devices"]),
+        ["bus", "usb", "devices"] => {
+            let mut e = Vec::new();
+            for d in usb_all(usb) {
+                e.push((d.name(), Kind::Dir));
+                e.extend(d.listed().iter().map(|i| (d.interface_name(i), Kind::Dir)));
+            }
+            Some(Dir(e))
+        }
+        ["bus", "usb", "devices", name, more @ ..] => usb_node(usb, name, more),
         ["bus", "pci"] => dir(&["devices"]),
         ["bus", "pci", "devices"] => Some(Dir(hw.pci.iter().map(|f| (f.name(), Kind::Dir)).collect())),
         ["bus", "pci", "devices", name, more @ ..] => {
@@ -780,6 +1113,11 @@ fn block_devices(hw: &Inventory) -> Vec<(String, u64)> {
     out
 }
 
+/// The kernel's USB snapshot, taken only for paths under `bus/usb`.
+fn usb_of<H: Host>(host: &H, rest: &str) -> UsbTree {
+    if rest == "bus/usb" || rest.starts_with("bus/usb/") { host.usb() } else { UsbTree::default() }
+}
+
 /// Metadata of a `/sys` node.
 pub(crate) struct SysStat {
     pub ino: u64,
@@ -810,7 +1148,8 @@ impl<S: UserSpace> Linux<S> {
         let online = host.system().cpus.max(1);
         let rest = follow(&self.hw, rest, true);
         let path = format!("/sys/{rest}");
-        Ok(match node(&self.hw, online, &rest).ok_or(ENOENT)? {
+        let usb = usb_of(host, &rest);
+        Ok(match node(&self.hw, &usb, online, &rest).ok_or(ENOENT)? {
             SysNode::Dir(names) => Opened::Dir(
                 names.into_iter().map(|(n, kind)| Dirent { ino: ino(&format!("{path}/{n}")), kind, name: n }).collect(),
             ),
@@ -843,7 +1182,8 @@ impl<S: UserSpace> Linux<S> {
         let online = host.system().cpus.max(1);
         let rest = follow(&self.hw, rest, false);
         let ino = ino(&format!("/sys/{rest}"));
-        Ok(match node(&self.hw, online, &rest).ok_or(ENOENT)? {
+        let usb = usb_of(host, &rest);
+        Ok(match node(&self.hw, &usb, online, &rest).ok_or(ENOENT)? {
             SysNode::Dir(_) => SysStat { ino, kind: Kind::Dir, size: 0 },
             SysNode::Link(t) => SysStat { ino, kind: Kind::Link, size: t.len() as u64 },
             SysNode::File(_) | SysNode::Serial(_) | SysNode::Nic(..) => {
@@ -856,7 +1196,8 @@ impl<S: UserSpace> Linux<S> {
     pub(crate) fn sys_readlink<H: Host<Space = S>>(&self, host: &mut H, rest: &str) -> Result<String, Errno> {
         let online = host.system().cpus.max(1);
         let rest = follow(&self.hw, rest, false);
-        match node(&self.hw, online, &rest).ok_or(ENOENT)? {
+        let usb = usb_of(host, &rest);
+        match node(&self.hw, &usb, online, &rest).ok_or(ENOENT)? {
             SysNode::Link(t) => Ok(t),
             _ => Err(EINVAL),
         }

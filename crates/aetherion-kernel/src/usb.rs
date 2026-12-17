@@ -47,9 +47,18 @@
 //! Lock order: `USB` (sleeping mutex) is never held with another sleeping
 //! mutex but `DATA`, which takes it first (the `/data` volume borrows the
 //! controllers for one operation); it is never taken under a spinlock;
-//! `HID_QUEUE`, `TAP`, `DISKS`, `LOGS` and `DATA_PART` are leaves (never
-//! held across anything else; `attest_keeper` drains `HID_QUEUE` under
-//! `ATTEST`).
+//! `HID_QUEUE`, `TAP`, `DISKS`, `LOGS`, `DATA_PART` and `SYSFS` are leaves
+//! (never held across anything else; `attest_keeper` drains `HID_QUEUE`
+//! under `ATTEST`; the personality copies `SYSFS` under `LINUX`).
+//!
+//! **`/sys/bus/usb/devices` (issue #25).** [`SYSFS`] holds the devices as
+//! Linux's sysfs shows them ([`virtue_linux::sysfs::UsbTree`]): one USB2
+//! and one USB3 root hub per controller (bus numbers in controller order,
+//! a root hub without ports skipped), each described device at its bus,
+//! root-hub port and hub ports. It is rebuilt under `USB` whenever a
+//! driver's generation moved (enumeration, hot plug: `usb_keeper`, attach,
+//! detach) and read by the personality with `LINUX` held
+//! (`KernelHost::usb`). Serial numbers are never read.
 #![cfg_attr(not(feature = "selftest-xhci"), allow(dead_code))] // inspection API: first user is the xHCI self-test
 
 use alloc::boxed::Box;
@@ -74,6 +83,7 @@ use seraph_usb::hid::Input;
 use seraph_usb::hw::{self, Binding, HwXhci};
 use seraph_usb::spec::speed;
 use seraph_usb::xhci::{Config, DeviceInfo, DiskInfo, Topo, WriteWindow};
+use virtue_linux::sysfs::{UsbBus, UsbDevice, UsbInterface, UsbSpeed, UsbTree};
 
 use crate::{attest, kprint, kprintln, platform};
 
@@ -96,6 +106,8 @@ pub struct Ctrl {
     pub binding: Binding,
     /// Over-current reports from its hubs already logged.
     over_current: u64,
+    /// The driver's [`HwXhci::generation`] last published to [`SYSFS`].
+    listed: u64,
 }
 
 /// Every attached controller.
@@ -313,6 +325,8 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static HID_QUEUE: SpinLock<VecDeque<(RawInput, u64)>> = SpinLock::new(VecDeque::new());
 /// Self-test tap: every decoded input with its TSC (leaf).
 static TAP: SpinLock<Option<Vec<(Input, u64)>>> = SpinLock::new(None);
+/// What `/sys/bus/usb/devices` lists (leaf; see the module docs).
+static SYSFS: SpinLock<UsbTree> = SpinLock::new(UsbTree { buses: Vec::new(), devices: Vec::new() });
 /// Readings handed out without a calibrated clock (1 us each).
 static FALLBACK_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -421,7 +435,102 @@ fn attach(addr: PciAddress, log: bool) -> Option<Ctrl> {
             kprintln!("                {}", describe(d));
         }
     }
-    Some(Ctrl { x, binding, over_current: 0 })
+    let listed = x.generation();
+    Some(Ctrl { x, binding, over_current: 0, listed })
+}
+
+/// `/sys/bus/usb/devices` for the controllers `ctrls` (address order).
+fn listing(ctrls: &[Ctrl]) -> UsbTree {
+    let mut t = UsbTree::default();
+    let mut next_bus = 1u8;
+    for c in ctrls {
+        let i = c.x.info();
+        // Bus number of the USB2 / USB3 root hub (0: it has no ports).
+        let mut bus = [0u8; 2];
+        for (half, usb3) in [false, true].into_iter().enumerate() {
+            let ports = i.root_hub_ports(usb3);
+            if ports == 0 {
+                continue;
+            }
+            let speed = match (usb3, i.super_plus()) {
+                (false, _) => UsbSpeed::High,
+                (true, false) => UsbSpeed::Super,
+                (true, true) => UsbSpeed::SuperPlus,
+            };
+            bus[half] = next_bus;
+            t.buses.push(UsbBus { busnum: next_bus, usb3, speed, ports });
+            next_bus = next_bus.saturating_add(1);
+        }
+        for d in c.x.devices().filter(|d| d.listing.described) {
+            let Some((usb3, port)) = i.linux_port(d.port) else { continue };
+            let busnum = bus[usize::from(usb3)];
+            if busnum == 0 {
+                continue;
+            }
+            let mut path = alloc::vec![port];
+            path.extend((0..u32::from(d.depth)).map(|k| ((d.route >> (4 * k)) & 0xf) as u8));
+            let l = &d.listing;
+            t.devices.push(UsbDevice {
+                busnum,
+                path,
+                devnum: d.devnum,
+                speed: match d.speed {
+                    speed::LOW => UsbSpeed::Low,
+                    speed::FULL => UsbSpeed::Full,
+                    speed::HIGH => UsbSpeed::High,
+                    speed::SUPER => UsbSpeed::Super,
+                    speed::SUPER_PLUS => UsbSpeed::SuperPlus,
+                    _ => UsbSpeed::Unknown,
+                },
+                vendor: d.vendor,
+                product: d.product,
+                release: l.release,
+                usb: l.usb,
+                class: l.class,
+                subclass: l.subclass,
+                protocol: l.protocol,
+                max_packet0: l.max_packet0,
+                configurations: l.configurations,
+                config: l.config,
+                attributes: l.attributes,
+                max_power_ma: u32::from(l.max_power) * if speed::is_super(d.speed) { 8 } else { 2 },
+                maxchild: if d.hub { d.hub_total_ports } else { 0 },
+                manufacturer: l.manufacturer.clone(),
+                product_name: d.name.clone(),
+                interfaces: l
+                    .interfaces
+                    .iter()
+                    .map(|i| UsbInterface {
+                        number: i.number,
+                        endpoints: i.endpoints,
+                        class: i.class,
+                        subclass: i.subclass,
+                        protocol: i.protocol,
+                    })
+                    .collect(),
+            });
+        }
+    }
+    t
+}
+
+/// Rebuild [`SYSFS`] if any controller changed since it was last built
+/// (`USB` held by the caller; `force`: whatever the generations say).
+fn publish(ctrls: &mut [Ctrl], force: bool) {
+    if !force && ctrls.iter().all(|c| c.listed == c.x.generation()) {
+        return;
+    }
+    let t = listing(ctrls);
+    for c in ctrls.iter_mut() {
+        c.listed = c.x.generation();
+    }
+    *SYSFS.lock() = t;
+}
+
+/// What `/sys/bus/usb/devices` lists now (a copy; cheap, callable with
+/// `LINUX` held).
+pub fn sysfs() -> UsbTree {
+    SYSFS.lock().clone()
 }
 
 /// Attach every xHCI, enumerate, start `usb_keeper`.
@@ -437,6 +546,7 @@ pub fn init() {
     }
     CONTROLLERS.store(ctrls.len(), Ordering::Release);
     let mut usb = Usb { ctrls };
+    publish(&mut usb.ctrls, true);
     find_boot_disk(&mut usb);
     let (kbd, mice) = usb
         .ctrls
@@ -803,6 +913,7 @@ pub fn detach_all() -> usize {
     for c in usb.ctrls {
         c.binding.detach(c.x);
     }
+    *SYSFS.lock() = UsbTree::default();
     CONTROLLERS.store(0, Ordering::Release);
     HID_QUEUE.lock().clear();
     n
@@ -810,8 +921,9 @@ pub fn detach_all() -> usize {
 
 /// Attach every xHCI again (self-test); returns how many came up.
 pub fn attach_all() -> usize {
-    let ctrls: Vec<Ctrl> = find().into_iter().filter_map(|a| attach(a, false)).collect();
+    let mut ctrls: Vec<Ctrl> = find().into_iter().filter_map(|a| attach(a, false)).collect();
     let n = ctrls.len();
+    publish(&mut ctrls, true);
     CONTROLLERS.store(n, Ordering::Release);
     *USB.lock() = Some(Usb { ctrls });
     kick();
@@ -844,6 +956,7 @@ fn usb_keeper() {
                             );
                         }
                     }
+                    publish(&mut u.ctrls, false);
                     (u.hid_devices() > 0, cpu::rdtsc())
                 }
                 None => (false, 0),

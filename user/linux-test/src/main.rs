@@ -44,6 +44,8 @@
 //!   `CLOCK_PROCESS_CPUTIME_ID`, and `/proc/stat` (the `cpu` line is the sum
 //!   of the `cpuN` lines, every CPU's ticks add up to the elapsed time, the
 //!   CPUs' user time is this process's, the other CPUs were idle).
+//! * `usb [EXPECT...]`: `/sys/bus/usb/devices` read as Linux tools read
+//!   it, against Linux's rules and the devices QEMU was given (see [`usb`]).
 //! * tools: `echo`, `cat`, `wc`, `upper`, `ls`, `ps`, `sleep`, `exit`,
 //!   `true`, `false`.
 
@@ -59,6 +61,7 @@ mod logs;
 mod snap;
 mod sysinfo;
 mod unlock;
+mod usb;
 
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -117,6 +120,7 @@ fn main() -> ExitCode {
         "cputime" => report("cputime", cputime()),
         "overflow" => events::overflow(),
         "sysinfo" => sysinfo::run(rest),
+        "usb" => usb::run(rest),
         other => {
             eprintln!("lxtest: unknown command '{other}'");
             127

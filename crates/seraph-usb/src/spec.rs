@@ -545,6 +545,8 @@ pub struct DeviceDescriptor {
     pub usb: u16,
     /// Device class.
     pub class: u8,
+    /// bDeviceSubClass.
+    pub subclass: u8,
     /// bDeviceProtocol (hubs: 0 full speed, 1 single TT, 2 multi TT, 3
     /// SuperSpeed).
     pub protocol: u8,
@@ -554,6 +556,8 @@ pub struct DeviceDescriptor {
     pub vendor: u16,
     /// Product ID.
     pub product: u16,
+    /// bcdDevice (the device's release number).
+    pub release: u16,
     /// iManufacturer.
     pub manufacturer_string: u8,
     /// iProduct.
@@ -571,10 +575,12 @@ impl DeviceDescriptor {
         Some(Self {
             usb: u16::from_le_bytes([b[2], b[3]]),
             class: b[4],
+            subclass: b[5],
             protocol: b[6],
             max_packet0: b[7],
             vendor: u16::from_le_bytes([b[8], b[9]]),
             product: u16::from_le_bytes([b[10], b[11]]),
+            release: u16::from_le_bytes([b[12], b[13]]),
             manufacturer_string: b[14],
             product_string: b[15],
             configurations: b[17],
@@ -615,11 +621,38 @@ pub struct BootInterface {
     pub burst: u8,
 }
 
+/// An interface as its descriptor names it (alternate setting 0), for the
+/// listing (`/sys/bus/usb/devices/<device>:<config>.<interface>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterfaceDescriptor {
+    /// bInterfaceNumber.
+    pub number: u8,
+    /// bNumEndpoints.
+    pub endpoints: u8,
+    /// bInterfaceClass.
+    pub class: u8,
+    /// bInterfaceSubClass.
+    pub subclass: u8,
+    /// bInterfaceProtocol.
+    pub protocol: u8,
+}
+
+/// Interfaces a configuration lists at most (alternate setting 0; a
+/// descriptor naming more keeps the first ones).
+pub const MAX_LISTED_INTERFACES: usize = 32;
+
 /// What a configuration descriptor offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Configuration {
     /// bConfigurationValue.
     pub value: u8,
+    /// bmAttributes (bit 6 self-powered, bit 5 remote wake-up).
+    pub attributes: u8,
+    /// bMaxPower in units of 2 mA (8 mA at SuperSpeed).
+    pub max_power: u8,
+    /// Every interface (alternate setting 0) in descriptor order, at most
+    /// [`MAX_LISTED_INTERFACES`], duplicate numbers left out.
+    pub listed: alloc::vec::Vec<InterfaceDescriptor>,
     /// HID boot keyboards and mice (alternate setting 0, an interrupt-IN
     /// endpoint each), at most [`MAX_BOOT_INTERFACES`].
     pub boot: alloc::vec::Vec<BootInterface>,
@@ -690,7 +723,8 @@ impl Configuration {
             return None;
         }
         let total = usize::from(u16::from_le_bytes([b[2], b[3]])).min(b.len());
-        let mut c = Configuration { value: b[5], first_class: 0, ..Default::default() };
+        let mut c =
+            Configuration { value: b[5], attributes: b[7], max_power: b[8], first_class: 0, ..Default::default() };
         let mut at = usize::from(b[0]);
         // The current interface: (number, alternate, class, subclass, protocol).
         let mut iface: Option<(u8, u8, u8, u8, u8)> = None;
@@ -714,6 +748,15 @@ impl Configuration {
                     }
                     if d[3] == 0 {
                         c.interfaces = c.interfaces.saturating_add(1);
+                        if c.listed.len() < MAX_LISTED_INTERFACES && c.listed.iter().all(|i| i.number != d[2]) {
+                            c.listed.push(InterfaceDescriptor {
+                                number: d[2],
+                                endpoints: d[4],
+                                class: d[5],
+                                subclass: d[6],
+                                protocol: d[7],
+                            });
+                        }
                     }
                     iface = Some((d[2], d[3], d[5], d[6], d[7]));
                     taken_for_iface = false;

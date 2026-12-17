@@ -452,3 +452,297 @@ fn the_gop_card_has_no_device_link_and_nics_follow_the_mesh() {
     w.l.reap(pid);
     w.assert_no_leaks();
 }
+
+// ---- /sys/bus/usb ----------------------------------------------------------
+
+use crate::sysfs::{UsbBus, UsbDevice, UsbInterface, UsbSpeed, UsbTree};
+
+/// QEMU's `usb-kbd` / `usb-mouse` (vendor 0627, product 0001) at `path`.
+fn qemu_hid(path: &[u8], devnum: u8, mouse: bool) -> UsbDevice {
+    UsbDevice {
+        busnum: 1,
+        path: path.to_vec(),
+        devnum,
+        speed: UsbSpeed::Full,
+        vendor: 0x0627,
+        product: 0x0001,
+        release: 0,
+        usb: 0x0200,
+        max_packet0: 8,
+        configurations: 1,
+        config: 1,
+        attributes: 0xa0,
+        max_power_ma: 100,
+        manufacturer: Some("QEMU".into()),
+        product_name: Some(if mouse { "QEMU USB Mouse" } else { "QEMU USB Keyboard" }.into()),
+        interfaces: vec![UsbInterface {
+            number: 0,
+            endpoints: 1,
+            class: 3,
+            subclass: 1,
+            protocol: 1 + u8::from(mouse),
+        }],
+        ..Default::default()
+    }
+}
+
+/// One xHCI (4 USB2 + 4 USB3 root ports) with the hub self-test's tree:
+/// a full-speed hub on root port 1, the keyboard and mouse on its ports.
+fn usb_tree(keyboard: bool) -> UsbTree {
+    let hub = UsbDevice {
+        busnum: 1,
+        path: vec![1],
+        devnum: 2,
+        speed: UsbSpeed::Full,
+        vendor: 0x0409,
+        product: 0x55aa,
+        release: 0x0101,
+        usb: 0x0110,
+        class: 9,
+        max_packet0: 8,
+        configurations: 1,
+        config: 1,
+        attributes: 0xe0,
+        max_power_ma: 0,
+        maxchild: 8,
+        manufacturer: Some("QEMU".into()),
+        product_name: Some("QEMU USB Hub".into()),
+        interfaces: vec![UsbInterface { number: 0, endpoints: 1, class: 9, subclass: 0, protocol: 0 }],
+        ..Default::default()
+    };
+    let mut devices = vec![hub, qemu_hid(&[1, 2], 4, true)];
+    if keyboard {
+        devices.insert(1, qemu_hid(&[1, 1], 3, false));
+    }
+    UsbTree {
+        buses: vec![
+            UsbBus { busnum: 1, usb3: false, speed: UsbSpeed::High, ports: 4 },
+            UsbBus { busnum: 2, usb3: true, speed: UsbSpeed::Super, ports: 4 },
+        ],
+        devices,
+    }
+}
+
+#[test]
+fn sys_bus_usb_lists_root_hubs_hubs_and_the_devices_behind_them() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], Rights::READ);
+    w.l.set_inventory(inventory(true));
+    assert_eq!(w.ls(pid, "/sys/bus"), ["pci", "usb"]);
+    assert_eq!(w.ls(pid, "/sys/bus/usb"), ["devices"]);
+    // No controller: an empty bus.
+    assert!(w.ls(pid, "/sys/bus/usb/devices").is_empty());
+    assert_eq!(w.open(pid, "/sys/bus/usb/devices/usb1", O_DIRECTORY), -ENOENT);
+
+    w.h.usb = usb_tree(true);
+    assert_eq!(
+        w.ls(pid, "/sys/bus/usb/devices"),
+        ["usb1", "1-0:1.0", "usb2", "2-0:1.0", "1-1", "1-1:1.0", "1-1.1", "1-1.1:1.0", "1-1.2", "1-1.2:1.0"]
+    );
+    // The keyboard behind the hub, as Linux prints it.
+    let k = "/sys/bus/usb/devices/1-1.1";
+    assert_eq!(
+        w.ls(pid, k),
+        [
+            "bConfigurationValue",
+            "bDeviceClass",
+            "bDeviceProtocol",
+            "bDeviceSubClass",
+            "bMaxPacketSize0",
+            "bMaxPower",
+            "bNumConfigurations",
+            "bNumInterfaces",
+            "bcdDevice",
+            "bmAttributes",
+            "busnum",
+            "devnum",
+            "devpath",
+            "idProduct",
+            "idVendor",
+            "maxchild",
+            "speed",
+            "version",
+            "manufacturer",
+            "product",
+            "1-1.1:1.0",
+        ]
+    );
+    for (attr, want) in [
+        ("idVendor", "0627\n"),
+        ("idProduct", "0001\n"),
+        ("bcdDevice", "0000\n"),
+        ("bDeviceClass", "00\n"),
+        ("bDeviceSubClass", "00\n"),
+        ("bDeviceProtocol", "00\n"),
+        ("bMaxPacketSize0", "8\n"),
+        ("bNumConfigurations", "1\n"),
+        ("bConfigurationValue", "1\n"),
+        ("bNumInterfaces", " 1\n"),
+        ("bmAttributes", "a0\n"),
+        ("bMaxPower", "100mA\n"),
+        ("speed", "12\n"),
+        ("busnum", "1\n"),
+        ("devnum", "3\n"),
+        ("devpath", "1.1\n"),
+        ("version", " 2.00\n"),
+        ("maxchild", "0\n"),
+        ("manufacturer", "QEMU\n"),
+        ("product", "QEMU USB Keyboard\n"),
+    ] {
+        assert_eq!(w.text(pid, &format!("{k}/{attr}")), want, "{attr}");
+    }
+    // A HID boot mouse's interface reads 03/01/02, at the top level and
+    // inside its device's directory.
+    for m in ["/sys/bus/usb/devices/1-1.2:1.0", "/sys/bus/usb/devices/1-1.2/1-1.2:1.0"] {
+        assert_eq!(
+            w.ls(pid, m),
+            [
+                "bAlternateSetting",
+                "bInterfaceClass",
+                "bInterfaceNumber",
+                "bInterfaceProtocol",
+                "bInterfaceSubClass",
+                "bNumEndpoints"
+            ]
+        );
+        let class: Vec<String> = ["bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"]
+            .iter()
+            .map(|a| w.text(pid, &format!("{m}/{a}")).trim().to_string())
+            .collect();
+        assert_eq!(class.join("/"), "03/01/02");
+        assert_eq!(w.text(pid, &format!("{m}/bInterfaceNumber")), "00\n");
+        assert_eq!(w.text(pid, &format!("{m}/bAlternateSetting")), " 0\n");
+        assert_eq!(w.text(pid, &format!("{m}/bNumEndpoints")), "01\n");
+    }
+    // The hub: class 09, its ports.
+    assert_eq!(w.text(pid, "/sys/bus/usb/devices/1-1/bDeviceClass"), "09\n");
+    assert_eq!(w.text(pid, "/sys/bus/usb/devices/1-1/maxchild"), "8\n");
+    assert_eq!(w.text(pid, "/sys/bus/usb/devices/1-1/version"), " 1.10\n");
+    // Root hubs: the Linux Foundation's ids, devnum 1, devpath 0.
+    for (b, product, speed, version, proto) in
+        [("1", "0002", "480", " 2.00", "01"), ("2", "0003", "5000", " 3.00", "03")]
+    {
+        let r = format!("/sys/bus/usb/devices/usb{b}");
+        assert_eq!(w.text(pid, &format!("{r}/idVendor")), "1d6b\n");
+        assert_eq!(w.text(pid, &format!("{r}/idProduct")), format!("{product}\n"));
+        assert_eq!(w.text(pid, &format!("{r}/speed")), format!("{speed}\n"));
+        assert_eq!(w.text(pid, &format!("{r}/version")), format!("{version}\n"));
+        assert_eq!(w.text(pid, &format!("{r}/bDeviceProtocol")), format!("{proto}\n"));
+        assert_eq!(w.text(pid, &format!("{r}/bDeviceClass")), "09\n");
+        assert_eq!(w.text(pid, &format!("{r}/devnum")), "1\n");
+        assert_eq!(w.text(pid, &format!("{r}/devpath")), "0\n");
+        assert_eq!(w.text(pid, &format!("{r}/busnum")), format!("{b}\n"));
+        assert_eq!(w.text(pid, &format!("{r}/maxchild")), "4\n");
+        assert_eq!(w.text(pid, &format!("{r}/product")), "xHCI Host Controller\n");
+        assert_eq!(w.text(pid, &format!("{r}/{b}-0:1.0/bInterfaceClass")), "09\n");
+    }
+    // Read-only, Linux modes, and never a serial number.
+    for f in [
+        "/sys/bus/usb/devices/1-1.1/idVendor",
+        "/sys/bus/usb/devices/usb1/product",
+        "/sys/bus/usb/devices/1-1.1:1.0/bInterfaceClass",
+    ] {
+        assert_eq!(w.open(pid, f, O_WRONLY), -EACCES, "{f}");
+        assert_eq!(w.stat_of(pid, f), Ok((0o100444, 4096)), "{f}");
+    }
+    for d in ["/sys/bus/usb", "/sys/bus/usb/devices", "/sys/bus/usb/devices/1-1.1", "/sys/bus/usb/devices/1-1.1:1.0"] {
+        assert_eq!(w.stat_of(pid, d).map(|(m, _)| m), Ok(0o040555), "{d}");
+    }
+    for missing in [
+        "/sys/bus/usb/devices/1-1.1/serial",
+        "/sys/bus/usb/devices/usb1/serial",
+        "/sys/bus/usb/devices/1-1.3",
+        "/sys/bus/usb/devices/1-1.1:1.1",
+        "/sys/bus/usb/devices/1-1.1:1.0/serial",
+        "/sys/bus/usb/devices/1-1.1/1-1.2:1.0",
+        "/sys/bus/usb/devices/usb3",
+    ] {
+        assert_eq!(w.open(pid, missing, 0), -ENOENT, "{missing}");
+    }
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn sys_bus_usb_follows_hot_plug_and_shows_what_a_device_describes() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    w.h.usb = usb_tree(true);
+    let fd = w.open(pid, "/sys/bus/usb/devices/1-1.1/product", 0);
+    assert!(fd >= 0);
+    // Unplugged: its entries go; an attribute opened before keeps its text.
+    w.h.usb = usb_tree(false);
+    let names = w.ls(pid, "/sys/bus/usb/devices");
+    assert!(!names.iter().any(|n| n.starts_with("1-1.1")), "{names:?}");
+    assert!(names.iter().any(|n| n == "1-1.2"));
+    assert_eq!(w.open(pid, "/sys/bus/usb/devices/1-1.1", O_DIRECTORY), -ENOENT);
+    assert_eq!(w.stat_of(pid, "/sys/bus/usb/devices/1-1.1/idVendor"), Err(-ENOENT));
+    let buf = w.scratch(pid, 64);
+    assert_eq!(w.call(pid, nr::READ, &[fd as u64, buf, 64]), 18);
+    assert_eq!(w.peek(pid, buf, 18), b"QEMU USB Keyboard\n");
+    assert_eq!(w.call(pid, nr::CLOSE, &[fd as u64]), 0);
+    // Plugged in again (a new devnum, as Linux numbers it).
+    let mut t = usb_tree(true);
+    t.devices[1].devnum = 5;
+    w.h.usb = t;
+    assert_eq!(w.text(pid, "/sys/bus/usb/devices/1-1.1/devnum"), "5\n");
+
+    // A device the kernel gave up before its configuration was read, with
+    // no strings: no manufacturer / product files, no interfaces, empty
+    // configuration attributes (Linux's unconfigured device).
+    let bare = UsbDevice {
+        busnum: 2,
+        path: vec![3],
+        devnum: 2,
+        speed: UsbSpeed::Super,
+        vendor: 0x0781,
+        product: 0x5581,
+        release: 0x0100,
+        usb: 0x0320,
+        max_packet0: 9,
+        configurations: 1,
+        interfaces: vec![UsbInterface { number: 0, endpoints: 2, class: 8, subclass: 6, protocol: 0x50 }],
+        ..Default::default()
+    };
+    w.h.usb.devices.push(bare);
+    let d = "/sys/bus/usb/devices/2-3";
+    assert!(!w.ls(pid, d).iter().any(|n| n == "manufacturer" || n == "product" || n.contains(':')));
+    assert_eq!(w.open(pid, &format!("{d}/product"), 0), -ENOENT);
+    assert_eq!(w.text(pid, &format!("{d}/bConfigurationValue")), "\n");
+    assert_eq!(w.text(pid, &format!("{d}/bNumInterfaces")), "\n");
+    assert_eq!(w.text(pid, &format!("{d}/speed")), "5000\n");
+    assert_eq!(w.text(pid, &format!("{d}/version")), " 3.20\n");
+    assert_eq!(w.text(pid, &format!("{d}/idVendor")), "0781\n");
+    assert_eq!(w.open(pid, "/sys/bus/usb/devices/2-3:0.0", 0), -ENOENT);
+    // Speeds as Linux prints them.
+    for (s, want) in [
+        (UsbSpeed::Low, "1.5"),
+        (UsbSpeed::Full, "12"),
+        (UsbSpeed::High, "480"),
+        (UsbSpeed::Super, "5000"),
+        (UsbSpeed::SuperPlus, "10000"),
+        (UsbSpeed::Unknown, "unknown"),
+    ] {
+        assert_eq!(s.linux(), want);
+    }
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
+
+#[test]
+fn root_hub_bcd_device_is_the_reported_release() {
+    let mut parts = crate::procfs::RELEASE.split(['.', '-']);
+    let major: u16 = parts.next().unwrap().parse().unwrap();
+    let minor: u16 = parts.next().unwrap().parse().unwrap();
+    let bus = UsbBus { busnum: 1, usb3: false, speed: UsbSpeed::High, ports: 2 };
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], Rights::READ);
+    w.h.usb = UsbTree { buses: vec![bus], devices: Vec::new() };
+    let bcd = |v: u16| (v / 10) << 4 | (v % 10);
+    assert_eq!(w.text(pid, "/sys/bus/usb/devices/usb1/bcdDevice"), format!("{:04x}\n", bcd(major) << 8 | bcd(minor)));
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}

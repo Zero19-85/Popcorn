@@ -20,6 +20,12 @@
 //!    one terminal line, then Ctrl+C ends its foreground child with SIGINT
 //!    and Ctrl+D gives end of file: the replugged keyboard drives evdev and
 //!    the terminal.
+//!
+//!    `lxtest usb` reads `/sys/bus/usb/devices` (issue #25) while the
+//!    keyboard is out (its `1-1.1` entries gone, the hub and the mouse
+//!    still there) and again after the replug: QEMU's ids, classes, speeds,
+//!    interface classes and product strings at Linux's names (xHCI port 5
+//!    is the USB2 root hub's port 1, bus 1, so the hub is `1-1`).
 //! 4. Rogue DMA through the keyboard behind the hub: GET_DESCRIPTOR with
 //!    its data stage at a kernel page's physical address is blocked by the
 //!    IOMMU and logged; the page is unchanged.
@@ -47,6 +53,28 @@ const ENV: &[&str] = &["HOME=/", "PATH=/bin:/sbin", "TERM=linux"];
 const UNPLUG_READY: &str = "selftest: hub ready for unplug, run";
 /// xtask adds the keyboard back on hub port 1 when it sees this line.
 const REPLUG_READY: &str = "selftest: hub ready for replug, run";
+
+/// What QEMU's command line puts on the bus, as `lxtest usb` expects it
+/// in `/sys/bus/usb/devices` (`NAME=VID:PID:CLASS:SPEED:IFACES:PRODUCT`).
+/// qemu-xhci numbers its USB3 ports first: the hub on xHCI port 5 is port 1
+/// of the USB2 root hub (bus 1) for Linux.
+const USB_ROOTS: [&str; 2] =
+    ["usb1=1d6b:0002:09:480:09/00/00:xHCI Host Controller", "usb2=1d6b:0003:09:5000:09/00/00:xHCI Host Controller"];
+const USB_HUB: &str = "1-1=0409:55aa:09:12:09/00/00:QEMU USB Hub";
+const USB_KEYBOARD: &str = "1-1.1=0627:0001:00:12:03/01/01:QEMU USB Keyboard";
+const USB_MOUSE: &str = "1-1.2=0627:0001:00:12:03/01/02:QEMU USB Mouse";
+
+/// `lxtest usb` with `expect` (a reader: `/sys` needs no write right).
+fn sys_usb(run: u32, when: &str, expect: &[&str]) {
+    let mut argv = alloc::vec!["lxtest", "usb"];
+    argv.extend_from_slice(&USB_ROOTS);
+    argv.extend_from_slice(expect);
+    let pid = linux::spawn("/bin/lxtest", &argv, ENV, Rights::READ)
+        .unwrap_or_else(|e| panic!("selftest: spawn lxtest usb: {e}"));
+    let status = linux::wait(pid);
+    crate::selftest::wait_threads_gone();
+    assert_eq!(status, Some(ExitStatus::Code(0)), "selftest: hub run {run}: lxtest usb ({when}) failed");
+}
 
 fn wait(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = platform::now_ns() + timeout_ms * 1_000_000;
@@ -254,6 +282,9 @@ fn hotplug(run: u32, hub_port: u8) {
     assert!(after < pages, "selftest: unplugging the keyboard freed no page ({pages} -> {after})");
     assert_eq!(mapped, after, "selftest: the domain kept the keyboard's pages");
     assert!(mouse_ok && hub_ok, "selftest: unplugging the keyboard disturbed the mouse or the hub");
+    // Ring 3 sees it gone (the snapshot is republished under `USB` in the
+    // same pass that noticed the unplug).
+    sys_usb(run, "keyboard unplugged", &[USB_HUB, "!1-1.1", USB_MOUSE]);
     kprintln!("{} {}", REPLUG_READY, run);
     let back = wait(15_000, || {
         usb::with(|u| {
@@ -327,6 +358,7 @@ fn one_run(run: u32) {
     // 2. Hot plug behind the hub, then the same checks.
     hotplug(run, hub_port);
     let (_, kbd, _) = topology(0, "replug");
+    sys_usb(run, "after replug", &[USB_HUB, USB_KEYBOARD, USB_MOUSE]);
     // 3. Ring 3 reads the replugged keyboard and the mouse.
     let n = alloc::format!("{run}");
     let pid = linux::spawn("/bin/lxtest", &["lxtest", "hub", &n], ENV, Rights::READ | Rights::WRITE)

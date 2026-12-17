@@ -233,6 +233,11 @@ impl Host for KernelHost {
         crate::data::status()
     }
 
+    fn usb(&self) -> virtue_linux::sysfs::UsbTree {
+        // A copy of a leaf spinlock's snapshot: fine under `LINUX`.
+        crate::usb::sysfs()
+    }
+
     fn data_unlock(
         &mut self,
         agent: ophanim_agent::AgentId,

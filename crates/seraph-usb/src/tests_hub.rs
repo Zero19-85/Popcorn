@@ -475,3 +475,94 @@ fn shutdown_with_hubs_frees_everything() {
     assert_eq!(type_key(&sim, &mut x, &[1, 1, 1], 0x0d), b"j");
     clean(&sim, &x);
 }
+
+/// What `/sys/bus/usb/devices` is built from: each device's descriptors
+/// (never a serial number), Linux's per-bus `devnum` and the controller's
+/// change generation that hot plug moves.
+#[test]
+fn listing_devnums_and_generation_follow_enumeration_and_hot_plug() {
+    let sim = bare();
+    sim.plug(1, with(SimDevice::fs_hub(8), vec![(1, SimDevice::keyboard()), (2, SimDevice::mouse())]));
+    sim.plug(5, SimDevice::storage());
+    let mut x = bring_up(&sim);
+    let g0 = x.generation();
+    x.enumerate();
+    assert!(x.generation() > g0);
+    // Linux's root-hub numbering: USB2 ports 1..=4, USB3 ports 5..=8 as
+    // ports 1..=4 of the second root hub.
+    let i = x.info();
+    assert_eq!((i.linux_port(1), i.linux_port(4)), (Some((false, 1)), Some((false, 4))));
+    assert_eq!((i.linux_port(5), i.linux_port(8)), (Some((true, 1)), Some((true, 4))));
+    assert_eq!(i.linux_port(9), None);
+    assert_eq!((i.root_hub_ports(false), i.root_hub_ports(true), i.super_plus()), (4, 4, false));
+
+    // Numbered in discovery order per bus, from 2 (the root hub is 1).
+    let (hub, kbd, mouse, disk) = (dev(&x, &[1]), dev(&x, &[1, 1]), dev(&x, &[1, 2]), dev(&x, &[5]));
+    assert_eq!((hub.devnum, kbd.devnum, mouse.devnum, disk.devnum), (2, 3, 4, 2));
+    let l = &kbd.listing;
+    assert!(l.described);
+    assert_eq!((kbd.vendor, kbd.product), (0x0627, 0x0001));
+    assert_eq!((l.usb, l.class, l.subclass, l.protocol, l.max_packet0, l.release), (0x0200, 0, 0, 0, 8, 0x0100));
+    assert_eq!((l.configurations, l.config, l.attributes, l.max_power), (1, 1, 0xa0, 50));
+    assert_eq!(l.manufacturer.as_deref(), Some("QEMU"));
+    assert_eq!(kbd.name.as_deref(), Some("QEMU USB Keyboard"));
+    let ifaces: Vec<(u8, u8, u8, u8, u8)> =
+        l.interfaces.iter().map(|i| (i.number, i.endpoints, i.class, i.subclass, i.protocol)).collect();
+    assert_eq!(ifaces, vec![(0, 1, 3, 1, 1), (1, 1, 3, 0, 0)]);
+    let m: Vec<(u8, u8, u8)> = mouse.listing.interfaces.iter().map(|i| (i.class, i.subclass, i.protocol)).collect();
+    assert_eq!(m, vec![(3, 1, 2)], "a HID boot mouse");
+    assert_eq!((hub.listing.class, hub.hub_ports), (9, 8));
+    assert_eq!(
+        disk.listing.interfaces.iter().map(|i| (i.class, i.subclass, i.protocol)).collect::<Vec<_>>(),
+        vec![(8, 6, 0x50)]
+    );
+    assert_eq!(disk.listing.usb, 0x0300);
+
+    // Unplugged behind the hub: gone, the generation moved.
+    let mut out = Vec::new();
+    x.service(&mut out);
+    let g1 = x.generation();
+    x.service(&mut out);
+    assert_eq!(x.generation(), g1, "nothing changed, nothing moved");
+    sim.unplug_at(&[1, 1]);
+    x.service(&mut out);
+    assert!(x.generation() > g1);
+    assert!(x.devices().all(|d| d.topo() != at(&[1, 1])));
+    // Plugged in again: the next number, not the freed one (next-fit).
+    let g2 = x.generation();
+    sim.plug_at(&[1, 1], SimDevice::keyboard());
+    x.service(&mut out);
+    assert!(x.generation() > g2);
+    assert_eq!(dev(&x, &[1, 1]).devnum, 5);
+    clean(&sim, &x);
+}
+
+/// `devnum` wraps from 127 back to 2 and skips numbers still in use.
+#[test]
+fn devnum_wraps_and_skips_numbers_in_use() {
+    let sim = bare();
+    sim.plug(1, with(SimDevice::fs_hub(8), vec![(1, SimDevice::keyboard())]));
+    let mut x = bring_up(&sim);
+    x.enumerate();
+    assert_eq!((dev(&x, &[1]).devnum, dev(&x, &[1, 1]).devnum), (2, 3));
+    let mut out = Vec::new();
+    let mut last = 3;
+    // 124 replugs walk the counter up to 127 (the unplugged keyboard's
+    // number is free again, but next-fit moves on).
+    for _ in 0..124 {
+        sim.unplug_at(&[1, 1]);
+        x.service(&mut out);
+        sim.plug_at(&[1, 1], SimDevice::keyboard());
+        x.service(&mut out);
+        let n = dev(&x, &[1, 1]).devnum;
+        assert_eq!(n, if last == 127 { 3 } else { last + 1 });
+        last = n;
+    }
+    assert_eq!(last, 127);
+    sim.unplug_at(&[1, 1]);
+    x.service(&mut out);
+    sim.plug_at(&[1, 1], SimDevice::keyboard());
+    x.service(&mut out);
+    assert_eq!(dev(&x, &[1, 1]).devnum, 3, "2 is the hub's");
+    clean(&sim, &x);
+}

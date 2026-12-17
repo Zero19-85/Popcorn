@@ -84,8 +84,8 @@ use crate::hid::{Consumer, Input, Keyboard, Mouse};
 use crate::msc::{self, Inquiry, Sense, scsi};
 use crate::ring::{EventRing, Producer};
 use crate::spec::{
-    BootInterface, BulkEndpoint, Configuration, DeviceDescriptor, StorageInterface, Trb, cap, cc, ctx, ep_type, ext,
-    hub, op, port, rt, speed, string_ascii, trb, usb,
+    BootInterface, BulkEndpoint, Configuration, DeviceDescriptor, InterfaceDescriptor, StorageInterface, Trb, cap, cc,
+    ctx, ep_type, ext, hub, op, port, rt, speed, string_ascii, trb, usb,
 };
 use crate::{Dma, InterruptRouter, PAGE, Platform, Regs, UsbError};
 
@@ -233,6 +233,26 @@ impl Info {
         self.protocols.iter().filter(|p| p.major == major).map(|p| usize::from(p.count)).sum()
     }
 
+    /// Where root port `p` is as Linux numbers it: on the controller's
+    /// USB3 root hub (else its USB2 one), and its port number there
+    /// (1-based, counting only that root hub's ports in xHCI port order).
+    /// `None`: no Supported Protocol names the port.
+    pub fn linux_port(&self, p: u8) -> Option<(bool, u8)> {
+        let usb3 = self.protocol_of(p)?.major >= 3;
+        let before = (1..p).filter(|&q| self.protocol_of(q).is_some_and(|pr| (pr.major >= 3) == usb3)).count();
+        Some((usb3, before as u8 + 1))
+    }
+
+    /// Root ports of the USB3 (else USB2) root hub.
+    pub fn root_hub_ports(&self, usb3: bool) -> u8 {
+        (1..=self.max_ports).filter(|&q| self.protocol_of(q).is_some_and(|pr| (pr.major >= 3) == usb3)).count() as u8
+    }
+
+    /// Whether the USB3 root hub runs SuperSpeedPlus (a USB 3.1+ protocol).
+    pub fn super_plus(&self) -> bool {
+        self.protocols.iter().any(|p| p.major >= 3 && p.minor >= 0x10)
+    }
+
     /// Protocol of root port `port`.
     pub fn protocol_of(&self, port: u8) -> Option<&Protocol> {
         self.protocols
@@ -364,6 +384,46 @@ pub struct DeviceInfo {
     pub disk: Option<DiskInfo>,
     /// Why enumeration stopped (or a disk was given up), if it did.
     pub error: Option<UsbError>,
+    /// Device number on its bus, as Linux assigns `devnum`: the root hub
+    /// is 1, devices get 2..=127 next-fit, never one in use on the bus
+    /// (0: none was free).
+    pub devnum: u8,
+    /// What its descriptors say, for `/sys/bus/usb/devices` (all zero
+    /// until the device descriptor was read).
+    pub listing: Listing,
+}
+
+/// A device's descriptors as Linux's sysfs shows them. The serial number
+/// is never read (it identifies the device, and so the machine).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// The device descriptor was read (else nothing below is known, and
+    /// Linux would not list the device).
+    pub described: bool,
+    /// bcdUSB.
+    pub usb: u16,
+    /// bDeviceClass (0: per interface).
+    pub class: u8,
+    /// bDeviceSubClass.
+    pub subclass: u8,
+    /// bDeviceProtocol.
+    pub protocol: u8,
+    /// bMaxPacketSize0 as the descriptor gives it.
+    pub max_packet0: u8,
+    /// bcdDevice.
+    pub release: u16,
+    /// bNumConfigurations.
+    pub configurations: u8,
+    /// The first configuration's bConfigurationValue (0: not read).
+    pub config: u8,
+    /// Its bmAttributes.
+    pub attributes: u8,
+    /// Its bMaxPower (2 mA units, 8 mA at SuperSpeed).
+    pub max_power: u8,
+    /// Its interfaces (alternate setting 0).
+    pub interfaces: Vec<InterfaceDescriptor>,
+    /// Manufacturer string, if the device has one.
+    pub manufacturer: Option<String>,
 }
 
 /// A Bulk-Only SCSI disk (LUN 0) ready for [`Xhci::read_blocks`].
@@ -638,6 +698,10 @@ pub struct Xhci<R: Regs, D: Dma, P: Platform> {
     broken: bool,
     /// The next [`DiskInfo::id`].
     next_disk: u32,
+    /// The last `devnum` given on the USB2 / USB3 bus.
+    devnums: [u8; 2],
+    /// Bumped whenever a device record is added, set up or removed.
+    generation: u64,
 }
 
 impl<R: Regs, D: Dma, P: Platform> core::fmt::Debug for Xhci<R, D, P> {
@@ -719,6 +783,8 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             running: false,
             broken: false,
             next_disk: 1,
+            devnums: [1, 1],
+            generation: 0,
         };
         match x.bring_up(u64::from(hcc1 >> 16) << 2, router) {
             Ok(()) => Ok(x),
@@ -1252,20 +1318,58 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             Err(e) => {
                 info.speed = port::speed(sc);
                 info.error = Some(e);
-                self.devices.push(Dev::new(info));
+                self.record(info);
                 return true;
             }
         };
         info.speed = port::speed(sc);
-        self.devices.push(Dev::new(info));
-        self.bring_up_device(self.devices.len() - 1);
+        let d = self.record(info);
+        self.bring_up_device(d);
         true
+    }
+
+    /// Add a device record (its `devnum` given here, as Linux numbers a
+    /// device before it addresses it); returns its index.
+    fn record(&mut self, mut info: DeviceInfo) -> usize {
+        info.devnum = self.next_devnum(info.port);
+        if info.devnum != 0 {
+            self.devnums[self.bus_of(info.port)] = info.devnum;
+        }
+        self.devices.push(Dev::new(info));
+        self.generation += 1;
+        self.devices.len() - 1
+    }
+
+    /// Which of the controller's two buses root port `p` is on (0 USB2,
+    /// 1 USB3), as Linux registers a USB2 and a USB3 root hub per xHCI.
+    fn bus_of(&self, p: u8) -> usize {
+        usize::from(self.info.protocol_of(p).is_some_and(|pr| pr.major >= 3))
+    }
+
+    /// The next free `devnum` on root port `p`'s bus (next-fit over
+    /// 2..=127, Linux's order; 0 when all are taken).
+    fn next_devnum(&self, p: u8) -> u8 {
+        let bus = self.bus_of(p);
+        let mut n = self.devnums[bus];
+        for _ in 2..=127u8 {
+            n = if n >= 127 { 2 } else { n + 1 };
+            if !self.devices.iter().any(|d| d.info.devnum == n && self.bus_of(d.info.port) == bus) {
+                return n;
+            }
+        }
+        0
     }
 
     /// Set up a freshly reset device record `d` (root port or hub port):
     /// on failure, or when nothing on it is used, its slot is released
     /// and the record stays for the listing.
     fn bring_up_device(&mut self, d: usize) {
+        self.set_up(d);
+        self.generation += 1;
+    }
+
+    /// [`Self::bring_up_device`]'s work.
+    fn set_up(&mut self, d: usize) {
         if let Err(e) = self.setup_device(d) {
             // A hub that failed after its scan began: what was attached
             // behind it goes first (nothing can be held yet).
@@ -1372,10 +1476,21 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             info.product = desc.product;
             info.class = desc.class;
             info.hub = desc.class == usb::CLASS_HUB;
+            info.listing = Listing {
+                described: true,
+                usb: desc.usb,
+                class: desc.class,
+                subclass: desc.subclass,
+                protocol: desc.protocol,
+                max_packet0: desc.max_packet0,
+                release: desc.release,
+                configurations: desc.configurations,
+                ..Default::default()
+            };
         }
-        if desc.product_string != 0 {
-            self.devices[d].info.name = self.string(d, desc.product_string);
-        }
+        let [manufacturer, product] = self.strings(d, [desc.manufacturer_string, desc.product_string]);
+        self.devices[d].info.name = product;
+        self.devices[d].info.listing.manufacturer = manufacturer;
         if desc.configurations == 0 {
             return Err(UsbError::BadDescriptor("no configuration"));
         }
@@ -1386,8 +1501,15 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         let total = u16::from_le_bytes([head[2], head[3]]).clamp(9, MAX_CONFIG);
         let raw = self.get_descriptor(d, usb::CONFIGURATION, 0, 0, total)?;
         let config = Configuration::parse(&raw).ok_or(UsbError::BadDescriptor("configuration descriptor"))?;
-        if self.devices[d].info.class == 0 {
-            self.devices[d].info.class = config.first_class;
+        {
+            let info = &mut self.devices[d].info;
+            if info.class == 0 {
+                info.class = config.first_class;
+            }
+            info.listing.config = config.value;
+            info.listing.attributes = config.attributes;
+            info.listing.max_power = config.max_power;
+            info.listing.interfaces = config.listed.clone();
         }
         if self.devices[d].info.hub {
             // A SuperSpeed hub is listed only: its USB2 half (on the
@@ -1507,12 +1629,21 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         Ok(())
     }
 
-    /// A string descriptor in the device's first language.
-    fn string(&mut self, d: usize, index: u8) -> Option<String> {
-        let langs = self.get_descriptor(d, usb::STRING, 0, 0, 4).ok()?;
+    /// String descriptors `indices` (0: none) in the device's first
+    /// language; the language list is read once, and only if one is named.
+    fn strings<const N: usize>(&mut self, d: usize, indices: [u8; N]) -> [Option<String>; N] {
+        let mut out = [const { None }; N];
+        if indices.iter().all(|&i| i == 0) {
+            return out;
+        }
+        let Ok(langs) = self.get_descriptor(d, usb::STRING, 0, 0, 4) else { return out };
         let lang = if langs.len() >= 4 { u16::from_le_bytes([langs[2], langs[3]]) } else { 0x0409 };
-        let s = self.get_descriptor(d, usb::STRING, index, lang, 255).ok()?;
-        string_ascii(&s, 40)
+        for (o, &index) in out.iter_mut().zip(&indices) {
+            if index != 0 {
+                *o = self.get_descriptor(d, usb::STRING, index, lang, 255).ok().and_then(|s| string_ascii(&s, 40));
+            }
+        }
+        out
     }
 
     /// Configure Endpoint for the boot interfaces, SET_CONFIGURATION,
@@ -2188,13 +2319,13 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
             Ok(st) => {
                 info.speed = hub::speed(st);
                 info.tt = child_tt(parent, p, info.speed);
-                self.devices.push(Dev::new(info));
-                self.bring_up_device(self.devices.len() - 1);
+                let d = self.record(info);
+                self.bring_up_device(d);
             }
             Err(UsbError::NoDevice) => return false,
             Err(e) => {
                 info.error = Some(e);
-                self.devices.push(Dev::new(info));
+                self.record(info);
             }
         }
         true
@@ -2373,6 +2504,7 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
         }
         self.release_slot(d);
         self.devices.remove(d);
+        self.generation += 1;
     }
 
     // ---- runtime ----
@@ -2517,6 +2649,12 @@ impl<R: Regs, D: Dma, P: Platform> Xhci<R, D, P> {
     /// before what is behind it).
     pub fn devices(&self) -> impl Iterator<Item = &DeviceInfo> {
         self.devices.iter().map(|d| &d.info)
+    }
+
+    /// Changes whenever a device record is added, set up or removed (the
+    /// kernel republishes its `/sys/bus/usb` snapshot then).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Index of the first device with a keyboard / mouse.

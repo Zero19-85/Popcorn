@@ -624,7 +624,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
     dropping its mutex, then wakes). `adapt.rs`'s `EVENTS` spinlock is a leaf (`with_linux`
     hands the personality's soft-start events over after `LINUX` drops). `usb.rs`'s `HID_QUEUE`,
-    `TAP`, `DISKS`, `LOGS` and `LOG_STATE` spinlocks are leaves (log reads and writes clone the
+    `TAP`, `DISKS`, `LOGS`, `LOG_STATE` and `SYSFS` spinlocks are leaves (`SYSFS`: the
+    `/sys/bus/usb` snapshot, rebuilt under `USB`, copied under `LINUX`; log reads and writes clone the
     `Arc<LogDisk>` out of `LOGS` and then take `USB` with no spinlock held; `usb-keeper` pushes with nothing held; `attest-keeper` drains `HID_QUEUE`
     under `ATTEST`).
   - Spinlocks (IRQ-safe, short): `LINUX` before the agent registry before `SCHED`;
@@ -973,7 +974,11 @@ crates/seraph-usb       safe USB stack (host-tested against sim.rs: a simulated 
                         Support handoff + SMIs off, halt/HCRST/CNR, scratchpads, DCBAA, command ring,
                         interrupter 0, Supported Protocol ports, USB2 port reset / USB3 warm reset, Enable
                         Slot / Address Device / Evaluate Context / Configure Endpoint, GET_DESCRIPTOR +
-                        strings, SET_CONFIGURATION, SET_PROTOCOL (boot; report for a mouse with a pointer
+                        strings (manufacturer + product; never the serial), `Listing` (the descriptor fields
+                        Linux's sysfs shows, interfaces of the first configuration), Linux's per-bus
+                        `devnum` (next-fit 2..=127), `generation` (moves on every record added, set up or
+                        removed), `Info::linux_port` (Linux's USB2 / USB3 root-hub port numbers),
+                        SET_CONFIGURATION, SET_PROTOCOL (boot; report for a mouse with a pointer
                         report), SET_IDLE, Normal TRBs IOC|ISP, halted
                         endpoint reset + Set TR Dequeue, hot plug, every wait bounded, a timed-out command
                         marks the controller broken; USB 2.0 hubs: Topo = root port + route string, TT
@@ -1024,7 +1029,7 @@ crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock
                         sleeping mutex: xHCI attach, usb-keeper thread, HID_QUEUE for attest's UsbHid source,
                         console echo / live key test; selftests usbtest.rs, hubtest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, setsid, family, suite, cputime, drm, game, enclave, intruder,
-                        desktop, hub, sysinfo, logs, data, unlock, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
+                        desktop, hub, sysinfo, usb, logs, data, unlock, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
                         render + logic threads: the foreground workload of the kv self-test), and on the
                         workspace's ophanim-attest (no `service`) + cherub-crypto by path for `lxtest
@@ -1144,7 +1149,9 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # epoll_pwait2, sendmmsg/recvmmsg, MemTotal over a hole below 4 GiB),
                                # fault signals (every vector, si_code, nesting,
                                # altstack, the kill paths), /sys inventory + /proc/cpuinfo (CPUID decoding,
-                               # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link), /dev/aetherion-net lanes, /dev/aetherion-bus +
+                               # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link,
+                               # /sys/bus/usb: root hubs, hubs, interfaces, hot plug, Linux formats; the
+                               # driver's listing, devnums and generation vs. the simulated xHCI), /dev/aetherion-net lanes, /dev/aetherion-bus +
                                # PR_AETHERION_CAPS + directory snapshots, reboot, ntsync, signals/SUD, lanes, gaming
                                # cores, KV tiers + BLAKE3 restore checks, kv.* intents, accelerator EDF,
                                # SHA3/SHA-256/ML-KEM/ML-DSA incl. OpenSSL interop, PCRs/log/quotes/HID batches,
@@ -1333,7 +1340,10 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # and `device_add`s it on the same hub port over QMP: slot and pages released, the
                                # mouse untouched, then re-enumerated with the same pages; `lxtest hub` reads the
                                # injected keys and motion through evdev and the same keys as a terminal line, then
-                               # Ctrl+C / Ctrl+D; rogue GET_DESCRIPTOR DMA through the keyboard behind the hub
+                               # Ctrl+C / Ctrl+D; `lxtest usb` reads /sys/bus/usb/devices with the keyboard out
+                               # (1-1.1 gone, hub 1-1 and mouse 1-1.2 kept) and after the replug (QEMU's ids,
+                               # classes, 12 Mb/s, 03/01/01 + 03/01/02, product strings; xHCI port 5 = 1-1);
+                               # rogue GET_DESCRIPTOR DMA through the keyboard behind the hub
                                # blocked + logged; 3 attach/detach runs, the third leaving every count as the
                                # second; QEMU's usb-hub is full speed only, so the TT paths are host-tested),
                                # desktop/desktop-amd (Linux image under VT-d/AMD-Vi, no VirtIO-GPU: /dev/dri/card0
@@ -1355,7 +1365,8 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # ^C on /dev/pts/1 ends a sleeping session leader and its child (one
                                # foreground group) with SIGINT, /dev/pts
                                # empty again; `nt-test shared` =
-                               # MAP_SHARED file + memfd coherence and write-back; 3 runs, zero leaks),
+                               # MAP_SHARED file + memfd coherence and write-back; `lxtest usb`: keyboard 1-1 and
+                               # mouse 1-2 at 480 Mb/s with QEMU's ids under root hubs usb1/usb2; 3 runs, zero leaks),
                                # reboot (lxtest reboot: EPERM without the power capability, then a real
                                # restart: volume committed, reset register; QEMU -no-reboot exits 0),
                                # usb (the USB image booted by OVMF from a qemu-xhci usb-storage stick under
@@ -1795,7 +1806,20 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   and `block/nvme0nM/size` (512-byte sectors; the controller holding the volume only), `class/drm`
   (`card0/dev`, `card0/device` -> the PCI node, the one link, absent for the GOP; `card0-Virtual-N/
   {modes,status}`), `class/net/ethN/{address,mtu,operstate,speed}` (link state read live: one
-  `NIC_INFO` job through the personality's mesh capability), `class/input/eventN/{dev,device/name}`.
+  `NIC_INFO` job through the personality's mesh capability), `class/input/eventN/{dev,device/name}`,
+  and `bus/usb/devices` (issue #25; **live**, not from the boot inventory: `Host::usb` copies the
+  kernel's `usb::SYSFS` snapshot, which `usb-keeper` rebuilds under `USB` whenever a driver's
+  `generation` moved, so hot plug adds and removes entries): one USB2 + one USB3 root hub per xHCI
+  (`usbB`, bus numbers in controller order, a root hub without ports skipped; 1d6b:0002/0003,
+  devnum 1, devpath 0, interface `B-0:1.0`), every described device at `B-P[.P...]` (Linux's
+  root-hub port numbering: `Info::linux_port`; hub ports dot-separated) with `idVendor`,
+  `idProduct`, `bcdDevice`, `bDevice{Class,SubClass,Protocol}`, `bMaxPacketSize0`,
+  `bNumConfigurations`, `bConfigurationValue`, `bNumInterfaces`, `bmAttributes`, `bMaxPower`,
+  `speed`, `busnum`, `devnum`, `devpath`, `version`, `maxchild` and `manufacturer` / `product` only
+  when the device has those strings, in Linux's formats; interfaces `B-P...:C.I` (also inside the
+  device's directory) with `bInterface{Number,Class,SubClass,Protocol}`, `bAlternateSetting`,
+  `bNumEndpoints`. Never a `serial` (not even read from the device). Entries are directories,
+  not links into a `devices/pci*` tree.
   Files are 0444 with size 4096 (a sysfs attribute), directories 0555; a write open is `EACCES`.
   The NVMe **serial** identifies the machine: only a process that may write the volume reads it
   (others `EACCES`; it is still listed). It is not complete Linux sysfs: no `uevent`, no

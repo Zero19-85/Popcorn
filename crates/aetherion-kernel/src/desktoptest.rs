@@ -13,7 +13,10 @@
 //! framebuffer must stay the client's picture, pixel for pixel, and giving
 //! it back must repaint the console. `nt-test grab` then grabs the keyboard
 //! as the terminal's foreground group: the injected keys (text, Ctrl+C,
-//! Ctrl+D) must reach it through evdev only.
+//! Ctrl+D) must reach it through evdev only. `lxtest usb` reads the
+//! keyboard and the mouse in `/sys/bus/usb/devices` (issue #25) at Linux's
+//! names: high speed on the USB2 root hub's ports 1 and 2 (qemu-xhci's
+//! ports 5 and 6), QEMU's ids, boot interfaces 03/01/01 and 03/01/02.
 //! Three runs; the third must leave every count as the second.
 
 #![cfg_attr(not(all(feature = "selftest-desktop", feature = "selftest-reboot")), allow(dead_code))]
@@ -210,6 +213,18 @@ fn one_run(run: u32) {
     screen(run);
     run_one(run, "/bin/nt-test", &["nt-test", "grab"]);
     run_one(run, "/bin/nt-test", &["nt-test", "shared"]);
+    run_one(
+        run,
+        "/bin/lxtest",
+        &[
+            "lxtest",
+            "usb",
+            "usb1=1d6b:0002:09:480:09/00/00:xHCI Host Controller",
+            "usb2=1d6b:0003:09:5000:09/00/00:xHCI Host Controller",
+            "1-1=0627:0001:00:480:03/01/01:QEMU USB Keyboard",
+            "1-2=0627:0001:00:480:03/01/02:QEMU USB Mouse",
+        ],
+    );
     let snap = linux::snapshot().expect("personality");
     assert_eq!(
         (snap.processes, snap.threads, snap.residue, snap.sockets, snap.shm, snap.net_lanes, snap.ptys, snap.epolls),
