@@ -156,6 +156,8 @@ pub mod op {
     pub const TIMES: u64 = 10;
     /// Symbolic link created.
     pub const SYMLINK: u64 = 11;
+    /// Hard link created (`link`).
+    pub const LINK: u64 = 12;
 }
 
 /// A mounted volume served under capabilities.
@@ -449,6 +451,24 @@ impl<D: BlockDevice> Volume<D> {
         self.authorize_at(reg, agent, vol, Rights::WRITE, Some((path, true)))?;
         let n = self.fs.symlink(path, target)?;
         self.modified(reg, agent, op::SYMLINK);
+        Ok(n)
+    }
+
+    /// Give the file or symbolic link at `from` a second name `to`
+    /// (WRITE on both, through the one capability: a directory scope holds
+    /// both or neither), see [`AetherionFs::link`].
+    pub fn link(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        vol: CapId,
+        from: &str,
+        to: &str,
+    ) -> Result<u64, ServiceError> {
+        self.authorize_at(reg, agent, vol, Rights::WRITE, Some((from, false)))?;
+        self.authorize_at(reg, agent, vol, Rights::WRITE, Some((to, true)))?;
+        let n = self.fs.link(from, to)?;
+        self.modified(reg, agent, op::LINK);
         Ok(n)
     }
 

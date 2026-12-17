@@ -334,7 +334,10 @@ impl<S: UserSpace> Linux<S> {
                 let FsVal::Stat(st) = self.fs(FsJob::Stat { agent, vol, path: path.into() })? else { return Err(EIO) };
                 let size = self.file_cache(st.obj).map_or(st.size, |c| self.shm_size(c));
                 let (dev, ino) = vol_ino(st.obj);
-                Ok(StatBuf::new(dev, ino, kind_of(st.kind), size).with_perm(st.mode).with_mtime(st.mtime))
+                Ok(StatBuf::new(dev, ino, kind_of(st.kind), size)
+                    .with_perm(st.mode)
+                    .with_mtime(st.mtime)
+                    .with_nlink(st.nlink))
             }
             Route::Proc(rest) => {
                 let node = procfs::lookup(self, host, pid, &rest)?;
@@ -973,6 +976,7 @@ impl<S: UserSpace> Linux<S> {
                 StatBuf::new(vol_ino(st.obj).0, vol_ino(st.obj).1, if dir { Kind::Dir } else { Kind::File }, size)
                     .with_perm(st.mode)
                     .with_mtime(st.mtime)
+                    .with_nlink(st.nlink)
             }
             Obj::Unix(s) => StatBuf::new(DEV_PROC + 7, *s, Kind::Sock, 0),
             Obj::Memfd(m) => StatBuf::new(DEV_PROC + 8, *m, Kind::File, self.shm_size(*m)),
@@ -1398,6 +1402,53 @@ impl<S: UserSpace> Linux<S> {
         let commit = (self.cfg.agent, self.own_vol(path).ok_or(EROFS)?);
         self.fs(FsJob::Symlink { agent, vol, path: path.into(), target: target.into(), commit })?;
         Ok(())
+    }
+
+    /// `link` / `linkat`: a second name `to` (canonical, its last component
+    /// not followed) for the file or symbolic link at canonical `from`, on
+    /// the volume with the process's authority (WRITE through one
+    /// capability: across the root and `/data`, or two directory scopes,
+    /// `EXDEV`), committed at once. A directory is `EPERM`, an existing
+    /// `to` `EEXIST`, `/proc`, `/sys` and `/dev` `EXDEV` (other file
+    /// systems, as Linux answers); bound socket names live in the
+    /// personality and are not linked (`EPERM`). `expect`: the object an
+    /// `AT_EMPTY_PATH` description names, which `from` must still name.
+    pub(crate) fn link_path(&mut self, pid: Id, from: &str, to: &str, expect: Option<u64>) -> Result<(), Errno> {
+        // A name in `/proc`, `/sys` or `/dev`, existing or not, is on
+        // another file system.
+        if vfs::route(from)? != Route::Volume || vfs::route(to).map_or(true, |r| r != Route::Volume) {
+            return Err(EXDEV);
+        }
+        if self.unix.names.contains_key(to.as_bytes()) {
+            return Err(EEXIST);
+        }
+        if self.unix.names.contains_key(from.as_bytes()) {
+            return Err(EPERM);
+        }
+        if self.on_data(from) != self.on_data(to) {
+            return Err(EXDEV);
+        }
+        let (agent, vol) = self.vol_cap(pid, Rights::WRITE, to, true)?;
+        if self.vol_cap(pid, Rights::WRITE, from, false)?.1 != vol {
+            return Err(EXDEV);
+        }
+        let commit = (self.cfg.agent, self.own_vol(to).ok_or(EROFS)?);
+        self.fs(FsJob::Link { agent, vol, from: from.into(), to: to.into(), expect, commit })?;
+        Ok(())
+    }
+
+    /// `linkat(fd, "", ..., AT_EMPTY_PATH)`: the path and object of the
+    /// volume file `fd` is open on (`AT_FDCWD`: the working directory). A
+    /// directory is `EPERM`, anything not on the volume `EXDEV`.
+    pub(crate) fn link_source_fd(&mut self, pid: Id, fd: i32) -> Result<(String, u64), Errno> {
+        if fd == AT_FDCWD {
+            return Err(EPERM);
+        }
+        match &self.file(pid, fd)?.obj {
+            Obj::Vol { dir: true, .. } => Err(EPERM),
+            Obj::Vol { path, obj, .. } => Ok((path.clone(), *obj)),
+            _ => Err(EXDEV),
+        }
     }
 
     /// `chmod` / `fchmodat` of a normalised path. Volume files and

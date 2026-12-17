@@ -63,7 +63,9 @@
 //!   `ENETUNREACH` (`inet.rs`, safe).
 //! * `nt-test links`: AetherionFS symbolic links (`ln -s`, `readlink`, an
 //!   install run and updated through its link, physical `..`, `ELOOP`,
-//!   musl's `libc.musl-x86_64.so.1` alias) (`links.rs`, safe).
+//!   musl's `libc.musl-x86_64.so.1` alias) and hard links (`link`,
+//!   `linkat`, `st_nlink`, a program run through a second name)
+//!   (`links.rs`, safe).
 //! * `nt-test wait`: `waitid` reaping spawned and forked children as a
 //!   shell does (`P_PID`, `P_PGID`, `P_ALL`, `WNOWAIT`, `WNOHANG`, the
 //!   `SIGCHLD` `siginfo_t`) (`wait.rs`, safe).

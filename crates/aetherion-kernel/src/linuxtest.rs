@@ -361,9 +361,11 @@ fn landlock() {
     kprintln!("selftest: landlock third run left every count as the second: zero leaks");
 }
 
-/// AetherionFS symbolic links from Ring 3: `nt-test links` three times (a
-/// versioned install run and moved through its link, physical `..`,
-/// `ELOOP`, musl's `libc.musl-x86_64.so.1` alias running `/bin/musl-dyn`).
+/// AetherionFS symbolic and hard links from Ring 3: `nt-test links` three
+/// times (a versioned install run and moved through its link, physical
+/// `..`, `ELOOP`, musl's `libc.musl-x86_64.so.1` alias running
+/// `/bin/musl-dyn`; `link` / `linkat` names counted by `st_nlink`, a
+/// program run through its second name).
 /// Run 3 must leave every count as run 2 did.
 fn links() {
     let mut second = None;

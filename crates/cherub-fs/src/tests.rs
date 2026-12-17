@@ -1271,3 +1271,170 @@ fn equal_plaintexts_differ_across_volumes() {
     assert_ne!(fa.device().block(ba), fb.device().block(bb));
     assert_ne!(fa.device().block(ba), blk);
 }
+
+// ----------------------------------------------------------------------
+// Hard links
+// ----------------------------------------------------------------------
+
+/// Every file or link's stored link count equals the entries naming it.
+fn assert_link_counts<D: BlockDevice>(fs: &mut AetherionFs<D>) {
+    let mut names = alloc::collections::BTreeMap::<u64, u32>::new();
+    let mut dirs = alloc::vec![String::from("/")];
+    while let Some(d) = dirs.pop() {
+        for e in fs.readdir(&d).unwrap() {
+            let p = if d == "/" { format!("/{}", e.name) } else { format!("{d}/{}", e.name) };
+            match e.kind {
+                ObjectKind::Dir => dirs.push(p),
+                _ => *names.entry(e.obj).or_insert(0) += 1,
+            }
+        }
+    }
+    for (obj, n) in names {
+        assert_eq!(fs.stat_obj(obj).unwrap().nlink, n, "object {obj}");
+    }
+}
+
+#[test]
+fn hard_links_share_one_object_and_upgrade_the_format() {
+    use crate::format::{FEATURE_HARDLINK, VERSION_FEATURES};
+    let mut fs = fresh(2048);
+    fs.mkdir("/a").unwrap();
+    fs.mkdir("/b").unwrap();
+    let f = fs.write_file("/a/f", &data(7, 70_000)).unwrap();
+    fs.commit().unwrap();
+    assert_eq!(fs.features(), 0);
+    assert_eq!(fs.stat("/a/f").unwrap().nlink, 1);
+    assert_eq!(fs.link("/a/f", "/b/g").unwrap(), f);
+    assert_eq!(fs.features(), FEATURE_HARDLINK);
+    let (sa, sb) = (fs.stat("/a/f").unwrap(), fs.stat("/b/g").unwrap());
+    assert_eq!((sa.obj, sa.nlink, sb.obj, sb.nlink), (f, 2, f, 2), "one object, two names");
+    assert_eq!(fs.readdir("/b").unwrap()[0].obj, f);
+    // A write through one name is seen through the other.
+    fs.write(f, 0, b"shared").unwrap();
+    assert_eq!(&fs.read_file("/b/g").unwrap()[..6], b"shared");
+    fs.link("/b/g", "/b/h").unwrap();
+    assert_eq!(fs.stat("/a/f").unwrap().nlink, 3);
+    assert_link_counts(&mut fs);
+    // Refusals.
+    assert_eq!(fs.link("/a", "/b/dir"), Err(FsError::IsDir));
+    assert_eq!(fs.link("/a/f", "/b/h"), Err(FsError::Exists));
+    assert_eq!(fs.link("/a/missing", "/b/x"), Err(FsError::NotFound));
+    assert_eq!(fs.link("/a/f", "/nowhere/x"), Err(FsError::NotFound));
+    assert_eq!(fs.link("/a/f", "/a/f/x"), Err(FsError::NotDir));
+    assert_eq!(FsError::TooManyLinks.errno(), -31);
+    assert_eq!(FsError::CrossLinked.errno(), -18);
+    // A symbolic link is linked itself, never its target.
+    fs.symlink("/a/sl", "f").unwrap();
+    let sl = fs.link("/a/sl", "/b/sl2").unwrap();
+    assert_eq!(fs.stat("/b/sl2").unwrap().kind, ObjectKind::Symlink);
+    assert_eq!((fs.readlink("/b/sl2").unwrap(), fs.stat_obj(sl).unwrap().nlink), (String::from("f"), 2));
+    // Durable: the next superblock is version 2 with the feature.
+    fs.commit().unwrap();
+    let mut fs = remount(fs);
+    assert_eq!(fs.superblock().features & FEATURE_HARDLINK, FEATURE_HARDLINK);
+    let raw = fs.device().clone();
+    let slot = fs.superblock().generation % 2;
+    assert_eq!(&raw.block(slot)[8..12], &VERSION_FEATURES.to_le_bytes(), "older readers refuse it");
+    assert_eq!(fs.stat("/b/h").unwrap().nlink, 3);
+    assert_link_counts(&mut fs);
+
+    // Removing names: the object stays until the last one goes.
+    fs.unlink("/a/f").unwrap();
+    assert_eq!((fs.stat("/b/g").unwrap().nlink, fs.stat("/b/h").unwrap().obj), (2, f));
+    assert_eq!(&fs.read_file("/b/h").unwrap()[..6], b"shared");
+    // Renaming one name onto another of the same object does nothing.
+    fs.rename("/b/g", "/b/h", false, false).unwrap();
+    assert_eq!((fs.stat("/b/g").unwrap().nlink, fs.stat("/b/h").unwrap().nlink), (2, 2));
+    // Renaming another file over a name drops only that name.
+    fs.write_file("/b/other", b"other").unwrap();
+    fs.rename("/b/other", "/b/g", false, false).unwrap();
+    assert_eq!(fs.read_file("/b/g").unwrap(), b"other");
+    let st = fs.stat("/b/h").unwrap();
+    assert_eq!((st.obj, st.nlink), (f, 1));
+    assert_link_counts(&mut fs);
+    fs.unlink("/b/h").unwrap();
+    assert_eq!(fs.stat_obj(f), Err(FsError::NotFound), "gone with its last name");
+    fs.unlink("/b/sl2").unwrap();
+    assert_eq!((fs.readlink("/a/sl").unwrap(), fs.stat_obj(sl).unwrap().nlink), (String::from("f"), 1));
+    fs.commit().unwrap();
+    // Its extents are collectable; the volume verifies.
+    let mut fs = remount(fs);
+    fs.gc().unwrap();
+    assert!(fs.scrub().unwrap().corrupt.is_empty());
+    assert_link_counts(&mut fs);
+}
+
+#[test]
+fn a_file_reaches_the_link_limit() {
+    let mut fs = fresh(8192);
+    fs.mkdir("/d").unwrap();
+    fs.write_file("/d/f", b"x").unwrap();
+    for i in 1..crate::format::MAX_LINKS {
+        fs.link("/d/f", &format!("/d/{i}")).unwrap();
+    }
+    assert_eq!(fs.stat("/d/f").unwrap().nlink, crate::format::MAX_LINKS);
+    assert_eq!(fs.link("/d/f", "/d/one-more"), Err(FsError::TooManyLinks));
+    fs.unlink("/d/1").unwrap();
+    fs.link("/d/f", "/d/one-more").unwrap();
+}
+
+#[test]
+fn a_subtree_restore_keeps_names_outside_and_never_changes_their_files() {
+    let mut fs = fresh(4096);
+    for d in ["/s", "/out"] {
+        fs.mkdir(d).unwrap();
+    }
+    let inside = fs.write_file("/s/a", b"inside").unwrap();
+    fs.link("/s/a", "/s/b").unwrap();
+    let shared = fs.write_file("/s/shared", b"shared v1").unwrap();
+    fs.link("/s/shared", "/out/shared").unwrap();
+    let later = fs.write_file("/s/later", b"later").unwrap();
+    let before = fs.tree_digest(None, "/s").unwrap();
+    fs.snapshot("ck").unwrap();
+
+    // Links within the subtree come back as links; a file shared with
+    // /out comes back too while it is unchanged.
+    fs.unlink("/s/b").unwrap();
+    fs.write_file("/s/a", b"changed").unwrap();
+    fs.unlink("/s/shared").unwrap();
+    // Linked out of the subtree after the snapshot, then its inside name
+    // removed: it stays in /out and comes back inside as well.
+    fs.link("/s/later", "/out/later").unwrap();
+    fs.unlink("/s/later").unwrap();
+    // Created since and linked out: its inside name goes, the file stays.
+    let fresh_obj = fs.write_file("/s/new", b"new").unwrap();
+    fs.link("/s/new", "/out/new").unwrap();
+    fs.commit().unwrap();
+    fs.restore_subtree("ck", "/s").unwrap();
+    assert_eq!(fs.tree_digest(None, "/s").unwrap(), before);
+    assert_eq!((fs.lookup("/s/a").unwrap(), fs.lookup("/s/b").unwrap()), (inside, inside));
+    assert_eq!((fs.read_file("/s/b").unwrap(), fs.stat("/s/a").unwrap().nlink), (b"inside".to_vec(), 2));
+    assert_eq!((fs.stat("/out/shared").unwrap().obj, fs.stat("/s/shared").unwrap().nlink), (shared, 2));
+    assert_eq!((fs.stat("/out/later").unwrap().obj, fs.stat("/s/later").unwrap().nlink), (later, 2));
+    assert_eq!(fs.lookup("/s/new"), Err(FsError::NotFound));
+    let st = fs.stat("/out/new").unwrap();
+    assert_eq!((st.obj, st.nlink, fs.read_file("/out/new").unwrap()), (fresh_obj, 1, b"new".to_vec()));
+    assert_link_counts(&mut fs);
+
+    // A shared file changed since (through its outside name): restoring
+    // would change /out/shared, so nothing is restored.
+    fs.snapshot("ck2").unwrap();
+    fs.write_file("/out/shared", b"shared v2").unwrap();
+    fs.write_file("/s/a", b"changed again").unwrap();
+    fs.commit().unwrap();
+    let live = tree_state(&mut fs);
+    assert_eq!(fs.restore_subtree("ck2", "/s"), Err(FsError::CrossLinked));
+    assert_eq!(tree_state(&mut fs), live, "nothing changed");
+    // Once the outside name is gone, the subtree restores alone.
+    fs.unlink("/out/shared").unwrap();
+    fs.commit().unwrap();
+    fs.restore_subtree("ck2", "/s").unwrap();
+    assert_eq!(fs.read_file("/s/shared").unwrap(), b"shared v1");
+    assert_eq!(fs.read_file("/s/a").unwrap(), b"inside");
+    assert_eq!(fs.lookup("/out/shared"), Err(FsError::NotFound), "outside stays as it is");
+    assert_eq!(fs.stat("/s/shared").unwrap().nlink, 1);
+    assert_link_counts(&mut fs);
+    let mut fs = remount(fs);
+    assert!(fs.scrub().unwrap().corrupt.is_empty());
+    assert_link_counts(&mut fs);
+}

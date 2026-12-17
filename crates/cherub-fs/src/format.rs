@@ -41,8 +41,14 @@ pub const FEATURE_ENCRYPTED: u64 = 4;
 /// Format version of an encrypted volume: readers without encryption
 /// refuse it.
 pub const VERSION_ENCRYPTED: u32 = 3;
+/// Feature: hard links: a file or symbolic link may have several names,
+/// counted by a [`kind::NLINK`] record. Set by the first object given a
+/// second name; never cleared.
+pub const FEATURE_HARDLINK: u64 = 8;
 /// Every feature this reader understands.
-pub const KNOWN_FEATURES: u64 = FEATURE_MTIME | FEATURE_SYMLINK | FEATURE_ENCRYPTED;
+pub const KNOWN_FEATURES: u64 = FEATURE_MTIME | FEATURE_SYMLINK | FEATURE_ENCRYPTED | FEATURE_HARDLINK;
+/// Most names one object may have (Linux's ext4 `EXT4_LINK_MAX`).
+pub const MAX_LINKS: u32 = 65_000;
 /// Longest symbolic-link target (Linux's `PATH_MAX - 1`).
 pub const MAX_LINK: usize = 4095;
 /// Bytes of a link target per [`kind::LINK`] record (offsets 0, 1, ...).
@@ -191,6 +197,10 @@ pub mod kind {
     pub const EXTENT: u8 = 4;
     /// Part of a symbolic link's target (offset = chunk index).
     pub const LINK: u8 = 5;
+    /// Number of names of a file or symbolic link that has more than one
+    /// ([`super::FEATURE_HARDLINK`]; offset 0, value `u32` >= 2). Absent:
+    /// one name. Directories never have one.
+    pub const NLINK: u8 = 6;
     /// A snapshot (snapshot tree only).
     pub const SNAPSHOT: u8 = 10;
 }
@@ -651,6 +661,20 @@ impl Inode {
         }
         Ok(inode)
     }
+}
+
+/// Encode a [`kind::NLINK`] record (`n` >= 2).
+pub fn encode_nlink(n: u32) -> Vec<u8> {
+    n.to_le_bytes().to_vec()
+}
+
+/// Parse a [`kind::NLINK`] record: exactly a `u32` in `2..=MAX_LINKS`.
+pub fn decode_nlink(b: &[u8]) -> Result<u32, FsError> {
+    let n = u32::from_le_bytes(b.try_into().map_err(|_| FsError::Corrupt { block: 0 })?);
+    if !(2..=MAX_LINKS).contains(&n) {
+        return Err(FsError::Corrupt { block: 0 });
+    }
+    Ok(n)
 }
 
 /// One directory entry.

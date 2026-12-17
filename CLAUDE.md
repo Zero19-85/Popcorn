@@ -789,8 +789,10 @@ crates/cherub-fs        safe AetherionFS: pure-Rust BLAKE3 (hash/keyed/derive_ke
                         A/B superblocks, O(1) snapshots + rollback, mark-and-sweep GC, content-bound MAC'd
                         xattrs; rename (noreplace / exchange, no directory into itself); symbolic links
                         (kind 3, target inline in `LINK` records, `FEATURE_SYMLINK`; `walk`: Linux's
-                        component-by-component resolution, mount points, `Loop` after 40); restore_subtree
-                        (rewind one directory from a snapshot) + tree_digest
+                        component-by-component resolution, mount points, `Loop` after 40); hard links
+                        (`link`: `NLINK` records, `FEATURE_HARDLINK`, a file goes with its last name);
+                        restore_subtree (rewind one directory from a snapshot; names outside it kept,
+                        `CrossLinked` rather than change a file an outside name shows) + tree_digest
                         (content digest of a directory, depth <= MAX_TREE_DEPTH); per-inode permission
                         bits (`set_mode`; `u16` with `MODE_SET` in what were the inode's zero padding
                         bytes, so old images read "unset"; not in the content digests); wall-clock
@@ -1058,7 +1060,7 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         client on a /dev/aetherion-net raw lane (src/net.rs, safe) + the policy ioctls,
                         `net ro`: the refusals, `provider`: the same stack as the /dev/aetherion-inet
                         provider carrying an `inet-remote` child's std TcpStream/UdpSocket to slirp and a
-                        reader child refused (src/net/provider.rs, safe), `links`: symbolic links
+                        reader child refused (src/net/provider.rs, safe), `links`: symbolic and hard links
                         (src/links.rs, safe), `wait`: `waitid` reaping spawned and forked children as a
                         shell does (src/wait.rs, safe), `locks`: record locks across processes as SQLite's WAL index takes them
                         (src/locks.rs, safe), `signals`: asynchronous signals (a forked pty session
@@ -1152,7 +1154,7 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
-                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), waitid (P_PID / P_PGID / P_ALL, the siginfo_t fields, WNOWAIT, WNOHANG, blocking, EINTR / SA_RESTART, refusals), record locks (SQLite's probe, split/merge, EAGAIN, F_SETLKW wake-up, EDEADLK, OFD, close/exit release), asynchronous signals (handlers on return, EINTR vs SA_RESTART, futex waits left, default actions, SIGCHLD, rt_sigsuspend/rt_sigtimedwait, tgkill, ^C + SIGWINCH, checkpoint queues), Landlock + directory scopes (access folding, layer intersection, EXDEV, links out of a scope, fork/execve inheritance, RESTRICT_DIRS, LIST/SCOPE_PATH; cherub-fs scope checks by object), memfd + MAP_SHARED write-back, evdev +
+                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), hard links (link counts, unlink / rename over a name, the format feature, the 65000 limit, subtree restores keeping outside names or refusing CrossLinked, linkat AT_SYMLINK_FOLLOW / AT_EMPTY_PATH, EXDEV across volumes and scopes), waitid (P_PID / P_PGID / P_ALL, the siginfo_t fields, WNOWAIT, WNOHANG, blocking, EINTR / SA_RESTART, refusals), record locks (SQLite's probe, split/merge, EAGAIN, F_SETLKW wake-up, EDEADLK, OFD, close/exit release), asynchronous signals (handlers on return, EINTR vs SA_RESTART, futex waits left, default actions, SIGCHLD, rt_sigsuspend/rt_sigtimedwait, tgkill, ^C + SIGWINCH, checkpoint queues), Landlock + directory scopes (access folding, layer intersection, EXDEV, links out of a scope, fork/execve inheritance, RESTRICT_DIRS, LIST/SCOPE_PATH; cherub-fs scope checks by object), memfd + MAP_SHARED write-back, evdev +
                                # tty + console key sequences (cursor-key mode, Alt), eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
@@ -1260,7 +1262,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # ENETUNREACH; no socket, port or epoll watch left; the third leaving every
                                # count as the second); `nt-test links` 3 runs (an install run and
                                # renamed through its link, physical `..`, ELOOP, musl's libc.musl alias
-                               # running /bin/musl-dyn; the third leaving every count as the second); `nt-test wait`
+                               # running /bin/musl-dyn, hard links: link + linkat (AT_SYMLINK_FOLLOW,
+                               # AT_EMPTY_PATH) st_nlink 5, a program run through its second name, EEXIST /
+                               # EPERM / EXDEV; the third leaving every count as the second); `nt-test wait`
                                # 3 runs (a spawned command collected by waitid P_PID after a WNOWAIT look,
                                # WNOHANG, a blocking wait, CLD_KILLED, P_PGID 0 + P_ALL over forked
                                # children, EINVAL / EBADF / ECHILD; the third leaving every count as the
@@ -1736,8 +1740,25 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `EOPNOTSUPP`. `execve` and `PT_INTERP` follow links inside the load job. `symlink(at)` needs WRITE on
   the volume (committed at once; `/proc` / `/sys` `EPERM`, `/dev` names `EEXIST`); `readlink(at)` of a
   non-link `EINVAL`. `lstat` reports `S_IFLNK | 0777` with the target's length, `getdents` `DT_LNK`.
-  Snapshots, subtree restores and `tree_digest` carry links as links. No hard links (`link` /
-  `linkat` stay `ENOSYS`; callers fall back to `rename`).
+  Snapshots, subtree restores and `tree_digest` carry links as links. Hard links: next bullet.
+- **Hard links** (PUI-compat; `cherub-fs` `link`, `files.rs` `link_path`): a file or symbolic link may
+  have several names, one object (contents, attributes, mode, mtime shared). AetherionFS counts them in
+  a `kind::NLINK` record (`u32` 2..=`MAX_LINKS` = 65000; absent = 1; never on a directory); the first
+  one sets `FEATURE_HARDLINK` (format version 2, refused by kernels that predate it). `unlink` and a
+  `rename` over a name drop one name; the object goes with its last. `rename` between two names of
+  one object does nothing (POSIX). `restore_subtree` (directory snapshots, checkpoint scopes,
+  soft-start rewinds) keeps names outside the directory and recomputes every count, and refuses
+  (`CrossLinked`, `EXDEV`) rather than change a file an outside name shows: files outside the scope
+  are never touched. `link` (86) / `linkat` (265): `AT_SYMLINK_FOLLOW` (else the link itself, as
+  Linux's `link`), `AT_EMPTY_PATH` (an open volume file by its description's path, which must still
+  name its object: else `ENOENT`; a directory `EPERM`, anything else `EXDEV`), other flags `EINVAL`,
+  an empty name `ENOENT`. One job (WRITE on the process's capability for both names, committed at
+  once): across the root and `/data` or two directory scopes `EXDEV`, outside every scope `EACCES`,
+  `/proc` `/sys` `/dev` `EXDEV`, a directory `EPERM`, an existing name `EEXIST`, a bound socket name
+  `EPERM`, `EMLINK` past the limit. `stat` / `fstat` report `st_nlink` (directories 1, as btrfs).
+  Removing a name of a mapped file whose object keeps another name fills nothing (`before_removal`).
+  A process restricted to a scope links only within it; a name an unrestricted process links into
+  a scope reaches the file through that scope (as on Linux, Landlock is path-based).
   - `MemTotal` / `sysinfo` `totalram` = the memory map's usable RAM
     (`MemoryStats::ram_total`), not the frame bitmap's span (holes included).
 - **File modes and ownership** (`files.rs` `chmod_path` / `chmod_fd`, AetherionFS `set_mode`): permission

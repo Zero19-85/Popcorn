@@ -73,6 +73,7 @@ pub mod nr {
     pub const MKDIR: u64 = 83;
     pub const RMDIR: u64 = 84;
     pub const CREAT: u64 = 85;
+    pub const LINK: u64 = 86;
     pub const UNLINK: u64 = 87;
     pub const SYMLINK: u64 = 88;
     pub const READLINK: u64 = 89;
@@ -128,6 +129,7 @@ pub mod nr {
     pub const NEWFSTATAT: u64 = 262;
     pub const UNLINKAT: u64 = 263;
     pub const RENAMEAT: u64 = 264;
+    pub const LINKAT: u64 = 265;
     pub const SYMLINKAT: u64 = 266;
     pub const READLINKAT: u64 = 267;
     pub const FACCESSAT: u64 = 269;
@@ -744,6 +746,34 @@ impl<S: UserSpace> Linux<S> {
                 let path = self.user_str(tid, p)?;
                 let path = self.path_at(pid, dirfd, &path, false)?;
                 self.symlink_path(pid, &target, &path)?;
+                v(0)
+            }
+            nr::LINK | nr::LINKAT => {
+                const AT_SYMLINK_FOLLOW: u64 = 0x400;
+                let (olddir, old, newdir, new, flags) = if n == nr::LINK {
+                    (AT_FDCWD, a[0], AT_FDCWD, a[1], 0)
+                } else {
+                    (a[0] as i32, a[1], a[2] as i32, a[3], a[4])
+                };
+                if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+                    return Err(EINVAL);
+                }
+                let (old, new) = (self.user_str(tid, old)?, self.user_str(tid, new)?);
+                // An empty name is ENOENT (only the source takes AT_EMPTY_PATH).
+                if new.is_empty() || old.is_empty() && flags & AT_EMPTY_PATH == 0 {
+                    return Err(ENOENT);
+                }
+                let to = self.path_at(pid, newdir, &new, false)?;
+                if old.is_empty() && flags & AT_EMPTY_PATH != 0 {
+                    // The open description `olddir` names (never followed).
+                    let (from, obj) = self.link_source_fd(pid, olddir)?;
+                    self.link_path(pid, &from, &to, Some(obj))?;
+                } else {
+                    // A link itself unless AT_SYMLINK_FOLLOW (Linux's `link`
+                    // never follows).
+                    let from = self.path_at(pid, olddir, &old, flags & AT_SYMLINK_FOLLOW != 0)?;
+                    self.link_path(pid, &from, &to, None)?;
+                }
                 v(0)
             }
             nr::READLINK | nr::READLINKAT => {

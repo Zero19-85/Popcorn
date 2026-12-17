@@ -1709,3 +1709,24 @@ pub fn waitid(idtype: u32, id: i32, options: u64) -> Result<WaitInfo, Errno> {
     let g = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().expect("4"));
     Ok(WaitInfo { signo: g(0), code: g(8), pid: g(16), uid: g(20) as u32, status: g(24) })
 }
+
+/// `link(from, to)` (system call 86).
+pub fn link(from: &std::ffi::CStr, to: &std::ffi::CStr) -> Result<(), Errno> {
+    ret(raw(86, [from.as_ptr() as u64, to.as_ptr() as u64, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// `linkat(olddir, from, newdir, to, flags)` (system call 265); a
+/// directory of `None` is `AT_FDCWD`.
+pub fn linkat(
+    olddir: Option<&impl AsRawFd>,
+    from: &std::ffi::CStr,
+    newdir: Option<&impl AsRawFd>,
+    to: &std::ffi::CStr,
+    flags: u64,
+) -> Result<(), Errno> {
+    ret(raw(265, [at_dir(olddir), from.as_ptr() as u64, at_dir(newdir), to.as_ptr() as u64, flags, 0])).map(|_| ())
+}
+
+fn at_dir(d: Option<&impl AsRawFd>) -> u64 {
+    d.map_or(-100i64 as u64, |f| f.as_raw_fd() as u32 as u64)
+}

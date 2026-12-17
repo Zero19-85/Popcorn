@@ -3883,3 +3883,6 @@ mod shfutex;
 
 #[path = "tests_wait.rs"]
 mod wait;
+
+#[path = "tests_hardlinks.rs"]
+mod hardlinks;

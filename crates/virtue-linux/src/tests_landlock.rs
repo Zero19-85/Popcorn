@@ -308,3 +308,24 @@ fn no_new_privs_is_sticky_inherited_and_precedes_landlock() {
     }
     w.assert_no_leaks();
 }
+
+#[test]
+fn hard_links_stay_inside_one_scope() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    for d in ["/tmp/ll", "/tmp/other"] {
+        assert_eq!(w.ll_mkdir(pid, d), 0);
+    }
+    assert_eq!(w.ll_create(pid, "/tmp/outside"), 0);
+    w.ll_restrict(pid, &[("/tmp/ll", ALL_FS), ("/tmp/other", ALL_FS), ("/bin", RO)]);
+    assert_eq!(w.ll_create(pid, "/tmp/ll/a"), 0);
+    assert_eq!(w.hl_link(pid, "/tmp/ll/a", "/tmp/ll/b"), 0, "within one scope");
+    assert_eq!(w.hl_stat(pid, "/tmp/ll/b", true).unwrap().1, 2);
+    assert_eq!(w.hl_link(pid, "/tmp/ll/a", "/tmp/other/a"), -EXDEV, "across scopes");
+    assert_eq!(w.hl_link(pid, "/tmp/outside", "/tmp/ll/in"), -EACCES, "a file from outside, into a scope");
+    assert_eq!(w.hl_link(pid, "/tmp/ll/a", "/tmp/out2"), -EACCES, "out of every scope");
+    assert_eq!(w.hl_link(pid, "/bin/prog", "/bin/prog2"), -EACCES, "a read-only scope");
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}

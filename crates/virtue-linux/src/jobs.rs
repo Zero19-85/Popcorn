@@ -90,6 +90,11 @@ pub(crate) enum FsJob {
     /// `symlink`: a link at `path` to `target` with the process's
     /// authority (WRITE), then a commit with the personality's.
     Symlink { agent: AgentId, vol: CapId, path: String, target: String, commit: (AgentId, CapId) },
+    /// `link` / `linkat`: a second name `to` for the file or symbolic link
+    /// at `from` (WRITE on `vol` for both), then a commit with the
+    /// personality's authority. `expect` (`AT_EMPTY_PATH`): the object an
+    /// open description names, which `from` must still name (`ENOENT`).
+    Link { agent: AgentId, vol: CapId, from: String, to: String, expect: Option<u64>, commit: (AgentId, CapId) },
     /// `fstat` of an open file capability.
     Fstat { agent: AgentId, cap: CapId },
     /// Read up to `len` bytes at `off`.
@@ -947,6 +952,7 @@ impl FsJob {
             | Self::Walk { agent, vol, .. }
             | Self::Readlink { agent, vol, .. }
             | Self::Symlink { agent, vol, .. }
+            | Self::Link { agent, vol, .. }
             | Self::Open { agent, vol, .. }
             | Self::Readdir { agent, vol, .. }
             | Self::Sync { agent, vol }
@@ -975,7 +981,7 @@ impl FsJob {
             | Self::Dir { path, .. }
             | Self::Snap { path, .. }
             | Self::Chmod { target: ChmodTarget::Path(path), .. } => alloc::vec![path],
-            Self::Rename { from, to, .. } => alloc::vec![from, to],
+            Self::Rename { from, to, .. } | Self::Link { from, to, .. } => alloc::vec![from, to],
             _ => Vec::new(),
         }
     }
@@ -984,9 +990,12 @@ impl FsJob {
 fn run_fs<H: Host>(host: &mut H, mut j: FsJob) -> Result<FsVal, Errno> {
     let missing = match &j {
         FsJob::Stat { .. } | FsJob::Open { .. } | FsJob::Walk { .. } | FsJob::Readlink { .. } => ENOENT,
-        FsJob::Dir { .. } | FsJob::Rename { .. } | FsJob::Chmod { .. } | FsJob::Snap { .. } | FsJob::Symlink { .. } => {
-            EROFS
-        }
+        FsJob::Dir { .. }
+        | FsJob::Rename { .. }
+        | FsJob::Link { .. }
+        | FsJob::Chmod { .. }
+        | FsJob::Snap { .. }
+        | FsJob::Symlink { .. } => EROFS,
         _ => EIO,
     };
     // The capability decides the volume; paths on the `/data` volume are
@@ -1012,7 +1021,7 @@ fn run_fs<H: Host>(host: &mut H, mut j: FsJob) -> Result<FsVal, Errno> {
             busy.retain(here);
             busy.iter_mut().for_each(|o| *o &= !DATA_OBJ);
         }
-        FsJob::Snap { obj, .. } => {
+        FsJob::Snap { obj, .. } | FsJob::Link { expect: Some(obj), .. } => {
             if !here(obj) {
                 return Err(EACCES);
             }
@@ -1067,6 +1076,19 @@ fn fs_op<D: cherub_fs::BlockDevice>(
         FsJob::Readlink { agent, vol, path } => v.readlink(r, agent, vol, &path).map(FsVal::Link).map_err(e),
         FsJob::Symlink { agent, vol, path, target, commit } => {
             v.symlink(r, agent, vol, &path, &target).map_err(e)?;
+            v.sync(r, commit.0, commit.1).map(|_| FsVal::Unit).map_err(e)
+        }
+        FsJob::Link { agent, vol, from, to, expect, commit } => {
+            if let Some(obj) = expect
+                && v.stat(r, agent, vol, &from).map_err(e)?.obj != obj
+            {
+                return Err(ENOENT);
+            }
+            v.link(r, agent, vol, &from, &to).map_err(|x| match x {
+                // Linux: a directory cannot be linked (EPERM, not EISDIR).
+                ServiceError::Fs(FsError::IsDir) => EPERM,
+                x => e(x),
+            })?;
             v.sync(r, commit.0, commit.1).map(|_| FsVal::Unit).map_err(e)
         }
         FsJob::Fstat { agent, cap } => v.fstat(r, agent, cap).map(FsVal::Stat).map_err(e),

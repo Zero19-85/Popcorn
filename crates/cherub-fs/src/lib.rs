@@ -113,6 +113,12 @@ pub enum FsError {
     LockParams,
     /// Not enough memory for the passphrase hash.
     NoMemory,
+    /// The object already has [`format::MAX_LINKS`] names (`EMLINK`).
+    TooManyLinks,
+    /// A subtree restore would change an object that also has a name
+    /// outside the subtree (a hard link leaving it): refused (`EXDEV`),
+    /// since files outside the restored directory are never touched.
+    CrossLinked,
 }
 
 impl FsError {
@@ -145,6 +151,8 @@ impl FsError {
             Self::WrongKey => -129,
             Self::LockParams => -22,
             Self::NoMemory => -12,
+            Self::TooManyLinks => -31,
+            Self::CrossLinked => -18,
         }
     }
 }

@@ -150,6 +150,9 @@ pub struct Stat {
     /// Wall-clock modification time, nanoseconds since the Unix epoch (0:
     /// never known: written without a clock, or before `FEATURE_MTIME`).
     pub mtime: u64,
+    /// Names of a file or symbolic link ([`link`](AetherionFs::link));
+    /// 1 for a directory.
+    pub nlink: u32,
 }
 
 /// A verified extended attribute.
@@ -688,7 +691,7 @@ impl<D: BlockDevice> AetherionFs<D> {
         self.resolve_in(self.fs_root, path).map(|(o, _)| o)
     }
 
-    fn stat_of(obj: u64, i: &Inode) -> Stat {
+    fn stat_of(obj: u64, i: &Inode, nlink: u32) -> Stat {
         let mode = (i.mode & format::MODE_SET != 0).then_some(i.mode & format::MODE_BITS);
         Stat {
             obj,
@@ -699,6 +702,7 @@ impl<D: BlockDevice> AetherionFs<D> {
             digest: i.digest,
             mode,
             mtime: i.mtime,
+            nlink,
         }
     }
 
@@ -715,7 +719,8 @@ impl<D: BlockDevice> AetherionFs<D> {
             self.change(|fs| fs.refresh_digest(obj))?;
         }
         let i = self.inode_in(self.fs_root, obj)?;
-        Ok(Self::stat_of(obj, &i))
+        let n = self.nlink_in(self.fs_root, obj)?;
+        Ok(Self::stat_of(obj, &i, n))
     }
 
     fn list_in(&mut self, root: Option<Child>, dir: u64) -> Result<Vec<DirEntry>, FsError> {
@@ -990,9 +995,64 @@ impl<D: BlockDevice> AetherionFs<D> {
         }
         self.change(|fs| {
             fs.remove_dirent(parent, name)?;
-            fs.remove_object(e.obj)?;
+            fs.drop_name(e.obj, e.kind)?;
             fs.touch(parent)
         })
+    }
+
+    /// Give the file or symbolic link at `from` a second name `to` (POSIX
+    /// `link`: `from` is not followed). Both share one object: contents,
+    /// attributes, mode and times. A directory is `IsDir`, an existing `to`
+    /// `Exists`, more than [`format::MAX_LINKS`] names `TooManyLinks`. The
+    /// first one sets [`format::FEATURE_HARDLINK`]. Returns the object.
+    pub fn link(&mut self, from: &str, to: &str) -> Result<u64, FsError> {
+        let (obj, ino) = self.resolve_in(self.fs_root, from)?;
+        if ino.kind == ObjectKind::Dir {
+            return Err(FsError::IsDir);
+        }
+        let (dirs, name) = split_parent(to)?;
+        let root = self.fs_root;
+        let parent = self.walk_dirs(root, &dirs)?;
+        if self.lookup_in(root, parent, name)?.is_some() {
+            return Err(FsError::Exists);
+        }
+        let n = self.nlink_in(root, obj)?;
+        if n >= format::MAX_LINKS {
+            return Err(FsError::TooManyLinks);
+        }
+        self.change(|fs| {
+            fs.put_dirent(parent, name, obj, ino.kind)?;
+            fs.set_nlink(obj, n + 1)?;
+            fs.touch(parent)?;
+            Ok(obj)
+        })
+    }
+
+    /// Names of object `obj` in `root`: its [`kind::NLINK`] record, else 1.
+    fn nlink_in(&mut self, root: Option<Child>, obj: u64) -> Result<u32, FsError> {
+        match self.tree_get(root, Key::new(obj, kind::NLINK, 0))? {
+            Some(v) => format::decode_nlink(&v),
+            None => Ok(1),
+        }
+    }
+
+    /// Record that `obj` has `n` names (inside a change): a record for 2
+    /// or more, none for 1.
+    fn set_nlink(&mut self, obj: u64, n: u32) -> Result<(), FsError> {
+        let key = Key::new(obj, kind::NLINK, 0);
+        if n >= 2 {
+            self.features |= format::FEATURE_HARDLINK;
+            self.tree_insert(TreeId::Fs, key, format::encode_nlink(n)).map(|_| ())
+        } else {
+            self.tree_remove(TreeId::Fs, key).map(|_| ())
+        }
+    }
+
+    /// One name of `obj` is gone (inside a change, its entry removed
+    /// already): the object goes with its last name.
+    fn drop_name(&mut self, obj: u64, kind_: ObjectKind) -> Result<(), FsError> {
+        let n = if kind_ == ObjectKind::Dir { 1 } else { self.nlink_in(self.fs_root, obj)? };
+        if n > 1 { self.set_nlink(obj, n - 1) } else { self.remove_object(obj) }
     }
 
     /// Drop the entry `name` of directory `parent` (inside a change).
@@ -1102,7 +1162,7 @@ impl<D: BlockDevice> AetherionFs<D> {
         self.change(|fs| {
             fs.remove_dirent(src_parent, src_name)?;
             if let Some(d) = &dst {
-                fs.remove_object(d.obj)?;
+                fs.drop_name(d.obj, d.kind)?;
             }
             fs.put_dirent(dst_parent, dst_name, src.obj, src.kind)?;
             fs.touch(src_parent)?;
@@ -1517,23 +1577,38 @@ impl<D: BlockDevice> AetherionFs<D> {
         self.list_in(root, obj)
     }
 
-    /// Objects of the subtree under directory `dir` in `root`, `dir` first.
-    fn subtree_in(&mut self, root: Option<Child>, dir: u64) -> Result<Vec<u64>, FsError> {
+    /// Objects of the subtree under directory `dir` in `root`, `dir` first,
+    /// each once, with how many of the subtree's entries name each file or
+    /// link (hard links: several). A directory named twice is `Corrupt`.
+    fn subtree_in(&mut self, root: Option<Child>, dir: u64) -> Result<(Vec<u64>, BTreeMap<u64, u32>), FsError> {
         let mut out = alloc::vec![dir];
+        let mut names = BTreeMap::new();
         let mut seen = BTreeSet::from([dir]);
         let mut stack = alloc::vec![dir];
         while let Some(d) = stack.pop() {
             for e in self.list_in(root, d)? {
-                if !seen.insert(e.obj) {
-                    return Err(FsError::Corrupt { block: 0 });
-                }
-                out.push(e.obj);
+                let first = seen.insert(e.obj);
                 if e.kind == ObjectKind::Dir {
+                    if !first {
+                        return Err(FsError::Corrupt { block: 0 });
+                    }
                     stack.push(e.obj);
+                } else {
+                    *names.entry(e.obj).or_insert(0) += 1;
+                }
+                if first {
+                    out.push(e.obj);
                 }
             }
         }
-        Ok(out)
+        Ok((out, names))
+    }
+
+    /// Every record of `obj` in `root` but its [`kind::NLINK`].
+    fn records_in(&mut self, root: Option<Child>, obj: u64) -> Result<Vec<(Key, Vec<u8>)>, FsError> {
+        let mut r = self.tree_range(root, Key::new(obj, 0, 0), Key::new(obj + 1, 0, 0))?;
+        r.retain(|(k, _)| k.kind != kind::NLINK);
+        Ok(r)
     }
 
     /// Make directory `path` and everything under it what snapshot
@@ -1543,7 +1618,11 @@ impl<D: BlockDevice> AetherionFs<D> {
     /// was not removed and recreated since): objects created under it since
     /// are removed with their data and attributes, objects it held then come
     /// back as they were (same numbers, contents, attributes and digests).
-    /// Returns the new generation.
+    /// Hard links: a file the subtree shares with names outside it keeps
+    /// those names (its link count is recomputed), and it may come back
+    /// only unchanged: if restoring it would change what an outside name
+    /// shows, nothing is restored (`CrossLinked`). Returns the new
+    /// generation.
     pub fn restore_subtree(&mut self, snapshot: &str, path: &str) -> Result<u64, FsError> {
         let snap = Child::from_ptr(self.find_snapshot(snapshot)?.root);
         let (dir, then) = self.resolve_in(snap, path)?;
@@ -1554,13 +1633,32 @@ impl<D: BlockDevice> AetherionFs<D> {
         if live != dir {
             return Err(FsError::NotFound);
         }
-        let old = self.subtree_in(self.fs_root, dir)?;
+        let root = self.fs_root;
+        let (old, old_names) = self.subtree_in(root, dir)?;
+        let (new, new_names) = self.subtree_in(snap, dir)?;
+        // Names each file or link keeps outside the subtree, live.
+        let mut outside = BTreeMap::new();
+        for &o in old_names.keys().chain(new_names.keys()) {
+            if outside.contains_key(&o) || self.tree_get(root, inode_key(o))?.is_none() {
+                continue;
+            }
+            let inside = old_names.get(&o).copied().unwrap_or(0);
+            let n = self.nlink_in(root, o)?.checked_sub(inside).ok_or(FsError::Corrupt { block: 0 })?;
+            outside.insert(o, n);
+        }
         let mut records = Vec::new();
-        for o in self.subtree_in(snap, dir)? {
-            records.extend(self.tree_range(snap, Key::new(o, 0, 0), Key::new(o + 1, 0, 0))?);
+        for &o in &new {
+            let r = self.records_in(snap, o)?;
+            if outside.get(&o).is_some_and(|&n| n > 0) && self.records_in(root, o)? != r {
+                return Err(FsError::CrossLinked);
+            }
+            records.extend(r);
         }
         self.change(|fs| {
-            for o in old {
+            for &o in &old {
+                if outside.get(&o).is_some_and(|&n| n > 0) {
+                    continue;
+                }
                 let keys: Vec<Key> = fs
                     .tree_range(fs.fs_root, Key::new(o, 0, 0), Key::new(o + 1, 0, 0))?
                     .into_iter()
@@ -1573,6 +1671,18 @@ impl<D: BlockDevice> AetherionFs<D> {
             }
             for (k, v) in records {
                 fs.tree_insert(TreeId::Fs, k, v)?;
+            }
+            // Link counts: names outside (live) plus names inside (restored).
+            for (&o, &out) in &outside {
+                let n = out + new_names.get(&o).copied().unwrap_or(0);
+                if n > 0 {
+                    fs.set_nlink(o, n)?;
+                }
+            }
+            for (&o, &inside) in &new_names {
+                if !outside.contains_key(&o) {
+                    fs.set_nlink(o, inside)?;
+                }
             }
             fs.dirty = true;
             Ok(())

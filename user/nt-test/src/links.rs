@@ -10,7 +10,13 @@
 //! * a dangling link stats as a link, a loop answers `ELOOP`, `O_NOFOLLOW`
 //!   on a link `ELOOP`, `readlink` of a file `EINVAL`;
 //! * `/lib/libc.musl-x86_64.so.1` is a link to musl's loader, and the
-//!   loader runs `/bin/musl-dyn` through it.
+//!   loader runs `/bin/musl-dyn` through it;
+//! * hard links: std's `hard_link` (`linkat`) and a raw `link` give a file
+//!   more names (one inode, `st_nlink` counted, written through one name
+//!   and read through another, kept until the last name goes),
+//!   `AT_SYMLINK_FOLLOW` links a link's target and its absence the link,
+//!   `AT_EMPTY_PATH` links an open file, a program runs through its second
+//!   name; `EEXIST`, `EPERM` for a directory, `EXDEV` from `/proc`.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -18,9 +24,14 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
 use std::process::Command;
 
 use crate::R;
+use crate::sys;
 
 const ELOOP: i32 = 40;
 const EINVAL: i32 = 22;
+const EPERM: i32 = 1;
+const EXDEV: i32 = 18;
+const AT_SYMLINK_FOLLOW: u64 = 0x400;
+const AT_EMPTY_PATH: u64 = 0x1000;
 const O_NOFOLLOW: i32 = 0o400000;
 const ROOT: &str = "/tmp/links";
 
@@ -33,10 +44,11 @@ pub fn run() -> R {
     install()?;
     walks()?;
     refusals()?;
+    hard()?;
     musl()?;
     fs::remove_dir_all(ROOT).map_err(fail("remove_dir_all"))?;
     println!(
-        "nt-test: links: ln -s + readlink, a versioned install run through its link and moved by rename, `..` after a link physical, dangling link lstat, ELOOP (loop, O_NOFOLLOW), readlink EINVAL, /lib/libc.musl-x86_64.so.1 -> ld-musl-x86_64.so.1 runs /bin/musl-dyn"
+        "nt-test: links: ln -s + readlink, a versioned install run through its link and moved by rename, `..` after a link physical, dangling link lstat, ELOOP (loop, O_NOFOLLOW), readlink EINVAL, /lib/libc.musl-x86_64.so.1 -> ld-musl-x86_64.so.1 runs /bin/musl-dyn; hard links: hard_link + link + linkat (AT_SYMLINK_FOLLOW, AT_EMPTY_PATH) one inode with st_nlink 5, kept until the last name, a program run through its second name, EEXIST, EPERM (directory), EXDEV (/proc)"
     );
     Ok(())
 }
@@ -125,6 +137,63 @@ fn refusals() -> R {
     fs::remove_file(format!("{ROOT}/cur")).map_err(fail("unlink link"))?;
     check!(fs::metadata(format!("{ROOT}/versions/2.0")).is_ok_and(|m| m.is_dir()), "target kept");
     Ok(())
+}
+
+fn hard() -> R {
+    let d = format!("{ROOT}/h");
+    fs::create_dir_all(&d).map_err(fail("mkdir h"))?;
+    let (a, b, c) = (format!("{d}/a"), format!("{d}/b"), format!("{d}/c"));
+    fs::write(&a, b"one file").map_err(fail("write a"))?;
+    fs::hard_link(&a, &b).map_err(fail("hard_link"))?;
+    sys::link(&cstr(&a), &cstr(&c)).map_err(fail("link(2)"))?;
+    let (ma, mc) = (fs::metadata(&a).map_err(fail("stat a"))?, fs::metadata(&c).map_err(fail("stat c"))?);
+    check!(ma.ino() == mc.ino() && ma.nlink() == 3, "one inode: {} {} nlink {}", ma.ino(), mc.ino(), ma.nlink());
+    fs::write(&c, b"ONE FILE").map_err(fail("write c"))?;
+    check!(fs::read(&b).map_err(fail("read b"))? == b"ONE FILE", "written through c, read through b");
+    // A link's target with AT_SYMLINK_FOLLOW, the link itself without.
+    symlink("b", format!("{d}/sl")).map_err(fail("symlink"))?;
+    sys::linkat(
+        None::<&fs::File>,
+        &cstr(&format!("{d}/sl")),
+        None::<&fs::File>,
+        &cstr(&format!("{d}/t")),
+        AT_SYMLINK_FOLLOW,
+    )
+    .map_err(fail("linkat follow"))?;
+    check!(fs::symlink_metadata(format!("{d}/t")).is_ok_and(|m| m.ino() == ma.ino()), "followed to the target");
+    sys::linkat(None::<&fs::File>, &cstr(&format!("{d}/sl")), None::<&fs::File>, &cstr(&format!("{d}/sl2")), 0)
+        .map_err(fail("linkat"))?;
+    let l = fs::symlink_metadata(format!("{d}/sl2")).map_err(fail("lstat sl2"))?;
+    check!(l.file_type().is_symlink() && l.nlink() == 2, "the link itself: {:?} {}", l.file_type(), l.nlink());
+    // AT_EMPTY_PATH: the file a descriptor is open on.
+    let f = fs::File::open(&b).map_err(fail("open b"))?;
+    sys::linkat(Some(&f), c"", None::<&fs::File>, &cstr(&format!("{d}/e")), AT_EMPTY_PATH)
+        .map_err(fail("linkat AT_EMPTY_PATH"))?;
+    let n = fs::metadata(format!("{d}/e")).map_err(fail("stat e"))?.nlink();
+    check!(n == 5, "five names: {n}");
+    // Names go one by one; the file stays until the last.
+    for name in [&a, &c, &format!("{d}/t")] {
+        fs::remove_file(name).map_err(fail("unlink a name"))?;
+    }
+    let m = f.metadata().map_err(fail("fstat"))?;
+    check!(m.nlink() == 2 && fs::read(&b).map_err(fail("read b"))? == b"ONE FILE", "two names left: {}", m.nlink());
+    // A program run through its second name: exe is that name.
+    let nt = format!("{d}/nt-hard");
+    fs::hard_link(format!("{ROOT}/versions/2.0/nt"), &nt).map_err(fail("hard_link program"))?;
+    let st = Command::new(&nt).args(["links-child", nt.as_str()]).status().map_err(fail("spawn hard link"))?;
+    check!(st.success(), "run through a hard link: {st:?}");
+    // Refusals.
+    let e = fs::hard_link(&b, format!("{d}/e")).err().map(|e| e.kind());
+    check!(e == Some(ErrorKind::AlreadyExists), "EEXIST: {e:?}");
+    let e = fs::hard_link(&d, format!("{ROOT}/h2")).err().and_then(|e| e.raw_os_error());
+    check!(e == Some(EPERM), "a directory: {e:?}");
+    let e = fs::hard_link("/proc/self/status", format!("{d}/st")).err().and_then(|e| e.raw_os_error());
+    check!(e == Some(EXDEV), "/proc: {e:?}");
+    Ok(())
+}
+
+fn cstr(s: &str) -> std::ffi::CString {
+    std::ffi::CString::new(s).expect("no NUL")
 }
 
 fn musl() -> R {

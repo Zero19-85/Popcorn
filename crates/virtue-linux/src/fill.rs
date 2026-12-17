@@ -164,7 +164,8 @@ impl<S: UserSpace> Linux<S> {
             Err(EDEFER) => return Err(EDEFER),
             _ => return Ok(None),
         };
-        if st.kind != ObjectKind::File {
+        // Another name keeps the file (a hard link): nothing leaves.
+        if st.kind != ObjectKind::File || st.nlink > 1 {
             return Ok(None);
         }
         Ok(self.fill_object(st.obj)?.then_some(st.obj))

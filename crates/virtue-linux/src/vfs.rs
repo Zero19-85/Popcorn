@@ -296,12 +296,20 @@ pub struct StatBuf {
     /// Modification time, nanoseconds since the Unix epoch (also reported
     /// as the access and change times).
     pub mtime: u64,
+    /// Names (hard links); 1 for everything but a linked volume file.
+    pub nlink: u32,
 }
 
 impl StatBuf {
     /// A stat for `kind`.
     pub fn new(dev: u64, ino: u64, kind: Kind, size: u64) -> Self {
-        Self { dev, ino, mode: kind.mode(), rdev: 0, size, mtime: 0 }
+        Self { dev, ino, mode: kind.mode(), rdev: 0, size, mtime: 0, nlink: 1 }
+    }
+
+    /// The same with `n` names (AetherionFS hard links).
+    pub fn with_nlink(mut self, n: u32) -> Self {
+        self.nlink = n.max(1);
+        self
     }
 
     /// The same with stored permission bits `perm` (AetherionFS keeps them per
@@ -327,7 +335,7 @@ impl StatBuf {
         let put = |b: &mut [u8; 144], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
         put(&mut b, 0, self.dev);
         put(&mut b, 8, self.ino);
-        put(&mut b, 16, 1); // nlink
+        put(&mut b, 16, u64::from(self.nlink));
         b[24..28].copy_from_slice(&self.mode.to_le_bytes());
         put(&mut b, 40, self.rdev);
         put(&mut b, 48, self.size);

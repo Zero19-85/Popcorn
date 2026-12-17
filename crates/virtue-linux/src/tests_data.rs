@@ -113,6 +113,15 @@ fn data_is_a_volume_of_its_own_behind_one_mount_point() {
     assert_eq!(w.dt_rename(pid, "/data/keep", "/tmp/keep"), -EXDEV);
     assert_eq!(w.dt_rename(pid, "/data/sub/new", "/data/new"), 0);
     assert_eq!(w.slurp(pid, "/data/new"), b"fresh");
+    // Hard links: within `/data`, never across the mount point.
+    assert_eq!(w.hl_link(pid, "/etc/motd", "/data/motd-link"), -EXDEV);
+    assert_eq!(w.hl_link(pid, "/data/keep", "/tmp/keep"), -EXDEV);
+    assert_eq!(w.hl_link(pid, "/data/new", "/data/sub/new2"), 0);
+    let (ino, nlink, _) = w.hl_stat(pid, "/data/sub/new2", true).unwrap();
+    assert_eq!((ino, nlink), (w.dt_stat(pid, "/data/new").unwrap().1, 2));
+    assert!(w.h.data.as_mut().unwrap().fs().stat("/sub/new2").is_ok_and(|s| s.nlink == 2));
+    let p = w.cstr(pid, "/data/sub/new2");
+    assert_eq!(w.call(pid, nr::UNLINK, &[p]), 0);
     // `ls /` shows the mount point; `ls /data` the volume, by `stat`'s numbers.
     assert_eq!(w.ls(pid, "/").iter().filter(|n| *n == "data").count(), 1);
     let mut names = w.ls(pid, "/data");
