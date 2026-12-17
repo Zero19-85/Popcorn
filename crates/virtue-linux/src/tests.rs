@@ -3874,3 +3874,6 @@ mod keymap;
 
 #[path = "tests_data.rs"]
 mod data;
+
+#[path = "tests_shfutex.rs"]
+mod shfutex;

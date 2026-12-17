@@ -462,6 +462,9 @@ pub struct Stats {
     pub checkpoint_forks: u64,
     /// `mremap` calls that moved a mapping (its pages carried, not copied).
     pub mremap_moves: u64,
+    /// Futex waits queued on shared memory (keyed by the memory, not the
+    /// address space: other processes mapping it wake them).
+    pub shared_futex_waits: u64,
     /// Calls answered with ENOSYS, by number.
     pub unknown: BTreeMap<u64, u64>,
     /// Calls by number.
@@ -1500,6 +1503,11 @@ impl<S: UserSpace> Linux<S> {
         self.locks.residue()
     }
 
+    /// Futex wait queues (private and shared): 0 once every process is gone.
+    pub fn futex_residue(&self) -> usize {
+        self.futexes.queues()
+    }
+
     /// Ask every thread of `pid` but `except` to exit.
     pub(crate) fn kill_threads(&mut self, pid: Id, except: Option<Id>) {
         let tids: Vec<Id> = self.procs.get(&pid).map(|p| p.threads.iter().copied().collect()).unwrap_or_default();
@@ -1555,7 +1563,9 @@ impl<S: UserSpace> Linux<S> {
                 match slot.mm.as_mut() {
                     Some(m) => {
                         if m.write_u32(t.clear_tid, 0).is_ok() {
-                            self.futex_wake(mm, t.clear_tid, 1, u32::MAX);
+                            // Linux wakes it as a shared futex.
+                            let key = crate::futex::key(m, mm, t.clear_tid, false);
+                            self.futex_wake(key, 1, u32::MAX);
                         }
                     }
                     None => slot.clears.push(t.clear_tid),
@@ -1776,8 +1786,8 @@ impl<S: UserSpace> Linux<S> {
 
     /// Wake up to `n` waiters on futex `(mm, addr)` whose bitset meets
     /// `mask`; returns how many.
-    pub(crate) fn futex_wake(&mut self, mm: u64, addr: u64, n: u64, mask: u32) -> u64 {
-        let woken = self.futexes.wake((mm, addr), n, mask);
+    pub(crate) fn futex_wake(&mut self, key: crate::futex::Key, n: u64, mask: u32) -> u64 {
+        let woken = self.futexes.wake(key, n, mask);
         for &t in &woken {
             if let Some(th) = self.threads.get_mut(&t) {
                 th.futex_woken = true;

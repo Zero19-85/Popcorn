@@ -5,7 +5,8 @@
 //! an address of our choosing (outside / inside the Syscall User Dispatch
 //! exclusion range), an `rt_sigreturn` restorer, a SIGSYS handler that edits
 //! the interrupted context, GS-relative loads and shared ring mappings (and,
-//! for the `shared` test, `MAP_SHARED` mappings of files and memfds), and
+//! for the `shared` test, `MAP_SHARED` mappings of files and memfds; for
+//! `shfutex`, futexes in such mappings and in anonymous shared memory), and
 //! for the `faults` test, loads, stores, `ud2` and `int3` that fault on
 //! purpose with a SIGSEGV/SIGBUS/SIGILL/SIGTRAP/SIGFPE handler that moves
 //! the interrupted RIP past them.
@@ -47,6 +48,7 @@ mod nr {
     pub const MEMFD_CREATE: u64 = 319;
     pub const FORK: u64 = 57;
     pub const WAIT4: u64 = 61;
+    pub const FUTEX: u64 = 202;
 }
 
 /// One raw system call. Private: every caller in this module passes only
@@ -255,6 +257,41 @@ impl Mapping {
         }
         let va = ret(raw(nr::MMAP, [0, len as u64, prot, MAP_SHARED, fd.as_raw_fd() as u64, off]))?;
         Ok(Self { ptr: va as *mut AtomicU64, len })
+    }
+
+    /// `mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS)`:
+    /// zeroed memory a `fork` child shares.
+    pub fn anonymous(len: usize) -> Result<Self, Errno> {
+        const MAP_ANONYMOUS: u64 = 0x20;
+        if len == 0 || len % 4096 != 0 {
+            return Err(EINVAL);
+        }
+        let va = ret(raw(nr::MMAP, [0, len as u64, PROT_RW, MAP_SHARED | MAP_ANONYMOUS, u64::MAX, 0]))?;
+        Ok(Self { ptr: va as *mut AtomicU64, len })
+    }
+
+    /// The address of the mapping (another process may map the same
+    /// memory elsewhere).
+    pub fn addr(&self) -> u64 {
+        self.ptr as u64
+    }
+
+    /// `FUTEX_WAIT` (`FUTEX_PRIVATE_FLAG` if `private`) on the low 32 bits
+    /// of word `i` while they equal `val`, for at most `timeout_ns`:
+    /// `Ok` when woken, `ETIMEDOUT`, `EAGAIN` (another value), `EINTR`.
+    pub fn futex_wait(&self, i: usize, val: u32, private: bool, timeout_ns: u64) -> Result<(), Errno> {
+        let word = self.words().get(i).ok_or(EINVAL)?;
+        let ts = [timeout_ns / 1_000_000_000, timeout_ns % 1_000_000_000];
+        let op = if private { 128 } else { 0 };
+        ret(raw(nr::FUTEX, [word.as_ptr() as u64, op, u64::from(val), ts.as_ptr() as u64, 0, 0])).map(|_| ())
+    }
+
+    /// `FUTEX_WAKE` (`FUTEX_PRIVATE_FLAG` if `private`) of up to `n`
+    /// waiters on word `i`: how many were woken.
+    pub fn futex_wake(&self, i: usize, n: u32, private: bool) -> Result<u64, Errno> {
+        let word = self.words().get(i).ok_or(EINVAL)?;
+        let op = if private { 128 | 1 } else { 1 };
+        ret(raw(nr::FUTEX, [word.as_ptr() as u64, op, u64::from(n), 0, 0, 0]))
     }
 
     /// The memory as words.

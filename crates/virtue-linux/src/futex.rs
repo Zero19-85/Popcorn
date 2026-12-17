@@ -1,7 +1,14 @@
 //! Futex wait queues.
 //!
-//! One FIFO queue of `(thread, bitset)` waiters per key; a key is
-//! `(address space, address)`.
+//! One FIFO queue of `(thread, bitset)` waiters per key ([`key`]). A
+//! private futex (`FUTEX_PRIVATE_FLAG`), and any futex in private memory, is
+//! keyed by `(address space, address)`. A shared futex in shared memory (a
+//! `MAP_SHARED` mapping of a memfd, a file cache or anonymous shared memory,
+//! a DRM buffer) is keyed by the memory itself, `(SHARED | memory id, offset
+//! in it)`, as Linux keys it by the page: every process mapping that memory,
+//! at whatever address, meets on the same queue. Memory ids are never reused
+//! (the frame's `SharedMemory` counter), and address-space ids never have
+//! the [`SHARED`] bit, so the two kinds of key never meet.
 //!
 //! **No residue once nobody waits.** `BTreeMap` keeps its root node
 //! allocated after its last entry is removed, so a table that once held a
@@ -19,9 +26,28 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use crate::linux::Id;
+use crate::mm::{Mm, UserSpace};
 
 /// A futex queue's key.
 pub(crate) type Key = (u64, u64);
+
+/// The first half of a key naming shared memory, not an address space.
+pub(crate) const SHARED: u64 = 1 << 63;
+
+/// The key of the futex word at `addr` of address space `space` (`mm`):
+/// the shared memory's when the word lies in one and the futex is not
+/// private, else the address space's.
+pub(crate) fn key<S: UserSpace>(mm: &Mm<S>, space: u64, addr: u64, private: bool) -> Key {
+    match mm.shared_word(addr) {
+        Some((memory, off)) if !private => (SHARED | memory, off),
+        _ => (space, addr),
+    }
+}
+
+/// Whether `key` names shared memory.
+pub(crate) fn is_shared(key: Key) -> bool {
+    key.0 & SHARED != 0
+}
 
 /// Every futex wait queue.
 #[derive(Debug, Default)]
@@ -34,6 +60,11 @@ impl FutexTable {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.queues.is_empty()
+    }
+
+    /// Queues (keys with a waiter).
+    pub(crate) fn queues(&self) -> usize {
+        self.queues.len()
     }
 
     /// Waiters queued on `key`, in order.

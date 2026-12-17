@@ -476,6 +476,40 @@ fn mremap() {
     kprintln!("selftest: mremap third run left every count as the second: zero leaks");
 }
 
+/// Shared futexes from Ring 3: `nt-test shfutex` three times. A forked
+/// child sleeps on a word of `MAP_SHARED | MAP_ANONYMOUS` memory that never
+/// changes and only the parent's wake ends it, then the other way round; a
+/// memfd the child maps again at another address is woken through the
+/// parent's view; private waits in shared memory are reached by no wake
+/// from the other process. Each run queues at least three shared waits and
+/// leaves no queue; run 3 must leave every count as run 2 did.
+fn shared_futexes() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let before = linux::snapshot().expect("personality").stats.shared_futex_waits;
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "shfutex"], ENV, Rights::READ)
+            .expect("selftest: spawn nt-test shfutex");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test shfutex run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: shfutex residue");
+        assert_eq!((snap.futexes, snap.shm), (0, (0, 0)), "selftest: shfutex left a futex queue or shared memory");
+        let waits = snap.stats.shared_futex_waits - before;
+        assert!(waits >= 3, "selftest: shfutex run {run}: only {waits} shared futex waits");
+        kprintln!(
+            "selftest: shfutex run {run}: nt-test shfutex exit 0, {waits} waits on shared memory woken across processes"
+        );
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: shfutex resources leaked between runs");
+    kprintln!("selftest: shfutex third run left every count as the second: zero leaks");
+}
+
 /// A real musl dynamic program: `/bin/musl-dyn` (a std program linked
 /// against musl's `libc.so`) three times. The kernel maps it and its
 /// `PT_INTERP`, the real ld-musl (`/lib/ld-musl-x86_64.so.1`), which
@@ -614,6 +648,7 @@ pub fn run() {
     locks();
     signals();
     mremap();
+    shared_futexes();
     musl_dynamic();
     big();
     kprintln!("selftest: linux OK");

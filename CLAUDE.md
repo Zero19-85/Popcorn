@@ -815,9 +815,11 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         brk/mmap/munmap/mprotect/mremap, PROT_NONE parking, fork copy, exact
                         page accounting), processes = agents holding an attenuated volume cap, threads,
                         fds/pipes/epoll/poll, futexes (incl. FUTEX_WAKE_OP over the frame's user-atomic
-                        RMW; futex.rs = the wait queues, replaced by a fresh map whenever the last
-                        queue goes: a BTreeMap keeps its root node, so a first contention would stay
-                        a heap block), clone/fork/vfork/execve/wait4, /proc /sys /dev,
+                        RMW; futex.rs = the wait queues, keyed by (address space, address) or, for a
+                        shared futex in shared memory, by (memory id, offset): processes meet there;
+                        replaced by a fresh map whenever the last queue goes: a BTreeMap keeps its
+                        root node, so a first contention would stay a heap block), clone/fork/vfork/
+                        execve/wait4, /proc /sys /dev,
                         CPU time from Host::{thread_time, cpu_times, load} (getrusage self/children/
                         thread, times, CLOCK_{PROCESS,THREAD}_CPUTIME_ID, /proc/stat cpu = sum of cpuN
                         with irq/softirq/steal 0, /proc/<pid>/stat 14-17, /proc/loadavg; a reaped
@@ -1076,7 +1078,10 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         `localhost` from /etc/hosts, ENETUNREACH without a provider; src/inet.rs, safe),
                         `mremap`: in place, MREMAP_MAYMOVE carrying the pages, MREMAP_FIXED onto a
                         mapping, refusals, musl's realloc of a growing Vec (src/remap.rs, safe;
-                        `sys::AnonMap` owns every range a call may change); the `big`
+                        `sys::AnonMap` owns every range a call may change), `shfutex`: futexes across
+                        `fork` in MAP_SHARED|MAP_ANONYMOUS memory and in a memfd mapped at two
+                        addresses, woken both ways, private ones never crossing (src/shfutex.rs, safe;
+                        `sys::Mapping` waits and wakes); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1154,7 +1159,9 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # epoll_pwait2, sendmmsg/recvmmsg, MemTotal over a hole below 4 GiB),
                                # mremap (in place, MREMAP_MAYMOVE / FIXED carrying mapped, parked, clean
                                # and unfilled pages, merged areas, refusals, SIGBUS for a page that
-                               # cannot be mapped again),
+                               # cannot be mapped again), shared futexes (processes meeting through a
+                               # memfd at two addresses and MAP_SHARED|MAP_ANONYMOUS, private ones never
+                               # crossing, CMP_REQUEUE between shared words, a shared CLONE_CHILD_CLEARTID),
                                # fault signals (every vector, si_code, nesting,
                                # altstack, the kill paths), /sys inventory + /proc/cpuinfo (CPUID decoding,
                                # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link,
@@ -1264,7 +1271,12 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # count as the second); `nt-test mremap` 3 runs (in place, ENOMEM without
                                # MAYMOVE, a move carrying the pages, FIXED onto a mapping, refusals, musl
                                # realloc of a Vec to 16 MiB: >= 2 mappings moved per run; the third leaving
-                               # every count as the second); `/bin/musl-dyn`
+                               # every count as the second); `nt-test shfutex` 3 runs (a forked child
+                               # woken only by the parent's FUTEX_WAKE on MAP_SHARED|MAP_ANONYMOUS memory,
+                               # the parent by the child's, a memfd view at another address woken through
+                               # the parent's, private waits reached by no wake of the other process: >= 3
+                               # shared waits per run, no futex queue or shared memory left; the third
+                               # leaving every count as the second); `/bin/musl-dyn`
                                # 3 runs through the real ld-musl (load addresses, TLS in 9 threads,
                                # catch_unwind, files, a dynamic child, ld-musl as the program mapping it
                                # itself; the third leaving every count as the second); `ntbig big`
@@ -1855,7 +1867,20 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   when the last descriptor and mapping are gone (`shm_sweep`, armed by `shm_note` from file
   close, munmap and address-space teardown). Writable `MAP_SHARED` on an `O_RDONLY` descriptor
   -> `EACCES`. `truncate(path)` of a cached file bypasses the cache (not coherent).
-  `Linux::shm_residue()` must be `(0, 0)` once every process is gone.
+  `MAP_SHARED | MAP_ANONYMOUS` (v4.2.1) is an object of its own with no descriptor (`shm_anon`, at most
+  64 MiB, never executable, `MAP_FIXED` / `MAP_FIXED_NOREPLACE` honoured): `fork` children map the
+  same pages, and it dies with its last mapping. Like every shared mapping it keeps the permissions it
+  was mapped with (`mprotect` to others `EINVAL`, `mremap` `EINVAL`); a `PROT_NONE` one stays a
+  private reservation. `Linux::shm_residue()` must be `(0, 0)` once every process is gone.
+- **Shared futexes** (`linux-abi/futex.rs`, v4.2.1): a futex without `FUTEX_PRIVATE_FLAG` whose word
+  lies in shared memory (a memfd, a file cache, anonymous shared memory, a DRM buffer: `Mm::shared_word`)
+  is queued by `(futex::SHARED | memory id, offset in it)`, as Linux keys it by the page, so every
+  process mapping that memory, at any address, meets on one queue (memory ids are the frame's
+  never-reused `SharedMemory` counter; address-space ids never carry the `SHARED` bit). Private futexes
+  and words in private memory keep `(address space, address)`. `WAIT`/`WAKE`(`_BITSET`), both words of
+  `REQUEUE`/`CMP_REQUEUE` and `WAKE_OP`, and the `CLONE_CHILD_CLEARTID` wake (shared, as Linux's) key
+  this way. `Stats::shared_futex_waits` counts shared waits; `Linux::futex_residue()` (the kernel
+  snapshot's `futexes`) must be 0 once every process is gone.
 - **Input** (`linux-abi/input.rs`): `/dev/input/event0` (keyboard) and `event1` (mouse), char
   13:64/65, gated by `Object::Input` READ at open: 24-byte `input_event` reads (per-description
   queues of 1024), epoll, `EVIOCGVERSION/ID/NAME/PHYS/UNIQ/PROP/BIT/KEY/LED/GRAB/SCLOCKID` (event0's keys: 1..=248 and

@@ -572,6 +572,11 @@ impl<S: UserSpace> Mm<S> {
         self.mapped.get(&page).copied()
     }
 
+    /// Whether anything is mapped in `[start, end)`.
+    pub fn occupied(&self, start: u64, end: u64) -> bool {
+        self.overlaps(start, end)
+    }
+
     fn overlaps(&self, start: u64, end: u64) -> bool {
         self.vmas.range(..end).next_back().is_some_and(|(_, v)| v.end > start)
     }
@@ -1517,6 +1522,13 @@ impl<S: UserSpace> Mm<S> {
             let end = cva + seraph_gpu::Memory::pages(c) as u64 * PAGE;
             (*cva <= va && va < end).then(|| (c.clone(), va - cva, d.writable, end))
         })
+    }
+
+    /// The shared memory the byte at `va` lies in, as (its id, the offset
+    /// in it): `None` for private memory (a futex there is the address
+    /// space's own; see [`crate::futex::key`]).
+    pub fn shared_word(&self, va: u64) -> Option<(u64, u64)> {
+        self.device_at(va).map(|(c, off, _, _)| (seraph_gpu::Memory::id(&c), off))
     }
 
     /// Copy user memory into `buf` (`EFAULT` if not readable). Shared

@@ -681,6 +681,8 @@ pub struct Snapshot {
     pub inet: (bool, usize, usize),
     /// Record locks held and `F_SETLKW` callers blocked.
     pub locks: (usize, usize),
+    /// Futex wait queues (private and shared).
+    pub futexes: usize,
 }
 
 /// Current counters (`None`: no personality).
@@ -705,6 +707,7 @@ pub fn snapshot() -> Option<Snapshot> {
         bus: l.bus_residue(),
         inet: l.inet_residue(),
         locks: l.lock_residue(),
+        futexes: l.futex_residue(),
     })
 }
 

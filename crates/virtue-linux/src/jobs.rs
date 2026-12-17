@@ -1877,10 +1877,13 @@ impl<S: UserSpace> Linux<S> {
         let waiters: Vec<Id> = core::mem::take(&mut slot.waiters).into_iter().collect();
         let orphan = slot.users == 0;
         for addr in clears {
-            let cleared =
-                self.mms.get_mut(&id).and_then(|s| s.mm.as_mut()).is_some_and(|m| m.write_u32(addr, 0).is_ok());
-            if cleared {
-                self.futex_wake(id, addr, 1, u32::MAX);
+            let key = self
+                .mms
+                .get_mut(&id)
+                .and_then(|s| s.mm.as_mut())
+                .and_then(|m| m.write_u32(addr, 0).is_ok().then(|| crate::futex::key(m, id, addr, false)));
+            if let Some(key) = key {
+                self.futex_wake(key, 1, u32::MAX);
             }
         }
         self.wake_all(waiters);

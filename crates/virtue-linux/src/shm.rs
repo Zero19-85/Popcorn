@@ -23,6 +23,11 @@
 //!   is open and nothing maps it any more, it is written back and dropped
 //!   (deferred work, after the personality lock is released).
 //!
+//! * **Anonymous shared memory** (`MAP_SHARED | MAP_ANONYMOUS`): an object
+//!   no description ever refers to, made for the one mapping; a `fork`
+//!   child maps the same pages, so parent and child share stores and
+//!   futexes ([`crate::futex::key`]). It dies with its last mapping.
+//!
 //! Objects die when no description refers to them and no address space
 //! maps them; that is checked lazily ([`Linux::shm_sweep`]) after a close,
 //! an `munmap` or a process ending. At most [`MAX_PAGES`] pages are held.
@@ -249,6 +254,43 @@ impl<S: UserSpace> Linux<S> {
         let f = self.new_file(Obj::Memfd(id), crate::files::o::RDWR);
         let fd = self.install_new(host, pid, f, flags & CLOEXEC != 0)?;
         Ok(Ret::Val(i64::from(fd)))
+    }
+
+    /// `mmap(MAP_SHARED | MAP_ANONYMOUS)`: a fresh zeroed object of
+    /// `len` bytes (at most [`MAX_OBJECT`]) mapped once, never executable;
+    /// swept when that mapping and every fork's copy of it are gone.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shm_anon<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        tid: Id,
+        addr: u64,
+        len: u64,
+        prot: Prot,
+        fixed: bool,
+        noreplace: bool,
+    ) -> SysResult {
+        if prot.contains(Prot::EXEC) {
+            return Err(EACCES);
+        }
+        let size = page_up(len);
+        if size > MAX_OBJECT {
+            return Err(ENOMEM);
+        }
+        let mm = self.mm(tid)?;
+        if noreplace && !fixed && addr.checked_add(size).is_some_and(|end| mm.occupied(addr, end)) {
+            return Err(EEXIST);
+        }
+        let fixed = fixed || noreplace;
+        let id = self.alloc_obj();
+        let name = String::from("dev/zero");
+        self.shm.objs.insert(
+            id,
+            Shm { pages: Vec::new(), size, seals: seal::SEAL, name, file: None, dirty: false, wmapped: false },
+        );
+        // Unreferenced from the start: the sweep frees it unless mapped.
+        self.shm.sweep = true;
+        self.shm_mmap(host, tid, id, addr, len, prot, true, fixed, 0)
     }
 
     /// `read`/`pread` of a shared object (memfd or file cache) at `off`.

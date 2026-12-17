@@ -1497,6 +1497,11 @@ impl<S: UserSpace> Linux<S> {
         if (fixed || noreplace) && addr.is_multiple_of(PAGE) && addr < crate::elf::USER_BOTTOM {
             return Err(EPERM);
         }
+        if flags & ANON != 0 && flags & 3 == SHARED && prot != Prot::NONE {
+            // Anonymous shared memory: shared with fork children (a
+            // PROT_NONE reservation stays a private one: nothing is stored).
+            return self.shm_anon(host, tid, addr, len, prot, fixed, noreplace);
+        }
         if flags & ANON != 0 {
             return self
                 .mm(tid)?
@@ -2006,6 +2011,7 @@ impl<S: UserSpace> Linux<S> {
             return Err(EINVAL);
         }
         let mm = self.mm_id(tid)?;
+        let private = op & f::PRIVATE != 0;
         match cmd {
             f::WAIT | f::WAIT_BITSET => {
                 if let Some(p @ Pending { wait: Wait::Futex { key }, .. }) = pending {
@@ -2044,22 +2050,30 @@ impl<S: UserSpace> Linux<S> {
                 if let Some(t) = self.threads.get_mut(&tid) {
                     t.futex_woken = false;
                 }
-                self.futexes.enqueue((mm, uaddr), tid, bitset);
-                Ok(Ret::Block(Pending { nr: n, deadline, wait: Wait::Futex { key: (mm, uaddr) } }))
+                let key = self.futex_key(tid, mm, uaddr, private)?;
+                if crate::futex::is_shared(key) {
+                    self.stats.shared_futex_waits += 1;
+                }
+                self.futexes.enqueue(key, tid, bitset);
+                Ok(Ret::Block(Pending { nr: n, deadline, wait: Wait::Futex { key } }))
             }
             f::WAKE | f::WAKE_BITSET => {
                 let mask = if cmd == f::WAKE_BITSET { a[5] as u32 } else { u32::MAX };
                 if mask == 0 {
                     return Err(EINVAL);
                 }
-                Ok(Ret::Val(self.futex_wake(mm, uaddr, u64::from(val), mask) as i64))
+                let key = self.futex_key(tid, mm, uaddr, private)?;
+                Ok(Ret::Val(self.futex_wake(key, u64::from(val), mask) as i64))
             }
             f::REQUEUE | f::CMP_REQUEUE => {
                 if cmd == f::CMP_REQUEUE && self.mm(tid)?.read_u32(uaddr)? != a[5] as u32 {
                     return Err(EAGAIN);
                 }
-                let woken = self.futex_wake(mm, uaddr, u64::from(val), u32::MAX);
-                let (from, to) = ((mm, uaddr), (mm, a[4]));
+                if a[4] % 4 != 0 {
+                    return Err(EINVAL);
+                }
+                let (from, to) = (self.futex_key(tid, mm, uaddr, private)?, self.futex_key(tid, mm, a[4], private)?);
+                let woken = self.futex_wake(from, u64::from(val), u32::MAX);
                 let moved = self.futexes.requeue(from, to, a[3]);
                 for w in &moved {
                     if let Some(Pending { wait: Wait::Futex { key }, .. }) =
@@ -2080,14 +2094,21 @@ impl<S: UserSpace> Linux<S> {
                 }
                 let wop = WakeOp::decode(a[5] as u32)?;
                 let old = self.mm(tid)?.atomic_u32(uaddr2, wop.rmw())?;
-                let mut woken = self.futex_wake(mm, uaddr, u64::from(val), u32::MAX);
+                let (k1, k2) = (self.futex_key(tid, mm, uaddr, private)?, self.futex_key(tid, mm, uaddr2, private)?);
+                let mut woken = self.futex_wake(k1, u64::from(val), u32::MAX);
                 if wop.holds(old) {
-                    woken += self.futex_wake(mm, uaddr2, nr_wake2, u32::MAX);
+                    woken += self.futex_wake(k2, nr_wake2, u32::MAX);
                 }
                 Ok(Ret::Val(woken as i64))
             }
             _ => Err(ENOSYS),
         }
+    }
+
+    /// The queue key of the futex word at `addr` of `tid`'s address space
+    /// `mm` ([`crate::futex::key`]).
+    fn futex_key(&mut self, tid: Id, mm: u64, addr: u64, private: bool) -> Result<crate::futex::Key, Errno> {
+        Ok(crate::futex::key(self.mm(tid)?, mm, addr, private))
     }
 
     #[allow(clippy::too_many_arguments)]

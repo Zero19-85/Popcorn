@@ -69,6 +69,10 @@
 //! * `nt-test mremap`: `mremap` in place, with `MREMAP_MAYMOVE` and
 //!   `MREMAP_FIXED`, its refusals, and musl's `realloc` over it
 //!   (`remap.rs`, safe; [`sys::AnonMap`] owns the mappings).
+//! * `nt-test shfutex`: futexes shared between processes in
+//!   `MAP_SHARED | MAP_ANONYMOUS` memory and a memfd mapped at two
+//!   addresses, woken both ways across `fork`; private futexes never cross
+//!   (`shfutex.rs`, safe; [`sys::Mapping`] owns the mappings and waits).
 //! * `nt-test kmsg [ro]`: the kernel's record log through `/dev/kmsg` and
 //!   `syslog`, and their refusal without the kernel-log capability
 //!   (`kmsg.rs`, safe).
@@ -114,6 +118,7 @@ mod landlock;
 mod links;
 mod locks;
 mod remap;
+mod shfutex;
 mod signals;
 
 fn main() -> ExitCode {
@@ -144,6 +149,7 @@ fn main() -> ExitCode {
         Some("locks-ofd") => locks::ofd_child(),
         Some("signals") => signals::run(),
         Some("mremap") => remap::run(),
+        Some("shfutex") => shfutex::run(),
         Some("signals-child") => signals::child(),
         Some("links-child") => links::child(args.get(2).map_or("-", String::as_str)),
         Some("inet-peer") => inet::peer(args.get(2).map_or("-", String::as_str)),
@@ -157,7 +163,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }
