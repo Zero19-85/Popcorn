@@ -1688,3 +1688,24 @@ impl Drop for AnonMap {
 pub fn mremap_low_page() -> Result<u64, Errno> {
     ret(raw(MREMAP, [0x1000, 4096, 8192, MREMAP_MAYMOVE, 0, 0]))
 }
+
+/// What `waitid` reported: `si_signo`, `si_code`, `si_pid`, `si_uid`,
+/// `si_status` (all 0 for a `WNOHANG` call that found nobody).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitInfo {
+    pub signo: i32,
+    pub code: i32,
+    pub pid: i32,
+    pub uid: u32,
+    pub status: i32,
+}
+
+/// `waitid(idtype, id, &info, options, NULL)` (system call 247). The
+/// kernel writes at most the 128-byte `siginfo_t` it is given; the buffer
+/// starts as 0xff so a field it leaves alone shows.
+pub fn waitid(idtype: u32, id: i32, options: u64) -> Result<WaitInfo, Errno> {
+    let mut b = [0xffu8; 128];
+    ret(raw(247, [u64::from(idtype), id as u32 as u64, b.as_mut_ptr() as u64, options, 0, 0]))?;
+    let g = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().expect("4"));
+    Ok(WaitInfo { signo: g(0), code: g(8), pid: g(16), uid: g(20) as u32, status: g(24) })
+}

@@ -64,6 +64,9 @@
 //! * `nt-test links`: AetherionFS symbolic links (`ln -s`, `readlink`, an
 //!   install run and updated through its link, physical `..`, `ELOOP`,
 //!   musl's `libc.musl-x86_64.so.1` alias) (`links.rs`, safe).
+//! * `nt-test wait`: `waitid` reaping spawned and forked children as a
+//!   shell does (`P_PID`, `P_PGID`, `P_ALL`, `WNOWAIT`, `WNOHANG`, the
+//!   `SIGCHLD` `siginfo_t`) (`wait.rs`, safe).
 //! * `nt-test locks`: POSIX and OFD record locks as SQLite's WAL index
 //!   uses them, across processes (`locks.rs`, safe).
 //! * `nt-test mremap`: `mremap` in place, with `MREMAP_MAYMOVE` and
@@ -120,6 +123,7 @@ mod locks;
 mod remap;
 mod shfutex;
 mod signals;
+mod wait;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -150,6 +154,8 @@ fn main() -> ExitCode {
         Some("signals") => signals::run(),
         Some("mremap") => remap::run(),
         Some("shfutex") => shfutex::run(),
+        Some("wait") => wait::run(),
+        Some("wait-child") => wait::child(&args[2..]),
         Some("signals-child") => signals::child(),
         Some("links-child") => links::child(args.get(2).map_or("-", String::as_str)),
         Some("inet-peer") => inet::peer(args.get(2).map_or("-", String::as_str)),

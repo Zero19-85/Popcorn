@@ -3880,3 +3880,6 @@ mod data;
 
 #[path = "tests_shfutex.rs"]
 mod shfutex;
+
+#[path = "tests_wait.rs"]
+mod wait;

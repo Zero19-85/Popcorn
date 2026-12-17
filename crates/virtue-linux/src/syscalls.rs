@@ -58,6 +58,7 @@ pub mod nr {
     pub const EXECVE: u64 = 59;
     pub const EXIT: u64 = 60;
     pub const WAIT4: u64 = 61;
+    pub const WAITID: u64 = 247;
     pub const KILL: u64 = 62;
     pub const UNAME: u64 = 63;
     pub const FCNTL: u64 = 72;
@@ -424,6 +425,33 @@ pub(crate) fn ts_bytes(ns: u64) -> [u8; 16] {
 pub(crate) const TICK_NS: u64 = 10_000_000;
 
 /// `struct rusage` (144 bytes) with `ru_utime` / `ru_stime` from `t`.
+/// `waitid` id types.
+const P_ALL: u64 = 0;
+const P_PID: u64 = 1;
+const P_PGID: u64 = 2;
+const P_PIDFD: u64 = 3;
+
+/// Which children a `wait4` / `waitid` selects.
+#[derive(Clone, Copy)]
+enum WaitFor {
+    Any,
+    Pid(Id),
+    Group(Id),
+}
+
+/// The fields of a `waitid` `siginfo_t` Linux writes, as two pieces:
+/// `si_signo`, `si_errno` (0), `si_code` at offset 0, and `si_pid`,
+/// `si_uid` (0), `si_status` at offset 16 (the padding between is left
+/// alone).
+fn waitid_info(signo: i32, code: i32, pid: Id, status: i32) -> ([u8; 12], [u8; 12]) {
+    let (mut a, mut b) = ([0u8; 12], [0u8; 12]);
+    a[0..4].copy_from_slice(&signo.to_le_bytes());
+    a[8..12].copy_from_slice(&code.to_le_bytes());
+    b[0..4].copy_from_slice(&pid.to_le_bytes());
+    b[8..12].copy_from_slice(&status.to_le_bytes());
+    (a, b)
+}
+
 fn rusage_bytes(t: crate::linux::CpuTime) -> [u8; 144] {
     let tv = |ns: u64| {
         let mut b = [0u8; 16];
@@ -913,6 +941,7 @@ impl<S: UserSpace> Linux<S> {
             }
             nr::EXECVE => self.execve(host, tid, ctx, a[0], a[1], a[2]),
             nr::WAIT4 => self.wait4(tid, pid, a[0] as i32, a[1], a[2] as u32, a[3]),
+            nr::WAITID => self.waitid(tid, pid, a[0], a[1] as i32, a[2], a[3], a[4]),
             nr::KILL => self.sys_kill(host, tid, pid, a[0] as i32, a[1] as i32),
             nr::TKILL | nr::TGKILL => {
                 let (to, signo) = if n == nr::TKILL { (a[0] as i32, a[1] as i32) } else { (a[1] as i32, a[2] as i32) };
@@ -1971,44 +2000,74 @@ impl<S: UserSpace> Linux<S> {
         Ok(Ret::Exec)
     }
 
-    fn wait4(&mut self, tid: Id, pid: Id, which: i32, status: u64, options: u32, rusage: u64) -> SysResult {
-        const WNOHANG: u32 = 1;
+    /// The caller's children a wait selects; `ECHILD` when there is none.
+    fn wait_children(&self, pid: Id, sel: WaitFor) -> Result<Vec<Id>, Errno> {
         let me = self.procs.get(&pid).ok_or(ESRCH)?;
-        // which > 0: that child; -1: any; 0: any in the caller's process
-        // group; < -1: any in group -which.
-        let group = match which {
-            0 => Some(me.pgid),
-            i32::MIN..=-2 => Some(which.saturating_neg()),
-            _ => None,
-        };
         let matching: Vec<Id> = me
             .children
             .iter()
             .copied()
-            .filter(|&c| match (which, group) {
-                (_, Some(g)) => self.procs.get(&c).is_some_and(|p| p.pgid == g),
-                (-1, None) => true,
-                _ => c == which,
+            .filter(|&c| match sel {
+                WaitFor::Any => true,
+                WaitFor::Pid(p) => c == p,
+                WaitFor::Group(g) => self.procs.get(&c).is_some_and(|p| p.pgid == g),
             })
             .collect();
         if matching.is_empty() {
             return Err(ECHILD);
         }
-        if let Some(&c) = matching.iter().find(|c| self.procs.get(c).is_some_and(|p| p.zombie.is_some())) {
-            let st = self.procs[&c].zombie.expect("zombie");
-            // A zombie's threads have all exited: its CPU time is final.
-            let time = self.procs[&c].cpu_exited.plus(self.procs[&c].cpu_children);
+        Ok(matching)
+    }
+
+    /// A zombie among `children`, if any: its pid, exit status and final
+    /// CPU time (its threads have all exited).
+    fn wait_zombie(&self, children: &[Id]) -> Option<(Id, ExitStatus, crate::linux::CpuTime)> {
+        children.iter().find_map(|c| {
+            let p = self.procs.get(c)?;
+            Some((*c, p.zombie?, p.cpu_exited.plus(p.cpu_children)))
+        })
+    }
+
+    /// Reap zombie `child` of `pid`: its time moves to the parent's
+    /// children total.
+    fn reap_child(&mut self, pid: Id, child: Id, time: crate::linux::CpuTime) {
+        self.procs.remove(&child);
+        if let Some(me) = self.procs.get_mut(&pid) {
+            me.children.remove(&child);
+            me.cpu_children = me.cpu_children.plus(time);
+        }
+    }
+
+    /// Write a `waitid` `siginfo_t`'s fields; the whole 128-byte
+    /// structure must be writable (`EFAULT`), as Linux checks it, before
+    /// any is written.
+    fn put_waitid_info(&mut self, tid: Id, infop: u64, (a, b): ([u8; 12], [u8; 12])) -> Result<(), Errno> {
+        let mut whole = [0u8; 128];
+        self.mm(tid)?.copy_in(infop, &mut whole)?;
+        whole[..12].copy_from_slice(&a);
+        whole[16..28].copy_from_slice(&b);
+        self.put(tid, infop, &whole)
+    }
+
+    fn wait4(&mut self, tid: Id, pid: Id, which: i32, status: u64, options: u32, rusage: u64) -> SysResult {
+        const WNOHANG: u32 = 1;
+        // which > 0: that child; -1: any; 0: any in the caller's process
+        // group; < -1: any in group -which.
+        let sel = match which {
+            -1 => WaitFor::Any,
+            0 => WaitFor::Group(self.procs.get(&pid).ok_or(ESRCH)?.pgid),
+            i32::MIN..=-2 => WaitFor::Group(which.saturating_neg()),
+            _ => WaitFor::Pid(which),
+        };
+        let matching = self.wait_children(pid, sel)?;
+        if let Some((c, st, time)) = self.wait_zombie(&matching) {
             if status != 0 {
                 self.put(tid, status, &st.wstatus().to_le_bytes())?;
             }
             if rusage != 0 {
                 self.put(tid, rusage, &rusage_bytes(time))?;
             }
-            self.procs.remove(&c);
-            if let Some(me) = self.procs.get_mut(&pid) {
-                me.children.remove(&c);
-                me.cpu_children = me.cpu_children.plus(time);
-            }
+            self.reap_child(pid, c, time);
             return Ok(Ret::Val(i64::from(c)));
         }
         if options & WNOHANG != 0 {
@@ -2016,6 +2075,65 @@ impl<S: UserSpace> Linux<S> {
         }
         self.procs.get_mut(&pid).ok_or(ESRCH)?.waiters.insert(tid);
         Ok(io_block(nr::WAIT4))
+    }
+
+    /// `waitid(idtype, id, infop, options, rusage)` as Linux answers it:
+    /// `P_ALL`, `P_PID` (id > 0), `P_PGID` (id 0 = the caller's group);
+    /// `WEXITED` reports exited and killed children (`CLD_EXITED` /
+    /// `CLD_KILLED` in a `SIGCHLD` `siginfo_t`), `WNOWAIT` leaves them to be
+    /// waited for again, `WNOHANG` answers 0 with a zeroed `siginfo_t`.
+    /// There is no job control, so `WSTOPPED` / `WCONTINUED` are accepted
+    /// and never match; `__WALL` / `__WCLONE` / `__WNOTHREAD` are accepted
+    /// (every child is a process here). No pidfds: `P_PIDFD` is `EBADF`.
+    #[allow(clippy::too_many_arguments)]
+    fn waitid(&mut self, tid: Id, pid: Id, idtype: u64, id: i32, infop: u64, options: u64, rusage: u64) -> SysResult {
+        const WNOHANG: u64 = 1;
+        const WSTOPPED: u64 = 2;
+        const WEXITED: u64 = 4;
+        const WCONTINUED: u64 = 8;
+        const WNOWAIT: u64 = 0x0100_0000;
+        const WNOTHREAD: u64 = 0x2000_0000;
+        const WALL: u64 = 0x4000_0000;
+        const WCLONE: u64 = 0x8000_0000;
+        let known = WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT | WNOTHREAD | WALL | WCLONE;
+        if options & !known != 0 || options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
+            return Err(EINVAL);
+        }
+        let sel = match idtype {
+            P_ALL => WaitFor::Any,
+            P_PID if id > 0 => WaitFor::Pid(id),
+            P_PGID if id > 0 => WaitFor::Group(id),
+            P_PGID if id == 0 => WaitFor::Group(self.procs.get(&pid).ok_or(ESRCH)?.pgid),
+            P_PIDFD => return Err(EBADF),
+            _ => return Err(EINVAL),
+        };
+        let matching = self.wait_children(pid, sel)?;
+        let found = if options & WEXITED != 0 { self.wait_zombie(&matching) } else { None };
+        if let Some((c, st, time)) = found {
+            if infop != 0 {
+                let (code, status) = match st {
+                    ExitStatus::Code(c) => (crate::asig::CLD_EXITED, c & 0xff),
+                    ExitStatus::Signal(s) => (crate::asig::CLD_KILLED, s),
+                };
+                self.put_waitid_info(tid, infop, waitid_info(crate::asig::SIGCHLD, code, c, status))?;
+            }
+            if rusage != 0 {
+                self.put(tid, rusage, &rusage_bytes(time))?;
+            }
+            if options & WNOWAIT == 0 {
+                self.reap_child(pid, c, time);
+            }
+            return Ok(Ret::Val(0));
+        }
+        if options & WNOHANG != 0 {
+            // Linux zeroes the fields it would have filled.
+            if infop != 0 {
+                self.put_waitid_info(tid, infop, waitid_info(0, 0, 0, 0))?;
+            }
+            return Ok(Ret::Val(0));
+        }
+        self.procs.get_mut(&pid).ok_or(ESRCH)?.waiters.insert(tid);
+        Ok(io_block(nr::WAITID))
     }
 
     fn futex<H: Host<Space = S>>(

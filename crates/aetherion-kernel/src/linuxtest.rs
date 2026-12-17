@@ -510,6 +510,32 @@ fn shared_futexes() {
     kprintln!("selftest: shfutex third run left every count as the second: zero leaks");
 }
 
+/// `waitid` from Ring 3 (issue PUI-40): `nt-test wait` three times (a
+/// spawned command collected with `P_PID` after a `WNOWAIT` look, `WNOHANG`,
+/// a blocking wait, `CLD_KILLED`, `P_PGID` 0 and `P_ALL` over forked
+/// children, the refusals). No process may be left; run 3 must leave every
+/// count as run 2 did.
+fn waitid() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "wait"], ENV, Rights::READ)
+            .expect("selftest: spawn nt-test wait");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test wait run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: wait residue");
+        kprintln!("selftest: wait run {run}: nt-test wait exit 0, every child reaped by waitid");
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: wait resources leaked between runs");
+    kprintln!("selftest: wait third run left every count as the second: zero leaks");
+}
+
 /// A real musl dynamic program: `/bin/musl-dyn` (a std program linked
 /// against musl's `libc.so`) three times. The kernel maps it and its
 /// `PT_INTERP`, the real ld-musl (`/lib/ld-musl-x86_64.so.1`), which
@@ -649,6 +675,7 @@ pub fn run() {
     signals();
     mremap();
     shared_futexes();
+    waitid();
     musl_dynamic();
     big();
     kprintln!("selftest: linux OK");

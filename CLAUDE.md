@@ -819,7 +819,7 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         shared futex in shared memory, by (memory id, offset): processes meet there;
                         replaced by a fresh map whenever the last queue goes: a BTreeMap keeps its
                         root node, so a first contention would stay a heap block), clone/fork/vfork/
-                        execve/wait4, /proc /sys /dev,
+                        execve/wait4/waitid, /proc /sys /dev,
                         CPU time from Host::{thread_time, cpu_times, load} (getrusage self/children/
                         thread, times, CLOCK_{PROCESS,THREAD}_CPUTIME_ID, /proc/stat cpu = sum of cpuN
                         with irq/softirq/steal 0, /proc/<pid>/stat 14-17, /proc/loadavg; a reaped
@@ -1058,8 +1058,9 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         client on a /dev/aetherion-net raw lane (src/net.rs, safe) + the policy ioctls,
                         `net ro`: the refusals, `provider`: the same stack as the /dev/aetherion-inet
                         provider carrying an `inet-remote` child's std TcpStream/UdpSocket to slirp and a
-                        reader child refused (src/net/provider.rs, safe), `links`: symbolic links (src/links.rs,
-                        safe), `locks`: record locks across processes as SQLite's WAL index takes them
+                        reader child refused (src/net/provider.rs, safe), `links`: symbolic links
+                        (src/links.rs, safe), `wait`: `waitid` reaping spawned and forked children as a
+                        shell does (src/wait.rs, safe), `locks`: record locks across processes as SQLite's WAL index takes them
                         (src/locks.rs, safe), `signals`: asynchronous signals (a forked pty session
                         leader's SIGWINCH + ^C handlers, kill to itself, SIGCHLD, EINTR and SA_RESTART on a
                         pipe read, rt_sigsuspend, rt_sigpending + rt_sigtimedwait, tgkill to a thread;
@@ -1151,7 +1152,7 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
                                # fills from Ring-3 faults and kernel copies, fork, ETXTBSY, a changed program ->
-                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), record locks (SQLite's probe, split/merge, EAGAIN, F_SETLKW wake-up, EDEADLK, OFD, close/exit release), asynchronous signals (handlers on return, EINTR vs SA_RESTART, futex waits left, default actions, SIGCHLD, rt_sigsuspend/rt_sigtimedwait, tgkill, ^C + SIGWINCH, checkpoint queues), Landlock + directory scopes (access folding, layer intersection, EXDEV, links out of a scope, fork/execve inheritance, RESTRICT_DIRS, LIST/SCOPE_PATH; cherub-fs scope checks by object), memfd + MAP_SHARED write-back, evdev +
+                               # SIGBUS, unlink / rename-over keep mapped pages, writable > 64 MiB -> ENOMEM), AF_UNIX + SCM_RIGHTS, AF_INET loopback (TCP/UDP, ephemeral ports, non-blocking connect, refusals) + the /dev/aetherion-inet provider (byte rings, datagram records, refusals, provider loss), /dev/kmsg + syslog (record format, EPIPE, seeks, refusals), symbolic links (walk, ELOOP, nofollow paths, snapshots, the format feature), waitid (P_PID / P_PGID / P_ALL, the siginfo_t fields, WNOWAIT, WNOHANG, blocking, EINTR / SA_RESTART, refusals), record locks (SQLite's probe, split/merge, EAGAIN, F_SETLKW wake-up, EDEADLK, OFD, close/exit release), asynchronous signals (handlers on return, EINTR vs SA_RESTART, futex waits left, default actions, SIGCHLD, rt_sigsuspend/rt_sigtimedwait, tgkill, ^C + SIGWINCH, checkpoint queues), Landlock + directory scopes (access folding, layer intersection, EXDEV, links out of a scope, fork/execve inheritance, RESTRICT_DIRS, LIST/SCOPE_PATH; cherub-fs scope checks by object), memfd + MAP_SHARED write-back, evdev +
                                # tty + console key sequences (cursor-key mode, Alt), eventfd + timerfd, epoll (ctl wake-ups, EPOLLET edges per object kind,
                                # ONESHOT/EXCLUSIVE, interest per open file description), the v4.2.0 calls (madvise/msync/
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
@@ -1259,7 +1260,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # ENETUNREACH; no socket, port or epoll watch left; the third leaving every
                                # count as the second); `nt-test links` 3 runs (an install run and
                                # renamed through its link, physical `..`, ELOOP, musl's libc.musl alias
-                               # running /bin/musl-dyn; the third leaving every count as the second); `nt-test
+                               # running /bin/musl-dyn; the third leaving every count as the second); `nt-test wait`
+                               # 3 runs (a spawned command collected by waitid P_PID after a WNOWAIT look,
+                               # WNOHANG, a blocking wait, CLD_KILLED, P_PGID 0 + P_ALL over forked
+                               # children, EINVAL / EBADF / ECHILD; the third leaving every count as the
+                               # second); `nt-test
                                # locks` 3 runs (F_GETLK -> F_UNLCK, a child refused then woken by the parent's
                                # close, OFD locks; no lock or waiter left); `nt-test signals` 3 runs
                                # (pty SIGWINCH + ^C, kill(self), SIGCHLD, EINTR + SA_RESTART, rt_sigsuspend,
@@ -1581,6 +1586,17 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `rt_sigpending` reports pending & blocked, `rt_sigtimedwait` takes a signal of its set or blocks
   until one comes or its timeout (`EAGAIN`). Pending sets are in checkpoints (since personality
   `STATE_VERSION` 4). Counters: `signals_queued`, `signals_delivered`, `interrupted`, `restarted`.
+- **`waitid`** (system call 247, PUI-40; `syscalls.rs` `waitid`, sharing `wait4`'s selection and
+  reaping): `P_ALL`, `P_PID` (id > 0), `P_PGID` (id 0 = the caller's group; < 0 `EINVAL`); `WEXITED`
+  reports exited and killed children as `SIGCHLD` with `CLD_EXITED` (`si_status` = the exit code's low
+  byte) or `CLD_KILLED` (the signal), `si_pid`, `si_uid` 0, writing exactly Linux's six fields after
+  checking the whole 128-byte `siginfo_t` is writable (`EFAULT`: the child stays a zombie); returns 0.
+  `WNOWAIT` leaves the zombie (its time stays with it), `WNOHANG` with nobody answers 0 and zeroes the
+  six fields, otherwise the call blocks like `wait4` (any child's exit wakes it; `EINTR`, or restarted
+  under `SA_RESTART`). No job control: `WSTOPPED` / `WCONTINUED` are accepted and never match;
+  `__WALL` / `__WCLONE` / `__WNOTHREAD` accepted (every child is a process). Unknown options, none of
+  `WEXITED|WSTOPPED|WCONTINUED`, an unknown id type `EINVAL`; no pidfds (`pidfd_open` is `ENOSYS`), so
+  `P_PIDFD` is `EBADF`; no matching child `ECHILD`. `rusage` (5th argument) as `wait4`'s.
 - **Dynamic programs** (`linux-abi/elf.rs`, `jobs.rs` `load`): static, static-pie, PIE and
   `ET_EXEC` programs with or without `PT_INTERP`. A PIE loads at `DYN_BASE` (0x5555_5555_0000), its
   interpreter at `INTERP_BASE` (0x7f00_0000_0000), each with strict W^X and no overlap; an
@@ -1921,7 +1937,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   group or a live one of the same session (`EPERM`); `TIOCSPGRP` takes only a live group of the
   caller's session (`EPERM`). `kill(pid)`, `kill(0)` (the caller's group), `kill(-pgid)` /
   `killpg` and `kill(-1)` (everyone but pid 1 and the caller) signal every live member (`ESRCH`
-  when there is none; the caller last); `wait4(0)` / `wait4(-pgid)` wait by group. Checkpoints
+  when there is none; the caller last); `wait4(0)` / `wait4(-pgid)` and `waitid(P_PGID)` wait by
+  group. Checkpoints
   carry no group: a restored or forked-from-checkpoint process leads its own session and group.
   A session leader with no ctty gets one by
   opening a pty slave without `O_NOCTTY` or by `TIOCSCTTY` (a terminal another session owns:

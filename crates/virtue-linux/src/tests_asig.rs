@@ -343,3 +343,35 @@ fn pending_queues_round_trip_through_their_checkpoint_encoding() {
     world.l.reap(pid);
     world.assert_no_leaks();
 }
+
+#[test]
+fn a_blocked_waitid_gets_eintr_or_restarts() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    assert_eq!(w.sigaction(pid, SIGUSR1, HANDLER, SA_SIGINFO_RESTORER, 0), 0);
+    let child = w.call(pid, nr::FORK, &[]) as Id;
+    let info = w.scratch(pid, 4096);
+    let args = [1, child as u64, info, 4, 0];
+    assert_eq!(w.sys(pid, nr::WAITID, &args), Out::Blocked(None));
+    assert_eq!(w.call(child, nr::KILL, &[pid as u64, SIGUSR1]), 0);
+    assert!(w.take_woken(pid));
+    assert_eq!(w.resume(pid), Out::Val(0), "into the handler");
+    w.in_handler(pid, SIGUSR1);
+    assert_eq!(w.sig_return(pid), Out::Val(EINTR_RET), "no SA_RESTART: EINTR");
+    // Under SA_RESTART the wait runs again and still collects the child.
+    assert_eq!(w.sigaction(pid, SIGUSR1, HANDLER, SA_SIGINFO_RESTORER | SA_RESTART, 0), 0);
+    assert_eq!(w.sys(pid, nr::WAITID, &args), Out::Blocked(None));
+    assert_eq!(w.call(child, nr::KILL, &[pid as u64, SIGUSR1]), 0);
+    assert!(w.take_woken(pid));
+    assert_eq!(w.resume(pid), Out::Val(0));
+    w.in_handler(pid, SIGUSR1);
+    w.sig_return(pid);
+    assert_eq!(w.resume(pid), Out::Blocked(None), "the wait runs again");
+    w.exit(child, 0);
+    assert!(w.take_woken(pid));
+    assert_eq!(w.resume(pid), Out::Val(0));
+    assert_eq!(g32(&w.peek(pid, info, 32), 16), child as u32);
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}
