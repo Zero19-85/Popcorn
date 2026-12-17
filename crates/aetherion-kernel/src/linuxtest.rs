@@ -448,6 +448,34 @@ fn signals() {
     kprintln!("selftest: signals third run left every count as the second: zero leaks");
 }
 
+/// `mremap` from Ring 3: `nt-test mremap` three times (in place, `ENOMEM`
+/// without `MREMAP_MAYMOVE`, moves that carry the pages, `MREMAP_FIXED`
+/// onto a mapping, refusals, musl's `realloc` of a growing `Vec`). Each run
+/// moves at least two mappings; run 3 must leave every count as run 2 did.
+fn mremap() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let before = linux::snapshot().expect("personality").stats.mremap_moves;
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "mremap"], ENV, Rights::READ)
+            .expect("selftest: spawn nt-test mremap");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test mremap run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: mremap residue");
+        let moves = snap.stats.mremap_moves - before;
+        assert!(moves >= 2, "selftest: mremap run {run}: only {moves} mappings moved");
+        kprintln!("selftest: mremap run {run}: nt-test mremap exit 0, {moves} mappings moved with their pages");
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: mremap resources leaked between runs");
+    kprintln!("selftest: mremap third run left every count as the second: zero leaks");
+}
+
 /// A real musl dynamic program: `/bin/musl-dyn` (a std program linked
 /// against musl's `libc.so`) three times. The kernel maps it and its
 /// `PT_INTERP`, the real ld-musl (`/lib/ld-musl-x86_64.so.1`), which
@@ -585,6 +613,7 @@ pub fn run() {
     landlock();
     locks();
     signals();
+    mremap();
     musl_dynamic();
     big();
     kprintln!("selftest: linux OK");

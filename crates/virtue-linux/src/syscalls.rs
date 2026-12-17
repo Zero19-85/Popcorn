@@ -830,12 +830,14 @@ impl<S: UserSpace> Linux<S> {
             nr::MEMBARRIER => self.membarrier(pid, a),
             nr::MINCORE => self.mincore(tid, a),
             nr::MSYNC => self.sys_msync(tid, a),
-            // Never moves (MREMAP_MAYMOVE callers fall back to copying).
+            // Resizes in place, or moves the pages with MREMAP_MAYMOVE /
+            // MREMAP_FIXED (`Mm::mremap`).
             nr::MREMAP => {
-                if a[3] & !1 != 0 {
-                    return Err(EINVAL);
+                let at = self.mm(tid)?.mremap(a[0], a[1], a[2], a[3], a[4])?;
+                if at != a[0] {
+                    self.stats.mremap_moves += 1;
                 }
-                self.mm(tid)?.mremap(a[0], a[1], a[2]).map(|x| Ret::Val(x as i64))
+                v(at as i64)
             }
             // ---- processes and threads ----------------------------------
             nr::GETPID => v(i64::from(pid)),

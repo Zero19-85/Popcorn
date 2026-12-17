@@ -50,7 +50,7 @@ use cherub_cap::CapId;
 use ophanim_agent::AgentId;
 
 use crate::elf::{Image, USER_BOTTOM, USER_TOP};
-use crate::errno::{EACCES, EAGAIN, EEXIST, EFAULT, EINVAL, EIO, ENOMEM, Errno};
+use crate::errno::{EACCES, EAGAIN, EEXIST, EFAULT, EINVAL, EIO, ENOMEM, EPERM, Errno};
 
 /// Page size.
 pub const PAGE: u64 = 4096;
@@ -471,6 +471,8 @@ pub struct Mm<S: UserSpace> {
     /// Read-only file pages installed by [`prefill`](Self::prefill) (from
     /// the bytes `execve` measured, without a fill job).
     pub prefilled: u64,
+    /// Areas `mremap` moved (pages carried, never copied).
+    pub moved_areas: u64,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Mm<S> {
@@ -520,6 +522,7 @@ impl<S: UserSpace> Mm<S> {
             demand_faults: 0,
             file_fills: 0,
             prefilled: 0,
+            moved_areas: 0,
         }
     }
 
@@ -1116,33 +1119,183 @@ impl<S: UserSpace> Mm<S> {
         Ok(())
     }
 
-    /// `mremap` without moving: the old range must lie in one area
-    /// (`EFAULT` otherwise); shrinking unmaps the tail, growing extends the
-    /// area in place if the space after it is free (`ENOMEM` if not:
-    /// callers fall back to copying).
-    pub fn mremap(&mut self, addr: u64, old: u64, new: u64) -> Result<u64, Errno> {
-        if !addr.is_multiple_of(PAGE) || new == 0 {
+    /// The area `[addr, end)` lies in: consecutive areas with the same
+    /// permissions and contents count as one (Linux would have merged
+    /// them). Its start and end, or `None` if any byte is unmapped or the
+    /// range crosses into a different area.
+    fn one_area(&self, addr: u64, end: u64) -> Option<(u64, u64, Vma)> {
+        let (s, v) = self.vma(addr)?;
+        let mut stop = v.end;
+        while stop < end {
+            let (&n, &w) = self.vmas.range(stop..).next()?;
+            if n != stop || w.prot != v.prot || w.kind != v.kind {
+                return None;
+            }
+            stop = w.end;
+        }
+        Some((s, stop, v))
+    }
+
+    /// `mremap(addr, old, new, flags, new_addr)` (`MREMAP_MAYMOVE` = 1,
+    /// `MREMAP_FIXED` = 2, which needs `MAYMOVE`; `MREMAP_DONTUNMAP` and
+    /// other bits `EINVAL`), as Linux answers it for private mappings:
+    /// * the old range must lie in one area (`EFAULT`); `old == 0` (Linux's
+    ///   duplicate of a *shared* mapping) and device mappings `EINVAL`;
+    /// * without `FIXED`: shrinking unmaps the tail; growing extends the
+    ///   area where it ends if the space after it is free, else with
+    ///   `MAYMOVE` moves it to a free range (`ENOMEM` if there is none, or
+    ///   without `MAYMOVE`: musl then copies);
+    /// * with `FIXED`: the ranges must not overlap (`EINVAL`), `new_addr`
+    ///   must be page-aligned and the new range inside the user half
+    ///   (`EINVAL`; below `mmap_min_addr` `EPERM`); whatever is mapped there
+    ///   is unmapped, the old range shrinks to `new` first, then moves.
+    ///
+    /// Everything is checked before anything changes. A move carries the
+    /// pages themselves (mapped, parked, clean and failed ones), the file
+    /// pieces and the areas' permissions to the new address: nothing is
+    /// copied or zeroed, and the old range is unmapped. A grown area's tail
+    /// is filled on demand; a file mapping's piece that ended with the area
+    /// grows with it (the next bytes of the file).
+    pub fn mremap(&mut self, addr: u64, old: u64, new: u64, flags: u64, new_addr: u64) -> Result<u64, Errno> {
+        const MAYMOVE: u64 = 1;
+        const FIXED: u64 = 2;
+        if flags & !(MAYMOVE | FIXED) != 0 || (flags & FIXED != 0 && flags & MAYMOVE == 0) {
             return Err(EINVAL);
         }
-        let (old, new) = (page_up(old.max(1)), page_up(new));
+        if !addr.is_multiple_of(PAGE) || old == 0 || new == 0 || new > USER_TOP {
+            return Err(EINVAL);
+        }
+        let (old, new) = (page_up(old), page_up(new));
         let old_end = addr.checked_add(old).filter(|&e| e <= USER_TOP).ok_or(EFAULT)?;
-        let (_, v) = self.vma(addr).ok_or(EFAULT)?;
-        if old_end > v.end {
-            return Err(EFAULT);
+        let fixed = flags & FIXED != 0;
+        if fixed {
+            if !new_addr.is_multiple_of(PAGE) || new_addr > USER_TOP - new {
+                return Err(EINVAL);
+            }
+            if new_addr < old_end && addr < new_addr + new {
+                return Err(EINVAL);
+            }
+            if new_addr < USER_BOTTOM {
+                return Err(EPERM);
+            }
         }
-        if v.kind == VmaKind::Device {
+        // The part that stays (or moves) must lie in one area.
+        let keep = old.min(new);
+        let (_, area_end, v) = if fixed || new > old {
+            self.one_area(addr, addr + keep).ok_or(EFAULT)?
+        } else {
+            self.vma(addr).map(|(s, v)| (s, v.end, v)).ok_or(EFAULT)?
+        };
+        if v.kind == VmaKind::Device || self.touches_device(addr, old_end) {
             return Err(EINVAL);
+        }
+        if fixed {
+            self.unmap_range(new_addr, new_addr + new);
+            if new < old {
+                self.unmap_range(addr + new, old_end);
+            }
+            self.move_range(addr, keep, new_addr, new);
+            return Ok(new_addr);
         }
         if new <= old {
             self.unmap_range(addr + new, old_end);
             return Ok(addr);
         }
-        let new_end = addr.checked_add(new).filter(|&e| e <= USER_TOP).ok_or(ENOMEM)?;
-        if old_end != v.end || self.overlaps(old_end, new_end) {
+        let new_end = addr.checked_add(new).filter(|&e| e <= USER_TOP);
+        if let Some(new_end) = new_end
+            && old_end == area_end
+            && !self.overlaps(old_end, new_end)
+        {
+            self.grow_area(old_end, new_end);
+            return Ok(addr);
+        }
+        if flags & MAYMOVE == 0 {
             return Err(ENOMEM);
         }
-        self.insert(old_end, new_end, v.prot, v.kind);
-        Ok(addr)
+        let to = self.find_free(new).ok_or(ENOMEM)?;
+        self.move_range(addr, old, to, new);
+        Ok(to)
+    }
+
+    /// Extend the area ending at `end` (in place) to `new_end`, free space:
+    /// the same permissions and contents; a file piece ending there grows
+    /// with it.
+    fn grow_area(&mut self, end: u64, new_end: u64) {
+        let Some((s, v)) = self.vma(end - 1) else { return };
+        self.vmas.insert(s, Vma { end: new_end, ..v });
+        if let Some((&ps, p)) = self.pieces.range(..end).next_back()
+            && p.end == end
+        {
+            let p = Piece { end: new_end, ..p.clone() };
+            self.pieces.insert(ps, p);
+        }
+    }
+
+    /// Cut the file piece containing `at` (strictly inside) in two.
+    fn split_piece(&mut self, at: u64) {
+        if let Some((&s, p)) = self.pieces.range(..at).next_back()
+            && p.end > at
+        {
+            let p = p.clone();
+            self.pieces.insert(s, Piece { end: at, ..p.clone() });
+            self.pieces.insert(at, Piece { end: p.end, off: p.off + (at - s), backing: p.backing });
+        }
+    }
+
+    /// Move `[from, from + len)` (one area, nothing at the destination) to
+    /// `to`, then grow it to `new` bytes there (`new >= len`). Pages keep
+    /// their frames and permissions: each is unmapped (every CPU stops
+    /// seeing it) and mapped again at its new address. A page the space
+    /// cannot map again (no memory for its page tables) has been given
+    /// back by it: it faults with `SIGBUS` (marked failed), never as a
+    /// silent zero page.
+    fn move_range(&mut self, from: u64, len: u64, to: u64, new: u64) {
+        let end = from + len;
+        let shift = |va: u64| va - from + to;
+        self.split(from);
+        self.split(end);
+        let areas: Vec<(u64, Vma)> = self.vmas.range(from..end).map(|(&s, &v)| (s, v)).collect();
+        for (s, v) in &areas {
+            self.vmas.remove(s);
+            self.vmas.insert(shift(*s), Vma { end: shift(v.end), ..*v });
+        }
+        self.split_piece(from);
+        self.split_piece(end);
+        let pieces: Vec<u64> = self.pieces.range(from..end).map(|(&s, _)| s).collect();
+        for s in pieces {
+            if let Some(p) = self.pieces.remove(&s) {
+                self.pieces.insert(shift(s), Piece { end: shift(p.end), ..p });
+            }
+        }
+        let mapped: Vec<(u64, Prot)> = self.mapped.range(from..end).map(|(&p, &r)| (p, r)).collect();
+        for (va, prot) in mapped {
+            self.mapped.remove(&va);
+            let clean = self.clean.remove(&va);
+            let Some(page) = self.space.unmap(va) else { continue };
+            if self.space.map(shift(va), page, prot).is_ok() {
+                self.mapped.insert(shift(va), prot);
+                if clean {
+                    self.clean.insert(shift(va));
+                }
+            } else {
+                self.failed.insert(shift(va));
+            }
+        }
+        let parked: Vec<u64> = self.parked.range(from..end).map(|(&p, _)| p).collect();
+        for va in parked {
+            if let Some(page) = self.parked.remove(&va) {
+                self.parked.insert(shift(va), page);
+            }
+        }
+        let failed: Vec<u64> = self.failed.range(from..end).copied().collect();
+        for va in failed {
+            self.failed.remove(&va);
+            self.failed.insert(shift(va));
+        }
+        if new > len {
+            self.grow_area(to + len, to + new);
+        }
+        self.moved_areas += 1;
     }
 
     /// `mprotect`: the whole range must be mapped; never W+X.
@@ -1864,6 +2017,9 @@ pub(crate) mod mock {
         pub shared: HashMap<u64, (seraph_gpu::soft::SoftMemory, bool)>,
         /// `rmw_u32` answers `Contended` (other CPUs keep storing).
         pub contended: bool,
+        /// `map` refuses this address (no memory for page tables): the
+        /// page is given back.
+        pub refuse_map: Option<u64>,
     }
 
     /// Shared so tests can inspect it after handing a clone to an `Mm`.
@@ -1931,6 +2087,10 @@ pub(crate) mod mock {
         }
         fn map(&self, va: u64, page: Self::Page, prot: Prot) -> Result<(), Errno> {
             assert!(prot != Prot::NONE && !prot.is_wx(), "mock: bad prot {prot:?}");
+            if self.0.borrow().refuse_map == Some(va) {
+                self.free_page(page);
+                return Err(ENOMEM);
+            }
             let old = self.0.borrow_mut().pages.insert(va, (page, prot));
             assert!(old.is_none(), "mock: double map at {va:#x}");
             Ok(())
@@ -2103,13 +2263,190 @@ mod tests {
         let (mut m, s) = mm();
         let a = m.map_anon(0, 2 * PAGE, Prot::RW, VmaKind::Anon, false, false).unwrap();
         m.copy_out(a + PAGE, b"x").unwrap();
-        assert_eq!(m.mremap(a, PAGE, 2 * PAGE), Err(ENOMEM), "next page in use (musl probes the stack this way)");
-        assert_eq!(m.mremap(a - PAGE, PAGE, 2 * PAGE), Err(EFAULT), "not mapped");
-        assert_eq!(m.mremap(a, 2 * PAGE, PAGE), Ok(a));
+        assert_eq!(m.mremap(a, PAGE, 2 * PAGE, 0, 0), Err(ENOMEM), "next page in use (musl probes the stack this way)");
+        assert_eq!(m.mremap(a - PAGE, PAGE, 2 * PAGE, 0, 0), Err(EFAULT), "not mapped");
+        assert_eq!(m.mremap(a, 2 * PAGE, PAGE, 0, 0), Ok(a));
         assert_eq!(s.live(), 0, "the shrunk tail was freed");
-        assert_eq!(m.mremap(a, PAGE, 3 * PAGE), Ok(a), "grows into free space");
+        assert_eq!(m.mremap(a, PAGE, 3 * PAGE, 0, 0), Ok(a), "grows into free space");
         m.copy_out(a + 2 * PAGE, b"y").unwrap();
         assert_eq!(m.vsize(), 3 * PAGE);
+        assert_eq!(m.vmas().count(), 1, "grown in place: still one area");
+        // Grown twice in place, the whole of it resizes again.
+        assert_eq!(m.mremap(a, 3 * PAGE, 4 * PAGE, 0, 0), Ok(a));
+        assert_eq!(m.mremap(a, 4 * PAGE, 2 * PAGE, 0, 0), Ok(a));
+        assert_eq!(m.moved_areas, 0);
+    }
+
+    #[test]
+    fn mremap_refuses_what_linux_refuses() {
+        let (mut m, s) = mm();
+        let a = m.map_anon(0, 2 * PAGE, Prot::RW, VmaKind::Anon, false, false).unwrap();
+        let b = m.map_anon(0, 2 * PAGE, Prot::READ, VmaKind::Anon, false, false).unwrap();
+        m.copy_out(a, b"keep").unwrap();
+        let before = (m.vmas().collect::<Vec<_>>(), s.live());
+        assert_eq!(m.mremap(a + 1, PAGE, 2 * PAGE, 1, 0), Err(EINVAL), "unaligned");
+        assert_eq!(m.mremap(a, 0, 2 * PAGE, 1, 0), Err(EINVAL), "old 0: only shared mappings duplicate");
+        assert_eq!(m.mremap(a, PAGE, 0, 1, 0), Err(EINVAL), "new 0");
+        assert_eq!(m.mremap(a, PAGE, 2 * PAGE, 2, b), Err(EINVAL), "FIXED without MAYMOVE");
+        assert_eq!(m.mremap(a, PAGE, 2 * PAGE, 1 | 4, 0), Err(EINVAL), "DONTUNMAP is not offered");
+        assert_eq!(m.mremap(a, PAGE, 2 * PAGE, 8, 0), Err(EINVAL), "unknown flag");
+        assert_eq!(m.mremap(a, PAGE, 2 * PAGE, 3, b + 1), Err(EINVAL), "unaligned target");
+        assert_eq!(m.mremap(a, 2 * PAGE, 2 * PAGE, 3, a + PAGE), Err(EINVAL), "overlapping ranges");
+        assert_eq!(m.mremap(a, PAGE, PAGE, 3, PAGE), Err(EPERM), "below mmap_min_addr");
+        assert_eq!(m.mremap(a, PAGE, 2 * PAGE, 3, USER_TOP - PAGE), Err(EINVAL), "past the user half");
+        assert_eq!(m.mremap(a, 3 * PAGE, 4 * PAGE, 1, 0), Err(EFAULT), "old range leaves the area");
+        assert_eq!(m.mremap(USER_BOTTOM, PAGE, 2 * PAGE, 1, 0), Err(EFAULT), "not mapped");
+        // Areas of different permissions are different areas.
+        let c = m.map_anon(0, 2 * PAGE, Prot::RW, VmaKind::Anon, false, false).unwrap();
+        m.mprotect(c + PAGE, PAGE, Prot::READ).unwrap();
+        assert_eq!(m.mremap(c, 2 * PAGE, 3 * PAGE, 1, 0), Err(EFAULT));
+        m.munmap(c, 2 * PAGE).unwrap();
+        assert_eq!((m.vmas().collect::<Vec<_>>(), s.live()), before, "nothing changed");
+    }
+
+    #[test]
+    fn mremap_maymove_carries_the_pages() {
+        let (mut m, s) = mm();
+        let a = m.map_anon(0, 3 * PAGE, Prot::RW, VmaKind::Anon, false, false).unwrap();
+        m.copy_out(a, b"first").unwrap();
+        m.copy_out(a + 2 * PAGE + 7, b"third").unwrap();
+        // Something right after it: it cannot grow in place.
+        let block = m.map_anon(a + 3 * PAGE, PAGE, Prot::READ, VmaKind::Anon, true, false).unwrap();
+        assert_eq!(m.mremap(a, 3 * PAGE, 6 * PAGE, 0, 0), Err(ENOMEM), "may not move");
+        let (live, allocs) = (s.live(), s.0.borrow().allocs);
+        let to = m.mremap(a, 3 * PAGE, 6 * PAGE, 1, 0).unwrap();
+        assert_ne!(to, a);
+        assert!(to + 6 * PAGE <= block || to >= block + PAGE);
+        assert_eq!((s.live(), s.0.borrow().allocs), (live, allocs), "pages carried, none copied or made");
+        let mut x = [0u8; 5];
+        m.copy_in(to, &mut x).unwrap();
+        assert_eq!(&x, b"first");
+        m.copy_in(to + 2 * PAGE + 7, &mut x).unwrap();
+        assert_eq!(&x, b"third");
+        assert_eq!(s.prot(to), Some(Prot::RW));
+        assert!(m.vma(a).is_none(), "the old range is gone");
+        assert_eq!(m.copy_in(a, &mut x), Err(EFAULT));
+        // The grown tail is fresh memory, zero on demand.
+        m.copy_in(to + 5 * PAGE, &mut x).unwrap();
+        assert_eq!(x, [0; 5]);
+        assert_eq!(m.vsize(), 7 * PAGE);
+        assert_eq!(m.moved_areas, 1);
+        // Shrinking with MAYMOVE stays in place.
+        assert_eq!(m.mremap(to, 6 * PAGE, PAGE, 1, 0), Ok(to));
+        m.release();
+        assert_eq!(s.live(), 0);
+    }
+
+    #[test]
+    fn mremap_maymove_spans_areas_linux_would_have_merged() {
+        let (mut m, _s) = mm();
+        let a = m.map_anon(0, 4 * PAGE, Prot::RW, VmaKind::Anon, false, false).unwrap();
+        m.munmap(a, 4 * PAGE).unwrap();
+        // Two mappings side by side, same permissions: one area to Linux.
+        m.map_anon(a, PAGE, Prot::RW, VmaKind::Anon, true, false).unwrap();
+        m.map_anon(a + PAGE, PAGE, Prot::RW, VmaKind::Anon, true, false).unwrap();
+        m.map_anon(a + 2 * PAGE, PAGE, Prot::READ, VmaKind::Anon, true, false).unwrap();
+        m.copy_out(a + PAGE, b"2nd").unwrap();
+        let to = m.mremap(a, 2 * PAGE, 3 * PAGE, 1, 0).unwrap();
+        let mut x = [0u8; 3];
+        m.copy_in(to + PAGE, &mut x).unwrap();
+        assert_eq!(&x, b"2nd");
+        assert_eq!(m.vma(a + 2 * PAGE).map(|(_, v)| v.prot), Some(Prot::READ), "the neighbour stayed");
+    }
+
+    #[test]
+    fn mremap_fixed_replaces_the_target_and_shrinks_first() {
+        let (mut m, s) = mm();
+        let a = m.map_anon(0, 4 * PAGE, Prot::RW, VmaKind::Anon, false, false).unwrap();
+        let t = m.map_anon(0, 2 * PAGE, Prot::RW, VmaKind::Anon, false, false).unwrap();
+        for i in 0..4 {
+            m.copy_out(a + i * PAGE, &[b'a' + i as u8]).unwrap();
+        }
+        m.copy_out(t, b"old target").unwrap();
+        assert_eq!(s.live(), 5);
+        // Move the first two pages onto the target: the target's page and
+        // the tail [a + 2, a + 4) are freed, the two pages carried.
+        assert_eq!(m.mremap(a, 4 * PAGE, 2 * PAGE, 3, t), Ok(t));
+        assert_eq!(s.live(), 2);
+        let mut x = [0u8; 1];
+        m.copy_in(t + PAGE, &mut x).unwrap();
+        assert_eq!(&x, b"b");
+        assert!(m.vma(a).is_none() && m.vma(a + 3 * PAGE).is_none());
+        // Growing while moving: the new tail is an extension of the area.
+        let u = m.map_anon(0, 4 * PAGE, Prot::READ, VmaKind::Anon, false, false).unwrap();
+        assert_eq!(m.mremap(t, 2 * PAGE, 4 * PAGE, 3, u), Ok(u));
+        m.copy_out(u + 3 * PAGE, b"z").unwrap();
+        assert_eq!(m.vma(u + 3 * PAGE).map(|(_, v)| v.prot), Some(Prot::RW));
+        assert_eq!(m.moved_areas, 2);
+        m.release();
+        assert_eq!(s.live(), 0);
+    }
+
+    #[test]
+    fn mremap_moves_parked_clean_and_unfilled_pages() {
+        let file: Vec<u8> = (0..6 * PAGE).map(|i| (i / PAGE) as u8 + 1).collect();
+        let b = Arc::new(test_backing(&file));
+        let (mut m, s) = mm();
+        // A read-only private file mapping: pieces, one page filled (clean).
+        let f = m.map_anon(0, 3 * PAGE, Prot::READ, VmaKind::File, false, false).unwrap();
+        m.add_piece(f, 3 * PAGE, PAGE, &b);
+        assert_eq!(m.fault(f, Access::Read), Err(EFILL));
+        let req = m.take_want().unwrap();
+        m.install(&req, Ok(&fill_from(&file, &req)));
+        let filled = m.clean_pages();
+        assert!(filled >= 1);
+        // A PROT_NONE anonymous area with a parked page.
+        let n = m.map_anon(0, 2 * PAGE, Prot::RW, VmaKind::Anon, false, false).unwrap();
+        m.copy_out(n + PAGE, b"parked").unwrap();
+        m.mprotect(n, 2 * PAGE, Prot::NONE).unwrap();
+        let live = s.live();
+        let mut x = [0u8; 1];
+        // Move the file mapping to a fixed place and grow it by one page.
+        let dest = m.map_anon(0, 4 * PAGE, Prot::READ, VmaKind::Anon, false, false).unwrap();
+        assert_eq!(m.mremap(f, 3 * PAGE, 4 * PAGE, 3, dest), Ok(dest));
+        assert_eq!((s.live(), m.clean_pages()), (live, filled), "clean pages carried as clean");
+        m.copy_in(dest, &mut x).unwrap();
+        assert_eq!(x, [2], "file offset 1 page");
+        // Unfilled pages ask for the same file bytes at their new address,
+        // and the grown page continues the file.
+        for (i, want) in [(2u64, 4u8), (3, 5)] {
+            let page = dest + i * PAGE;
+            if m.page_prot(page).is_none() {
+                assert_eq!(m.fault(page, Access::Read), Err(EFILL), "page {i}");
+                let req = m.take_want().unwrap();
+                m.install(&req, Ok(&fill_from(&file, &req)));
+            }
+            m.copy_in(page, &mut x).unwrap();
+            assert_eq!(x, [want], "page {i}");
+        }
+        // The parked page moves parked and comes back with its bytes.
+        let to = m.mremap(n, 2 * PAGE, 2 * PAGE, 3, dest + 8 * PAGE).unwrap();
+        assert_eq!(m.copy_in(to + PAGE, &mut x), Err(EFAULT), "still PROT_NONE");
+        m.mprotect(to, 2 * PAGE, Prot::READ).unwrap();
+        let mut y = [0u8; 6];
+        m.copy_in(to + PAGE, &mut y).unwrap();
+        assert_eq!(&y, b"parked");
+        m.release();
+        assert_eq!(s.live(), 0);
+    }
+
+    #[test]
+    fn mremap_a_page_that_cannot_be_mapped_again_faults_sigbus() {
+        let (mut m, s) = mm();
+        let a = m.map_anon(0, 2 * PAGE, Prot::RW, VmaKind::Anon, false, false).unwrap();
+        m.copy_out(a, b"x").unwrap();
+        m.copy_out(a + PAGE, b"y").unwrap();
+        let dest = m.map_anon(0, 2 * PAGE, Prot::READ, VmaKind::Anon, false, false).unwrap();
+        s.0.borrow_mut().refuse_map = Some(dest + PAGE);
+        assert_eq!(m.mremap(a, 2 * PAGE, 2 * PAGE, 3, dest), Ok(dest));
+        s.0.borrow_mut().refuse_map = None;
+        assert_eq!(s.live(), 1, "the refused page was given back");
+        assert_eq!(m.fault(dest + PAGE, Access::Read), Err(EIO), "SIGBUS, never a silent zero page");
+        let mut x = [0u8; 1];
+        m.copy_in(dest, &mut x).unwrap();
+        assert_eq!(&x, b"x");
+        m.release();
+        assert_eq!(s.live(), 0);
     }
 
     #[test]

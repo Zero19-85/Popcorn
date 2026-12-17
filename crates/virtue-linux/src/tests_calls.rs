@@ -473,3 +473,52 @@ fn sendmmsg_and_recvmmsg_loop_over_messages() {
     w.l.reap(pid);
     w.assert_no_leaks();
 }
+
+/// `mremap` from the dispatcher: musl's realloc of a large block
+/// (`MREMAP_MAYMOVE`), `MREMAP_FIXED`, the refusals, and a fork child
+/// owning what its parent moved.
+#[test]
+fn mremap_moves_mappings_with_their_pages() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let a = w.anon(pid, 2 * PAGE);
+    w.poke(pid, a, b"head");
+    w.poke(pid, a + PAGE + 12, b"tail");
+    // Pin the page after it so it cannot grow in place.
+    let pin = w.call(pid, nr::MMAP, &[a + 2 * PAGE, PAGE, 1, 0x22 | 0x10_0000, u64::MAX, 0]);
+    assert_eq!(pin, (a + 2 * PAGE) as i64, "MAP_FIXED_NOREPLACE right after it");
+    assert_eq!(w.call(pid, nr::MREMAP, &[a, 2 * PAGE, 8 * PAGE, 0, 0]), -ENOMEM);
+    assert_eq!(w.l.stats.mremap_moves, 0);
+    let to = w.call(pid, nr::MREMAP, &[a, 2 * PAGE, 8 * PAGE, 1, 0]);
+    assert!(to > 0 && to as u64 != a, "moved: {to:#x}");
+    let to = to as u64;
+    assert_eq!(w.l.stats.mremap_moves, 1);
+    assert_eq!(w.peek(pid, to, 4), b"head");
+    assert_eq!(w.peek(pid, to + PAGE + 12, 4), b"tail");
+    assert_eq!(w.peek(pid, to + 7 * PAGE, 4), [0; 4], "the grown tail reads zeros");
+    let vec = w.scratch(pid, PAGE);
+    assert_eq!(w.call(pid, nr::MINCORE, &[a, PAGE, vec]), -ENOMEM, "the old range is unmapped");
+    // Refusals.
+    assert_eq!(w.call(pid, nr::MREMAP, &[to, PAGE, 2 * PAGE, 2, a]), -EINVAL, "FIXED needs MAYMOVE");
+    assert_eq!(w.call(pid, nr::MREMAP, &[to, PAGE, 2 * PAGE, 1 | 4, 0]), -EINVAL, "no DONTUNMAP");
+    assert_eq!(w.call(pid, nr::MREMAP, &[to, 2 * PAGE, PAGE, 3, to + PAGE]), -EINVAL, "overlap");
+    assert_eq!(w.call(pid, nr::MREMAP, &[to, 0, PAGE, 1, 0]), -EINVAL, "old length 0");
+    assert_eq!(w.call(pid, nr::MREMAP, &[to, PAGE, PAGE, 3, 0x1000]), -EPERM, "below mmap_min_addr");
+    assert_eq!(w.call(pid, nr::MREMAP, &[a, PAGE, 2 * PAGE, 1, 0]), -EFAULT, "nothing mapped there");
+    // MREMAP_FIXED onto a fresh mapping, shrinking to two pages.
+    let dest = w.anon(pid, 2 * PAGE);
+    w.poke(pid, dest, b"gone");
+    assert_eq!(w.call(pid, nr::MREMAP, &[to, 8 * PAGE, 2 * PAGE, 3, dest]), dest as i64);
+    assert_eq!(w.peek(pid, dest, 4), b"head", "the target's page was replaced");
+    assert_eq!(w.peek(pid, dest + PAGE + 12, 4), b"tail");
+    assert_eq!(w.l.stats.mremap_moves, 2);
+    // A forked child has its own copy at the new address.
+    let child = w.call(pid, nr::FORK, &[]) as Id;
+    assert_eq!(w.peek(child, dest + PAGE + 12, 4), b"tail");
+    w.exit(child, 0);
+    let st = w.scratch(pid, PAGE);
+    assert_eq!(w.call(pid, nr::WAIT4, &[u64::MAX, st, 0, 0]), i64::from(child));
+    w.exit(pid, 0);
+    w.l.reap(pid);
+    w.assert_no_leaks();
+}

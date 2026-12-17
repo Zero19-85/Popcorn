@@ -460,6 +460,8 @@ pub struct Stats {
     pub restores: u64,
     /// Processes started from a checkpoint.
     pub checkpoint_forks: u64,
+    /// `mremap` calls that moved a mapping (its pages carried, not copied).
+    pub mremap_moves: u64,
     /// Calls answered with ENOSYS, by number.
     pub unknown: BTreeMap<u64, u64>,
     /// Calls by number.

@@ -1509,3 +1509,134 @@ pub fn caps_restrict_dirs(dirs: &[(&dyn AsRawFd, u32)]) -> Result<u64, Errno> {
     // The kernel reads `dirs.len() * 8` bytes.
     ret(raw(nr::PRCTL, [0x5043_0001, 5, b.as_ptr() as u64, dirs.len() as u64, 0, 0]))
 }
+
+// ---- mremap -----------------------------------------------------------------------
+
+const MREMAP: u64 = 25;
+/// `MREMAP_MAYMOVE`.
+pub const MREMAP_MAYMOVE: u64 = 1;
+/// `MREMAP_FIXED`.
+pub const MREMAP_FIXED: u64 = 2;
+/// `MREMAP_DONTUNMAP`.
+pub const MREMAP_DONTUNMAP: u64 = 4;
+
+/// An anonymous read-write mapping this module owns, reached only through
+/// atomic words: never Rust memory that `mremap` could move from under a
+/// reference. [`remap`](Self::remap) and [`remap_onto`](Self::remap_onto)
+/// take `&mut self`, so no word is borrowed while the mapping moves; every
+/// range a call may change (this mapping's, a target's) is owned here.
+/// Unmapped on drop.
+pub struct AnonMap {
+    addr: u64,
+    len: u64,
+}
+
+impl AnonMap {
+    /// `len` bytes (whole pages) of fresh `MAP_PRIVATE | MAP_ANONYMOUS`
+    /// memory, rw-.
+    pub fn new(len: u64) -> Result<Self, Errno> {
+        Self::map(0, len, 0x22)
+    }
+
+    /// The same at exactly `addr`, with `MAP_FIXED_NOREPLACE`: never
+    /// replaces anything (`EEXIST` if something is mapped there).
+    pub fn at(addr: u64, len: u64) -> Result<Self, Errno> {
+        Self::map(addr, len, 0x22 | 0x10_0000)
+    }
+
+    fn map(addr: u64, len: u64, flags: u64) -> Result<Self, Errno> {
+        if len == 0 || len % 4096 != 0 {
+            return Err(EINVAL);
+        }
+        let va = ret(raw(nr::MMAP, [addr, len, PROT_RW, flags, u64::MAX, 0]))?;
+        if addr != 0 && va != addr {
+            let _ = raw(nr::MUNMAP, [va, len, 0, 0, 0, 0]);
+            return Err(EINVAL);
+        }
+        Ok(Self { addr: va, len })
+    }
+
+    /// Start address.
+    pub fn addr(&self) -> u64 {
+        self.addr
+    }
+
+    /// Length in bytes.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// The memory as words.
+    pub fn words(&self) -> &[AtomicU64] {
+        // SAFETY: `[addr, addr + len)` is mapped rw- (page-aligned, so
+        // 8-byte aligned) and owned by `self`; only `&mut self` methods and
+        // `drop` move or unmap it, and those cannot run while this borrow
+        // lives. Atomics tolerate a forked process's concurrent stores to a
+        // shared mapping.
+        unsafe { std::slice::from_raw_parts(self.addr as *const AtomicU64, (self.len / 8) as usize) }
+    }
+
+    /// `mremap(addr, len, new_len, flags)` without `MREMAP_FIXED` (the
+    /// kernel picks any new address: refused here with `EINVAL`, nothing
+    /// sent). On success the mapping is wherever the kernel put it, `new_len`
+    /// long.
+    pub fn remap(&mut self, new_len: u64, flags: u64) -> Result<(), Errno> {
+        if flags & MREMAP_FIXED != 0 || new_len % 4096 != 0 {
+            return Err(EINVAL);
+        }
+        let va = ret(raw(MREMAP, [self.addr, self.len, new_len, flags, 0, 0]))?;
+        self.addr = va;
+        self.len = new_len;
+        Ok(())
+    }
+
+    /// `mremap(addr, len, target.len(), flags | MREMAP_FIXED, target.addr())`:
+    /// move (and resize) onto `target`, whose range is ours to replace. It is
+    /// consumed either way: on success its range is this mapping's, on a
+    /// refusal it is unmapped.
+    pub fn remap_onto(&mut self, target: AnonMap, flags: u64) -> Result<(), Errno> {
+        let (to, len) = (target.addr, target.len);
+        let r = ret(raw(MREMAP, [self.addr, self.len, len, flags | MREMAP_FIXED, to, 0]));
+        match r {
+            Ok(va) if va == to => {
+                std::mem::forget(target);
+                self.addr = to;
+                self.len = len;
+                Ok(())
+            }
+            Ok(va) => {
+                // Not where asked (no Linux kernel does this): follow it,
+                // and let the target go.
+                self.addr = va;
+                self.len = len;
+                Err(EINVAL)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `mremap(addr, 8192, 8192, MAYMOVE | FIXED, addr + 4096)`: a target
+    /// overlapping the old range (the mapping must have at least three
+    /// pages), which Linux refuses. Consumes the mapping: whatever the call
+    /// did happened inside its range, which is unmapped afterwards.
+    pub fn remap_overlapping(self) -> Result<u64, Errno> {
+        if self.len < 3 * 4096 {
+            return Err(EINVAL);
+        }
+        ret(raw(MREMAP, [self.addr, 8192, 8192, MREMAP_MAYMOVE | MREMAP_FIXED, self.addr + 4096, 0]))
+    }
+}
+
+impl Drop for AnonMap {
+    fn drop(&mut self) {
+        let _ = raw(nr::MUNMAP, [self.addr, self.len, 0, 0, 0, 0]);
+    }
+}
+
+/// `mremap(0x1000, 4096, 8192, MREMAP_MAYMOVE)`: below `mmap_min_addr`,
+/// where nothing is ever mapped (so no memory of ours can move; Linux and
+/// Aetherion answer `EFAULT`). A mapping a broken kernel made anyway would
+/// only leak.
+pub fn mremap_low_page() -> Result<u64, Errno> {
+    ret(raw(MREMAP, [0x1000, 4096, 8192, MREMAP_MAYMOVE, 0, 0]))
+}

@@ -1073,7 +1073,10 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         epoll_pwait2, sendmmsg/recvmmsg, MDWE, MemTotal; src/abi.rs, safe), `inet`:
                         AF_INET loopback through std::net (a TCP echo with an `inet-peer` child on an
                         ephemeral port via epoll, non-blocking connect + SO_ERROR, UDP sendmmsg/recvmmsg,
-                        `localhost` from /etc/hosts, ENETUNREACH without a provider; src/inet.rs, safe); the `big`
+                        `localhost` from /etc/hosts, ENETUNREACH without a provider; src/inet.rs, safe),
+                        `mremap`: in place, MREMAP_MAYMOVE carrying the pages, MREMAP_FIXED onto a
+                        mapping, refusals, musl's realloc of a growing Vec (src/remap.rs, safe;
+                        `sys::AnonMap` owns every range a call may change); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1149,6 +1152,9 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
                                # utimensat mtimes + the FEATURE_MTIME format upgrade, close_range,
                                # epoll_pwait2, sendmmsg/recvmmsg, MemTotal over a hole below 4 GiB),
+                               # mremap (in place, MREMAP_MAYMOVE / FIXED carrying mapped, parked, clean
+                               # and unfilled pages, merged areas, refusals, SIGBUS for a page that
+                               # cannot be mapped again),
                                # fault signals (every vector, si_code, nesting,
                                # altstack, the kill paths), /sys inventory + /proc/cpuinfo (CPUID decoding,
                                # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link,
@@ -1255,7 +1261,10 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # second); `nt-test landlock` 3 runs (a forked child restricted to two
                                # directories + /bin: EACCES outside, EXDEV across scopes, a restricted
                                # program it runs, a second layer + RESTRICT_DIRS; the third leaving every
-                               # count as the second); `/bin/musl-dyn`
+                               # count as the second); `nt-test mremap` 3 runs (in place, ENOMEM without
+                               # MAYMOVE, a move carrying the pages, FIXED onto a mapping, refusals, musl
+                               # realloc of a Vec to 16 MiB: >= 2 mappings moved per run; the third leaving
+                               # every count as the second); `/bin/musl-dyn`
                                # 3 runs through the real ld-musl (load addresses, TLS in 9 threads,
                                # catch_unwind, files, a dynamic child, ld-musl as the program mapping it
                                # itself; the third leaving every count as the second); `ntbig big`
@@ -1642,6 +1651,17 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     by fork, cleared by execve), `GET_REGISTRATIONS`; a private expedited barrier without its
     registration -> `EPERM`. A barrier is a `HostJob::Membarrier` (`smp::barrier_all`, `LINUX`
     dropped), skipped for a private barrier of a one-thread process.
+  - `mremap` (`Mm::mremap`, v4.2.1): `MREMAP_MAYMOVE` and `MREMAP_FIXED` (which needs `MAYMOVE`) on
+    private mappings, as Linux answers them: the old range must lie in one area (adjacent areas of
+    the same permissions and contents count as one, as Linux merges them; `EFAULT`), `old_len` 0,
+    `MREMAP_DONTUNMAP`, unknown flags, overlapping `FIXED` ranges, an unaligned or out-of-range target
+    `EINVAL`, a target below `mmap_min_addr` `EPERM`; device / `MAP_SHARED` mappings stay `EINVAL`.
+    Growing extends the area in place when the space after it is free, else moves it with `MAYMOVE`
+    (`ENOMEM` without: musl copies); shrinking unmaps the tail. Everything is checked before anything
+    changes. A move carries the pages themselves (mapped, parked, clean, failed), the file pieces
+    and the permissions: nothing is copied or zeroed, and a page the space cannot map again (no
+    memory for page tables) faults `SIGBUS`, never reads zero. A grown file mapping's last piece
+    grows with it. `Stats::mremap_moves` counts moves.
   - `preadv`/`pwritev`/`preadv2`/`pwritev2` (flags 0 and `RWF_NOAPPEND`, others `EOPNOTSUPP`, which
     musl falls back on; offset -1 = the file position). A positioned write always writes at its
     offset, `O_APPEND` or not (Linux appends without `RWF_NOAPPEND`).

@@ -66,6 +66,9 @@
 //!   musl's `libc.musl-x86_64.so.1` alias) (`links.rs`, safe).
 //! * `nt-test locks`: POSIX and OFD record locks as SQLite's WAL index
 //!   uses them, across processes (`locks.rs`, safe).
+//! * `nt-test mremap`: `mremap` in place, with `MREMAP_MAYMOVE` and
+//!   `MREMAP_FIXED`, its refusals, and musl's `realloc` over it
+//!   (`remap.rs`, safe; [`sys::AnonMap`] owns the mappings).
 //! * `nt-test kmsg [ro]`: the kernel's record log through `/dev/kmsg` and
 //!   `syslog`, and their refusal without the kernel-log capability
 //!   (`kmsg.rs`, safe).
@@ -110,6 +113,7 @@ mod kmsg;
 mod landlock;
 mod links;
 mod locks;
+mod remap;
 mod signals;
 
 fn main() -> ExitCode {
@@ -139,6 +143,7 @@ fn main() -> ExitCode {
         Some("locks-child") => locks::child(args.get(2).map_or("-", String::as_str)),
         Some("locks-ofd") => locks::ofd_child(),
         Some("signals") => signals::run(),
+        Some("mremap") => remap::run(),
         Some("signals-child") => signals::child(),
         Some("links-child") => links::child(args.get(2).map_or("-", String::as_str)),
         Some("inet-peer") => inet::peer(args.get(2).map_or("-", String::as_str)),
@@ -152,7 +157,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }
