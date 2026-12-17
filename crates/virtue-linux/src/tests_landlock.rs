@@ -232,3 +232,79 @@ fn a_scope_is_checked_by_object_after_links() {
     w.pump();
     w.assert_no_leaks();
 }
+
+/// `prctl(PR_SET_NO_NEW_PRIVS)` / `PR_GET_NO_NEW_PRIVS` (issue #39), as a
+/// Landlock user calls them before `landlock_restrict_self`.
+#[test]
+fn no_new_privs_is_sticky_inherited_and_precedes_landlock() {
+    const SET: u64 = 38;
+    const GET: u64 = 39;
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let status = |w: &mut World, pid: Id| {
+        let s = String::from_utf8(w.slurp(pid, &format!("/proc/{pid}/status"))).unwrap();
+        s.lines().find_map(|l| l.strip_prefix("NoNewPrivs:\t").map(String::from)).expect("NoNewPrivs line")
+    };
+    // Off at start; Linux's argument checks.
+    assert_eq!(w.call(pid, nr::PRCTL, &[GET, 0, 0, 0, 0]), 0);
+    assert_eq!(status(&mut w, pid), "0");
+    for bad in [[GET, 1, 0, 0, 0], [GET, 0, 1, 0, 0], [GET, 0, 0, 1, 0], [GET, 0, 0, 0, 1]] {
+        assert_eq!(w.call(pid, nr::PRCTL, &bad), -EINVAL, "GET {bad:?}");
+    }
+    for bad in [[SET, 0, 0, 0, 0], [SET, 2, 0, 0, 0], [SET, 1, 1, 0, 0], [SET, 1, 0, 1, 0], [SET, 1, 0, 0, 1]] {
+        assert_eq!(w.call(pid, nr::PRCTL, &bad), -EINVAL, "SET {bad:?}");
+    }
+    assert_eq!(w.call(pid, nr::PRCTL, &[GET, 0, 0, 0, 0]), 0, "nothing set by a refused call");
+    // A forked child before the flag does not get it later.
+    let early = w.call(pid, nr::FORK, &[]) as Id;
+    // Set, read back, set again; it cannot be cleared.
+    assert_eq!(w.call(pid, nr::PRCTL, &[SET, 1, 0, 0, 0]), 0);
+    assert_eq!(w.call(pid, nr::PRCTL, &[GET, 0, 0, 0, 0]), 1);
+    assert_eq!(w.call(pid, nr::PRCTL, &[SET, 1, 0, 0, 0]), 0, "setting it again");
+    assert_eq!(w.call(pid, nr::PRCTL, &[SET, 0, 0, 0, 0]), -EINVAL, "never cleared");
+    assert_eq!(w.call(pid, nr::PRCTL, &[GET, 0, 0, 0, 0]), 1);
+    assert_eq!(status(&mut w, pid), "1");
+    assert_eq!(w.call(early, nr::PRCTL, &[GET, 0, 0, 0, 0]), 0, "forked before");
+    assert_eq!(w.sys(early, nr::EXIT_GROUP, &[0]), Out::Exit);
+    let st = w.scratch(pid, 4096);
+    assert_eq!(w.call(pid, nr::WAIT4, &[early as u64, st, 0, 0]), i64::from(early));
+    // A thread shares it (one per process).
+    let stack = w.scratch(pid, 4 * 4096) + 4 * 4096;
+    let t = w.call(pid, nr::CLONE, &[0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x80000, stack, 0, 0, 0]);
+    assert!(t > 0, "clone: {t}");
+    assert_eq!(w.call(t as Id, nr::PRCTL, &[GET, 0, 0, 0, 0]), 1, "a thread");
+    // fork inherits it, execve keeps it.
+    for d in ["/tmp/nnp", "/tmp/nnp-out"] {
+        assert_eq!(w.ll_mkdir(pid, d), 0);
+    }
+    let child = w.call(pid, nr::FORK, &[]) as Id;
+    w.pump();
+    assert_eq!(w.call(child, nr::PRCTL, &[GET, 0, 0, 0, 0]), 1, "inherited by fork");
+    let prog = w.cstr(child, "/bin/prog");
+    assert_eq!(w.sys(child, nr::EXECVE, &[prog, 0, 0]), Out::Val(0));
+    assert_eq!(w.call(child, nr::PRCTL, &[GET, 0, 0, 0, 0]), 1, "kept by execve");
+    assert_eq!(status(&mut w, child), "1");
+    // What a Landlock user does next: confine itself beneath one directory.
+    w.ll_restrict(child, &[("/tmp/nnp", ALL_FS), ("/bin", RO)]);
+    assert_eq!(w.ll_create(child, "/tmp/nnp/inside"), 0);
+    assert_eq!(w.ll_create(child, "/tmp/nnp-out/x"), -EACCES);
+    assert_eq!(w.open(child, "/etc/motd", 0), -EACCES);
+    assert_eq!(w.call(child, nr::PRCTL, &[GET, 0, 0, 0, 0]), 1, "still set once restricted");
+    assert_eq!(w.sys(child, nr::EXIT_GROUP, &[0]), Out::Exit);
+    assert_eq!(w.call(pid, nr::WAIT4, &[child as u64, st, 0, 0]), i64::from(child));
+    // As for root on Linux (CAP_SYS_ADMIN), the restriction does not need
+    // the flag: a process that never set it may restrict itself too.
+    let other = w.start("/bin/prog", &["prog"], rw());
+    assert_eq!(w.call(other, nr::PRCTL, &[GET, 0, 0, 0, 0]), 0, "per process");
+    w.ll_restrict(other, &[("/tmp/nnp", ALL_FS)]);
+    assert_eq!(w.ll_create(other, "/tmp/x"), -EACCES);
+    for p in [other, pid] {
+        let rest: Vec<Id> = w.l.procs[&p].threads.iter().copied().filter(|&x| x != p).collect();
+        w.exit(p, 0);
+        for o in rest {
+            assert_eq!(w.resume(o), Out::Exit);
+        }
+        w.l.reap(p);
+    }
+    w.assert_no_leaks();
+}

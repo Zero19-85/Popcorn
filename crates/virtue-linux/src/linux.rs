@@ -754,6 +754,12 @@ pub(crate) struct Proc {
     /// Memory-deny-write-execute flags (`PR_SET_MDWE`): kept across `fork`
     /// and `execve` unless `PR_MDWE_NO_INHERIT` is among them.
     pub mdwe: u8,
+    /// `PR_SET_NO_NEW_PRIVS` (issue #39): once set, never cleared; kept by
+    /// `fork`, `clone` and `execve`. Per process, as the Landlock scopes it
+    /// precedes (Linux keeps it per thread, inherited by new threads).
+    /// Aetherion has no set-uid programs or file capabilities, so it changes
+    /// nothing else.
+    pub no_new_privs: bool,
     /// `membarrier` registrations (the `MEMBARRIER_CMD_REGISTER_*` bits):
     /// copied by `fork`, cleared by `execve`, as Linux keeps them per mm.
     pub membarrier: u32,
@@ -1423,6 +1429,7 @@ impl<S: UserSpace> Linux<S> {
             ctty: crate::tty::Ctty::Console,
             execed: false,
             mdwe: 0,
+            no_new_privs: false,
             membarrier: 0,
             frozen: false,
             win32: None,

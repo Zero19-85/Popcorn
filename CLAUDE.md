@@ -1064,7 +1064,7 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         leader's SIGWINCH + ^C handlers, kill to itself, SIGCHLD, EINTR and SA_RESTART on a
                         pipe read, rt_sigsuspend, rt_sigpending + rt_sigtimedwait, tgkill to a thread;
                         src/signals.rs, safe), `landlock`: Landlock ABI 3 + directory scopes in a forked
-                        child (src/landlock.rs, safe), `kmsg`: /dev/kmsg records in order +
+                        child after PR_SET_NO_NEW_PRIVS (src/landlock.rs, safe), `kmsg`: /dev/kmsg records in order +
                         syslog READ_ALL, `kmsg ro` refused (src/kmsg.rs, safe), `scope`: directory snapshot + rollback of /tmp/scope,
                         child scopes + RESTRICT, /dev/aetherion-bus kernel intents + a PUBLIC intent served
                         to a child (src/scope.rs, safe), `faults`: SIGSEGV/SIGILL/SIGTRAP handlers
@@ -1265,8 +1265,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # (pty SIGWINCH + ^C, kill(self), SIGCHLD, EINTR + SA_RESTART, rt_sigsuspend,
                                # rt_sigtimedwait, tgkill to a thread: >= 8 handlers, >= 2 EINTR, >= 1
                                # restart per run, no pty left; the third leaving every count as the
-                               # second); `nt-test landlock` 3 runs (a forked child restricted to two
-                               # directories + /bin: EACCES outside, EXDEV across scopes, a restricted
+                               # second); `nt-test landlock` 3 runs (PR_SET_NO_NEW_PRIVS's EINVAL
+                               # checks, then a forked child sets it, reads it back + NoNewPrivs: 1,
+                               # and is restricted to two directories + /bin: EACCES outside, EXDEV across scopes, a restricted
                                # program it runs, a second layer + RESTRICT_DIRS; the third leaving every
                                # count as the second); `nt-test mremap` 3 runs (in place, ENOMEM without
                                # MAYMOVE, a move carrying the pages, FIXED onto a mapping, refusals, musl
@@ -1578,7 +1579,7 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   wait, a Win32 call and a soft-start symbol wait are never interrupted. `rt_sigsuspend` swaps the
   mask until a handler runs (its frame restores the old mask; a freeze gives it back first),
   `rt_sigpending` reports pending & blocked, `rt_sigtimedwait` takes a signal of its set or blocks
-  until one comes or its timeout (`EAGAIN`). Pending sets are in checkpoints (personality
+  until one comes or its timeout (`EAGAIN`). Pending sets are in checkpoints (since personality
   `STATE_VERSION` 4). Counters: `signals_queued`, `signals_delivered`, `interrupted`, `restarted`.
 - **Dynamic programs** (`linux-abi/elf.rs`, `jobs.rs` `load`): static, static-pie, PIE and
   `ET_EXEC` programs with or without `PT_INTERP`. A PIE loads at `DYN_BASE` (0x5555_5555_0000), its
@@ -2018,6 +2019,13 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   whole process is restricted, `/proc` `/sys` `/dev` are not scoped, descriptors opened before
   keep their access, an `O_PATH` open needs READ in scope. Restricted processes are `narrowed`
   (not checkpointable).
+  `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` / `PR_GET_NO_NEW_PRIVS` (issue #39) answer as Linux's
+  (`arg2` exactly 1 / 0, `arg3..arg5` 0, else `EINVAL`): a per-process flag (`Proc::no_new_privs`;
+  Linux keeps it per thread, inherited by new threads), never cleared (not by a checkpoint rewind
+  either), inherited by `fork` / `clone`, kept by `execve`, shown as `NoNewPrivs:` in
+  `/proc/<pid>/status` and carried by checkpoints. With no set-uid programs or file capabilities
+  it changes nothing else, and `landlock_restrict_self` does not require it: every process is uid 0,
+  and Linux lets a `CAP_SYS_ADMIN` holder restrict itself without the flag.
 - **Persistent `/data`** (issue #27c-1; `jobs.rs` `run_fs`, `files.rs` `path_at`, `tests_data.rs`): when
   the kernel serves the boot stick's `SOVDATA` volume (`Host::data_volume` / `Host::data`), `/data` is
   a fixed mount of a **second AetherionFS volume**. The personality holds `Config::data`, each process
@@ -2240,8 +2248,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   - While a shim is on trial the process is **sandboxed**: a fault it does not handle (one that
     would kill) or an exit request freezes and parks it (never kills it), a shim trap blocks the caller; each is an `AdaptEvent`.
     Leaving the sandbox thaws a contained process (a held exit then completes).
-  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 4; 3 added MDWE and the
-    `membarrier` registrations, 4 the pending signals: imports, allocations,
+  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 5; 3 added MDWE and the
+    `membarrier` registrations, 4 the pending signals, 5 `no_new_privs`: imports, allocations,
     handles, sync-object states, file offsets; lane handles -> `-EOPNOTSUPP`), never per-process
     shim bindings: a rewind drops the trial shim. `Linux::win32_residue()` must be `(0, 0)`
     once every process is gone.

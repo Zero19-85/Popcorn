@@ -144,7 +144,7 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
     })
 }
 
-const STATE_VERSION: u8 = 4;
+const STATE_VERSION: u8 = 5;
 const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
 const MAX_FD: i32 = 1 << 16;
 
@@ -163,6 +163,8 @@ struct ProcImage {
     actions: Vec<(i32, SigAction)>,
     /// `PR_SET_MDWE` flags.
     mdwe: u8,
+    /// `PR_SET_NO_NEW_PRIVS`.
+    no_new_privs: bool,
     /// `membarrier` registrations.
     membarrier: u32,
     /// Signals pending for the process.
@@ -196,6 +198,7 @@ impl ProcImage {
             }
         }
         w.u8(self.mdwe);
+        w.u8(u8::from(self.no_new_privs));
         w.u32(self.membarrier);
         self.sigq.encode(&mut w);
         match &self.win32 {
@@ -238,6 +241,11 @@ impl ProcImage {
             actions.push((signo, a));
         }
         let mdwe = r.u8().map_err(bad)?;
+        let no_new_privs = match r.u8().map_err(bad)? {
+            0 => false,
+            1 => true,
+            _ => return Err(EINVAL),
+        };
         let membarrier = r.u32().map_err(bad)?;
         let sigq = crate::asig::Queue::decode(&mut r)?;
         let win32 = match r.u8().map_err(bad)? {
@@ -269,6 +277,7 @@ impl ProcImage {
             brk,
             actions,
             mdwe,
+            no_new_privs,
             membarrier,
             sigq,
             win32,
@@ -561,6 +570,7 @@ impl<S: UserSpace> Linux<S> {
             brk: mm.brk,
             actions: p.actions.iter().collect(),
             mdwe: p.mdwe,
+            no_new_privs: p.no_new_privs,
             membarrier: p.membarrier,
             sigq: p.sigq.clone(),
             win32,
@@ -749,6 +759,8 @@ impl<S: UserSpace> Linux<S> {
         p.exe_digest = inst.proc.exe_digest;
         p.actions = inst.proc.actions.into_iter().collect();
         p.mdwe = inst.proc.mdwe;
+        // Never cleared, not even by a rewind to before it was set.
+        p.no_new_privs |= inst.proc.no_new_privs;
         p.membarrier = inst.proc.membarrier;
         p.sigq = inst.proc.sigq;
         p.frozen = false;
@@ -862,6 +874,7 @@ impl<S: UserSpace> Linux<S> {
             ctty: crate::tty::Ctty::Console,
             execed: false,
             mdwe: inst.proc.mdwe,
+            no_new_privs: inst.proc.no_new_privs,
             membarrier: inst.proc.membarrier,
             frozen: false,
             win32: None,
@@ -881,5 +894,43 @@ impl<S: UserSpace> Linux<S> {
         self.stats.processes += 1;
         self.stats.checkpoint_forks += 1;
         Ok(pid)
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn process_image_carries_no_new_privs_and_refuses_other_values() {
+        let img = ProcImage {
+            rights: Rights::READ | Rights::WRITE,
+            comm: "prog".into(),
+            exe: "/bin/prog".into(),
+            cmdline: b"prog\0".to_vec(),
+            cwd: "/".into(),
+            umask: 0o022,
+            exe_digest: [7; 32],
+            brk_start: 0x40_0000,
+            brk: 0x40_1000,
+            actions: Vec::new(),
+            mdwe: 0,
+            no_new_privs: true,
+            membarrier: 0,
+            sigq: crate::asig::Queue::default(),
+            win32: None,
+        };
+        let mut b = img.encode();
+        assert_eq!(ProcImage::decode(&b), Ok(img.clone()));
+        // The flag is one byte (the only one that differs): 0 and 1 decode.
+        let off = ProcImage { no_new_privs: false, ..img }.encode();
+        let diff: Vec<usize> = (0..b.len()).filter(|&i| b[i] != off[i]).collect();
+        assert_eq!((off.len(), diff.len()), (b.len(), 1));
+        let at = diff[0];
+        assert_eq!((b[at], off[at]), (1, 0));
+        b[at] = 2;
+        assert_eq!(ProcImage::decode(&b), Err(EINVAL));
+        b[at] = 0;
+        assert_eq!(ProcImage::decode(&b).map(|p| p.no_new_privs), Ok(false));
     }
 }

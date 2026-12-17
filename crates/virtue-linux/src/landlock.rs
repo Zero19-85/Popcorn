@@ -41,6 +41,12 @@
 //! * no network rules (ABI 4) and no `IOCTL_DEV` (ABI 5): a ruleset handling
 //!   either is `EINVAL`.
 //!
+//! `landlock_restrict_self` does not require `no_new_privs` (issue #39):
+//! every process is uid 0 with the capabilities Linux gives root, and
+//! Linux lets a `CAP_SYS_ADMIN` holder restrict itself without the flag.
+//! Programs set it first anyway (`prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`,
+//! the `landlock` crate's default), and that call answers as on Linux.
+//!
 //! A restricted process cannot be checkpointed (`narrowed`).
 
 use alloc::string::String;

@@ -395,7 +395,11 @@ mechanism serves Linux's Landlock (ABI 3, filesystem rules:
 syscalls 444-446). Scopes are inherited by `fork` (masked by the child
 scope's `VOLUME` rights) and kept by `execve`; descriptors opened before
 keep their access. The whole process is restricted (Linux's Landlock
-restricts the calling thread). Errors: `EINVAL` (count 0 or above 64, a bad
+restricts the calling thread). `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`,
+which Landlock users call first, answers as on Linux (a per-process flag,
+never cleared, kept by `fork` and `execve`, `NoNewPrivs:` in
+`/proc/<pid>/status`); neither restriction requires it, as Linux does not
+for a process with `CAP_SYS_ADMIN` (every process here is uid 0). Errors: `EINVAL` (count 0 or above 64, a bad
 rights value, a descriptor not on the volume), `EBADF`, `EACCES` (the
 personality no longer holds the volume: the process keeps no volume
 capability at all). A restricted process cannot be checkpointed.

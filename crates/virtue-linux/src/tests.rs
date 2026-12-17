@@ -3234,6 +3234,7 @@ mod checkpoints {
         let extra = w.open(pid, "/etc/motd", 0);
         assert_eq!(w.call(pid, nr::UMASK, &[0o002]), 0o077);
         assert_eq!(w.call(pid, nr::MEMBARRIER, &[4, 0, 0]), 0);
+        assert_eq!(w.call(pid, nr::PRCTL, &[38, 1, 0, 0, 0]), 0, "PR_SET_NO_NEW_PRIVS after the capture");
         let more = w.scratch(pid, 4096 * 4);
         w.poke(pid, more, b"new memory");
         let t3 = w.call(pid, nr::CLONE, &[THREAD_FLAGS & !0x200000, stack - 4096, mem + 8, 0, 0]) as Id;
@@ -3254,6 +3255,7 @@ mod checkpoints {
         assert_eq!(w.l.procs[&pid].fds.get(&(extra as i32)).map(|f| f.file), None, "opened later: closed");
         assert_eq!(w.call(pid, nr::UMASK, &[0o022]), 0o077, "umask rewound");
         assert_eq!(w.call(pid, nr::PRCTL, &[66, 0, 0, 0, 0]), 1, "MDWE kept");
+        assert_eq!(w.call(pid, nr::PRCTL, &[39, 0, 0, 0, 0]), 1, "no_new_privs is never cleared, not by a rewind");
         assert_eq!(w.call(pid, nr::MEMBARRIER, &[512, 0, 0]), 16, "registrations rewound");
         assert_eq!(w.call(pid, nr::LSEEK, &[fd as u64, 0, 1]), 6, "offset rewound");
         // The waiter's context was rewound to its SYSCALL: issue it again.
@@ -3275,6 +3277,7 @@ mod checkpoints {
         assert_eq!(w.call(child, nr::GETPID, &[]), i64::from(child));
         assert_eq!(w.call(child, nr::LSEEK, &[fd as u64, 0, 1]), 6, "same description");
         assert_eq!(w.call(child, nr::UMASK, &[0o022]), 0o077);
+        assert_eq!(w.call(child, nr::PRCTL, &[39, 0, 0, 0, 0]), 0, "the image's no_new_privs");
         let kids: Vec<Id> = w.l.procs[&child].threads.iter().copied().filter(|&x| x != child).collect();
         assert_eq!(w.ctx[&kids[0]].regs.rax, nr::FUTEX);
 

@@ -303,6 +303,12 @@ const NS: u64 = 1_000_000_000;
 /// Read-only private mappings are filled on demand, without a limit.
 const MAX_FILE_MAP: u64 = 64 << 20;
 
+/// `PR_SET_NO_NEW_PRIVS` / `PR_GET_NO_NEW_PRIVS` (issue #39).
+pub(crate) mod nnp {
+    pub const PR_SET_NO_NEW_PRIVS: u64 = 38;
+    pub const PR_GET_NO_NEW_PRIVS: u64 = 39;
+}
+
 /// `PR_SET_MDWE` / `PR_GET_MDWE` (Linux 6.3+): memory-deny-write-execute.
 /// Writable and executable memory is refused for every process anyway; a
 /// process that asks also loses `mprotect` adding `PROT_EXEC`.
@@ -1289,6 +1295,20 @@ impl<S: UserSpace> Linux<S> {
                 }
                 Ok(Ret::Val(i64::from(self.procs.get(&pid).ok_or(ESRCH)?.mdwe)))
             }
+            // Linux's checks: only `1` sets the flag, and nothing clears it.
+            nnp::PR_SET_NO_NEW_PRIVS => {
+                if a[1] != 1 || a[2..5].iter().any(|&x| x != 0) {
+                    return Err(EINVAL);
+                }
+                self.procs.get_mut(&pid).ok_or(ESRCH)?.no_new_privs = true;
+                Ok(Ret::Val(0))
+            }
+            nnp::PR_GET_NO_NEW_PRIVS => {
+                if a[1..5].iter().any(|&x| x != 0) {
+                    return Err(EINVAL);
+                }
+                Ok(Ret::Val(i64::from(self.procs.get(&pid).ok_or(ESRCH)?.no_new_privs)))
+            }
             _ => Err(EINVAL),
         }
     }
@@ -1841,6 +1861,7 @@ impl<S: UserSpace> Linux<S> {
             ctty: parent.ctty,
             execed: false,
             mdwe: crate::syscalls::mdwe::inherited(parent.mdwe),
+            no_new_privs: parent.no_new_privs,
             membarrier: parent.membarrier,
             // Windows has no fork: handles and imports are not inherited.
             win32: None,
@@ -1922,6 +1943,7 @@ impl<S: UserSpace> Linux<S> {
         p.exe_digest = loaded.digest;
         p.execed = true;
         p.mdwe = mdwe::inherited(p.mdwe);
+        // `no_new_privs` stays: a new image never clears it.
         p.membarrier = 0;
         // A new program leaves the enclave (the session was the old image's).
         let ended = p.session.take();

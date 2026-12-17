@@ -38,7 +38,7 @@
 //!   the old one), `rt_sigpending` reports pending & blocked,
 //!   `rt_sigtimedwait` takes a signal of its set (or blocks until one, or its
 //!   timeout: `EAGAIN`).
-//! * Checkpoints carry both pending sets (personality `STATE_VERSION` 4).
+//! * Checkpoints carry both pending sets (since personality `STATE_VERSION` 4).
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;

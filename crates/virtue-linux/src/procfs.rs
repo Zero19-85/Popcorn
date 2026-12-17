@@ -198,7 +198,7 @@ fn open_pid<S: UserSpace, H: Host<Space = S>>(
         }
         "status" => format!(
             "Name:\t{}\nUmask:\t{:04o}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n\
-             Threads:\t{}\nVmSize:\t{:>8} kB\nVmRSS:\t{:>8} kB\nAgent:\t{}\n",
+             Threads:\t{}\nVmSize:\t{:>8} kB\nVmRSS:\t{:>8} kB\nNoNewPrivs:\t{}\nAgent:\t{}\n",
             p.comm,
             p.umask,
             if p.zombie.is_some() { "Z (zombie)" } else { "R (running)" },
@@ -206,6 +206,7 @@ fn open_pid<S: UserSpace, H: Host<Space = S>>(
             p.threads.len(),
             vsize / 1024,
             rss * PAGE / 1024,
+            u8::from(p.no_new_privs),
             p.agent,
         ),
         "exe" => return Ok(Opened::Follow(p.exe.clone())),

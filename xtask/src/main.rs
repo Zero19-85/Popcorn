@@ -1213,7 +1213,7 @@ const LINUX_EXPECT: &[&str] = &[
     "nt-test: links: ln -s + readlink, a versioned install run through its link and moved by rename, `..` after a link physical, dangling link lstat, ELOOP (loop, O_NOFOLLOW), readlink EINVAL, /lib/libc.musl-x86_64.so.1 -> ld-musl-x86_64.so.1 runs /bin/musl-dyn",
     "selftest: links run 3: nt-test links exit 0",
     "selftest: links third run left every count as the second: zero leaks",
-    "nt-test: landlock: ABI 3, refusals (ENOMSG, E2BIG, EINVAL, EBADFD); restricted to two read-write directories + /bin read-only: writes inside, EACCES outside, on /bin and through a link out, rename across scopes EXDEV, stat anywhere, /proc kept; LIST + SCOPE_PATH name 3 scopes; a program it runs is restricted; a second layer and RESTRICT_DIRS only narrow",
+    "nt-test: landlock: ABI 3, refusals (ENOMSG, E2BIG, EINVAL, EBADFD); PR_SET_NO_NEW_PRIVS (EINVAL on bad arguments) set, read back (NoNewPrivs: 1), never cleared and kept across execve before landlock_restrict_self; restricted to two read-write directories + /bin read-only: writes inside, EACCES outside, on /bin and through a link out, rename across scopes EXDEV, stat anywhere, /proc kept; LIST + SCOPE_PATH name 3 scopes; a program it runs is restricted; a second layer and RESTRICT_DIRS only narrow",
     "selftest: landlock run 3: nt-test landlock exit 0",
     "selftest: landlock third run left every count as the second: zero leaks",
     "nt-test: locks: F_GETLK -> F_UNLCK on a free byte (SQLite's WAL probe), F_SETLK read/write/unlock, a child sees the parent's lock (l_pid) and EAGAIN, its F_SETLKW woken by the parent's close, OFD locks (l_pid -1) released on last close",

@@ -1223,6 +1223,17 @@ pub fn mdwe_get() -> Result<u64, Errno> {
     ret(raw(nr::PRCTL, [66, 0, 0, 0, 0, 0]))
 }
 
+/// `prctl(PR_SET_NO_NEW_PRIVS, arg2, arg3, arg4, arg5)` (only `1, 0, 0, 0`
+/// is valid; the others are passed to see `EINVAL`). No pointers.
+pub fn no_new_privs_set(args: [u64; 4]) -> Result<u64, Errno> {
+    ret(raw(nr::PRCTL, [38, args[0], args[1], args[2], args[3], 0]))
+}
+
+/// `prctl(PR_GET_NO_NEW_PRIVS, arg2, arg3, arg4, arg5)`: 0 or 1. No pointers.
+pub fn no_new_privs_get(args: [u64; 4]) -> Result<u64, Errno> {
+    ret(raw(nr::PRCTL, [39, args[0], args[1], args[2], args[3], 0]))
+}
+
 /// `membarrier(cmd, flags, 0)`.
 pub fn membarrier(cmd: u64, flags: u64) -> Result<u64, Errno> {
     ret(raw(abi_nr::MEMBARRIER, [cmd, flags, 0, 0, 0, 0]))
