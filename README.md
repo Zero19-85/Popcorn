@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v4.3.0
+## Status: v4.3.1
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -110,7 +110,13 @@ as a system call. A process that holds capability kind 15 may opt out of user W^
 (`prctl(PR_AETHERION_WX)`), for private memory only; Ring-0 W^X is untouched. A process may now
 hold 64 GiB of private memory (was 2 GiB), a kernel frame reserve keeps Ring 3 from starving the
 kernel, and a fault that finds no memory ends in a Linux-style OOM kill (`docs/abi/aetherion-compat.md`).
-What exists today:
+v4.3.1 fixes what the first live boot of Wine 11.0's pure WoW64 mode on v4.3.0 found: a file that is
+open and unlinked (wineserver's sections) now lives until its last descriptor and mapping close
+(`st_nlink` 0), `mmap(MAP_SHARED)` maps it through the descriptor's own file rather than its old
+path (so a new file at that path is never mapped by mistake), and passing its descriptor over
+`SCM_RIGHTS` maps the same pages in another process; `statfs` / `fstatfs` report each volume's real
+blocks and free blocks; and `/proc/self`, `/proc/<pid>/exe` and `cwd` are symbolic links, so
+`realpath("/proc/self/exe")` names the program. What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -128,7 +134,7 @@ What exists today:
 
 Every change must pass:
 
-- **774 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **784 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA and RFC vectors for ChaCha20, BLAKE2b and Argon2id.
 - **63/63 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
@@ -208,7 +214,7 @@ cargo xtask repro                   # two release builds at different paths must
                                     # writes the digests and the PCR 8 value to publish
 ```
 
-A successful boot prints its version and commit (`aetherion   v4.3.0 (<commit>)`) under the banner
+A successful boot prints its version and commit (`aetherion   v4.3.1 (<commit>)`) under the banner
 and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
