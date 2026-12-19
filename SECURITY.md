@@ -18,7 +18,7 @@ time to release a fix before disclosing publicly.
 ### Supported versions
 
 Aetherion is pre-1.0 research software. Fixes go to the `master` branch and the latest release tag
-(currently `v4.2.2`). Older tags are not maintained.
+(currently `v4.3.0`). Older tags are not maintained.
 
 ## The trusted computing base
 
@@ -43,6 +43,22 @@ What the kernel is designed to enforce, verified by host tests and QEMU self-tes
 - **W^X:** no memory is ever writable and executable at once, by construction. This covers kernel
   mappings, user mappings (no RWX `mmap`/`mprotect`, Win32 RWX allocations refused), DRM buffers,
   bypass lanes and guest memory. There is no JIT: Wasm extensions are interpreted.
+  **The one exception is opt-in and per process (v4.3.0):** a process holding EXECUTE on
+  capability kind 15 (`Object::WxCompat`) may call `prctl(PR_AETHERION_WX, ENABLE)` and then map
+  *private* memory writable and executable (Wine's WoW64 thunks). Kernel-started writers hold it;
+  a forked child only when its parent passes kind 15 on by name. Shared memory, device memory and
+  ELF segments stay never executable, MDWE refuses it, `execve` ends it, and revoking the
+  capability stops new opt-ins. Such pages always carry the user bit, so SMEP keeps Ring 0 from
+  executing them, and the kernel half still holds no W+X page (checked by the self-tests and
+  measured into PCR 10).
+- **32-bit user code (v4.3.0):** 32-bit compatibility-mode code runs only on the fixed selectors
+  `0x23` / `0x2b`. The per-thread TLS slots and the per-process LDT accept 32-bit data
+  descriptors only (no code, conforming or 16-bit segments, so no ESP leak and no espfix), a
+  context is entered only if its selectors check and its EIP is below 4 GiB, signal returns force
+  RPL 3 and a forged CS ends the process, compat-mode `SYSCALL` (CSTAR) and `SYSENTER` raise
+  faults instead of entering the kernel, and UMIP keeps the GDT/IDT addresses hidden.
+- **Memory exhaustion (v4.3.0):** user pages never take the kernel's frame reserve (1/32 of RAM,
+  8..256 MiB); a process whose fault finds no memory is OOM-killed, not the kernel.
 - **Hardware hardening:** NX, SMEP and SMAP when the CPU has them; guard pages under every kernel
   stack; double faults on a separate stack.
 - **IOMMU default deny:** every PCIe endpoint starts with bus mastering off, and bus mastering is

@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v4.2.2
+## Status: v4.3.0
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -101,7 +101,16 @@ and a futex table no longer keeps a heap block after its last queue goes. v4.2.2
 first validation of v4.2.1 on a Ryzen 7 9800X3D desktop: `waitid` reaps children as shells expect
 (`P_PID`, `P_PGID`, `P_ALL`, `WNOHANG`, `WNOWAIT`, Linux's `siginfo_t` fields), and AetherionFS
 has hard links (`link`, `linkat` with `AT_SYMLINK_FOLLOW` and `AT_EMPTY_PATH`, `st_nlink`), which
-Wine prefixes and package installers create. What exists today:
+Wine prefixes and package installers create. v4.3.0 gives Wine 11.0's pure WoW64 mode what it
+needs to run 32-bit Windows code in a 64-bit process: Linux's user selectors (`0x23` 32-bit code,
+`0x2b` data, `0x33` 64-bit code), `int $0x80` with per-thread TLS slots (`set_thread_area`) and a
+per-process LDT (`modify_ldt`, 32-bit data descriptors only), and 32-bit contexts that survive
+signal delivery and `rt_sigreturn`; a compat-mode `SYSCALL` or `SYSENTER` arrives as a signal, never
+as a system call. A process that holds capability kind 15 may opt out of user W^X on purpose
+(`prctl(PR_AETHERION_WX)`), for private memory only; Ring-0 W^X is untouched. A process may now
+hold 64 GiB of private memory (was 2 GiB), a kernel frame reserve keeps Ring 3 from starving the
+kernel, and a fault that finds no memory ends in a Linux-style OOM kill (`docs/abi/aetherion-compat.md`).
+What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -110,7 +119,7 @@ Wine prefixes and package installers create. What exists today:
 | IPC | Zero-copy SPSC/MPSC rings, a typed intent bus with schemas and audit |
 | Storage | Multi-queue NVMe driver, AetherionFS (copy-on-write BLAKE3 Merkle tree, O(1) snapshots, rollback, optional encryption at rest), USB mass storage with a persistent `/data` on the boot stick |
 | Graphics and AI | VirtIO-GPU with a DRM/KMS core and `/dev/dri`, a tiered KV-cache pool (VRAM, DDR, NVMe), a deadline accelerator scheduler (simulated NPU + CPU int8) |
-| Compatibility | Linux x86-64 personality (~145 syscalls, pseudo-terminals, file modes, symbolic links, record locks, asynchronous and fault signals, eventfd/timerfd, AF_UNIX and AF_INET sockets, Landlock, `/dev/kmsg`, `/sys` inventory), `/dev/aetherion-bus` intents and per-process capability scopes, `/dev/ntsync`, Syscall User Dispatch, native Win32 hot paths, "soft-start" Wasm shims for missing Win32 symbols with checkpoint/rollback |
+| Compatibility | Linux x86-64 personality (~145 syscalls, 32-bit WoW64 segments and `int $0x80`, a capability-gated W^X opt-in, pseudo-terminals, file modes, symbolic links, record locks, asynchronous and fault signals, eventfd/timerfd, AF_UNIX and AF_INET sockets, Landlock, `/dev/kmsg`, `/sys` inventory), `/dev/aetherion-bus` intents and per-process capability scopes, `/dev/ntsync`, Syscall User Dispatch, native Win32 hot paths, "soft-start" Wasm shims for missing Win32 symbols with checkpoint/rollback |
 | Trust | Post-quantum crypto (ML-KEM-768, ML-DSA-65), measured boot, signed quotes, sealed Ring-3 enclaves, signed HID input provenance |
 | Extensibility | Fuel-metered Wasm extensions in Ring 0 (no JIT), live process checkpoints with tamper detection |
 | Virtualization and network | A Type-1 hypervisor (AMD-V with nested paging, plus an emulated vCPU) with IOMMU-confined passthrough; an IOMMU-confined VirtIO-Net driver with a zero-copy streaming mesh, raw-frame lanes for a Ring-3 network stack, and a Ring-0 telemetry blackhole |
@@ -119,9 +128,9 @@ Wine prefixes and package installers create. What exists today:
 
 Every change must pass:
 
-- **751 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **774 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA and RFC vectors for ChaCha20, BLAKE2b and Argon2id.
-- **61/61 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
+- **63/63 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
   workload (most of them three times) and require **zero leaks** between runs: frames, page tables, heap blocks,
   capabilities, threads, rings, IOMMU mappings and budgets must all return to the same counts.
@@ -199,7 +208,7 @@ cargo xtask repro                   # two release builds at different paths must
                                     # writes the digests and the PCR 8 value to publish
 ```
 
-A successful boot prints its version and commit (`aetherion   v4.2.2 (<commit>)`) under the banner
+A successful boot prints its version and commit (`aetherion   v4.3.0 (<commit>)`) under the banner
 and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
