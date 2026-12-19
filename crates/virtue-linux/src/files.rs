@@ -315,7 +315,64 @@ fn data_first(raw: &str) -> Option<String> {
     (rest.is_empty() || rest.starts_with('/')).then(|| alloc::format!("/data{rest}"))
 }
 
+/// `struct statfs` (x86-64, 120 bytes) of a filesystem with Linux magic
+/// `magic`: `(block size, blocks, free blocks, fsid)`.
+fn statfs_buf(magic: u64, (bsize, blocks, free, fsid): (u64, u64, u64, u64)) -> [u8; 120] {
+    let mut b = [0u8; 120];
+    let mut put = |at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    put(0, magic);
+    put(8, bsize);
+    put(16, blocks);
+    put(24, free); // f_bfree
+    put(32, free); // f_bavail: no blocks are reserved for root
+    put(56, fsid);
+    put(64, 255); // f_namelen
+    put(72, bsize); // f_frsize
+    b
+}
+
+/// `statfs` magic numbers (Linux's `magic.h`).
+mod magic {
+    /// AetherionFS (`AETH`).
+    pub const AETHERION: u64 = 0x4854_4541;
+    pub const PROC: u64 = 0x9fa0;
+    pub const SYSFS: u64 = 0x6265_6572;
+    /// `/dev` (devtmpfs reports tmpfs's) and memfds (shmem).
+    pub const TMPFS: u64 = 0x0102_1994;
+    pub const PIPEFS: u64 = 0x5049_5045;
+    pub const SOCKFS: u64 = 0x534f_434b;
+    pub const ANON_INODE: u64 = 0x0904_1934;
+}
+
 impl<S: UserSpace> Linux<S> {
+    /// `statfs` / `fstatfs` of what `st` describes (from `stat` / `fstat`,
+    /// so a missing path or descriptor failed already). The volumes report
+    /// their blocks (a job: the volume is the kernel's; used blocks count
+    /// garbage until the next collection), the virtual trees 0 as Linux's
+    /// do.
+    pub(crate) fn statfs_of(&mut self, st: &StatBuf) -> Result<[u8; 120], Errno> {
+        const PAGE: u64 = crate::mm::PAGE;
+        let (magic, counts) = match st.dev {
+            DEV_VOLUME | DEV_DATA => {
+                let vol = if st.dev == DEV_DATA { self.cfg.data } else { self.cfg.vol };
+                let (agent, vol) = (self.cfg.agent, vol.ok_or(ENOSYS)?);
+                let FsVal::Statfs(i) = self.fs(FsJob::Statfs { agent, vol })? else { return Err(EIO) };
+                let bsize = cherub_fs::BLOCK_SIZE as u64;
+                let mut id = [0u8; 8];
+                id.copy_from_slice(&i.uuid[..8]);
+                let free = i.total_blocks.saturating_sub(i.used_blocks);
+                (magic::AETHERION, (bsize, i.total_blocks, free, u64::from_le_bytes(id)))
+            }
+            DEV_PROC => (magic::PROC, (PAGE, 0, 0, 0)),
+            d if d == DEV_PROC + 1 => (magic::SYSFS, (PAGE, 0, 0, 0)),
+            d if d == DEV_PROC + 2 || d == DEV_PROC + 8 => (magic::TMPFS, (PAGE, 0, 0, 0)),
+            d if d == DEV_PROC + 3 => (magic::PIPEFS, (PAGE, 0, 0, 0)),
+            d if d == DEV_PROC + 7 => (magic::SOCKFS, (PAGE, 0, 0, 0)),
+            _ => (magic::ANON_INODE, (PAGE, 0, 0, 0)),
+        };
+        Ok(statfs_buf(magic, counts))
+    }
+
     /// Metadata of a normalised path, as process `pid` sees it.
     pub(crate) fn stat_path<H: Host<Space = S>>(
         &mut self,

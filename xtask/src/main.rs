@@ -1370,6 +1370,11 @@ const COMPAT_EXPECT: &[&str] = &[
     "selftest: bigmem oom: the second OOM kill left every count as the first: zero leaks",
     "selftest: bigmem frame reserve ",
     " user pages refused, 2 OOM kills, ",
+    "nt-test: statfs: / is AetherionFS (",
+    "blocks of 4096 bytes, ",
+    "fstatfs agrees, /proc reports 0 blocks, a missing path ENOENT",
+    "selftest: statfs run 3: nt-test statfs exit 0",
+    "selftest: statfs third run left every count as the second: zero leaks",
     "selftest: compat OK",
     BOOT_COMPLETE,
 ];

@@ -1140,7 +1140,8 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         rw- and PROT_NONE), a new file at the old path apart, the descriptor over
                         SCM_RIGHTS to a forked client mapping the same pages (src/unlinked.rs, safe;
                         `sys::Mapping::fixed` claims its range with MAP_FIXED_NOREPLACE first,
-                        `sys::send_fd` / `recv_fd`); the `big`
+                        `sys::send_fd` / `recv_fd`), `statfs` (PUI-47): the volume's real blocks and
+                        free blocks, fstatfs, /proc's magic (src/statfs.rs, safe; `sys::statfs`); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1216,6 +1217,8 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # mincore over holes, mmap_min_addr, preadv2/pwritev2, MDWE, membarrier,
                                # utimensat mtimes + the FEATURE_MTIME format upgrade, close_range,
                                # epoll_pwait2, sendmmsg/recvmmsg, MemTotal over a hole below 4 GiB),
+                               # statfs / fstatfs (each volume's blocks, free blocks and f_fsid, /data
+                               # apart from the root, Linux's magic and 0 blocks for /proc /sys /dev pipes),
                                # mremap (in place, MREMAP_MAYMOVE / FIXED carrying mapped, parked, clean
                                # and unfilled pages, merged areas, refusals, SIGBUS for a page that
                                # cannot be mapped again), shared futexes (processes meeting through a
@@ -1375,7 +1378,10 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # private memory touched, verified (VmRSS) and freed, zero leaks; then
                                # `nt-test bigmem oom` twice: a forked child exhausting RAM is OOM-killed
                                # (SIGKILL) at the kernel's frame reserve, the parent and kernel go on,
-                               # the second kill leaving every count as the first; 240 s limit),
+                               # the second kill leaving every count as the first; `nt-test statfs` 3 runs
+                               # (PUI-47: / is AETH with non-zero blocks and free blocks, 1 MiB + fsync
+                               # takes >= 256 of them, fstatfs agrees, /proc 0x9fa0 with 0 blocks,
+                               # ENOENT); 240 s limit),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
@@ -1891,6 +1897,15 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   family succeeds only for owner/group 0 or -1 (no change), otherwise `EPERM`. `statx`,
   `sendfile` and `copy_file_range` are quiet `ENOSYS` (std falls back to `stat` and read/write),
   so `std::fs::copy` works (the suite's `file-modes` test, on NVMe and the RAM root).
+- **`statfs` / `fstatfs`** (`files.rs` `statfs_of`, PUI-47): resolved as `stat` / `fstat` are (so
+  `ENOENT` / `EBADF` / `EFAULT` as theirs) and classified by `st_dev`: the root (0x801) and `/data`
+  (0x802) are one `FsJob::Statfs` each (`Volume::statfs`, READ or any scope; the personality's own
+  capability for that volume): `f_type` `AETH`, `f_bsize` = `f_frsize` = 4096, `f_blocks` the
+  volume's blocks, `f_bfree` = `f_bavail` the blocks not in use (garbage counts as used until the next
+  collection), `f_fsid` from the volume UUID, `f_namelen` 255, `f_files` / `f_ffree` 0 (as btrfs).
+  `/proc`, `/sys`, `/dev`, memfds, pipes, sockets and anonymous inodes answer Linux's magic
+  (`0x9fa0`, sysfs, tmpfs, pipefs, sockfs, anon_inodefs) with 0 blocks. `virtue-compat` places Wine
+  prefixes on `/data` only when it reports free space (every filesystem read 0 before).
 - **AF_UNIX** (`linux-abi/unix.rs`): `SOCK_STREAM` and `SOCK_DGRAM`; socket/socketpair/bind/
   listen/accept4/connect/send*/recv*/shutdown/get+setsockopt, epoll readiness. Bookkeeping only:
   messages are byte vectors under `LINUX`, never shared memory. Limits: 256 KiB per stream

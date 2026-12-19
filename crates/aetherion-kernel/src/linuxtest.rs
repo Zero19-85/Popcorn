@@ -787,6 +787,9 @@ pub fn compat() {
         refused - refused0,
         (free * 4096) >> 20
     );
+    // PUI-47: statfs reports the volume's blocks (Wine prefixes are placed
+    // by free space).
+    three_runs("statfs", &["nt-test", "statfs"], Rights::READ | Rights::WRITE);
     kprintln!("selftest: compat OK");
 }
 

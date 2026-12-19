@@ -51,6 +51,8 @@ mod nr {
     pub const FUTEX: u64 = 202;
     pub const SENDMSG: u64 = 46;
     pub const RECVMSG: u64 = 47;
+    pub const STATFS: u64 = 137;
+    pub const FSTATFS: u64 = 138;
 }
 
 /// One raw system call. Private: every caller in this module passes only
@@ -403,6 +405,38 @@ impl Mapping {
         }
         true
     }
+}
+
+/// The fields of a `struct statfs` the tests read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatFs {
+    pub magic: u64,
+    pub bsize: u64,
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub fsid: u64,
+    pub namelen: u64,
+}
+
+impl StatFs {
+    fn from(b: &[u64; 15]) -> Self {
+        Self { magic: b[0], bsize: b[1], blocks: b[2], bfree: b[3], bavail: b[4], fsid: b[7], namelen: b[8] }
+    }
+}
+
+/// `statfs(path)`.
+pub fn statfs(path: &std::ffi::CStr) -> Result<StatFs, Errno> {
+    let mut b = [0u64; 15];
+    ret(raw(nr::STATFS, [path.as_ptr() as u64, b.as_mut_ptr() as u64, 0, 0, 0, 0]))?;
+    Ok(StatFs::from(&b))
+}
+
+/// `fstatfs(fd)`.
+pub fn fstatfs(fd: &impl AsRawFd) -> Result<StatFs, Errno> {
+    let mut b = [0u64; 15];
+    ret(raw(nr::FSTATFS, [fd.as_raw_fd() as u64, b.as_mut_ptr() as u64, 0, 0, 0, 0]))?;
+    Ok(StatFs::from(&b))
 }
 
 /// Send one byte and descriptor `fd` (`SCM_RIGHTS`) on Unix socket `sock`.

@@ -3935,3 +3935,6 @@ mod wx;
 
 #[path = "tests_unlinked.rs"]
 mod unlinked;
+
+#[path = "tests_statfs.rs"]
+mod statfs;

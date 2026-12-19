@@ -13,7 +13,7 @@ impl World {
     /// Serve a formatted `/data` volume (volume 2) holding `/keep` and
     /// `/sub`, and hand the personality its capability, as the kernel does
     /// before the personality starts.
-    fn mount_data(&mut self) {
+    pub(super) fn mount_data(&mut self) {
         let mut disk = MemDisk::new(1024);
         AetherionFs::format(&mut disk, [2; 16]).unwrap();
         let fs = AetherionFs::mount(disk, [9; 32]).unwrap();

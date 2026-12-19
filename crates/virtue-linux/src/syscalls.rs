@@ -830,14 +830,14 @@ impl<S: UserSpace> Linux<S> {
                 v(i64::from(old))
             }
             nr::STATFS | nr::FSTATFS => {
-                if n == nr::FSTATFS {
-                    self.fd(pid, fd0)?;
-                }
-                let mut b = [0u8; 120];
-                b[0..8].copy_from_slice(&0x4854_4541u64.to_le_bytes());
-                b[8..16].copy_from_slice(&PAGE.to_le_bytes());
-                b[64..72].copy_from_slice(&255u64.to_le_bytes());
-                b[72..80].copy_from_slice(&PAGE.to_le_bytes());
+                let st = if n == nr::FSTATFS {
+                    self.fstat_file(host, pid, fd0)?
+                } else {
+                    let path = self.user_str(tid, a[0])?;
+                    let abs = self.path_at(pid, AT_FDCWD, &path, true)?;
+                    self.stat_path(host, pid, &abs)?
+                };
+                let b = self.statfs_of(&st)?;
                 self.put(tid, a[1], &b)?;
                 v(0)
             }

@@ -41,7 +41,7 @@ use cherub_cap::{CapId, Rights};
 use dominion_bus::{Blob, Delivery, FieldType, Schema};
 use ophanim_agent::{AgentError, AgentId, AuditKind, Object, Registry};
 
-use crate::{AetherionFs, BlockDevice, DirEntry, FsError, ObjectKind, SnapshotInfo, Stat, Xattr};
+use crate::{AetherionFs, BlockDevice, DirEntry, FsError, FsInfo, ObjectKind, SnapshotInfo, Stat, Xattr};
 
 /// `file.open` flags.
 pub mod open {
@@ -387,6 +387,13 @@ impl<D: BlockDevice> Volume<D> {
     pub fn fstat(&mut self, reg: &mut Registry, agent: AgentId, file: CapId) -> Result<Stat, ServiceError> {
         let node = self.file(reg, agent, file, Rights::READ)?;
         Ok(self.fs.stat_obj(node)?)
+    }
+
+    /// The volume's size and use (`statfs`: READ on the volume; any scoped
+    /// capability of it).
+    pub fn statfs(&mut self, reg: &mut Registry, agent: AgentId, vol: CapId) -> Result<FsInfo, ServiceError> {
+        self.authorize_meta(reg, agent, vol)?;
+        Ok(self.fs.info())
     }
 
     /// Metadata of `path` (READ on the volume; any scoped capability).

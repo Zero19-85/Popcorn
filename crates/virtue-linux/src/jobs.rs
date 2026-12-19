@@ -121,6 +121,8 @@ pub(crate) enum FsJob {
     /// names: no path is looked up, so it reaches a file that is open and
     /// unlinked, never one created at its old path since (PUI-48).
     Reopen { agent: AgentId, vol: CapId, file: CapId, write: bool },
+    /// The volume's size and use (`statfs`; READ, any scope of it).
+    Statfs { agent: AgentId, vol: CapId },
     /// List a directory.
     Readdir { agent: AgentId, vol: CapId, path: String },
     /// Commit the volume.
@@ -245,6 +247,8 @@ pub(crate) enum FsVal {
         changed: bool,
     },
     Entries(Vec<DirEntry>),
+    /// A [`FsJob::Statfs`] answer.
+    Statfs(cherub_fs::FsInfo),
     Snap(crate::dirsnap::SnapOut),
     /// Where a [`FsJob::Walk`] ended: the canonical path (or, when it
     /// reached a mount point or left the `/data` volume, the rest from
@@ -971,7 +975,8 @@ impl FsJob {
             | Self::Chmod { agent, vol, .. }
             | Self::Rename { agent, vol, .. }
             | Self::Snap { agent, vol, .. }
-            | Self::Reopen { agent, vol, .. } => (*agent, *vol),
+            | Self::Reopen { agent, vol, .. }
+            | Self::Statfs { agent, vol } => (*agent, *vol),
             Self::Fstat { agent, cap } | Self::Read { agent, cap, .. } | Self::Write { agent, cap, .. } => {
                 (*agent, *cap)
             }
@@ -1132,6 +1137,7 @@ fn fs_op<D: cherub_fs::BlockDevice>(
                 }
             }
         }
+        FsJob::Statfs { agent, vol } => v.statfs(r, agent, vol).map(FsVal::Statfs).map_err(e),
         FsJob::Readdir { agent, vol, path } => v.readdir(r, agent, vol, &path).map(FsVal::Entries).map_err(e),
         FsJob::Sync { agent, vol } => v.sync(r, agent, vol).map(|_| FsVal::Unit).map_err(e),
         FsJob::Truncate { agent, cap, size } => v.truncate(r, agent, cap, size).map(|()| FsVal::Unit).map_err(e),

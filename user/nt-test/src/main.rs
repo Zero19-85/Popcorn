@@ -84,6 +84,8 @@
 //!   and the descriptor passed over `SCM_RIGHTS` to a forked client mapping
 //!   the same pages (`unlinked.rs`, safe; [`sys::Mapping::fixed`] owns the
 //!   range it maps over, [`sys::send_fd`] / [`sys::recv_fd`]).
+//! * `nt-test statfs` (PUI-47): `statfs` / `fstatfs` with the volume's
+//!   real block and free counts, `/proc`'s magic (`statfs.rs`, safe).
 //! * `nt-test kmsg [ro]`: the kernel's record log through `/dev/kmsg` and
 //!   `syslog`, and their refusal without the kernel-log capability
 //!   (`kmsg.rs`, safe).
@@ -131,6 +133,7 @@ mod links;
 mod locks;
 mod remap;
 mod shfutex;
+mod statfs;
 mod unlinked;
 mod signals;
 mod wait;
@@ -167,6 +170,7 @@ fn main() -> ExitCode {
         Some("mremap") => remap::run(),
         Some("shfutex") => shfutex::run(),
         Some("unlinked") => unlinked::run(),
+        Some("statfs") => statfs::run(),
         Some("wait") => wait::run(),
         Some("wow64") => wow64::run(),
         Some("wx") => wx::run(),
@@ -186,7 +190,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | statfs | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }
