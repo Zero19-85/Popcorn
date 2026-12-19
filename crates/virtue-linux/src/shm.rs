@@ -445,7 +445,11 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// The cache of the file behind volume description `file`, made if
-    /// needed (jobs: open the personality's handle, read the file).
+    /// needed (jobs: read the file, open the personality's own handle).
+    /// The handle is reopened from the description's capability, never by
+    /// path: a file that is open and unlinked (wineserver's sections) maps,
+    /// and a file created at its old path since is never the one mapped
+    /// (PUI-48).
     pub(crate) fn cache_for<H: Host<Space = S>>(&mut self, host: &mut H, file: u64) -> Result<u64, Errno> {
         let f = self.files.get(&file).ok_or(EBADF)?;
         let Obj::Vol { cap, obj, dir: false, path, .. } = &f.obj else { return Err(ENODEV) };
@@ -461,20 +465,16 @@ impl<S: UserSpace> Linux<S> {
         let FsVal::Data(data) = self.fs(FsJob::Read { agent, cap, off: 0, len: st.size as usize })? else {
             return Err(EIO);
         };
-        // The personality's own read-write handle (the descriptor's may
-        // close while mappings live on).
-        let FsVal::Opened { cap: own, .. } = self.fs(FsJob::Open {
-            agent,
-            vol,
-            path,
-            flags: crate::files::o::RDWR,
-            mode: None,
-            busy: Vec::new(),
-            scope: None,
-        })?
+        // The personality's own read-write handle to the same object (the
+        // descriptor's may close while mappings live on).
+        let FsVal::Opened { cap: own, stat, .. } = self.fs(FsJob::Reopen { agent, vol, file: cap, write: true })?
         else {
             return Err(EIO);
         };
+        if stat.obj != obj {
+            self.close_vol(own, false);
+            return Err(EIO);
+        }
         // After the last job: build it.
         let pages = (page_up(st.size) / PAGE) as usize;
         if self.shm.pages + pages > MAX_PAGES {

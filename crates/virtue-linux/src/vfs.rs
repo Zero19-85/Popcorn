@@ -306,9 +306,10 @@ impl StatBuf {
         Self { dev, ino, mode: kind.mode(), rdev: 0, size, mtime: 0, nlink: 1 }
     }
 
-    /// The same with `n` names (AetherionFS hard links).
+    /// The same with `n` names (AetherionFS hard links; 0: an open file
+    /// whose last name was unlinked, as Linux reports it).
     pub fn with_nlink(mut self, n: u32) -> Self {
-        self.nlink = n.max(1);
+        self.nlink = n;
         self
     }
 

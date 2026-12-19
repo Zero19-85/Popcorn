@@ -116,6 +116,11 @@ pub(crate) enum FsJob {
         busy: Vec<u64>,
         scope: Option<(AgentId, CapId, Rights)>,
     },
+    /// A second handle (READ, with `write` also WRITE, from volume
+    /// capability `vol`) to the object the open file capability `file`
+    /// names: no path is looked up, so it reaches a file that is open and
+    /// unlinked, never one created at its old path since (PUI-48).
+    Reopen { agent: AgentId, vol: CapId, file: CapId, write: bool },
     /// List a directory.
     Readdir { agent: AgentId, vol: CapId, path: String },
     /// Commit the volume.
@@ -828,10 +833,11 @@ impl<S: UserSpace> Deferred<S> {
             on_volume(host, w.agent, w.cap, |v, r| {
                 let _ = v.truncate(r, w.agent, w.cap, w.size);
                 let _ = v.write(r, w.agent, w.cap, 0, &data);
+                // Closed first: an unlinked file goes before the commit.
+                let _ = v.close(r, w.agent, w.cap);
                 if let Some(vol) = w.vol {
                     let _ = v.sync(r, w.agent, vol);
                 }
-                let _ = r.delete(w.agent, w.cap);
             });
         }
         for c in self.close {
@@ -840,10 +846,12 @@ impl<S: UserSpace> Deferred<S> {
                     let data = names_data(host, agent, cap);
                     let sync = sync.and_then(|(root, d)| if data { d } else { root });
                     on_volume(host, agent, cap, |v, r| {
+                        // The last handle of an unlinked file removes it
+                        // (before the commit, so it is never committed).
+                        let _ = v.close(r, agent, cap);
                         if let Some(vol) = sync {
                             let _ = v.sync(r, agent, vol);
                         }
-                        let _ = r.delete(agent, cap);
                     });
                 }
                 Close::Gpu { client } => {
@@ -962,7 +970,8 @@ impl FsJob {
             | Self::Dir { agent, vol, .. }
             | Self::Chmod { agent, vol, .. }
             | Self::Rename { agent, vol, .. }
-            | Self::Snap { agent, vol, .. } => (*agent, *vol),
+            | Self::Snap { agent, vol, .. }
+            | Self::Reopen { agent, vol, .. } => (*agent, *vol),
             Self::Fstat { agent, cap } | Self::Read { agent, cap, .. } | Self::Write { agent, cap, .. } => {
                 (*agent, *cap)
             }
@@ -1111,6 +1120,17 @@ fn fs_op<D: cherub_fs::BlockDevice>(
         FsJob::Open { agent, vol, path, flags, mode, busy, scope } => {
             in_scope(v, r, scope, &path)?;
             open_file(v, r, agent, vol, &path, flags, mode, &busy)
+        }
+        FsJob::Reopen { agent, vol, file, write } => {
+            let rights = if write { Rights::READ | Rights::WRITE } else { Rights::READ };
+            let cap = v.reopen(r, agent, file, vol, rights).map_err(e)?;
+            match v.fstat(r, agent, cap) {
+                Ok(stat) => Ok(FsVal::Opened { cap, stat, dir: false, changed: false }),
+                Err(x) => {
+                    let _ = v.close(r, agent, cap);
+                    Err(e(x))
+                }
+            }
         }
         FsJob::Readdir { agent, vol, path } => v.readdir(r, agent, vol, &path).map(FsVal::Entries).map_err(e),
         FsJob::Sync { agent, vol } => v.sync(r, agent, vol).map(|_| FsVal::Unit).map_err(e),
@@ -1338,8 +1358,8 @@ fn read_exact<D: cherub_fs::BlockDevice>(
 
 /// Delete the personality's handle `cap`.
 fn close_handle<H: Host>(host: &mut H, agent: AgentId, cap: CapId) {
-    host.fs(|_, r| {
-        let _ = r.delete(agent, cap);
+    on_volume(host, agent, cap, |v, r| {
+        let _ = v.close(r, agent, cap);
     });
 }
 

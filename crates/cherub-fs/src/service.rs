@@ -571,7 +571,8 @@ impl<D: BlockDevice> Volume<D> {
     /// Remove `path` (WRITE).
     pub fn unlink(&mut self, reg: &mut Registry, agent: AgentId, vol: CapId, path: &str) -> Result<(), ServiceError> {
         self.authorize_at(reg, agent, vol, Rights::WRITE, Some((path, true)))?;
-        self.fs.unlink(path)?;
+        let id = self.id;
+        self.fs.unlink_with(path, &|node| reg.holds(&Object::File { volume: id, node }))?;
         self.modified(reg, agent, op::UNLINK);
         Ok(())
     }
@@ -590,7 +591,8 @@ impl<D: BlockDevice> Volume<D> {
     ) -> Result<(), ServiceError> {
         self.authorize_at(reg, agent, vol, Rights::WRITE, Some((from, true)))?;
         self.authorize_at(reg, agent, vol, Rights::WRITE, Some((to, true)))?;
-        self.fs.rename(from, to, noreplace, exchange)?;
+        let id = self.id;
+        self.fs.rename_with(from, to, noreplace, exchange, &|node| reg.holds(&Object::File { volume: id, node }))?;
         self.modified(reg, agent, op::RENAME);
         Ok(())
     }
@@ -629,9 +631,70 @@ impl<D: BlockDevice> Volume<D> {
     /// Commit (WRITE). Returns the generation.
     pub fn sync(&mut self, reg: &mut Registry, agent: AgentId, vol: CapId) -> Result<u64, ServiceError> {
         self.authorize(reg, agent, vol, Rights::WRITE)?;
+        // Orphans whose last capability went without `close` (deleted or
+        // revoked directly) are not committed.
+        self.reap(reg)?;
         let g = self.fs.commit()?;
         self.modified(reg, agent, op::SYNC);
         Ok(g)
+    }
+
+    /// A second file capability for the object `agent`'s file capability
+    /// `file` names (any rights), derived from volume capability `vol`
+    /// (unscoped, with `rights`): no path is looked up, so it works for a
+    /// file whose names are gone (open, unlinked) and never reaches a file
+    /// created at its old path since. Kernel use (a broker keeping its own
+    /// handle to a client's file: shared mappings).
+    pub fn reopen(
+        &mut self,
+        reg: &mut Registry,
+        agent: AgentId,
+        file: CapId,
+        vol: CapId,
+        rights: Rights,
+    ) -> Result<CapId, ServiceError> {
+        let rights = rights & (Rights::READ | Rights::WRITE);
+        if rights == Rights::NONE {
+            return Err(self.refused(reg, agent, ServiceError::BadFlags));
+        }
+        let node = self.file(reg, agent, file, Rights::NONE)?;
+        self.authorize(reg, agent, vol, rights)?;
+        if self.fs.stat_obj(node)?.kind != ObjectKind::File {
+            return Err(FsError::IsDir.into());
+        }
+        let cap = reg
+            .mint_derived(agent, vol, Object::File { volume: self.id, node }, rights)
+            .map_err(|e| self.refused(reg, agent, ServiceError::Denied(e)))?;
+        let _ = reg.record(agent, AuditKind::FileOpened, self.id, node);
+        Ok(cap)
+    }
+
+    /// `agent` closes file capability `file`: it is deleted, and an
+    /// orphan (unlinked while open) that nothing holds any more is removed.
+    pub fn close(&mut self, reg: &mut Registry, agent: AgentId, file: CapId) -> Result<(), ServiceError> {
+        let node = match reg.lookup(agent, file, Rights::NONE) {
+            Ok(Object::File { volume, node }) if volume == self.id => Some(node),
+            _ => None,
+        };
+        reg.delete(agent, file).map_err(ServiceError::Denied)?;
+        if let Some(node) = node
+            && self.fs.orphans().contains(&node)
+            && !reg.holds(&Object::File { volume: self.id, node })
+        {
+            self.fs.release(node)?;
+        }
+        Ok(())
+    }
+
+    /// Remove every orphan no capability holds any more.
+    pub fn reap(&mut self, reg: &Registry) -> Result<usize, ServiceError> {
+        let id = self.id;
+        let gone: Vec<u64> =
+            self.fs.orphans().iter().copied().filter(|&node| !reg.holds(&Object::File { volume: id, node })).collect();
+        for &node in &gone {
+            self.fs.release(node)?;
+        }
+        Ok(gone.len())
     }
 
     /// Snapshot the committed state as `name` (EXECUTE). Returns its id.
@@ -978,5 +1041,59 @@ mod tests {
         let vol = &mut w.vol;
         inbounds[1].serve(1, |d| vol.handle(reg, d)).unwrap();
         assert_eq!(conns[1].reap().unwrap().unwrap().result, -13);
+    }
+
+    #[test]
+    fn open_unlinked_files_live_until_their_last_capability_closes() {
+        let mut w = world();
+        let (reg, vol) = (&mut w.reg, &mut w.vol);
+        let all = open::READ | open::WRITE | open::CREATE;
+        let f = vol.open(reg, w.init, w.root, "/sec", all).unwrap();
+        vol.write(reg, w.init, f, 0, b"section").unwrap();
+        let node = vol.fstat(reg, w.init, f).unwrap().obj;
+        // A capability in any table holds it (the app's read-only one here).
+        let ro = reg.delegate(w.init, w.root, w.to_app, Rights::READ).unwrap();
+        let rf = vol.open(reg, w.app, ro, "/sec", open::READ).unwrap();
+        let held = vol.open(reg, w.init, w.root, "/sec", open::READ).unwrap();
+        vol.close(reg, w.init, f).unwrap();
+        vol.unlink(reg, w.init, w.root, "/sec").unwrap();
+        assert_eq!(vol.stat(reg, w.init, w.root, "/sec"), Err(ServiceError::Fs(FsError::NotFound)));
+        let mut buf = [0u8; 16];
+        assert_eq!(vol.read(reg, w.app, rf, 0, &mut buf).unwrap(), 7);
+        assert_eq!(&buf[..7], b"section");
+        assert_eq!(vol.fstat(reg, w.app, rf).unwrap().nlink, 0);
+        // A file at the old path is another object; a reopen of the held
+        // capability reaches the unlinked one, read-write from the volume
+        // capability (the held one is read-only).
+        let g = vol.open(reg, w.init, w.root, "/sec", all).unwrap();
+        assert_ne!(vol.fstat(reg, w.init, g).unwrap().obj, node);
+        let own = vol.reopen(reg, w.init, held, w.root, Rights::READ | Rights::WRITE).unwrap();
+        assert_eq!(own.rights(), Rights::READ | Rights::WRITE);
+        assert_eq!(vol.fstat(reg, w.init, own).unwrap().obj, node);
+        vol.write(reg, w.init, own, 0, b"S").unwrap();
+        assert_eq!(vol.read(reg, w.app, rf, 0, &mut buf).unwrap(), 7);
+        assert_eq!(&buf[..7], b"Section");
+        // Refusals: no rights asked, more than the volume capability has, a
+        // directory, a volume capability where a file one is due.
+        assert_eq!(vol.reopen(reg, w.init, own, w.root, Rights::NONE), Err(ServiceError::BadFlags));
+        assert!(matches!(vol.reopen(reg, w.app, rf, ro, Rights::WRITE), Err(ServiceError::Denied(_))));
+        assert_eq!(vol.reopen(reg, w.init, w.root, w.root, Rights::READ), Err(ServiceError::NotAFile));
+        let d = vol.open(reg, w.init, w.root, "/", open::READ).unwrap();
+        assert_eq!(vol.reopen(reg, w.init, d, w.root, Rights::READ), Err(ServiceError::Fs(FsError::IsDir)));
+        // Closing capabilities one by one: the last one removes it.
+        for (a, c) in [(w.init, own), (w.init, held)] {
+            vol.close(reg, a, c).unwrap();
+            assert_eq!(vol.fs().orphans().len(), 1);
+        }
+        vol.close(reg, w.app, rf).unwrap();
+        assert!(vol.fs().orphans().is_empty());
+        assert_eq!(vol.fs().stat_obj(node).err(), Some(FsError::NotFound));
+        // A capability deleted without `close`: the next sync reaps it.
+        vol.write(reg, w.init, g, 0, b"x").unwrap();
+        vol.unlink(reg, w.init, w.root, "/sec").unwrap();
+        assert_eq!(vol.fs().orphans().len(), 1);
+        reg.delete(w.init, g).unwrap();
+        vol.sync(reg, w.init, w.root).unwrap();
+        assert!(vol.fs().orphans().is_empty());
     }
 }

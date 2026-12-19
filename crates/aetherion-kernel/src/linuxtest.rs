@@ -512,6 +512,39 @@ fn shared_futexes() {
     kprintln!("selftest: shfutex third run left every count as the second: zero leaks");
 }
 
+/// Open, unlinked files from Ring 3 (PUI-48): `nt-test unlinked` three
+/// times. wineserver's pattern: a file opened, unlinked, sized and mapped
+/// `MAP_SHARED` (also `MAP_FIXED` at `0x7ffe0000` over nothing, anonymous
+/// rw- and `PROT_NONE`), a file created at its old path kept apart, and the
+/// descriptor passed over `SCM_RIGHTS` to a forked client that maps the
+/// same pages. Each run leaves no orphan on the volume, no shared memory or
+/// socket; run 3 must leave every count as run 2 did.
+fn unlinked_files() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "unlinked"], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn nt-test unlinked");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test unlinked run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: unlinked residue");
+        assert_eq!((snap.shm, snap.sockets, snap.backings), ((0, 0), (0, 0), 0), "selftest: unlinked left memory");
+        let orphans = crate::storage::orphans();
+        assert_eq!(orphans, 0, "selftest: unlinked run {run}: {orphans} unlinked files still on the volume");
+        kprintln!(
+            "selftest: unlinked run {run}: nt-test unlinked exit 0, both unlinked files released (0 orphans on the volume)"
+        );
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: unlinked resources leaked between runs");
+    kprintln!("selftest: unlinked third run left every count as the second: zero leaks");
+}
+
 /// `waitid` from Ring 3 (issue PUI-40): `nt-test wait` three times (a
 /// spawned command collected with `P_PID` after a `WNOWAIT` look, `WNOHANG`,
 /// a blocking wait, `CLD_KILLED`, `P_PGID` 0 and `P_ALL` over forked
@@ -677,6 +710,7 @@ pub fn run() {
     signals();
     mremap();
     shared_futexes();
+    unlinked_files();
     waitid();
     musl_dynamic();
     big();

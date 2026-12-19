@@ -49,6 +49,8 @@ mod nr {
     pub const FORK: u64 = 57;
     pub const WAIT4: u64 = 61;
     pub const FUTEX: u64 = 202;
+    pub const SENDMSG: u64 = 46;
+    pub const RECVMSG: u64 = 47;
 }
 
 /// One raw system call. Private: every caller in this module passes only
@@ -315,6 +317,125 @@ impl Mapping {
     }
 }
 
+/// What [`Mapping::fixed`] maps the file over at its address.
+#[derive(Clone, Copy, Debug)]
+pub enum Over {
+    /// Nothing (the range must be free).
+    Nothing,
+    /// A private anonymous rw- mapping of its own.
+    AnonymousRw,
+    /// A `PROT_NONE` reservation of its own (as Wine reserves its areas).
+    Reservation,
+}
+
+impl Mapping {
+    /// `mmap(addr, len, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, fd, off)`
+    /// over a range this call owns: it is claimed with `MAP_FIXED_NOREPLACE`
+    /// first (`EEXIST` if anything is mapped there, so nothing of the
+    /// program is ever replaced), as `over` says, then the file is mapped
+    /// over it. A failure unmaps whatever was claimed.
+    pub fn fixed(fd: &impl AsRawFd, addr: u64, off: u64, len: usize, over: Over) -> Result<Self, Errno> {
+        const MAP_PRIVATE: u64 = 2;
+        const MAP_FIXED: u64 = 0x10;
+        const MAP_ANONYMOUS: u64 = 0x20;
+        const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+        if len == 0 || len % 4096 != 0 || addr % 4096 != 0 {
+            return Err(EINVAL);
+        }
+        let (fd, len64) = (fd.as_raw_fd() as u64, len as u64);
+        let claim = match over {
+            Over::Nothing => None,
+            Over::AnonymousRw => Some(PROT_RW),
+            Over::Reservation => Some(0),
+        };
+        let va = match claim {
+            None => ret(raw(nr::MMAP, [addr, len64, PROT_RW, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, off]))?,
+            Some(prot) => {
+                let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+                let at = ret(raw(nr::MMAP, [addr, len64, prot, flags, u64::MAX, 0]))?;
+                if at != addr {
+                    // An old kernel that took the flag as a hint.
+                    let _ = raw(nr::MUNMAP, [at, len64, 0, 0, 0, 0]);
+                    return Err(EINVAL);
+                }
+                // Only the range just claimed is replaced.
+                match ret(raw(nr::MMAP, [addr, len64, PROT_RW, MAP_SHARED | MAP_FIXED, fd, off])) {
+                    Ok(va) => va,
+                    Err(e) => {
+                        let _ = raw(nr::MUNMAP, [addr, len64, 0, 0, 0, 0]);
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        if va != addr {
+            let _ = raw(nr::MUNMAP, [va, len64, 0, 0, 0, 0]);
+            return Err(EINVAL);
+        }
+        Ok(Self { ptr: va as *mut AtomicU64, len })
+    }
+
+    /// Copy `out.len()` bytes from byte offset `off` (8-byte aligned);
+    /// `false` if the range is not inside the mapping.
+    pub fn read(&self, off: usize, out: &mut [u8]) -> bool {
+        if off % 8 != 0 || off.checked_add(out.len()).is_none_or(|end| end > self.len) {
+            return false;
+        }
+        let words = self.words();
+        for (i, chunk) in out.chunks_mut(8).enumerate() {
+            let w = words[off / 8 + i].load(Ordering::Acquire).to_le_bytes();
+            chunk.copy_from_slice(&w[..chunk.len()]);
+        }
+        true
+    }
+
+    /// Store `data` at byte offset `off` (both 8-byte multiples); `false`
+    /// if the range is not inside the mapping.
+    pub fn write(&self, off: usize, data: &[u8]) -> bool {
+        if off % 8 != 0 || data.len() % 8 != 0 || off.checked_add(data.len()).is_none_or(|end| end > self.len) {
+            return false;
+        }
+        let words = self.words();
+        for (i, chunk) in data.chunks(8).enumerate() {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(chunk);
+            words[off / 8 + i].store(u64::from_le_bytes(w), Ordering::Release);
+        }
+        true
+    }
+}
+
+/// Send one byte and descriptor `fd` (`SCM_RIGHTS`) on Unix socket `sock`.
+pub fn send_fd(sock: &impl AsRawFd, fd: &impl AsRawFd) -> Result<(), Errno> {
+    let byte = *b"!";
+    let iov = [byte.as_ptr() as u64, 1];
+    // cmsghdr { len: u64 = 20, level: i32 = SOL_SOCKET, type: i32 = SCM_RIGHTS } + one int, padded.
+    let mut ctl = [0u64; 3];
+    ctl[0] = 20;
+    ctl[1] = 1 | (1 << 32);
+    ctl[2] = fd.as_raw_fd() as u32 as u64;
+    // msghdr: name, namelen, iov, iovlen, control, controllen, flags.
+    let msg = [0u64, 0, iov.as_ptr() as u64, 1, ctl.as_ptr() as u64, 24, 0];
+    let n = ret(raw(nr::SENDMSG, [sock.as_raw_fd() as u64, msg.as_ptr() as u64, 0, 0, 0, 0]))?;
+    if n != 1 { Err(EINVAL) } else { Ok(()) }
+}
+
+/// Receive one byte and the one descriptor it carries on `sock`
+/// (`MSG_CMSG_CLOEXEC`).
+pub fn recv_fd(sock: &impl AsRawFd) -> Result<OwnedFd, Errno> {
+    const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+    let mut byte = [0u8; 1];
+    let iov = [byte.as_mut_ptr() as u64, 1];
+    let mut ctl = [0u64; 3];
+    let mut msg = [0u64, 0, iov.as_ptr() as u64, 1, ctl.as_mut_ptr() as u64, 24, 0];
+    let n = ret(raw(nr::RECVMSG, [sock.as_raw_fd() as u64, msg.as_mut_ptr() as u64, MSG_CMSG_CLOEXEC, 0, 0, 0]))?;
+    // The kernel wrote the control length back into msg[5].
+    if n != 1 || msg[5] < 20 || ctl[0] != 20 || ctl[1] != 1 | (1 << 32) {
+        return Err(EINVAL);
+    }
+    Ok(adopt(ctl[2] & 0xffff_ffff))
+}
+
 /// A read-only shared mapping (`PROT_READ`, e.g. a mesh lane's receive
 /// area): only byte copies out of it, never a store (which would fault).
 pub struct RoMapping(Mapping);
@@ -328,16 +449,8 @@ impl RoMapping {
     /// Copy `out.len()` bytes from byte offset `off` (8-byte aligned);
     /// `false` if the range is not inside the mapping.
     pub fn read(&self, off: usize, out: &mut [u8]) -> bool {
-        if off % 8 != 0 || off.checked_add(out.len()).is_none_or(|end| end > self.0.len) {
-            return false;
-        }
         // Atomic loads are plain reads: valid on read-only memory.
-        let words = self.0.words();
-        for (i, chunk) in out.chunks_mut(8).enumerate() {
-            let w = words[off / 8 + i].load(Ordering::Acquire).to_le_bytes();
-            chunk.copy_from_slice(&w[..chunk.len()]);
-        }
-        true
+        self.0.read(off, out)
     }
 }
 

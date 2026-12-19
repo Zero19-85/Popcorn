@@ -78,6 +78,12 @@
 //!   `MAP_SHARED | MAP_ANONYMOUS` memory and a memfd mapped at two
 //!   addresses, woken both ways across `fork`; private futexes never cross
 //!   (`shfutex.rs`, safe; [`sys::Mapping`] owns the mappings and waits).
+//! * `nt-test unlinked` (PUI-48): wineserver's section files: open, unlink,
+//!   `mmap(MAP_SHARED)` (also `MAP_FIXED` at `0x7ffe0000` over nothing,
+//!   anonymous rw- and `PROT_NONE`), a new file at the old path kept apart,
+//!   and the descriptor passed over `SCM_RIGHTS` to a forked client mapping
+//!   the same pages (`unlinked.rs`, safe; [`sys::Mapping::fixed`] owns the
+//!   range it maps over, [`sys::send_fd`] / [`sys::recv_fd`]).
 //! * `nt-test kmsg [ro]`: the kernel's record log through `/dev/kmsg` and
 //!   `syslog`, and their refusal without the kernel-log capability
 //!   (`kmsg.rs`, safe).
@@ -125,6 +131,7 @@ mod links;
 mod locks;
 mod remap;
 mod shfutex;
+mod unlinked;
 mod signals;
 mod wait;
 mod wow64;
@@ -159,6 +166,7 @@ fn main() -> ExitCode {
         Some("signals") => signals::run(),
         Some("mremap") => remap::run(),
         Some("shfutex") => shfutex::run(),
+        Some("unlinked") => unlinked::run(),
         Some("wait") => wait::run(),
         Some("wow64") => wow64::run(),
         Some("wx") => wx::run(),
@@ -178,7 +186,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

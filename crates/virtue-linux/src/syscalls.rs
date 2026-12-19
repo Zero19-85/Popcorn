@@ -1710,28 +1710,22 @@ impl<S: UserSpace> Linux<S> {
         let (backing, fresh) = match existing {
             Some(b) => (b, false),
             None => {
-                let Some(Obj::Vol { path, .. }) = self.files.get(&file).map(|f| &f.obj) else {
+                let Some(Obj::Vol { path, cap, .. }) = self.files.get(&file).map(|f| &f.obj) else {
                     return Some(Err(ENODEV));
                 };
-                let path = path.clone();
+                let (path, desc) = (path.clone(), *cap);
                 let (agent, vol) = match self.own_vol(&path) {
                     Some(v) => (self.cfg.agent, v),
                     None => return Some(Err(ENODEV)),
                 };
-                let opened = self.fs(FsJob::Open {
-                    agent,
-                    vol,
-                    path,
-                    flags: o::RDONLY,
-                    mode: None,
-                    busy: Vec::new(),
-                    scope: None,
-                });
+                // The same object as the descriptor's (never by path: it may
+                // be unlinked, or name another file since).
+                let opened = self.fs(FsJob::Reopen { agent, vol, file: desc, write: false });
                 let (own, st) = match opened {
                     Ok(FsVal::Opened { cap, stat, .. }) => (cap, stat),
                     Ok(_) => return Some(Err(EIO)),
-                    // The path names nothing now: copy through the descriptor.
                     Err(crate::jobs::EDEFER) => return Some(Err(crate::jobs::EDEFER)),
+                    // No second handle: copy through the descriptor.
                     Err(_) => return None,
                 };
                 if st.obj != obj {

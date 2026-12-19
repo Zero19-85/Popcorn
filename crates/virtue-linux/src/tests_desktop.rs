@@ -29,7 +29,7 @@ fn sun(path: &[u8]) -> Vec<u8> {
 }
 
 impl World {
-    fn socketpair(&mut self, tid: Id, ty: u64) -> (u64, u64) {
+    pub(super) fn socketpair(&mut self, tid: Id, ty: u64) -> (u64, u64) {
         let sv = self.scratch(tid, 4096);
         assert_eq!(self.call(tid, nr::SOCKETPAIR, &[AF_UNIX, ty, 0, sv]), 0);
         let fds = i32s(&self.peek(tid, sv, 8));
@@ -46,7 +46,7 @@ impl World {
 
     /// A `struct msghdr` with one buffer `(base, len)` and a control buffer
     /// of `ctl_len` bytes holding `rights` (an `SCM_RIGHTS` message if any).
-    fn msghdr(&mut self, tid: Id, base: u64, len: u64, rights: &[i32], ctl_len: u64) -> (u64, u64) {
+    pub(super) fn msghdr(&mut self, tid: Id, base: u64, len: u64, rights: &[i32], ctl_len: u64) -> (u64, u64) {
         let m = self.scratch(tid, 4096);
         let iov = m + 256;
         let ctl = m + 512;
@@ -221,7 +221,7 @@ fn socketpairs_pass_descriptors_and_memfd_pages_between_processes() {
 
 impl World {
     /// `sendmsg` of one byte on `sock` carrying `fds`.
-    fn send_fds(&mut self, pid: Id, sock: u64, fds: &[u64]) -> i64 {
+    pub(super) fn send_fds(&mut self, pid: Id, sock: u64, fds: &[u64]) -> i64 {
         let buf = self.scratch(pid, 4096);
         self.poke(pid, buf, b"!");
         let fds: Vec<i32> = fds.iter().map(|&f| f as i32).collect();
@@ -230,7 +230,7 @@ impl World {
     }
 
     /// `recvmsg` of one message on `sock`: the descriptor it carried.
-    fn recv_fd(&mut self, pid: Id, sock: u64) -> u64 {
+    pub(super) fn recv_fd(&mut self, pid: Id, sock: u64) -> u64 {
         let buf = self.scratch(pid, 4096);
         let (msg, ctl) = self.msghdr(pid, buf, 1, &[], 24);
         assert_eq!(self.call(pid, nr::RECVMSG, &[sock, msg, 0]), 1);

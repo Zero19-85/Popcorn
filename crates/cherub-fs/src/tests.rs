@@ -1438,3 +1438,130 @@ fn a_subtree_restore_keeps_names_outside_and_never_changes_their_files() {
     assert!(fs.scrub().unwrap().corrupt.is_empty());
     assert_link_counts(&mut fs);
 }
+
+// ----------------------------------------------------------------------
+// Orphans: open, unlinked files (PUI-48)
+// ----------------------------------------------------------------------
+
+fn read_obj(fs: &mut AetherionFs<MemDisk>, obj: u64) -> Vec<u8> {
+    let size = fs.stat_obj(obj).unwrap().size as usize;
+    let mut b = alloc::vec![0u8; size];
+    assert_eq!(fs.read(obj, 0, &mut b).unwrap(), size);
+    b
+}
+
+#[test]
+fn a_held_file_outlives_its_last_name_until_released() {
+    let mut fs = fresh(4096);
+    fs.mkdir("/tmp").unwrap();
+    let obj = fs.create("/tmp/sec").unwrap();
+    fs.write(obj, 0, &data(1, 70_000)).unwrap();
+    fs.commit().unwrap();
+    // Unheld: gone at once, as before.
+    let other = fs.create("/tmp/plain").unwrap();
+    fs.unlink_with("/tmp/plain", &|_| false).unwrap();
+    assert_eq!(fs.stat_obj(other).err(), Some(FsError::NotFound));
+    // Held: the name goes, the object stays (contents, writes, nlink 0).
+    fs.unlink_with("/tmp/sec", &|o| o == obj).unwrap();
+    assert_eq!(fs.lookup("/tmp/sec").err(), Some(FsError::NotFound));
+    assert!(fs.readdir("/tmp").unwrap().is_empty());
+    assert_eq!(fs.orphans().iter().copied().collect::<Vec<_>>(), [obj]);
+    assert_eq!(fs.stat_obj(obj).unwrap().nlink, 0);
+    assert_eq!(read_obj(&mut fs, obj), data(1, 70_000));
+    fs.write(obj, 0, b"rewritten").unwrap();
+    // A new file at the old path is another object.
+    let reused = fs.create("/tmp/sec").unwrap();
+    assert_ne!(reused, obj);
+    assert_eq!(fs.read_file("/tmp/sec").unwrap(), b"");
+    assert_eq!(&read_obj(&mut fs, obj)[..9], b"rewritten");
+    fs.commit().unwrap();
+    // Released: its records and (after a collection) its blocks go.
+    let before = fs.info().used_blocks;
+    assert!(fs.release(obj).unwrap());
+    assert!(!fs.release(obj).unwrap(), "once");
+    assert!(!fs.release(reused).unwrap(), "a named object is never released");
+    assert_eq!(fs.stat_obj(obj).err(), Some(FsError::NotFound));
+    fs.commit().unwrap();
+    fs.gc().unwrap();
+    assert!(fs.info().used_blocks < before);
+    assert!(fs.orphans().is_empty());
+}
+
+#[test]
+fn renaming_over_a_held_file_keeps_it_and_directories_are_never_orphans() {
+    let mut fs = fresh(4096);
+    let a = fs.create("/a").unwrap();
+    let b = fs.create("/b").unwrap();
+    fs.write(b, 0, b"old b").unwrap();
+    fs.rename_with("/a", "/b", false, false, &|o| o == b).unwrap();
+    assert_eq!(fs.lookup("/b").unwrap(), a);
+    assert_eq!(read_obj(&mut fs, b), b"old b");
+    assert_eq!(fs.stat_obj(b).unwrap().nlink, 0);
+    // A hard link's other name keeps it named: no orphan.
+    fs.link("/b", "/c").unwrap();
+    fs.unlink_with("/b", &|_| true).unwrap();
+    assert_eq!(fs.lookup("/c").unwrap(), a);
+    assert_eq!(fs.orphans().len(), 1);
+    fs.mkdir("/d").unwrap();
+    let d = fs.lookup("/d").unwrap();
+    fs.unlink_with("/d", &|_| true).unwrap();
+    assert_eq!(fs.stat_obj(d).err(), Some(FsError::NotFound));
+    assert!(fs.release(b).unwrap());
+}
+
+#[test]
+fn a_mount_removes_orphans_a_crash_left() {
+    let mut fs = fresh(4096);
+    let obj = fs.create("/sec").unwrap();
+    fs.write(obj, 0, &data(2, 200_000)).unwrap();
+    fs.unlink_with("/sec", &|_| true).unwrap();
+    fs.commit().unwrap();
+    let kept = fs.create("/kept").unwrap();
+    fs.write(kept, 0, b"kept").unwrap();
+    fs.commit().unwrap();
+    // Power lost while the file was still open: the next mount sweeps it.
+    let disk = fs.device().power_loss(|_| true);
+    let mut fs = AetherionFs::mount(disk, KEY).unwrap();
+    assert_eq!(fs.stats().orphans_swept, 1);
+    assert!(fs.orphans().is_empty());
+    assert_eq!(fs.stat_obj(obj).err(), Some(FsError::NotFound));
+    assert_eq!(fs.read_file("/kept").unwrap(), b"kept");
+    let used = fs.info().used_blocks;
+    fs.commit().unwrap();
+    let mut fs = remount(fs);
+    assert_eq!(fs.stats().orphans_swept, 0, "committed: nothing left to sweep");
+    assert!(fs.info().used_blocks <= used);
+    assert_eq!(fs.read_file("/kept").unwrap(), b"kept");
+}
+
+#[test]
+fn rollbacks_and_subtree_restores_reconcile_orphans() {
+    let mut fs = fresh(4096);
+    fs.mkdir("/w").unwrap();
+    let obj = fs.create("/w/sec").unwrap();
+    fs.write(obj, 0, b"then").unwrap();
+    fs.snapshot("s").unwrap();
+    // Unlinked while open, then the directory is restored: the name comes
+    // back, so the object is no orphan any more (a release keeps it).
+    fs.write(obj, 0, b"now, longer than then").unwrap();
+    fs.unlink_with("/w/sec", &|o| o == obj).unwrap();
+    fs.commit().unwrap();
+    fs.restore_subtree("s", "/w").unwrap();
+    assert!(fs.orphans().is_empty());
+    assert_eq!(fs.read_file("/w/sec").unwrap(), b"then");
+    assert!(!fs.release(obj).unwrap());
+    assert_eq!(fs.read_file("/w/sec").unwrap(), b"then");
+    // The same through a whole-volume rollback.
+    fs.unlink_with("/w/sec", &|o| o == obj).unwrap();
+    fs.commit().unwrap();
+    fs.rollback("s").unwrap();
+    assert!(fs.orphans().is_empty());
+    assert_eq!(fs.read_file("/w/sec").unwrap(), b"then");
+    // An orphan the snapshot never named stays one.
+    let late = fs.create("/w/late").unwrap();
+    fs.unlink_with("/w/late", &|o| o == late).unwrap();
+    fs.commit().unwrap();
+    fs.restore_subtree("s", "/w").unwrap();
+    assert_eq!(fs.orphans().iter().copied().collect::<Vec<_>>(), [late]);
+    assert!(fs.release(late).unwrap());
+}

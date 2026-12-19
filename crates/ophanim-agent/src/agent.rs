@@ -340,6 +340,12 @@ impl Registry {
         &self.caps
     }
 
+    /// Whether any live agent holds a capability naming `object` (any
+    /// rights). A volume keeps an unlinked file while this is true.
+    pub fn holds(&self, object: &Object) -> bool {
+        self.agents.values().any(|a| self.caps.caps(&a.caps).any(|(_, o)| o == object))
+    }
+
     fn live(&self, id: AgentId) -> Result<&Agent, AgentError> {
         self.agents.get(&id).ok_or(AgentError::NoSuchAgent)
     }

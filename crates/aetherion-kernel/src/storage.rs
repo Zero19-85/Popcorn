@@ -657,6 +657,13 @@ pub fn serve(fs: AetherionFs<RootDisk>) -> CapId {
     cap
 }
 
+/// Objects the boot volume keeps for files that are open and unlinked
+/// (released with their last capability; self-tests check it is 0).
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub fn orphans() -> usize {
+    STORAGE.lock().volume.as_mut().map_or(0, |v| v.fs().orphans().len())
+}
+
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 /// Stop serving the boot volume (revoking every capability to it and to
 /// files opened through it) and hand the filesystem back.

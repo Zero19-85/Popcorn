@@ -827,6 +827,11 @@ crates/cherub-fs        safe AetherionFS: pure-Rust BLAKE3 (hash/keyed/derive_ke
                         (kind 3, target inline in `LINK` records, `FEATURE_SYMLINK`; `walk`: Linux's
                         component-by-component resolution, mount points, `Loop` after 40); hard links
                         (`link`: `NLINK` records, `FEATURE_HARDLINK`, a file goes with its last name);
+                        orphans (`unlink_with` / `rename_with`: a file whose last name goes while
+                        `held` keeps its records, `nlink` 0, until `release`; in memory only, a mount
+                        sweeps unnamed objects a crash left; rollback / restore_subtree reconcile;
+                        the service holds an object while any `Object::File` capability names it,
+                        `Volume::reopen` mints a second one by object, `close` / `sync` release);
                         restore_subtree (rewind one directory from a snapshot; names outside it kept,
                         `CrossLinked` rather than change a file an outside name shows) + tree_digest
                         (content digest of a directory, depth <= MAX_TREE_DEPTH); per-inode permission
@@ -1130,7 +1135,12 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         `sys::AnonMap` owns every range a call may change), `shfutex`: futexes across
                         `fork` in MAP_SHARED|MAP_ANONYMOUS memory and in a memfd mapped at two
                         addresses, woken both ways, private ones never crossing (src/shfutex.rs, safe;
-                        `sys::Mapping` waits and wakes); the `big`
+                        `sys::Mapping` waits and wakes), `unlinked` (PUI-48): wineserver's section
+                        files: open, unlink, MAP_SHARED (MAP_FIXED at 0x7ffe0000 over nothing, anonymous
+                        rw- and PROT_NONE), a new file at the old path apart, the descriptor over
+                        SCM_RIGHTS to a forked client mapping the same pages (src/unlinked.rs, safe;
+                        `sys::Mapping::fixed` claims its range with MAP_FIXED_NOREPLACE first,
+                        `sys::send_fd` / `recv_fd`); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1211,6 +1221,11 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # cannot be mapped again), shared futexes (processes meeting through a
                                # memfd at two addresses and MAP_SHARED|MAP_ANONYMOUS, private ones never
                                # crossing, CMP_REQUEUE between shared words, a shared CLONE_CHILD_CLEARTID),
+                               # open, unlinked files (st_nlink 0, read/write/ftruncate, MAP_SHARED and
+                               # MAP_FIXED at 0x7ffe0000 over nothing / anonymous rw / PROT_NONE, a new
+                               # file at the old path never aliased, SCM_RIGHTS to another process,
+                               # released with the last descriptor and mapping; cherub-fs orphans: rename
+                               # over, hard links, a mount sweeping a crash's, rollback / subtree restore),
                                # fault signals (every vector, si_code, nesting,
                                # altstack, the kill paths), /sys inventory + /proc/cpuinfo (CPUID decoding,
                                # flag masking, topology, caches, PCI, NVMe serial gating, the DRM link,
@@ -1332,7 +1347,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # the parent by the child's, a memfd view at another address woken through
                                # the parent's, private waits reached by no wake of the other process: >= 3
                                # shared waits per run, no futex queue or shared memory left; the third
-                               # leaving every count as the second); `/bin/musl-dyn`
+                               # leaving every count as the second); `nt-test unlinked` 3 runs (open ->
+                               # unlink -> MAP_SHARED, MAP_FIXED at 0x7ffe0000 over nothing / anonymous
+                               # rw / PROT_NONE, a new file at the old path kept apart, SCM_RIGHTS to a
+                               # forked client mapping the same pages; 0 orphans on the volume after each
+                               # run; the third leaving every count as the second); `/bin/musl-dyn`
                                # 3 runs through the real ld-musl (load addresses, TLS in 9 threads,
                                # catch_unwind, files, a dynamic child, ld-musl as the program mapping it
                                # itself; the third leaving every count as the second); `ntbig big`
@@ -1999,7 +2018,13 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `devices/pci*` tree, NICs are `eth0..` in mesh order.
 - **Shared memory** (`linux-abi/shm.rs`): `memfd_create` (seals: SEAL/SHRINK/GROW/WRITE) and
   writable `MAP_SHARED` file mappings. A file mapped shared gets a page cache (1-page chunks,
-  64 MiB max) opened with the personality's own volume capability; `read`/`write`/`ftruncate`/
+  64 MiB max) with the personality's own read-write handle, **reopened from the descriptor's file
+  capability by object** (`FsJob::Reopen`, `Volume::reopen`), never by path (PUI-48): a file that
+  is open and unlinked (wineserver's sections) maps, and a file created at its old path since is
+  never the one mapped (private file mappings take their `Backing` handle the same way). An
+  unlinked file stays on the volume while any file capability names it (an AetherionFS *orphan*,
+  `st_nlink` 0) and goes with the last `close`; `Linux` closes every handle through
+  `Volume::close`. `read`/`write`/`ftruncate`/
   `fstat` of a cached file go through the cache, so mappings, descriptors and other processes see
   one copy. Kernel copies into device mappings use atomics (`shm::mem_read`/`mem_write`).
   Write-back (`Deferred` `Writeback`: truncate, write, sync jobs) happens on `fsync`/`msync` and

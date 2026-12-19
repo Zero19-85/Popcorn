@@ -793,6 +793,9 @@ impl World {
         assert_eq!(self.l.thread_count(), 0);
         assert_eq!(self.l.checkpoint_holds(), 0, "checkpoints still hold file descriptions");
         assert_eq!(self.l.backing_residue(), 0, "file backings still open");
+        for v in [&mut self.h.vol, &mut self.h.data].into_iter().flatten() {
+            assert!(v.fs().orphans().is_empty(), "unlinked files still held");
+        }
         assert!(self.l.futexes.is_empty());
         for (i, s) in self.h.spaces.iter().enumerate() {
             assert_eq!(s.live(), 0, "pages still allocated in space {i}");
@@ -3929,3 +3932,6 @@ mod i386;
 
 #[path = "tests_wx.rs"]
 mod wx;
+
+#[path = "tests_unlinked.rs"]
+mod unlinked;

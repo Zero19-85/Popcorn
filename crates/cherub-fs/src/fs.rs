@@ -111,6 +111,8 @@ pub struct FsStats {
     pub corrupt_detected: u64,
     /// Garbage collections.
     pub gc_runs: u64,
+    /// Unnamed objects a mount removed (open and unlinked at a crash).
+    pub orphans_swept: u64,
 }
 
 /// Volume summary.
@@ -242,6 +244,11 @@ pub struct AetherionFs<D: BlockDevice> {
     features: u64,
     /// Wall clock for modification times (Unix nanoseconds), if any.
     clock: Option<fn() -> u64>,
+    /// Objects whose last name went while a holder still had them open
+    /// ([`unlink_with`](Self::unlink_with)): their records stay, no entry
+    /// names them, and [`release`](Self::release) removes them. In memory
+    /// only; a mount removes any a crash left behind.
+    orphans: BTreeSet<u64>,
 }
 
 impl<D: BlockDevice> core::fmt::Debug for AetherionFs<D> {
@@ -487,7 +494,18 @@ impl<D: BlockDevice> AetherionFs<D> {
             stats: FsStats::default(),
             features: sb.features,
             clock: None,
+            orphans: BTreeSet::new(),
         };
+        // Objects no entry names (open and unlinked when the volume was
+        // last committed, then never released: a crash) go first, so the
+        // collection below already frees their blocks. Nothing is written
+        // until the next commit. A tree that does not read whole is left
+        // alone (what a damaged node names is unknown).
+        let lost = fs.unreachable().unwrap_or_default();
+        if !lost.is_empty() {
+            fs.change(|fs| lost.iter().try_for_each(|&o| fs.remove_object(o)))?;
+            fs.stats.orphans_swept += lost.len() as u64;
+        }
         // Everything is in use until a collection proves otherwise (if
         // metadata is unreadable, nothing is freed: see `gc`).
         fs.alloc.mark(0, sb.total_blocks);
@@ -719,7 +737,7 @@ impl<D: BlockDevice> AetherionFs<D> {
             self.change(|fs| fs.refresh_digest(obj))?;
         }
         let i = self.inode_in(self.fs_root, obj)?;
-        let n = self.nlink_in(self.fs_root, obj)?;
+        let n = if self.orphans.contains(&obj) { 0 } else { self.nlink_in(self.fs_root, obj)? };
         Ok(Self::stat_of(obj, &i, n))
     }
 
@@ -986,6 +1004,15 @@ impl<D: BlockDevice> AetherionFs<D> {
 
     /// Remove the file or empty directory at `path`, with its data and attributes.
     pub fn unlink(&mut self, path: &str) -> Result<(), FsError> {
+        self.unlink_with(path, &|_| false)
+    }
+
+    /// [`unlink`](Self::unlink), keeping a file or symbolic link whose last
+    /// name this is while `held(obj)` says it is open (POSIX: an unlinked
+    /// file lives until its last close). Such an *orphan* keeps its
+    /// contents, reports `nlink` 0 and is removed by
+    /// [`release`](Self::release).
+    pub fn unlink_with(&mut self, path: &str, held: &dyn Fn(u64) -> bool) -> Result<(), FsError> {
         let (dirs, name) = split_parent(path)?;
         let root = self.fs_root;
         let parent = self.walk_dirs(root, &dirs)?;
@@ -995,7 +1022,7 @@ impl<D: BlockDevice> AetherionFs<D> {
         }
         self.change(|fs| {
             fs.remove_dirent(parent, name)?;
-            fs.drop_name(e.obj, e.kind)?;
+            fs.drop_name(e.obj, e.kind, held)?;
             fs.touch(parent)
         })
     }
@@ -1050,9 +1077,78 @@ impl<D: BlockDevice> AetherionFs<D> {
 
     /// One name of `obj` is gone (inside a change, its entry removed
     /// already): the object goes with its last name.
-    fn drop_name(&mut self, obj: u64, kind_: ObjectKind) -> Result<(), FsError> {
+    fn drop_name(&mut self, obj: u64, kind_: ObjectKind, held: &dyn Fn(u64) -> bool) -> Result<(), FsError> {
         let n = if kind_ == ObjectKind::Dir { 1 } else { self.nlink_in(self.fs_root, obj)? };
-        if n > 1 { self.set_nlink(obj, n - 1) } else { self.remove_object(obj) }
+        if n > 1 {
+            self.set_nlink(obj, n - 1)
+        } else if kind_ != ObjectKind::Dir && held(obj) {
+            self.orphans.insert(obj);
+            Ok(())
+        } else {
+            self.remove_object(obj)
+        }
+    }
+
+    /// Objects that lost their last name while held (see
+    /// [`unlink_with`](Self::unlink_with)).
+    pub fn orphans(&self) -> &BTreeSet<u64> {
+        &self.orphans
+    }
+
+    /// The last holder of `obj` let go: an orphan is removed (its blocks
+    /// are freed by the next collection). Anything else is left alone.
+    /// Returns whether it was an orphan.
+    pub fn release(&mut self, obj: u64) -> Result<bool, FsError> {
+        if !self.orphans.contains(&obj) {
+            return Ok(false);
+        }
+        self.change(|fs| fs.remove_object(obj))?;
+        self.orphans.remove(&obj);
+        Ok(true)
+    }
+
+    /// After the live tree was replaced (rollback, subtree restore): keep
+    /// as orphans only the objects it still holds and no entry names, so a
+    /// name brought back is never removed by a later release.
+    fn reconcile_orphans(&mut self) -> Result<(), FsError> {
+        if self.orphans.is_empty() {
+            return Ok(());
+        }
+        let lost = self.unreachable()?;
+        self.orphans.retain(|o| lost.contains(o));
+        Ok(())
+    }
+
+    /// Objects of the live tree that have an inode but no directory entry
+    /// (the root aside).
+    fn unreachable(&mut self) -> Result<BTreeSet<u64>, FsError> {
+        let mut inodes = BTreeSet::new();
+        let mut named = BTreeSet::new();
+        let mut stack: Vec<Child> = self.fs_root.into_iter().collect();
+        while let Some(c) = stack.pop() {
+            let (entries, children): (Vec<(Key, Vec<u8>)>, Vec<Child>) = match self.open(c)? {
+                Loaded::Mem(i) => match self.arena.get(i) {
+                    Node::Leaf(e) => (e.clone(), Vec::new()),
+                    Node::Inner { children, .. } => (Vec::new(), children.iter().map(|x| x.1).collect()),
+                },
+                Loaded::Disk(n) => match &*n {
+                    Node::Leaf(e) => (e.clone(), Vec::new()),
+                    Node::Inner { children, .. } => (Vec::new(), children.iter().map(|x| Child::Disk(x.1)).collect()),
+                },
+            };
+            stack.extend(children);
+            for (k, v) in &entries {
+                match k.kind {
+                    kind::INODE => {
+                        inodes.insert(k.obj);
+                    }
+                    kind::DIRENT => named.extend(format::decode_dirents(v)?.into_iter().map(|d| d.obj)),
+                    _ => {}
+                }
+            }
+        }
+        inodes.remove(&ROOT_OBJECT);
+        Ok(inodes.difference(&named).copied().collect())
     }
 
     /// Drop the entry `name` of directory `parent` (inside a change).
@@ -1104,6 +1200,19 @@ impl<D: BlockDevice> AetherionFs<D> {
     /// places. A directory cannot move below itself (`InvalidMove`).
     /// Renaming an entry onto itself changes nothing.
     pub fn rename(&mut self, from: &str, to: &str, noreplace: bool, exchange: bool) -> Result<(), FsError> {
+        self.rename_with(from, to, noreplace, exchange, &|_| false)
+    }
+
+    /// [`rename`](Self::rename); a replaced file that `held` says is open
+    /// stays as an orphan (see [`unlink_with`](Self::unlink_with)).
+    pub fn rename_with(
+        &mut self,
+        from: &str,
+        to: &str,
+        noreplace: bool,
+        exchange: bool,
+        held: &dyn Fn(u64) -> bool,
+    ) -> Result<(), FsError> {
         if noreplace && exchange {
             return Err(FsError::InvalidMove);
         }
@@ -1162,7 +1271,7 @@ impl<D: BlockDevice> AetherionFs<D> {
         self.change(|fs| {
             fs.remove_dirent(src_parent, src_name)?;
             if let Some(d) = &dst {
-                fs.drop_name(d.obj, d.kind)?;
+                fs.drop_name(d.obj, d.kind, held)?;
             }
             fs.put_dirent(dst_parent, dst_name, src.obj, src.kind)?;
             fs.touch(src_parent)?;
@@ -1551,7 +1660,9 @@ impl<D: BlockDevice> AetherionFs<D> {
         self.abort();
         self.fs_root = Child::from_ptr(rec.root);
         self.dirty = true;
-        self.commit()
+        let g = self.commit()?;
+        self.reconcile_orphans()?;
+        Ok(g)
     }
 
     /// Delete snapshot `name` (its blocks are reclaimed by the next GC).
@@ -1643,7 +1754,9 @@ impl<D: BlockDevice> AetherionFs<D> {
                 continue;
             }
             let inside = old_names.get(&o).copied().unwrap_or(0);
-            let n = self.nlink_in(root, o)?.checked_sub(inside).ok_or(FsError::Corrupt { block: 0 })?;
+            // An orphan (open, unlinked) has no name anywhere.
+            let live = if self.orphans.contains(&o) { 0 } else { self.nlink_in(root, o)? };
+            let n = live.checked_sub(inside).ok_or(FsError::Corrupt { block: 0 })?;
             outside.insert(o, n);
         }
         let mut records = Vec::new();
@@ -1654,8 +1767,10 @@ impl<D: BlockDevice> AetherionFs<D> {
             }
             records.extend(r);
         }
+        // Orphans the snapshot names again: their live records give way.
+        let revived: Vec<u64> = new.iter().copied().filter(|o| self.orphans.contains(o)).collect();
         self.change(|fs| {
-            for &o in &old {
+            for &o in old.iter().chain(&revived) {
                 if outside.get(&o).is_some_and(|&n| n > 0) {
                     continue;
                 }
@@ -1687,7 +1802,9 @@ impl<D: BlockDevice> AetherionFs<D> {
             fs.dirty = true;
             Ok(())
         })?;
-        self.commit()
+        let g = self.commit()?;
+        self.reconcile_orphans()?;
+        Ok(g)
     }
 
     /// Content digest of the subtree at `path`, live (`None`) or in a
