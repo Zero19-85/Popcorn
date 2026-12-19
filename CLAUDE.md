@@ -1141,7 +1141,10 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         SCM_RIGHTS to a forked client mapping the same pages (src/unlinked.rs, safe;
                         `sys::Mapping::fixed` claims its range with MAP_FIXED_NOREPLACE first,
                         `sys::send_fd` / `recv_fd`), `statfs` (PUI-47): the volume's real blocks and
-                        free blocks, fstatfs, /proc's magic (src/statfs.rs, safe; `sys::statfs`); the `big`
+                        free blocks, fstatfs, /proc's magic (src/statfs.rs, safe; `sys::statfs`),
+                        `procself` (PUI-49): /proc/self, exe, cwd links to lstat, realpath of
+                        /proc/self/exe, a bare-name PATH launch finding itself (src/procself.rs,
+                        safe); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1219,6 +1222,9 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # epoll_pwait2, sendmmsg/recvmmsg, MemTotal over a hole below 4 GiB),
                                # statfs / fstatfs (each volume's blocks, free blocks and f_fsid, /data
                                # apart from the root, Linux's magic and 0 blocks for /proc /sys /dev pipes),
+                               # /proc's magic links (lstat S_IFLNK for self / exe / cwd, readdir agreeing,
+                               # stat / open / chdir / a middle component following them, readlink EINVAL
+                               # for /proc and every other non-link, ENOENT for what is missing),
                                # mremap (in place, MREMAP_MAYMOVE / FIXED carrying mapped, parked, clean
                                # and unfilled pages, merged areas, refusals, SIGBUS for a page that
                                # cannot be mapped again), shared futexes (processes meeting through a
@@ -1381,7 +1387,9 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # the second kill leaving every count as the first; `nt-test statfs` 3 runs
                                # (PUI-47: / is AETH with non-zero blocks and free blocks, 1 MiB + fsync
                                # takes >= 256 of them, fstatfs agrees, /proc 0x9fa0 with 0 blocks,
-                               # ENOENT); 240 s limit),
+                               # ENOENT); `nt-test procself` 3 runs (PUI-49: lstat of /proc/self, exe,
+                               # cwd S_IFLNK, stat follows, realpath(/proc/self/exe) = /bin/nt-test, a
+                               # bare-name PATH launch resolving itself); 240 s limit),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
@@ -1866,7 +1874,13 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `EOPNOTSUPP`. `execve` and `PT_INTERP` follow links inside the load job. `symlink(at)` needs WRITE on
   the volume (committed at once; `/proc` / `/sys` `EPERM`, `/dev` names `EEXIST`); `readlink(at)` of a
   non-link `EINVAL`. `lstat` reports `S_IFLNK | 0777` with the target's length, `getdents` `DT_LNK`.
-  Snapshots, subtree restores and `tree_digest` carry links as links. Hard links: next bullet.
+  Snapshots, subtree restores and `tree_digest` carry links as links.
+  **`/proc`'s magic links (PUI-49, `procfs::lookup` / `follow`):** `/proc/self`, `/proc/<pid>/exe`,
+  `cwd` and `fd/N` are `S_IFLNK` to `lstat` and `getdents` (`DT_LNK`); `path_at` follows `self`, `exe`
+  and `cwd` as Linux does (a trailing one unless nofollow, a middle one always; `ELOOP` past 40), so
+  `stat`, `open`, `chdir` and `realpath` reach the program or directory (`fd/N` is only read by
+  `readlink`). `readlink` of any other existing `/proc` path is `EINVAL`, of a missing one `ENOENT`
+  (musl's `realpath` reads every component). Hard links: next bullet.
 - **Hard links** (PUI-compat; `cherub-fs` `link`, `files.rs` `link_path`): a file or symbolic link may
   have several names, one object (contents, attributes, mode, mtime shared). AetherionFS counts them in
   a `kind::NLINK` record (`u32` 2..=`MAX_LINKS` = 65000; absent = 1; never on a directory); the first

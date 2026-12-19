@@ -3938,3 +3938,6 @@ mod unlinked;
 
 #[path = "tests_statfs.rs"]
 mod statfs;
+
+#[path = "tests_procself.rs"]
+mod procself;

@@ -258,8 +258,22 @@ impl<S: UserSpace> Linux<S> {
     /// lexically. A path that never touches the volume (no `..`, under a
     /// mount point) takes no job. The last component need not exist.
     pub(crate) fn path_at(&mut self, pid: Id, dirfd: i32, path: &str, follow: bool) -> Result<String, Errno> {
+        self.path_at_hops(pid, dirfd, path, follow, 0)
+    }
+
+    /// [`path_at`](Self::path_at) after `proc_hops` of `/proc`'s links.
+    fn path_at_hops(&mut self, pid: Id, dirfd: i32, path: &str, follow: bool, proc_hops: u32) -> Result<String, Errno> {
         let lexical = self.abs_path(pid, dirfd, path)?;
         if !vfs::has_dotdot(path) && vfs::route(&lexical).is_ok_and(|r| r != Route::Volume) {
+            // `/proc`'s magic links (`self`, `exe`, `cwd`) lead elsewhere.
+            if let Ok(Route::Proc(rest)) = vfs::route(&lexical)
+                && let Some(next) = procfs::follow(self, pid, &rest, follow)
+            {
+                if proc_hops >= cherub_fs::MAX_HOPS {
+                    return Err(ELOOP);
+                }
+                return self.path_at_hops(pid, AT_FDCWD, &next, follow, proc_hops + 1);
+            }
             return Ok(lexical);
         }
         let mut raw = if path.starts_with('/') {
@@ -1384,7 +1398,12 @@ impl<S: UserSpace> Linux<S> {
         path: &str,
     ) -> Result<String, Errno> {
         match vfs::route(path)? {
-            Route::Proc(rest) => procfs::readlink(self, pid, &rest),
+            // Anything else that exists is not a link (`EINVAL`, which
+            // musl's `realpath` asks of every component, `/proc` included).
+            Route::Proc(rest) => procfs::readlink(self, pid, &rest).or_else(|e| {
+                self.stat_path(host, pid, path)?;
+                Err(if e == ENOENT { EINVAL } else { e })
+            }),
             Route::Sys(rest) => self.sys_readlink(host, &rest),
             Route::Volume if !self.unix.names.contains_key(path.as_bytes()) => {
                 let p = self.procs.get(&pid).ok_or(ESRCH)?;

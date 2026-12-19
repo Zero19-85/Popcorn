@@ -1375,6 +1375,9 @@ const COMPAT_EXPECT: &[&str] = &[
     "fstatfs agrees, /proc reports 0 blocks, a missing path ENOENT",
     "selftest: statfs run 3: nt-test statfs exit 0",
     "selftest: statfs third run left every count as the second: zero leaks",
+    "nt-test: procself: lstat /proc/self, /proc/self/exe and /proc/self/cwd are symbolic links, stat follows them; realpath(/proc/self/exe) = /bin/nt-test, realpath(/proc/self/cwd) = the working directory; started by bare name through PATH it finds itself the same way",
+    "selftest: procself run 3: nt-test procself exit 0",
+    "selftest: procself third run left every count as the second: zero leaks",
     "selftest: compat OK",
     BOOT_COMPLETE,
 ];

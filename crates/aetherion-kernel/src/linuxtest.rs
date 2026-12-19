@@ -790,6 +790,9 @@ pub fn compat() {
     // PUI-47: statfs reports the volume's blocks (Wine prefixes are placed
     // by free space).
     three_runs("statfs", &["nt-test", "statfs"], Rights::READ | Rights::WRITE);
+    // PUI-49: /proc/self, exe and cwd are links; realpath(/proc/self/exe)
+    // is the program, also for a bare-name PATH launch (Wine's).
+    three_runs("procself", &["nt-test", "procself"], Rights::READ);
     kprintln!("selftest: compat OK");
 }
 

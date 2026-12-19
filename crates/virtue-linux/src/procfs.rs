@@ -232,24 +232,45 @@ pub(crate) fn lookup<S: UserSpace, H: Host<Space = S>>(
     rest: &str,
 ) -> Result<Node, Errno> {
     let path = format!("/proc/{rest}");
-    if let Some((pid, tail)) = pid_path(l, me, rest) {
-        if tail == "cwd" {
-            return Ok(Node { ino: ino(&path), kind: Kind::Dir, size: 0 });
-        }
-        if tail.starts_with("fd/") {
-            readlink(l, me, rest)?;
-            return Ok(Node { ino: ino(&path), kind: Kind::Link, size: 0 });
-        }
-        if tail == "exe" {
-            let exe = l.procs[&pid].exe.clone();
-            let st = l.stat_path(host, me, &exe)?;
-            return Ok(Node { ino: st.ino, kind: Kind::File, size: st.size });
-        }
+    // The magic links are links (`lstat`; a `stat` that follows them was
+    // sent to their target by `follow` already), as `readdir` lists them.
+    if rest == "self" {
+        return Ok(Node { ino: ino(&path), kind: Kind::Link, size: 0 });
+    }
+    if let Some((_, tail)) = pid_path(l, me, rest)
+        && (tail == "cwd" || tail == "exe" || tail.starts_with("fd/"))
+    {
+        readlink(l, me, rest)?;
+        return Ok(Node { ino: ino(&path), kind: Kind::Link, size: 0 });
     }
     match open(l, host, me, rest)? {
         Opened::File(d) => Ok(Node { ino: ino(&path), kind: Kind::File, size: d.len() as u64 }),
         Opened::Dir(_) => Ok(Node { ino: ino(&path), kind: Kind::Dir, size: 0 }),
         Opened::Follow(_) => Ok(Node { ino: ino(&path), kind: Kind::Link, size: 0 }),
+    }
+}
+
+/// Where Linux's path walk goes from `/proc/<rest>`: `self` becomes the
+/// caller's pid, `<pid>/exe` and `<pid>/cwd` their targets (the rest of
+/// the path appended). A link that is the last component is followed only
+/// with `follow`. `None`: no link to follow (the path is resolved
+/// lexically from here). `fd/N` is left alone: its target need not be a
+/// path (a pipe, an unlinked file), and opening it reaches the description.
+pub(crate) fn follow<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str, follow: bool) -> Option<String> {
+    let comps: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
+    let tail = |from: usize| comps.get(from..).map(|c| c.join("/")).unwrap_or_default();
+    let join = |base: &str, rest: String| {
+        if rest.is_empty() { String::from(base) } else { format!("{}/{rest}", base.trim_end_matches('/')) }
+    };
+    match comps.as_slice() {
+        ["self"] if !follow => None,
+        ["self", ..] => Some(join(&format!("/proc/{me}"), tail(1))),
+        [pid, link @ ("exe" | "cwd"), more @ ..] if follow || !more.is_empty() => {
+            let p = l.procs.get(&pid.parse::<Id>().ok()?)?;
+            let target = if *link == "exe" { &p.exe } else { &p.cwd };
+            Some(join(target, tail(2)))
+        }
+        _ => None,
     }
 }
 
