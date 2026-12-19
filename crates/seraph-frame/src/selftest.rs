@@ -202,7 +202,7 @@ pub mod user_mode {
     /// R11 = sentinel 11 and CF in RFLAGS) must come back with exactly those
     /// registers and CF set (IRETQ); then a plain echo must come back with
     /// RCX = the address after its `syscall` and R11 = RFLAGS (SYSRETQ); SS
-    /// reads 0x1b both times. Exits (0, 2) or (6 + failed step, step).
+    /// reads 0x2b both times. Exits (0, 2) or (6 + failed step, step).
     pub const RESUME: u64 = 7;
     /// `sgdt` onto its stack: with UMIP it must fault (#GP(0)); without it
     /// exits (0, GDT base, GDT limit).
@@ -373,7 +373,7 @@ core::arch::global_asm!(
     "jnc 88f",
     "mov rdx, {s1}", "cmp rcx, rdx", "jne 88f",
     "mov rdx, {s11}", "cmp r11, rdx", "jne 88f",
-    "mov edx, ss", "cmp edx, 0x1b", "jne 88f",
+    "mov edx, ss", "cmp edx, 0x2b", "jne 88f",
     "mov esi, 2",
     "mov eax, 1",
     "xor edi, edi",
@@ -384,7 +384,7 @@ core::arch::global_asm!(
     "cmp r11, rdx", "jne 88f",
     "lea rdx, [rip + 81b]", "cmp rcx, rdx", "jne 88f",
     "cmp rax, 1", "jne 88f",
-    "mov edx, ss", "cmp edx, 0x1b", "jne 88f",
+    "mov edx, ss", "cmp edx, 0x2b", "jne 88f",
     "xor edi, edi",
     "jmp 99f",
     "88:",

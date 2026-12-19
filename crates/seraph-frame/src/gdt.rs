@@ -1,18 +1,31 @@
-//! Pure 64-bit Global Descriptor Table and Task State Segment.
+//! Global Descriptor Table and Task State Segment (one of each per CPU).
 //!
-//! Layout (selectors):
+//! Layout (selectors; the Ring-3 ones are Linux's, so Wine's hard-coded
+//! WoW64 selectors work unchanged):
 //!
-//! | sel  | descriptor                         |
-//! |------|------------------------------------|
-//! | 0x00 | null                               |
-//! | 0x08 | kernel code, 64-bit (L=1), DPL 0   |
-//! | 0x10 | kernel data, DPL 0                 |
-//! | 0x18 | user data, DPL 3   (placeholder)   |
-//! | 0x20 | user code, 64-bit, DPL 3 (placeh.) |
-//! | 0x28 | TSS (16-byte system descriptor)    |
+//! | sel  | descriptor                                        |
+//! |------|---------------------------------------------------|
+//! | 0x00 | null                                              |
+//! | 0x08 | kernel code, 64-bit (L=1), DPL 0                  |
+//! | 0x10 | kernel data, DPL 0                                |
+//! | 0x18 | null (reserved)                                   |
+//! | 0x23 | user code, 32-bit (compatibility mode), DPL 3     |
+//! | 0x2b | user data / stack, DPL 3                          |
+//! | 0x33 | user code, 64-bit, DPL 3                          |
+//! | 0x38 | null (reserved)                                   |
+//! | 0x40 | TSS (16-byte system descriptor)                   |
+//! | 0x50 | LDT (16-byte system descriptor: this CPU's copy)  |
+//! | 0x58 | null (reserved)                                   |
+//! | 0x63 | TLS 0 (`set_thread_area`, per thread)             |
+//! | 0x6b | TLS 1                                             |
+//! | 0x73 | TLS 2                                             |
 //!
-//! The user entries are ordered for `SYSRET` with `STAR[63:48] = 0x10`
-//! (SS = base+8 = 0x18, CS = base+16 = 0x20). There are no 32-bit segments.
+//! The user entries are ordered for `SYSRET` with `STAR[63:48] = 0x23`
+//! (64-bit SYSRET: CS = base+16 = 0x33, SS = base+8 = 0x2b). The base
+//! carries RPL 3 because AMD does not OR it into SS. The kernel never runs
+//! 32-bit code: the 32-bit code segment is DPL 3 only. The TLS slots and
+//! the LDT are written by `user::run` from the entering context (see
+//! [`crate::seg`]); they only ever hold DPL-3 32-bit data segments.
 
 use core::mem::size_of;
 #[cfg(target_os = "none")]
@@ -24,12 +37,20 @@ pub mod selector {
     pub const KERNEL_CODE: u16 = 0x08;
     /// Kernel data / stack.
     pub const KERNEL_DATA: u16 = 0x10;
-    /// User data / stack (RPL 3).
-    pub const USER_DATA: u16 = 0x18 | 3;
-    /// User 64-bit code (RPL 3).
-    pub const USER_CODE: u16 = 0x20 | 3;
+    /// User 32-bit (compatibility-mode) code (RPL 3), Linux's `__USER32_CS`.
+    pub const USER_CODE32: u16 = 0x20 | 3;
+    /// User data / stack (RPL 3), Linux's `__USER_DS`.
+    pub const USER_DATA: u16 = 0x28 | 3;
+    /// User 64-bit code (RPL 3), Linux's `__USER_CS`.
+    pub const USER_CODE: u16 = 0x30 | 3;
     /// Task State Segment.
-    pub const TSS: u16 = 0x28;
+    pub const TSS: u16 = 0x40;
+    /// This CPU's Local Descriptor Table.
+    pub const LDT: u16 = 0x50;
+    /// GDT index of the first TLS slot (Linux's `GDT_ENTRY_TLS_MIN`).
+    pub const TLS_MIN: u16 = 12;
+    /// Number of TLS slots (Linux's `GDT_ENTRY_TLS_ENTRIES`).
+    pub const TLS_ENTRIES: u16 = 3;
 }
 
 /// Access-byte bits.
@@ -48,6 +69,8 @@ pub mod access {
     pub const ACCESSED: u8 = 1 << 0;
     /// System type: available 64-bit TSS.
     pub const TSS_AVAILABLE: u8 = 0x9;
+    /// System type: LDT.
+    pub const LDT: u8 = 0x2;
 }
 
 /// Flags nibble bits.
@@ -76,25 +99,41 @@ pub const KERNEL_DATA: u64 = segment(
     access::PRESENT | access::CODE_DATA | access::READ_WRITE | access::ACCESSED,
     flags::GRANULARITY | flags::SIZE_32,
 );
-/// User data descriptor (placeholder for Ring 3).
+/// User 32-bit code descriptor (D=1, L=0: compatibility mode, 4 GiB limit).
+pub const USER_CODE32: u64 = segment(
+    access::PRESENT | access::DPL3 | access::CODE_DATA | access::EXECUTABLE | access::READ_WRITE | access::ACCESSED,
+    flags::GRANULARITY | flags::SIZE_32,
+);
+/// User data descriptor (B=1: a 32-bit stack in compatibility mode).
 pub const USER_DATA: u64 = segment(
     access::PRESENT | access::DPL3 | access::CODE_DATA | access::READ_WRITE | access::ACCESSED,
     flags::GRANULARITY | flags::SIZE_32,
 );
-/// User 64-bit code descriptor (placeholder for Ring 3).
+/// User 64-bit code descriptor.
 pub const USER_CODE64: u64 = segment(
     access::PRESENT | access::DPL3 | access::CODE_DATA | access::EXECUTABLE | access::READ_WRITE | access::ACCESSED,
     flags::GRANULARITY | flags::LONG_MODE,
 );
 
-/// Encode the 16-byte system descriptor for a 64-bit TSS.
-pub const fn tss_descriptor(base: u64, limit: u32) -> [u64; 2] {
+/// Encode a 16-byte system descriptor (TSS, LDT) of `kind`.
+const fn system_descriptor(kind: u8, base: u64, limit: u32) -> [u64; 2] {
     let low = (limit as u64 & 0xFFFF)
         | ((base & 0xFF_FFFF) << 16)
-        | (((access::PRESENT | access::TSS_AVAILABLE) as u64) << 40)
+        | (((access::PRESENT | kind) as u64) << 40)
         | (((limit as u64 >> 16) & 0xF) << 48)
         | (((base >> 24) & 0xFF) << 56);
     [low, base >> 32]
+}
+
+/// Encode the 16-byte system descriptor for a 64-bit TSS.
+pub const fn tss_descriptor(base: u64, limit: u32) -> [u64; 2] {
+    system_descriptor(access::TSS_AVAILABLE, base, limit)
+}
+
+/// Encode the 16-byte system descriptor for an LDT of
+/// [`crate::seg::LDT_ENTRIES`] entries at `base`.
+pub const fn ldt_descriptor(base: u64) -> [u64; 2] {
+    system_descriptor(access::LDT, base, (crate::seg::LDT_ENTRIES * 8 - 1) as u32)
 }
 
 /// 64-bit Task State Segment.
@@ -134,13 +173,15 @@ impl Default for TaskStateSegment {
     }
 }
 
-/// Number of 8-byte GDT slots (the TSS uses two).
-pub const GDT_ENTRIES: usize = 7;
+/// Number of 8-byte GDT slots (the TSS and LDT descriptors use two each).
+pub const GDT_ENTRIES: usize = 15;
 
-/// Build the GDT image for a TSS located at `tss_base`.
-pub const fn build_gdt(tss_base: u64) -> [u64; GDT_ENTRIES] {
+/// Build the GDT image for a TSS at `tss_base` and an LDT at `ldt_base`
+/// (TLS slots empty).
+pub const fn build_gdt(tss_base: u64, ldt_base: u64) -> [u64; GDT_ENTRIES] {
     let tss = tss_descriptor(tss_base, size_of::<TaskStateSegment>() as u32 - 1);
-    [0, KERNEL_CODE64, KERNEL_DATA, USER_DATA, USER_CODE64, tss[0], tss[1]]
+    let ldt = ldt_descriptor(ldt_base);
+    [0, KERNEL_CODE64, KERNEL_DATA, 0, USER_CODE32, USER_DATA, USER_CODE64, 0, tss[0], tss[1], ldt[0], ldt[1], 0, 0, 0]
 }
 
 // ---------------------------------------------------------------------------
@@ -158,13 +199,13 @@ pub const IST_MACHINE_CHECK: u8 = 3;
 /// registers, and `ltr`. Runs once per CPU, on that CPU, with its own GDT
 /// (atomics because the CPU itself writes it: `ltr` sets the TSS busy bit).
 #[cfg(target_os = "none")]
-pub(crate) fn load(gdt: &'static [AtomicU64; GDT_ENTRIES], tss_base: u64) {
+pub(crate) fn load(gdt: &'static [AtomicU64; GDT_ENTRIES], tss_base: u64, ldt_base: u64) {
     use core::arch::asm;
     use core::sync::atomic::Ordering;
 
     use crate::cpu::DescriptorTablePointer;
 
-    for (slot, value) in gdt.iter().zip(build_gdt(tss_base)) {
+    for (slot, value) in gdt.iter().zip(build_gdt(tss_base, ldt_base)) {
         slot.store(value, Ordering::Relaxed);
     }
     let gdtr =
@@ -175,7 +216,8 @@ pub(crate) fn load(gdt: &'static [AtomicU64; GDT_ENTRIES], tss_base: u64) {
     // reloads CS with the 64-bit kernel code selector at the very next
     // instruction; the data selectors are valid writable segments; the TSS
     // descriptor references this CPU's 'static TSS and is loaded once per CPU
-    // (ltr would #GP on a busy TSS). GS is not reloaded, so its base is kept.
+    // (ltr would #GP on a busy TSS); `lldt` with the null selector only
+    // marks LDTR unusable. GS is not reloaded, so its base is kept.
     unsafe {
         asm!(
             "lgdt [{gdtr}]",
@@ -188,11 +230,14 @@ pub(crate) fn load(gdt: &'static [AtomicU64; GDT_ENTRIES], tss_base: u64) {
             "mov es, {ds:e}",
             "mov ss, {ds:e}",
             "ltr {tss:x}",
+            // No LDT until a context with one enters Ring 3.
+            "lldt {null:x}",
             gdtr = in(reg) &raw const gdtr,
             cs = in(reg) u64::from(selector::KERNEL_CODE),
             ds = in(reg) u32::from(selector::KERNEL_DATA),
             tss = in(reg) selector::TSS,
-            tmp = lateout(reg) _,
+            null = in(reg) 0u16,
+            tmp = out(reg) _,
         );
     }
 }
@@ -207,6 +252,15 @@ mod tests {
         assert_eq!(KERNEL_DATA, 0x00CF_9300_0000_FFFF);
         assert_eq!(USER_DATA, 0x00CF_F300_0000_FFFF);
         assert_eq!(USER_CODE64, 0x00AF_FB00_0000_FFFF);
+        assert_eq!(USER_CODE32, 0x00CF_FB00_0000_FFFF);
+    }
+
+    #[test]
+    fn user_code32_is_compatibility_mode() {
+        assert_eq!(USER_CODE32 & (1 << 53), 0, "L clear");
+        assert_ne!(USER_CODE32 & (1 << 54), 0, "D set: 32-bit operands");
+        assert_eq!((USER_CODE32 >> 45) & 3, 3, "DPL 3");
+        assert_ne!(USER_CODE32 & (1 << 55), 0, "4 KiB granularity: 4 GiB limit");
     }
 
     #[test]
@@ -244,16 +298,30 @@ mod tests {
 
     #[test]
     fn gdt_order_matches_selectors_and_sysret() {
-        let gdt = build_gdt(0x1000);
+        let gdt = build_gdt(0x1000, 0x2000);
         assert_eq!(gdt[0], 0);
         assert_eq!(gdt[usize::from(selector::KERNEL_CODE >> 3)], KERNEL_CODE64);
         assert_eq!(gdt[usize::from(selector::KERNEL_DATA >> 3)], KERNEL_DATA);
+        assert_eq!(gdt[usize::from(selector::USER_CODE32 >> 3)], USER_CODE32);
         assert_eq!(gdt[usize::from(selector::USER_DATA >> 3)], USER_DATA);
         assert_eq!(gdt[usize::from(selector::USER_CODE >> 3)], USER_CODE64);
-        assert_eq!(gdt[usize::from(selector::TSS >> 3)..], tss_descriptor(0x1000, 103));
-        // SYSRET (64-bit): SS = STAR.base + 8, CS = STAR.base + 16, with base 0x13
-        // (RPL 3 in the base: AMD does not OR it into SS).
-        assert_eq!(selector::USER_DATA, 0x13 + 8);
-        assert_eq!(selector::USER_CODE, 0x13 + 16);
+        let tss = usize::from(selector::TSS >> 3);
+        assert_eq!(gdt[tss..tss + 2], tss_descriptor(0x1000, 103));
+        let ldt = usize::from(selector::LDT >> 3);
+        assert_eq!(gdt[ldt..ldt + 2], ldt_descriptor(0x2000));
+        assert_eq!((gdt[ldt] >> 40) & 0xFF, 0x82, "present, DPL 0, LDT");
+        assert_eq!(gdt[ldt] & 0xFFFF, (crate::seg::LDT_ENTRIES * 8 - 1) as u64);
+        let tls = usize::from(selector::TLS_MIN);
+        assert_eq!(&gdt[tls..tls + 3], &[0, 0, 0], "TLS slots start empty");
+        assert_eq!(gdt.len(), tls + 3);
+        for reserved in [3, 7, 11] {
+            assert!(reserved == ldt + 1 || gdt[reserved] == 0);
+        }
+        // Linux's user selectors (Wine's WoW64 code hard-codes 0x23).
+        assert_eq!((selector::USER_CODE32, selector::USER_DATA, selector::USER_CODE), (0x23, 0x2b, 0x33));
+        // SYSRET (64-bit): SS = STAR.base + 8, CS = STAR.base + 16, with base
+        // 0x23 (RPL 3 in the base: AMD does not OR it into SS).
+        assert_eq!(selector::USER_DATA, selector::USER_CODE32 + 8);
+        assert_eq!(selector::USER_CODE, selector::USER_CODE32 + 16);
     }
 }

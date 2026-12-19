@@ -59,6 +59,7 @@ mod eventfd;
 mod files;
 mod fill;
 mod futex;
+pub mod i386;
 pub mod inet;
 pub mod inetp;
 pub mod input;

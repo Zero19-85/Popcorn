@@ -1347,6 +1347,45 @@ const fn linux_case(name: &'static str, qemu: &'static [&'static str], no_la57: 
     }
 }
 
+const COMPAT_EXPECT: &[&str] = &[
+    "nt-test: wow64: int $0x80 from 64- and 32-bit code, set_thread_area slot 12 -> FS 0x63, LDT entry 0 -> GS 0x07",
+    "and resumed in 32-bit code through rt_sigreturn",
+    "a forked child ran it again (slot 13, inherited LDT)",
+    "forged rt_sigreturn CS 0x08 and 0x23 above 4 GiB killed by SIGSEGV",
+    "selftest: wow64 run 3: nt-test wow64 exit 0",
+    "selftest: wow64 third run left every count as the second: zero leaks",
+    "selftest: compat OK",
+    BOOT_COMPLETE,
+];
+
+/// WoW64 compatibility (PUI-41..43): the Linux userland on NVMe behind the
+/// IOMMU `qemu` adds, 4 GiB of RAM (more than the old 2 GiB per-process
+/// cap can hold).
+const fn compat_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        name,
+        feature: "compat",
+        memory: "4G",
+        no_la57: false,
+        smp: "4",
+        qemu,
+        exit: EXIT_FINISHED,
+        expect: COMPAT_EXPECT,
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 0,
+        kv_mib: 0,
+        usb: false,
+        no_x2apic: false,
+        hid_input: false,
+        ramroot: false,
+        decoy_stick: false,
+        logs: false,
+    }
+}
+
 const ATTEST_EXPECT: &[&str] = &[
     "attest      PCRs: software bank (no TPM); machine key: per boot",
     "security: iommu ",
@@ -2429,6 +2468,8 @@ const SELFTESTS: &[SelfTest] = &[
     linux_case("linux", &["-device", "intel-iommu"], false),
     linux_case("linux-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"], false),
     linux_case("linux-4level", &["-device", "intel-iommu"], true),
+    compat_case("compat", &["-device", "intel-iommu"]),
+    compat_case("compat-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
     ramroot_case("ramroot", &["-device", "intel-iommu"], true),
     ramroot_case("ramroot-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"], false),
     gpu_case("gpu", &["-device", "intel-iommu", "-device", GPU_DEVICE]),

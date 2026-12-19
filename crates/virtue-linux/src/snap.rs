@@ -65,6 +65,14 @@ pub(crate) struct Parked {
     pub image: Box<ContextImage>,
     /// The system call it was in, if any (issued again after a restore).
     pub restart: Option<u64>,
+    /// It holds 32-bit segment state (a compatibility-mode CS, TLS slots,
+    /// non-null selectors, an `int $0x80` call) that a context image does
+    /// not carry: the process is not checkpointable (`EOPNOTSUPP`).
+    pub segments: bool,
+}
+
+fn has_segments(ctx: &UserContext) -> bool {
+    ctx.has_segment_state() || ctx.syscall_abi() == seraph_frame::user::SyscallAbi::Int80
 }
 
 /// Descriptor kinds in a checkpoint image.
@@ -438,7 +446,11 @@ impl<S: UserSpace> Linux<S> {
         if t.parked.is_none() {
             let mut c = ctx.clone();
             c.regs.rip = c.regs.rip.wrapping_sub(2);
-            t.parked = Some(Parked { image: Box::new(c.save_image()), restart: Some(ctx.regs.rax) });
+            t.parked = Some(Parked {
+                image: Box::new(c.save_image()),
+                restart: Some(ctx.regs.rax),
+                segments: has_segments(ctx),
+            });
             self.stats.parks += 1;
         }
         Some(Step::Block { deadline: None })
@@ -454,7 +466,7 @@ impl<S: UserSpace> Linux<S> {
         }
         let t = self.threads.get_mut(&tid)?;
         if t.parked.is_none() {
-            t.parked = Some(Parked { image: Box::new(ctx.save_image()), restart: None });
+            t.parked = Some(Parked { image: Box::new(ctx.save_image()), restart: None, segments: has_segments(ctx) });
             self.stats.parks += 1;
         }
         Some(Step::Wait { deadline: None })
@@ -506,8 +518,13 @@ impl<S: UserSpace> Linux<S> {
         if p.narrowed || p.intents.len() > self.cfg.kintents.iter().flatten().count() {
             return Err(EOPNOTSUPP);
         }
-        if slot.mm.is_none() {
-            return Err(EBUSY);
+        let Some(mm) = slot.mm.as_ref() else { return Err(EBUSY) };
+        // 32-bit segment state (PUI-41) is not in the image format: refused
+        // rather than lost.
+        let segments =
+            p.threads.iter().any(|t| self.threads.get(t).and_then(|t| t.parked.as_ref()).is_some_and(|k| k.segments));
+        if segments || mm.space().ldt(&mut []) != 0 {
+            return Err(EOPNOTSUPP);
         }
         Ok(p.mm)
     }

@@ -52,7 +52,15 @@ pub(crate) struct PerCpu {
     apic_id: AtomicU32,
     online: AtomicBool,
     lapic: AtomicBool,
-    gdt: [AtomicU64; GDT_ENTRIES],
+    pub(crate) gdt: [AtomicU64; GDT_ENTRIES],
+    /// This CPU's LDT (what LDTR names): a copy of the entering context's
+    /// process LDT, written only by this CPU with interrupts off
+    /// (`user::run`), read by the CPU on segment loads.
+    pub(crate) ldt: [AtomicU64; crate::seg::LDT_ENTRIES],
+    /// Key of the process LDT copied into `ldt` (0: none, LDTR null) and how
+    /// many leading entries may be non-zero.
+    pub(crate) ldt_key: AtomicU64,
+    pub(crate) ldt_len: AtomicUsize,
     tss: UnsafeCell<TaskStateSegment>,
     /// Context-switch state of this CPU (see `task`).
     pub(crate) tasks: SpinLock<CpuTasks>,
@@ -121,6 +129,9 @@ impl PerCpu {
             online: AtomicBool::new(false),
             lapic: AtomicBool::new(false),
             gdt: [const { AtomicU64::new(0) }; GDT_ENTRIES],
+            ldt: [const { AtomicU64::new(0) }; crate::seg::LDT_ENTRIES],
+            ldt_key: AtomicU64::new(0),
+            ldt_len: AtomicUsize::new(0),
             tss: UnsafeCell::new(TaskStateSegment::new()),
             tasks: SpinLock::new(CpuTasks::new()),
             saved_rsp: AtomicU64::new(0),
@@ -212,7 +223,7 @@ pub(crate) fn current() -> &'static PerCpu {
 fn load_cpu_tables(cpu: &'static PerCpu) {
     let addr = cpu as *const PerCpu as u64;
     cpu.self_ptr.store(addr, Ordering::Relaxed);
-    crate::gdt::load(&cpu.gdt, cpu.tss_ptr() as u64);
+    crate::gdt::load(&cpu.gdt, cpu.tss_ptr() as u64, cpu.ldt.as_ptr() as u64);
     // SAFETY: GS base := this CPU's own, 'static `PerCpu` (see `current`);
     // KERNEL_GS_BASE := 0 until Ring 3 uses `swapgs`. Neither write touches memory.
     unsafe {

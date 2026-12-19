@@ -221,7 +221,7 @@ pub fn user() {
     assert_eq!(r1.sysret - r0.sysret, 1, "selftest: plain return not on SYSRETQ");
     assert_eq!(r1.iret - r0.iret, 2 + st.preemptions, "selftest: rewritten context not resumed with IRETQ");
     kprintln!(
-        "selftest: a rewritten RCX/R11/RFLAGS came back exactly via IRETQ, a plain return via SYSRETQ (RCX = next RIP, R11 = RFLAGS), SS 0x1b"
+        "selftest: a rewritten RCX/R11/RFLAGS came back exactly via IRETQ, a plain return via SYSRETQ (RCX = next RIP, R11 = RFLAGS), SS 0x2b"
     );
 
     // ---- User-space producer on a shared-memory dominion-ring ----

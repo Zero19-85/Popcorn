@@ -43,7 +43,7 @@ mod kv;
 #[cfg(feature = "selftest-kv")]
 mod kvtest;
 mod linux;
-#[cfg(any(feature = "selftest-linux", feature = "selftest-ramroot"))]
+#[cfg(any(feature = "selftest-linux", feature = "selftest-ramroot", feature = "selftest-compat"))]
 mod linuxtest;
 #[cfg(feature = "selftest-mesh")]
 mod meshtest;

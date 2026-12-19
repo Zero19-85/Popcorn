@@ -39,14 +39,34 @@
 //! `signal::sigreturn` copies a user image in only after checking its MXCSR
 //! against this CPU's MXCSR_MASK.
 //!
+//! Segments (32-bit WoW64 code, see [`crate::seg`]): a context carries its
+//! CS, SS, DS, ES, FS and GS selectors and three TLS descriptors. CS is
+//! `0x33` (64-bit) or `0x23` (compatibility mode, RIP below 4 GiB); every
+//! other selector is checked against the descriptors the entering CPU will
+//! use (its GDT TLS slots and LDT copy, written here with interrupts off)
+//! before the frame loads it, so neither a segment load in Ring 0 nor the
+//! `IRETQ` can fault. A selector that no longer checks out (its LDT entry
+//! was cleared) is loaded as null, as Linux does; an SS or CS that does not
+//! is refused ([`Refusal::BadSegment`]). DS/ES/FS/GS are what user code left
+//! in them on every exit (the kernel never changes them), so a 32-bit thread
+//! gets its `%fs` TEB back after every system call, interrupt and context
+//! switch. Ring 3 reaches the kernel by `SYSCALL` from 64-bit code, by `int
+//! $0x80` (the i386 ABI, [`SyscallAbi::Int80`]; vector 0x80 is a DPL-3 gate
+//! that no device can be given), and by nothing else: a compatibility-mode
+//! `SYSCALL` (AMD's `CSTAR`) is reported as the `#UD` Intel raises for it,
+//! and `SYSENTER` faults (`IA32_SYSENTER_CS` = 0: `#GP`, or `#UD` on AMD).
+//!
 //! FS/GS bases are written to their MSRs only when they changed: each CPU
 //! shadows the values it last wrote and the *token* of the context that
 //! owned them ([`UserContext`]s get a fresh token whenever their bases are
 //! set through [`UserContext::set_fs_base`] / [`UserContext::set_gs_base`],
 //! or when cloned). Resuming the same context on the same CPU with the same
 //! values skips both `WRMSR`s; any other context, or any other value, writes
-//! them. (Ring 3 can still change its own live base by loading a segment
-//! selector; that only ever affects the context that did it.)
+//! them. A context whose FS or GS holds a non-null selector gets its base
+//! from that descriptor instead (the selector is reloaded on entry and no
+//! MSR is written for it). (Ring 3 can still change its own live base by
+//! loading a segment selector; that only ever affects the context that did
+//! it.)
 
 use core::arch::naked_asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -54,14 +74,19 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::cpu;
 use crate::gdt::selector;
 use crate::paging::{self, AddressSpace};
+use crate::seg;
 use crate::smp::{GS_TSS_RSP0, GS_USER_CTX, GS_USER_KRSP, GS_USER_SCRATCH};
 
 /// IA32_STAR.
 const MSR_STAR: u32 = 0xC000_0081;
 /// IA32_LSTAR (64-bit SYSCALL target).
 const MSR_LSTAR: u32 = 0xC000_0082;
-/// IA32_CSTAR (compatibility-mode SYSCALL target; unused: no 32-bit segments).
+/// IA32_CSTAR (compatibility-mode SYSCALL target, AMD: `syscall32_entry`).
 const MSR_CSTAR: u32 = 0xC000_0083;
+/// IA32_SYSENTER_CS / _ESP / _EIP (all 0: SYSENTER faults).
+const MSR_SYSENTER_CS: u32 = 0x174;
+const MSR_SYSENTER_ESP: u32 = 0x175;
+const MSR_SYSENTER_EIP: u32 = 0x176;
 /// IA32_FMASK (RFLAGS bits cleared on SYSCALL).
 const MSR_FMASK: u32 = 0xC000_0084;
 /// EFER.SCE: SYSCALL/SYSRET enable.
@@ -109,15 +134,16 @@ pub const SYSCALL_FMASK: u64 = flags::TF | flags::IF | flags::DF | flags::IOPL |
 const USER_FLAGS: u64 = flags::CF | flags::PF | flags::AF | flags::ZF | flags::SF | flags::DF | flags::OF;
 
 /// IA32_STAR value: SYSCALL loads CS = 0x08 / SS = 0x10; 64-bit SYSRET loads
-/// CS = 0x13 + 16 = 0x23 (user code), SS = 0x13 + 8 = 0x1b (user data).
+/// CS = 0x23 + 16 = 0x33 (user code), SS = 0x23 + 8 = 0x2b (user data), as
+/// Linux's `(__USER32_CS << 48) | (__KERNEL_CS << 32)` does. 32-bit SYSRET
+/// (which would load CS = 0x23) is never used.
 ///
-/// The SYSRET base carries RPL 3 (as Linux's `__USER32_CS` does): Intel ORs 3
-/// into both selectors, but AMD forces it into CS only and loads SS with the
-/// base + 8 as is. With a base of 0x10 Ring 3 ran with SS = 0x18 (RPL 0) on
-/// AMD, and the next IRETQ back to Ring 3 after an interrupt raised
-/// #GP(0x18) (SS.RPL != CS.RPL). TCG follows Intel, so only KVM on AMD (and
-/// real Zen hardware) showed it.
-pub const STAR_VALUE: u64 = ((selector::KERNEL_DATA as u64 | 3) << 48) | ((selector::KERNEL_CODE as u64) << 32);
+/// The SYSRET base carries RPL 3: Intel ORs 3 into both selectors, but AMD
+/// forces it into CS only and loads SS with the base + 8 as is. With a base
+/// of RPL 0 Ring 3 ran with an RPL-0 SS on AMD, and the next IRETQ back to
+/// Ring 3 after an interrupt raised #GP (SS.RPL != CS.RPL). TCG follows
+/// Intel, so only KVM on AMD (and real Zen hardware) showed it.
+pub const STAR_VALUE: u64 = ((selector::USER_CODE32 as u64) << 48) | ((selector::KERNEL_CODE as u64) << 32);
 
 /// Force a user RFLAGS value into the allowed set (IF on, bit 1 set).
 pub const fn sanitize_rflags(rflags: u64) -> u64 {
@@ -141,6 +167,51 @@ pub const fn sanitize_rflags(rflags: u64) -> u64 {
 /// boundary; a context rewritten to that RIP is refused (`BadRip`).
 pub const fn sysret_ok(regs: &UserRegs) -> bool {
     regs.rcx == regs.rip && regs.r11 == regs.rflags
+}
+
+/// Segment selectors of a Ring-3 context (see the module docs). A new
+/// context runs 64-bit (`CS` 0x33, `SS` 0x2b) with null DS/ES/FS/GS, as a
+/// Linux x86-64 process starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segments {
+    /// Code segment (`0x33` or `0x23`).
+    pub cs: u16,
+    /// Stack segment.
+    pub ss: u16,
+    /// Data segments.
+    pub ds: u16,
+    /// Extra segment.
+    pub es: u16,
+    /// FS (a non-null selector names the base: e.g. Wine's 32-bit TEB).
+    pub fs: u16,
+    /// GS.
+    pub gs: u16,
+}
+
+impl Default for Segments {
+    fn default() -> Self {
+        Self { cs: selector::USER_CODE, ss: selector::USER_DATA, ds: 0, es: 0, fs: 0, gs: 0 }
+    }
+}
+
+impl Segments {
+    /// `uc_mcontext`'s `REG_CSGSFS` word: CS, GS, FS, SS (16 bits each).
+    /// GS and FS are written as 0, as Linux's `setup_sigcontext` does (the
+    /// selectors themselves survive the handler untouched).
+    pub const fn csgsfs(&self) -> u64 {
+        self.cs as u64 | ((self.ss as u64) << 48)
+    }
+}
+
+/// How the last system call entered the kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SyscallAbi {
+    /// `SYSCALL` from 64-bit code: x86-64 numbers, RDI, RSI, RDX, R10, R8, R9.
+    #[default]
+    Syscall64,
+    /// `int $0x80` (from 32- or 64-bit code): i386 numbers and arguments in
+    /// EBX, ECX, EDX, ESI, EDI, EBP (zero-extended), result in EAX.
+    Int80,
 }
 
 /// User-mode general-purpose registers plus RIP/RSP/RFLAGS. Field order is
@@ -237,6 +308,12 @@ pub struct UserContext {
     dispatch: Option<crate::signal::SyscallDispatch>,
     /// FS/GS shadow token (0: never matches a CPU's shadow).
     seg_token: u64,
+    /// Segment selectors (validated on every entry).
+    seg: Segments,
+    /// The three TLS slots (`set_thread_area`), always valid descriptors.
+    tls: [u64; selector::TLS_ENTRIES as usize],
+    /// How the last system call came in.
+    abi: SyscallAbi,
 }
 
 const _: () = assert!(core::mem::offset_of!(UserContext, regs) == 0);
@@ -257,6 +334,9 @@ impl Clone for UserContext {
             entries: self.entries,
             dispatch: self.dispatch,
             seg_token: 0,
+            seg: self.seg,
+            tls: self.tls,
+            abi: self.abi,
         }
     }
 }
@@ -295,10 +375,97 @@ impl UserContext {
         }
     }
 
-    /// The system call that caused the last [`Exit::Syscall`].
+    /// The system call that caused the last [`Exit::Syscall`], in the
+    /// registers of its ABI ([`syscall_abi`](Self::syscall_abi)).
     pub fn syscall(&self) -> Syscall {
         let r = &self.regs;
-        Syscall { nr: r.rax, args: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9] }
+        match self.abi {
+            SyscallAbi::Syscall64 => Syscall { nr: r.rax, args: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9] },
+            SyscallAbi::Int80 => {
+                let w = |v: u64| v & 0xFFFF_FFFF;
+                Syscall { nr: w(r.rax), args: [w(r.rbx), w(r.rcx), w(r.rdx), w(r.rsi), w(r.rdi), w(r.rbp)] }
+            }
+        }
+    }
+
+    /// How the last system call entered the kernel.
+    pub fn syscall_abi(&self) -> SyscallAbi {
+        self.abi
+    }
+
+    /// Mark the pending system call as made through `abi` (what the frame
+    /// records on every syscall exit; for emulators and tests). It only
+    /// changes how [`syscall`](Self::syscall) reads the registers; an
+    /// `int $0x80` context resumes with IRETQ.
+    pub fn set_syscall_abi(&mut self, abi: SyscallAbi) {
+        self.abi = abi;
+        if abi == SyscallAbi::Int80 {
+            self.after_syscall = false;
+        }
+    }
+
+    /// The segment selectors (as user code last left them).
+    pub fn segments(&self) -> Segments {
+        self.seg
+    }
+
+    #[cfg(test)]
+    pub(crate) fn segments_mut(&mut self) -> &mut Segments {
+        &mut self.seg
+    }
+
+    /// Whether anything about this context's segments differs from a fresh
+    /// 64-bit context (32-bit code, a loaded DS/ES/FS/GS selector, a TLS
+    /// slot): such state is not part of a [`ContextImage`].
+    pub fn has_segment_state(&self) -> bool {
+        self.seg != Segments::default() || self.tls.iter().any(|&d| d != 0)
+    }
+
+    /// `set_thread_area`: set the TLS slot `d.entry_number` (GDT index
+    /// 12..=14, or `u32::MAX` = the first empty slot, Linux's `get_free_idx`)
+    /// to `d` ([`seg::Descriptor::tls`]). Returns the slot's GDT index. A
+    /// selector loaded from the slot sees the new descriptor on the next
+    /// entry (it is reloaded every time).
+    pub fn set_tls(&mut self, d: &seg::UserDesc) -> Result<u32, seg::DescError> {
+        let min = u32::from(selector::TLS_MIN);
+        let n = u32::from(selector::TLS_ENTRIES);
+        let index = if d.entry_number == u32::MAX {
+            (0..n).find(|&i| self.tls[i as usize] == 0).ok_or(seg::DescError::NoFreeSlot)? + min
+        } else {
+            d.entry_number
+        };
+        if !(min..min + n).contains(&index) {
+            return Err(seg::DescError::Invalid);
+        }
+        let desc = seg::Descriptor::tls(d)?;
+        self.tls[(index - min) as usize] = desc.raw();
+        Ok(index)
+    }
+
+    /// `get_thread_area`: TLS slot `index` (GDT index 12..=14) as a
+    /// `user_desc`.
+    pub fn tls(&self, index: u32) -> Option<seg::UserDesc> {
+        let i = index.checked_sub(u32::from(selector::TLS_MIN))?;
+        let raw = *self.tls.get(i as usize)?;
+        Some(seg::Descriptor::from_raw_ldt(raw).to_user(index))
+    }
+
+    /// Clear every TLS slot and return to a fresh 64-bit context's segments
+    /// (exec).
+    pub fn reset_segments(&mut self) {
+        self.seg = Segments::default();
+        self.tls = [0; selector::TLS_ENTRIES as usize];
+        self.seg_token = 0;
+        self.after_syscall = false;
+    }
+
+    /// Restore CS and SS saved in a signal frame (`rt_sigreturn`); [`run`]
+    /// refuses the context if they do not name a user code segment and a
+    /// writable user stack segment. RPL 3 is forced, as on Linux.
+    pub(crate) fn set_cs_ss(&mut self, cs: u16, ss: u16) {
+        self.seg.cs = cs | 3;
+        self.seg.ss = ss | 3;
+        self.after_syscall = false;
     }
 
     /// Set the system call's return value.
@@ -331,6 +498,8 @@ impl UserContext {
     /// entry to write the MSR even if the value did not change.
     pub fn set_fs_base(&mut self, base: u64) {
         self.fs_base = base;
+        // Linux's ARCH_SET_FS: the base now comes from the MSR, FS is null.
+        self.seg.fs = 0;
         self.seg_token = 0;
     }
 
@@ -338,6 +507,7 @@ impl UserContext {
     /// [`set_fs_base`](Self::set_fs_base).
     pub fn set_gs_base(&mut self, base: u64) {
         self.gs_base = base;
+        self.seg.gs = 0;
         self.seg_token = 0;
     }
 
@@ -579,6 +749,9 @@ pub enum Refusal {
     BadRsp,
     /// The FS or GS base is not a user address.
     BadSegmentBase,
+    /// CS is not a user code selector, or SS not a writable user stack
+    /// segment (e.g. a signal frame's `REG_CSGSFS`).
+    BadSegment,
     /// SYSCALL/SYSRET is not set up on this CPU.
     NotReady,
 }
@@ -586,6 +759,21 @@ pub enum Refusal {
 const EXIT_SYSCALL: u64 = 1;
 const EXIT_FAULT: u64 = 2;
 const EXIT_INTERRUPT: u64 = 3;
+/// A `SYSCALL` from compatibility mode (CSTAR): reported as `#UD`.
+const EXIT_SYSCALL32: u64 = 4;
+/// `int $0x80`.
+const EXIT_INT80: u64 = 5;
+
+/// Why a trap ended a Ring-3 run ([`exit_from_trap`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrapExit {
+    /// A CPU exception.
+    Fault,
+    /// The timer or the wake IPI.
+    Interrupted,
+    /// `int $0x80`.
+    Int80,
+}
 
 /// What the frame enabled for Ring 3 on the boot CPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -604,6 +792,10 @@ pub struct UserFeatures {
     pub lstar: u64,
     /// IA32_FMASK as programmed.
     pub fmask: u64,
+    /// IA32_CSTAR names the frame's compatibility-mode SYSCALL guard.
+    pub cstar: bool,
+    /// IA32_SYSENTER_CS as programmed (0: SYSENTER faults).
+    pub sysenter_cs: u64,
 }
 
 /// Read back this CPU's Ring-3 configuration.
@@ -612,6 +804,9 @@ pub fn features() -> UserFeatures {
     let cr4 = cpu::read_cr4();
     // SAFETY: STAR/LSTAR/FMASK are architectural on every x86_64 CPU.
     let (star, lstar, fmask) = unsafe { (cpu::read_msr(MSR_STAR), cpu::read_msr(MSR_LSTAR), cpu::read_msr(MSR_FMASK)) };
+    // SAFETY: CSTAR exists on every x86_64 CPU; the SYSENTER MSRs on every
+    // CPU with SEP, which every x86_64 CPU has.
+    let (cstar, sysenter_cs) = unsafe { (cpu::read_msr(MSR_CSTAR), cpu::read_msr(MSR_SYSENTER_CS)) };
     UserFeatures {
         syscall: efer & EFER_SCE != 0 && lstar == syscall_entry as *const () as u64,
         smep: cr4 & CR4_SMEP != 0,
@@ -620,6 +815,8 @@ pub fn features() -> UserFeatures {
         star,
         lstar,
         fmask,
+        cstar: cstar == syscall32_entry as *const () as u64,
+        sysenter_cs,
     }
 }
 
@@ -651,8 +848,9 @@ pub(crate) fn init_cpu() {
     cr4 = (cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT) & !CR4_FSGSBASE;
     let cr0 = (cpu::read_cr0() | CR0_MP) & !(CR0_EM | CR0_TS);
     // SAFETY: STAR selects the GDT's kernel/user selectors (fixed layout, see
-    // `gdt`); LSTAR points at the frame's SYSCALL entry; FMASK clears IF etc.
-    // on entry. SCE only enables the SYSCALL instruction, which can only be
+    // `gdt`); LSTAR points at the frame's SYSCALL entry and CSTAR at its
+    // compatibility-mode guard (same entry discipline); FMASK clears IF etc.
+    // on entry; zero SYSENTER MSRs make SYSENTER fault in Ring 3. SCE only enables the SYSCALL instruction, which can only be
     // executed meaningfully from Ring 3 (the kernel never executes it).
     // SMEP/SMAP: the kernel never executes or accesses user pages, and only
     // user-half leaves (made by `AddressSpace::map_user_*`) carry the USER bit.
@@ -664,7 +862,15 @@ pub(crate) fn init_cpu() {
         cpu::write_cr0(cr0);
         cpu::write_msr(MSR_STAR, STAR_VALUE);
         cpu::write_msr(MSR_LSTAR, syscall_entry as *const () as u64);
-        cpu::write_msr(MSR_CSTAR, 0);
+        // A compatibility-mode SYSCALL (AMD) lands in a guard that saves
+        // the user registers and reports #UD; never an unset target, which
+        // would run Ring 0 at address 0 on the user's stack.
+        cpu::write_msr(MSR_CSTAR, syscall32_entry as *const () as u64);
+        // SYSENTER_CS = 0: SYSENTER raises #GP(0) (Intel; AMD raises #UD in
+        // long mode), whatever firmware left in these MSRs.
+        cpu::write_msr(MSR_SYSENTER_CS, 0);
+        cpu::write_msr(MSR_SYSENTER_ESP, 0);
+        cpu::write_msr(MSR_SYSENTER_EIP, 0);
         cpu::write_msr(MSR_FMASK, SYSCALL_FMASK);
         cpu::write_msr(cpu::MSR_EFER, cpu::read_efer() | EFER_SCE);
         cpu::write_cr4(cr4);
@@ -700,6 +906,14 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
     if ctx.fs_base >= limit || ctx.gs_base >= limit {
         return Exit::Refused(Refusal::BadSegmentBase);
     }
+    match ctx.seg.cs {
+        selector::USER_CODE => {}
+        // Compatibility mode: IRETQ checks EIP against the 4 GiB limit (in
+        // Ring 0); refuse instead.
+        selector::USER_CODE32 if ctx.regs.rip <= u64::from(u32::MAX) => {}
+        selector::USER_CODE32 => return Exit::Refused(Refusal::BadRip),
+        _ => return Exit::Refused(Refusal::BadSegment),
+    }
     if !features().syscall {
         return Exit::Refused(Refusal::NotReady);
     }
@@ -708,6 +922,28 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
     let irq = cpu::interrupts_enabled();
     cpu::disable_interrupts();
     let me = crate::smp::current();
+    // The descriptors this entry may use: the context's TLS slots and its
+    // process LDT, in this CPU's GDT and LDT (only this CPU writes them, and
+    // interrupts are off), then every selector checked against them.
+    install_tls(me, &ctx.tls);
+    let ldt_key = space.sync_ldt(me);
+    {
+        let gdt = |i: usize| me.gdt[i].load(Ordering::Relaxed);
+        let ldt = |i: usize| if ldt_key == 0 { 0 } else { me.ldt[i].load(Ordering::Relaxed) };
+        if !seg::check(ctx.seg.ss, seg::Use::Stack, gdt, ldt) {
+            if irq {
+                cpu::enable_interrupts();
+            }
+            return Exit::Refused(Refusal::BadSegment);
+        }
+        let s = &mut ctx.seg;
+        for sel in [&mut s.ds, &mut s.es, &mut s.fs, &mut s.gs] {
+            if !seg::check(*sel, seg::Use::Data, gdt, ldt) {
+                *sel = 0;
+            }
+        }
+    }
+    load_ldtr(ldt_key != 0);
     let old_cr3 = cpu::read_cr3();
     let root = space.root();
     if old_cr3 & crate::pte::bits::ADDR != root {
@@ -718,7 +954,10 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
         unsafe { cpu::write_cr3(root) };
     }
     let old_rsp0 = me.rsp0();
-    let sysret = ctx.after_syscall && sysret_ok(&ctx.regs);
+    let sysret = ctx.after_syscall
+        && sysret_ok(&ctx.regs)
+        && ctx.seg.cs == selector::USER_CODE
+        && ctx.seg.ss == selector::USER_DATA;
     let counter = if sysret { &me.ret_sysret } else { &me.ret_iret };
     counter.fetch_add(1, Ordering::Relaxed);
     // SS: a trap from Ring 3 loads a null SS (long mode does that on every
@@ -743,9 +982,44 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
         me.ss_reloads.fetch_add(1, Ordering::Relaxed);
     }
     ctx.entries += 1;
-    // FS/GS bases: skip both WRMSRs when this CPU last loaded exactly these
-    // values for this very context (see the module docs).
-    let same = ctx.seg_token != 0
+    // Data segments: each was checked above, so no load can fault. One that
+    // reads a descriptor Ring 3 can change (TLS, LDT) is reloaded even when
+    // the register already holds it.
+    let cur = read_data_segments();
+    let want = ctx.seg;
+    if cur[0] != want.ds || seg::is_dynamic(want.ds) {
+        // SAFETY: `want.ds` passed `seg::check` against this CPU's tables.
+        unsafe { core::arch::asm!("mov ds, {:x}", in(reg) want.ds, options(nostack, preserves_flags)) };
+    }
+    if cur[1] != want.es || seg::is_dynamic(want.es) {
+        // SAFETY: as for DS.
+        unsafe { core::arch::asm!("mov es, {:x}", in(reg) want.es, options(nostack, preserves_flags)) };
+    }
+    // A non-null FS/GS takes its base from the descriptor; a null one gets
+    // the context's base through the MSR (after the null load, which may or
+    // may not clear the base depending on the vendor).
+    let mut forced = false;
+    if want.fs != 0 && (cur[2] != want.fs || seg::is_dynamic(want.fs)) {
+        // SAFETY: as for DS; the kernel does not use FS.
+        unsafe { core::arch::asm!("mov fs, {:x}", in(reg) want.fs, options(nostack, preserves_flags)) };
+    } else if want.fs == 0 && cur[2] != 0 {
+        // SAFETY: a null selector always loads.
+        unsafe { core::arch::asm!("mov fs, {:x}", in(reg) 0u16, options(nostack, preserves_flags)) };
+        forced = true;
+    }
+    if want.gs != 0 && (cur[3] != want.gs || seg::is_dynamic(want.gs)) {
+        load_user_gs(want.gs);
+    } else if want.gs == 0 && cur[3] != 0 {
+        load_user_gs(0);
+        forced = true;
+    }
+    let (fs_msr, gs_msr) = (want.fs == 0, want.gs == 0);
+    // FS/GS base MSRs: skip both WRMSRs when this CPU last loaded exactly
+    // these values for this very context (see the module docs).
+    let same = fs_msr
+        && gs_msr
+        && !forced
+        && ctx.seg_token != 0
         && me.seg_token.load(Ordering::Relaxed) == ctx.seg_token
         && me.seg_fs.load(Ordering::Relaxed) == ctx.fs_base
         && me.seg_gs.load(Ordering::Relaxed) == ctx.gs_base;
@@ -758,15 +1032,23 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
         // uses neither FS nor the swapped-out GS; KERNEL_GS_BASE is only read
         // by SWAPGS.
         unsafe {
-            cpu::write_msr(MSR_FS_BASE, ctx.fs_base);
-            cpu::write_msr(cpu::MSR_KERNEL_GS_BASE, ctx.gs_base);
+            if fs_msr {
+                cpu::write_msr(MSR_FS_BASE, ctx.fs_base);
+            }
+            if gs_msr {
+                cpu::write_msr(cpu::MSR_KERNEL_GS_BASE, ctx.gs_base);
+            }
         }
-        if ctx.seg_token == 0 {
-            ctx.seg_token = SEG_TOKENS.fetch_add(1, Ordering::Relaxed);
+        if fs_msr && gs_msr {
+            if ctx.seg_token == 0 {
+                ctx.seg_token = SEG_TOKENS.fetch_add(1, Ordering::Relaxed);
+            }
+            me.seg_token.store(ctx.seg_token, Ordering::Relaxed);
+            me.seg_fs.store(ctx.fs_base, Ordering::Relaxed);
+            me.seg_gs.store(ctx.gs_base, Ordering::Relaxed);
+        } else {
+            me.seg_token.store(0, Ordering::Relaxed);
         }
-        me.seg_token.store(ctx.seg_token, Ordering::Relaxed);
-        me.seg_fs.store(ctx.fs_base, Ordering::Relaxed);
-        me.seg_gs.store(ctx.gs_base, Ordering::Relaxed);
         me.seg_writes.fetch_add(1, Ordering::Relaxed);
     }
     let fpu = ctx.fpu.0.as_mut_ptr();
@@ -785,7 +1067,15 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
     // are off; CR3 holds a root whose user half only maps pages the user may
     // touch. Every way out of Ring 3 returns here through `return_to_kernel`
     // with the callee-saved registers restored.
-    let code = unsafe { enter_user(ptr, u64::from(sysret)) };
+    let code = unsafe { enter_user(ptr, u64::from(sysret), u64::from(want.cs), u64::from(want.ss)) };
+    // DS/ES/FS/GS still hold what user code left in them: nothing between
+    // its exit and here loads a segment register.
+    let left = read_data_segments();
+    (ctx.seg.ds, ctx.seg.es, ctx.seg.fs, ctx.seg.gs) = (left[0], left[1], left[2], left[3]);
+    if left[2] != 0 || left[3] != 0 {
+        // The live bases come from descriptors now, not from the shadow.
+        me.seg_token.store(0, Ordering::Relaxed);
+    }
     // SAFETY: as above; FXSAVE64 stores this CPU's x87/SSE state (what user
     // code left) into the context's area. `ptr` is not used any more.
     unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) ctx.fpu.0.as_mut_ptr(), options(nostack, preserves_flags)) };
@@ -801,10 +1091,82 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
     }
     ctx.after_syscall = code == EXIT_SYSCALL;
     match code {
-        EXIT_SYSCALL => Exit::Syscall,
+        EXIT_SYSCALL => {
+            // SYSCALL from 64-bit code (a compatibility-mode one goes to CSTAR).
+            (ctx.seg.cs, ctx.seg.ss) = (selector::USER_CODE, selector::USER_DATA);
+            ctx.abi = SyscallAbi::Syscall64;
+            Exit::Syscall
+        }
+        EXIT_INT80 => {
+            ctx.abi = SyscallAbi::Int80;
+            Exit::Syscall
+        }
+        EXIT_SYSCALL32 => {
+            // Report what Intel raises for a compatibility-mode SYSCALL: #UD
+            // at the instruction (RCX/R11 hold what SYSCALL put there).
+            ctx.regs.rip = ctx.regs.rip.wrapping_sub(2) & 0xFFFF_FFFF;
+            (ctx.seg.cs, ctx.seg.ss) = (selector::USER_CODE32, selector::USER_DATA);
+            (ctx.fault_vector, ctx.fault_error, ctx.fault_cr2) = (6, 0, 0);
+            Exit::Fault { vector: 6, error_code: 0, cr2: 0 }
+        }
         EXIT_INTERRUPT => Exit::Interrupted { vector: ctx.fault_vector as u8 },
         _ => Exit::Fault { vector: ctx.fault_vector as u8, error_code: ctx.fault_error, cr2: ctx.fault_cr2 },
     }
+}
+
+/// Write the context's TLS descriptors into this CPU's GDT slots 12..=14
+/// (only those that differ). Interrupts must be off.
+fn install_tls(me: &crate::smp::PerCpu, tls: &[u64; selector::TLS_ENTRIES as usize]) {
+    let min = usize::from(selector::TLS_MIN);
+    for (i, &d) in tls.iter().enumerate() {
+        let slot = &me.gdt[min + i];
+        if slot.load(Ordering::Relaxed) != d {
+            // Only valid DPL-3 data descriptors (or 0) ever get here
+            // (`seg::Descriptor`); a segment register already loaded from
+            // the slot keeps its cached copy until it is reloaded.
+            slot.store(d, Ordering::Relaxed);
+        }
+    }
+}
+
+/// LDTR = this CPU's LDT (`on`) or null.
+fn load_ldtr(on: bool) {
+    let want = if on { selector::LDT } else { 0 };
+    let cur: u16;
+    // SAFETY: SLDT only reads LDTR (UMIP affects CPL > 0 only).
+    unsafe { core::arch::asm!("sldt {:x}", out(reg) cur, options(nomem, nostack, preserves_flags)) };
+    if cur != want {
+        // SAFETY: `want` is null or the GDT's present LDT descriptor, which
+        // names this CPU's 'static LDT array; nothing in Ring 0 uses the LDT.
+        unsafe { core::arch::asm!("lldt {:x}", in(reg) want, options(nostack, preserves_flags)) };
+    }
+}
+
+/// DS, ES, FS, GS selectors as they are now.
+fn read_data_segments() -> [u16; 4] {
+    let (ds, es, fs, gs): (u16, u16, u16, u16);
+    // SAFETY: reading segment selectors has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "mov {0:x}, ds", "mov {1:x}, es", "mov {2:x}, fs", "mov {3:x}, gs",
+            out(reg) ds, out(reg) es, out(reg) fs, out(reg) gs,
+            options(nomem, nostack, preserves_flags),
+        )
+    };
+    [ds, es, fs, gs]
+}
+
+/// Load the *user* GS selector (Linux's `load_gs_index`): swap to the user
+/// GS base, load, swap back, so the descriptor's base ends up in
+/// KERNEL_GS_BASE and the kernel's own GS base is active again. Interrupts
+/// must be off; an NMI in between sees a user GS base (lower half) and swaps
+/// itself (`idt::common_entry`).
+fn load_user_gs(sel: u16) {
+    // SAFETY: `sel` is null or passed `seg::check` against this CPU's tables,
+    // so the load cannot fault; between the two SWAPGS the active base is a
+    // user one (an MSR value checked to be lower-half, or a 32-bit
+    // descriptor base), which `common_entry` recognises.
+    unsafe { core::arch::asm!("swapgs", "mov gs, {:x}", "swapgs", in(reg) sel, options(nostack, preserves_flags)) };
 }
 
 /// Called by `trap::dispatch` for a trap taken in Ring 3: save the user
@@ -812,7 +1174,7 @@ pub fn run(ctx: &mut UserContext, space: &AddressSpace) -> Exit {
 ///
 /// Must be called last in the dispatcher, with no live values that need
 /// dropping (the frames between here and `run` are discarded).
-pub(crate) fn exit_from_trap(frame: &crate::trap::TrapFrame, cr2: u64, interrupted: bool) -> ! {
+pub(crate) fn exit_from_trap(frame: &crate::trap::TrapFrame, cr2: u64, why: TrapExit) -> ! {
     let p = crate::smp::current().user_ctx.load(Ordering::Relaxed) as *mut UserContext;
     if p.is_null() {
         // CS was a user selector, so Ring 3 was entered through `run`, which
@@ -848,8 +1210,15 @@ pub(crate) fn exit_from_trap(frame: &crate::trap::TrapFrame, cr2: u64, interrupt
         (*p).fault_vector = frame.vector;
         (*p).fault_error = frame.error_code;
         (*p).fault_cr2 = cr2;
+        // CS/SS as Ring 3 had them (0x23 for 32-bit code).
+        (*p).seg.cs = frame.cs as u16;
+        (*p).seg.ss = frame.ss as u16;
     }
-    let code = if interrupted { EXIT_INTERRUPT } else { EXIT_FAULT };
+    let code = match why {
+        TrapExit::Fault => EXIT_FAULT,
+        TrapExit::Interrupted => EXIT_INTERRUPT,
+        TrapExit::Int80 => EXIT_INT80,
+    };
     // SAFETY: we are on this CPU's kernel stack below the frame `enter_user`
     // saved (TSS.RSP0 pointed there), with the kernel GS base active; the
     // discarded frames (entry stub, dispatcher, this function) hold nothing
@@ -862,9 +1231,10 @@ pub(crate) fn exit_from_trap(frame: &crate::trap::TrapFrame, cr2: u64, interrupt
 ///
 /// # Safety
 /// See the call in [`run`]: interrupts off, valid context pointer, validated
-/// RIP/RSP/RFLAGS, a user address space loaded.
+/// RIP/RSP/RFLAGS, a user address space loaded; `cs` / `ss` validated user
+/// selectors for the IRETQ (SYSRETQ loads 0x33 / 0x2b itself).
 #[unsafe(naked)]
-unsafe extern "C" fn enter_user(ctx: *mut UserContext, sysret: u64) -> u64 {
+unsafe extern "C" fn enter_user(ctx: *mut UserContext, sysret: u64, cs: u64, ss: u64) -> u64 {
     naked_asm!(
         "push rbp",
         "push rbx",
@@ -879,10 +1249,10 @@ unsafe extern "C" fn enter_user(ctx: *mut UserContext, sysret: u64) -> u64 {
         "test rsi, rsi",
         "jnz 2f",
         // ---- IRETQ path (first entry, or resume after a fault/interrupt) ----
-        "push {uss}",
+        "push rcx",
         "push qword ptr [rdi + {o_rsp}]",
         "push qword ptr [rdi + {o_rflags}]",
-        "push {ucs}",
+        "push rdx",
         "push qword ptr [rdi + {o_rip}]",
         "mov rax, [rdi + {o_rax}]",
         "mov rbx, [rdi + {o_rbx}]",
@@ -924,8 +1294,6 @@ unsafe extern "C" fn enter_user(ctx: *mut UserContext, sysret: u64) -> u64 {
         krsp = const GS_USER_KRSP,
         rsp0 = const GS_TSS_RSP0,
         uctx = const GS_USER_CTX,
-        uss = const selector::USER_DATA as u64,
-        ucs = const selector::USER_CODE as u64,
         o_rax = const off::RAX, o_rbx = const off::RBX, o_rcx = const off::RCX, o_rdx = const off::RDX,
         o_rsi = const off::RSI, o_rdi = const off::RDI, o_rbp = const off::RBP,
         o_r8 = const off::R8, o_r9 = const off::R9, o_r10 = const off::R10, o_r11 = const off::R11,
@@ -977,6 +1345,49 @@ extern "C" fn syscall_entry() -> ! {
     )
 }
 
+/// Compatibility-mode SYSCALL entry (IA32_CSTAR; AMD only, Intel raises
+/// #UD itself). Same entry discipline as [`syscall_entry`]: store every user
+/// register into the running context, then resume the caller of [`run`],
+/// which reports the #UD Intel would have raised.
+#[unsafe(naked)]
+extern "C" fn syscall32_entry() -> ! {
+    naked_asm!(
+        "swapgs",
+        "mov gs:[{scratch}], rsp",
+        "mov rsp, gs:[{uctx}]",
+        "mov [rsp + {o_rax}], rax",
+        "mov [rsp + {o_rbx}], rbx",
+        "mov [rsp + {o_rcx}], rcx",
+        "mov [rsp + {o_rdx}], rdx",
+        "mov [rsp + {o_rsi}], rsi",
+        "mov [rsp + {o_rdi}], rdi",
+        "mov [rsp + {o_rbp}], rbp",
+        "mov [rsp + {o_r8}], r8",
+        "mov [rsp + {o_r9}], r9",
+        "mov [rsp + {o_r10}], r10",
+        "mov [rsp + {o_r11}], r11",
+        "mov [rsp + {o_r12}], r12",
+        "mov [rsp + {o_r13}], r13",
+        "mov [rsp + {o_r14}], r14",
+        "mov [rsp + {o_r15}], r15",
+        "mov [rsp + {o_rip}], rcx",
+        "mov [rsp + {o_rflags}], r11",
+        "mov rax, gs:[{scratch}]",
+        "mov [rsp + {o_rsp}], rax",
+        "mov edi, {code}",
+        "jmp {ret}",
+        scratch = const GS_USER_SCRATCH,
+        uctx = const GS_USER_CTX,
+        code = const EXIT_SYSCALL32,
+        ret = sym return_to_kernel,
+        o_rax = const off::RAX, o_rbx = const off::RBX, o_rcx = const off::RCX, o_rdx = const off::RDX,
+        o_rsi = const off::RSI, o_rdi = const off::RDI, o_rbp = const off::RBP,
+        o_r8 = const off::R8, o_r9 = const off::R9, o_r10 = const off::R10, o_r11 = const off::R11,
+        o_r12 = const off::R12, o_r13 = const off::R13, o_r14 = const off::R14, o_r15 = const off::R15,
+        o_rip = const off::RIP, o_rsp = const off::RSP, o_rflags = const off::RFLAGS,
+    )
+}
+
 /// Resume the caller of `enter_user` with `code` as its return value:
 /// reload the kernel RSP it saved, clean RFLAGS (IF, AC, DF off), restore the
 /// callee-saved registers and return. Kernel GS base must be active.
@@ -1009,6 +1420,7 @@ mod tests {
     fn star_matches_gdt_layout() {
         assert_eq!((STAR_VALUE >> 32) & 0xffff, 0x08, "SYSCALL CS");
         let base = (STAR_VALUE >> 48) & 0xffff;
+        assert_eq!(base, 0x23, "Linux's __USER32_CS");
         // Intel: selector = (base + n) | 3.
         assert_eq!((base + 16) | 3, u64::from(selector::USER_CODE), "SYSRET CS (Intel)");
         assert_eq!((base + 8) | 3, u64::from(selector::USER_DATA), "SYSRET SS (Intel)");
@@ -1112,6 +1524,66 @@ mod tests {
 
     fn signal_on() -> u64 {
         crate::signal::dispatch::ON
+    }
+
+    #[test]
+    fn segments_start_64_bit_and_follow_the_abi() {
+        let mut ctx = UserContext::new(0x40_0000, 0x7000);
+        let seg = ctx.segments();
+        assert_eq!((seg.cs, seg.ss, seg.ds, seg.es, seg.fs, seg.gs), (0x33, 0x2b, 0, 0, 0, 0));
+        assert!(!ctx.has_segment_state());
+        assert_eq!(seg.csgsfs(), 0x33 | (0x2b << 48));
+        // int $0x80: i386 registers, truncated to 32 bits.
+        let r = &mut ctx.regs;
+        (r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp) = (243, 1 << 32 | 0x1000, 2, 3, 4, 5, 6);
+        r.r10 = 99;
+        ctx.after_syscall = true;
+        ctx.set_syscall_abi(SyscallAbi::Int80);
+        assert!(!ctx.after_syscall, "int $0x80 resumes with IRETQ");
+        assert_eq!(ctx.syscall(), Syscall { nr: 243, args: [0x1000, 2, 3, 4, 5, 6] });
+        ctx.set_syscall_abi(SyscallAbi::Syscall64);
+        assert_eq!(ctx.syscall().args[3], 99);
+    }
+
+    #[test]
+    fn tls_slots_are_set_like_set_thread_area() {
+        use crate::seg::{DescError, UserDesc, flag};
+        let mut ctx = UserContext::new(0x40_0000, 0x7000);
+        let teb = UserDesc {
+            entry_number: u32::MAX,
+            base_addr: 0x7ffd_e000,
+            limit: 0xfff,
+            flags: flag::SEG_32BIT | flag::USEABLE,
+        };
+        assert_eq!(ctx.set_tls(&teb), Ok(12), "first free slot");
+        assert!(ctx.has_segment_state());
+        assert_eq!(ctx.set_tls(&teb), Ok(13));
+        assert_eq!(ctx.set_tls(&UserDesc { entry_number: 14, ..teb }), Ok(14));
+        assert_eq!(ctx.set_tls(&teb), Err(DescError::NoFreeSlot));
+        assert_eq!(ctx.tls(12).unwrap().base_addr, 0x7ffd_e000);
+        assert_eq!(ctx.set_tls(&UserDesc { entry_number: 11, ..teb }), Err(DescError::Invalid));
+        assert_eq!(ctx.set_tls(&UserDesc { entry_number: 15, ..teb }), Err(DescError::Invalid));
+        assert!(ctx.tls(11).is_none() && ctx.tls(15).is_none());
+        // Clearing with an all-zero descriptor.
+        assert_eq!(ctx.set_tls(&UserDesc { entry_number: 13, ..UserDesc::default() }), Ok(13));
+        assert_eq!(ctx.tls[1], 0);
+        // A copy (new thread) keeps the slots; exec resets them.
+        let copy = ctx.clone();
+        assert_eq!(copy.tls, ctx.tls);
+        ctx.reset_segments();
+        assert!(!ctx.has_segment_state());
+    }
+
+    #[test]
+    fn arch_prctl_bases_null_the_selector() {
+        let mut ctx = UserContext::new(0x40_0000, 0x7000);
+        ctx.seg.fs = 0x63;
+        ctx.seg.gs = 0x07;
+        ctx.set_fs_base(0x1000);
+        ctx.set_gs_base(0x2000);
+        assert_eq!((ctx.seg.fs, ctx.seg.gs), (0, 0));
+        ctx.set_cs_ss(0x20, 0x28);
+        assert_eq!((ctx.seg.cs, ctx.seg.ss), (0x23, 0x2b), "RPL 3 forced");
     }
 
     #[test]

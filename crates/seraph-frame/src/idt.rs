@@ -82,8 +82,10 @@ pub const fn ist_for(vector: u8) -> u8 {
     }
 }
 
-/// #BP, the one vector Ring 3 may raise itself (`int3`).
+/// #BP, a vector Ring 3 may raise itself (`int3`).
 pub const BREAKPOINT: u8 = 3;
+/// `int $0x80`, the other one (the i386 system-call gate).
+pub const SYSCALL: u8 = crate::irq::SYSCALL_VECTOR;
 
 /// The IDT image.
 #[derive(Clone, Copy, Debug)]
@@ -92,15 +94,17 @@ pub struct Idt(pub [Gate; IDT_ENTRIES]);
 
 impl Idt {
     /// Build the table from per-vector handler addresses. Every gate is a
-    /// DPL 0 interrupt gate except #BP ([`BREAKPOINT`]), DPL 3 as on Linux:
-    /// a Ring-3 `int3` raises #BP (not #GP), which `trap::dispatch` turns
-    /// into an `Exit::Fault` like any other user exception. A software
+    /// DPL 0 interrupt gate except #BP ([`BREAKPOINT`]) and `int $0x80`
+    /// ([`SYSCALL`]), DPL 3 as on Linux: a Ring-3 `int3` raises #BP (not
+    /// #GP), which `trap::dispatch` turns into an `Exit::Fault` like any
+    /// other user exception, and `int $0x80` is an i386 system call
+    /// (interrupt gate: IF off until the context is saved). A software
     /// `int n` from Ring 3 to any other vector still raises #GP.
     pub fn build(handler_address: impl Fn(u8) -> u64) -> Self {
         let mut idt = Self([Gate::MISSING; IDT_ENTRIES]);
         for (v, gate) in idt.0.iter_mut().enumerate() {
             let v = v as u8;
-            *gate = if v == BREAKPOINT {
+            *gate = if v == BREAKPOINT || v == SYSCALL {
                 Gate::new(handler_address(v), gdt::selector::KERNEL_CODE, ist_for(v), 3, INTERRUPT_GATE)
             } else {
                 Gate::kernel(handler_address(v), ist_for(v))
@@ -332,8 +336,8 @@ mod tests {
     fn idt_covers_all_vectors_with_ist_for_df_nmi_mc() {
         let idt = Idt::build(|v| 0xFFFF_FFFF_8000_0000 + u64::from(v) * 0x10);
         for (v, g) in idt.0.iter().enumerate() {
-            let expect_attr = if v == 3 { 0xEE } else { 0x8E };
-            assert_eq!(g.attributes(), expect_attr, "vector {v} present interrupt gate (DPL 3 for #BP only)");
+            let expect_attr = if v == 3 || v == 0x80 { 0xEE } else { 0x8E };
+            assert_eq!(g.attributes(), expect_attr, "vector {v} present interrupt gate (DPL 3 for #BP and 0x80 only)");
             assert_eq!(g.selector(), gdt::selector::KERNEL_CODE);
             assert_eq!(g.handler(), 0xFFFF_FFFF_8000_0000 + v as u64 * 0x10);
             let expect_ist = match v {

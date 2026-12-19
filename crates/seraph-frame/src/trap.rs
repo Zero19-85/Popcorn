@@ -286,11 +286,17 @@ pub(crate) extern "C" fn dispatch(frame: &TrapFrame) {
     // only target allocated vectors >= 0x40 or frame vectors).
     if frame.vector >= 32 {
         let vector = frame.vector as u8;
+        // `int $0x80` from Ring 3 (the i386 system-call gate): no device can
+        // raise vector 0x80 (`irq::alloc_vector` never hands it out), so it
+        // is a system call, not an interrupt to acknowledge.
+        if from_user && vector == crate::irq::SYSCALL_VECTOR {
+            crate::user::exit_from_trap(frame, 0, crate::user::TrapExit::Int80);
+        }
         crate::irq::dispatch(vector);
         // The timer and the wake-up IPI (a reschedule request, see
         // `smp::kick`) preempt Ring 3: hand control back to the kernel.
         if from_user && (vector == crate::irq::TIMER_VECTOR || vector == crate::irq::WAKE_VECTOR) {
-            crate::user::exit_from_trap(frame, 0, true);
+            crate::user::exit_from_trap(frame, 0, crate::user::TrapExit::Interrupted);
         }
         return;
     }
@@ -299,7 +305,7 @@ pub(crate) extern "C" fn dispatch(frame: &TrapFrame) {
     // Exceptions raised by user code become an exit of `user::run`, never a
     // kernel fault. NMI, #DF and #MC are machine events, not user faults.
     if from_user && !matches!(frame.vector, 2 | 8 | 18) {
-        crate::user::exit_from_trap(frame, ctx.cr2, false);
+        crate::user::exit_from_trap(frame, ctx.cr2, crate::user::TrapExit::Fault);
     }
     match handler() {
         Some(h) => h(frame, &ctx),

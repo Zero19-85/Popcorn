@@ -3886,3 +3886,6 @@ mod wait;
 
 #[path = "tests_hardlinks.rs"]
 mod hardlinks;
+
+#[path = "tests_i386.rs"]
+mod i386;

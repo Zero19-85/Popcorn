@@ -7,6 +7,8 @@
 //! | 0x00..0x1F  | CPU    | exceptions (`trap`)                        |
 //! | 0x30        | frame  | LAPIC timer -> per-CPU tick + kernel hook  |
 //! | 0x40..0xEF  | kernel | allocated device/MSI/MSI-X/IPI vectors     |
+//! | 0x80        | frame  | `int $0x80` (i386 system calls; never      |
+//! |             |        | allocated, DPL-3 gate)                     |
 //! | 0xF0        | frame  | TLB shootdown IPI                          |
 //! | 0xF1        | frame  | wake-up IPI (cross-CPU calls)              |
 //! | 0xFE        | frame  | LAPIC error                                |
@@ -25,6 +27,15 @@ pub const TIMER_VECTOR: u8 = 0x30;
 pub const FIRST_DYNAMIC: u8 = 0x40;
 /// Last allocatable vector.
 pub const LAST_DYNAMIC: u8 = 0xEF;
+/// `int $0x80`: the i386 system-call gate (Linux's `IA32_SYSCALL_VECTOR`),
+/// inside the dynamic range but never allocated, so no device or IPI can
+/// raise what Ring 3 raises with `int $0x80`.
+pub const SYSCALL_VECTOR: u8 = 0x80;
+
+/// Whether `v` can be allocated.
+const fn allocatable(v: u8) -> bool {
+    v >= FIRST_DYNAMIC && v <= LAST_DYNAMIC && v != SYSCALL_VECTOR
+}
 pub(crate) const SHOOTDOWN_VECTOR: u8 = 0xF0;
 pub(crate) const WAKE_VECTOR: u8 = 0xF1;
 pub(crate) const ERROR_VECTOR: u8 = 0xFE;
@@ -58,7 +69,7 @@ fn load_fn<F: Copy>(slot: &AtomicPtr<()>) -> Option<F> {
 /// `handler`. Only allocated vectors can be targeted by MSI/MSI-X or
 /// [`apic::send_ipi`], so devices can never raise exception or frame vectors.
 pub fn alloc_vector(handler: IrqHandler) -> Option<u8> {
-    (FIRST_DYNAMIC..=LAST_DYNAMIC).find(|&v| {
+    (FIRST_DYNAMIC..=LAST_DYNAMIC).filter(|&v| allocatable(v)).find(|&v| {
         HANDLERS[usize::from(v)]
             .compare_exchange(core::ptr::null_mut(), handler as *mut (), Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
@@ -67,13 +78,12 @@ pub fn alloc_vector(handler: IrqHandler) -> Option<u8> {
 
 /// Release a vector (its handler stops being called).
 pub fn free_vector(vector: u8) -> bool {
-    (FIRST_DYNAMIC..=LAST_DYNAMIC).contains(&vector)
-        && !HANDLERS[usize::from(vector)].swap(core::ptr::null_mut(), Ordering::AcqRel).is_null()
+    allocatable(vector) && !HANDLERS[usize::from(vector)].swap(core::ptr::null_mut(), Ordering::AcqRel).is_null()
 }
 
 /// Whether `vector` is an allocated dynamic vector.
 pub fn is_allocated(vector: u8) -> bool {
-    (FIRST_DYNAMIC..=LAST_DYNAMIC).contains(&vector) && !HANDLERS[usize::from(vector)].load(Ordering::Acquire).is_null()
+    allocatable(vector) && !HANDLERS[usize::from(vector)].load(Ordering::Acquire).is_null()
 }
 
 /// Install the timer hook (replacing any previous one).
@@ -136,4 +146,26 @@ pub(crate) fn dispatch(vector: u8) {
         },
     }
     apic::eoi();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_syscall_vector_is_never_allocatable() {
+        assert!(!allocatable(SYSCALL_VECTOR));
+        assert!(allocatable(FIRST_DYNAMIC) && allocatable(LAST_DYNAMIC) && allocatable(0x7f) && allocatable(0x81));
+        assert!(!allocatable(TIMER_VECTOR) && !allocatable(SHOOTDOWN_VECTOR) && !allocatable(0x3f));
+        fn h(_: u8, _: usize) {}
+        let mut got = Vec::new();
+        while let Some(v) = alloc_vector(h) {
+            got.push(v);
+        }
+        assert_eq!(got.len(), usize::from(LAST_DYNAMIC - FIRST_DYNAMIC));
+        assert!(!got.contains(&SYSCALL_VECTOR) && !is_allocated(SYSCALL_VECTOR) && !free_vector(SYSCALL_VECTOR));
+        for v in got {
+            assert!(free_vector(v));
+        }
+    }
 }

@@ -934,6 +934,9 @@ impl<S: UserSpace> Linux<S> {
             }
             nr::SET_ROBUST_LIST => v(0),
             nr::ARCH_PRCTL => self.arch_prctl(tid, ctx, a[0], a[1]),
+            crate::i386::call::SET_THREAD_AREA => self.set_thread_area(tid, ctx, a[0]),
+            crate::i386::call::GET_THREAD_AREA => self.get_thread_area(tid, ctx, a[0]),
+            crate::i386::call::MODIFY_LDT => crate::i386::as_int(self.modify_ldt(tid, a[0], a[1], a[2])),
             nr::PRCTL if a[0] == crate::caps::PR_AETHERION_CAPS => self.caps_prctl(host, tid, pid, a),
             crate::landlock::call::CREATE_RULESET => self.landlock_create_ruleset(host, tid, pid, a[0], a[1], a[2]),
             crate::landlock::call::ADD_RULE => self.landlock_add_rule(tid, pid, a),
@@ -1168,7 +1171,14 @@ impl<S: UserSpace> Linux<S> {
                 *self.stats.unknown.entry(n).or_default() += 1;
                 if first {
                     let comm = self.procs[&pid].comm.clone();
-                    host.log(format_args!("linux: pid {pid} ({comm}): system call {n} not implemented (ENOSYS)"));
+                    if n & crate::i386::TAG != 0 {
+                        let i = n & !crate::i386::TAG;
+                        host.log(format_args!(
+                            "linux: pid {pid} ({comm}): i386 system call {i} not implemented (ENOSYS)"
+                        ));
+                    } else {
+                        host.log(format_args!("linux: pid {pid} ({comm}): system call {n} not implemented (ENOSYS)"));
+                    }
                 }
                 Err(ENOSYS)
             }

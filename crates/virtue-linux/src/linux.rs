@@ -1825,7 +1825,10 @@ impl<S: UserSpace> Linux<S> {
         }
         let Some(t) = self.threads.get_mut(&tid) else { return Dispatch::Step(Step::Exit) };
         let pending = t.pending.take();
-        let sc = ctx.syscall();
+        let mut sc = ctx.syscall();
+        if ctx.syscall_abi() == seraph_frame::user::SyscallAbi::Int80 {
+            sc.nr = crate::i386::native(sc.nr);
+        }
         let (pending, stale) = match pending {
             Some(p) if p.nr == sc.nr => (Some(p), None),
             other => (None, other),

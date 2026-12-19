@@ -416,7 +416,7 @@ impl<S: UserSpace> Linux<S> {
             t.sig.waiting = 0;
         }
         if act.handler > 1 && act.flags & sa::RESTART != 0 && !never_restarts(&p) {
-            fsig::restart_syscall(ctx, p.nr);
+            fsig::restart_syscall(ctx, crate::i386::restart_nr(ctx, p.nr));
             self.stats.restarted += 1;
         } else {
             ctx.set_return((-EINTR) as u64);

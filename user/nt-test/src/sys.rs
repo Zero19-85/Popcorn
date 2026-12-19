@@ -1730,3 +1730,348 @@ pub fn linkat(
 fn at_dir(d: Option<&impl AsRawFd>) -> u64 {
     d.map_or(-100i64 as u64, |f| f.as_raw_fd() as u32 as u64)
 }
+
+// ---------------------------------------------------------------------------
+// `nt-test wow64` (PUI-41): 32-bit code on the Linux selectors. A blob of
+// compatibility-mode code (assembled into .rodata, copied to a fixed page
+// below 4 GiB and made r-x) is entered with a far return to 0x23 and comes
+// back with a far return to 0x33. It makes `int $0x80` calls
+// (`getpid`, `set_thread_area`), loads FS from its TLS slot and GS from LDT
+// entry 0, spins through preemptions checking both, and raises `ud2`,
+// a compat-mode `SYSCALL` and `SYSENTER`, each caught by an asm handler
+// (64-bit, no TLS: FS still holds the 32-bit slot) that records the
+// signal and `REG_CSGSFS` and returns through `rt_sigreturn` to 32-bit code.
+// The fixed layout below is shared with the asm (numbers repeated there).
+
+/// The code page and the data area (results, descriptors, the 32-bit
+/// stack, which signal frames land on too).
+pub const WOW_CODE: u64 = 0x1000_0000;
+pub const WOW_DATA: u64 = 0x1001_0000;
+const WOW_DATA_LEN: u64 = 0x1_0000;
+
+/// Offsets into the data area.
+pub mod wow {
+    pub const GETPID: u64 = 0x10;
+    pub const SET_TLS_RET: u64 = 0x14;
+    pub const FS0: u64 = 0x18;
+    pub const GS0: u64 = 0x1c;
+    pub const SPIN_OK: u64 = 0x20;
+    pub const FS_AFTER_SIGNAL: u64 = 0x24;
+    pub const AFTER_SYSCALL: u64 = 0x28;
+    pub const AFTER_SYSENTER: u64 = 0x2c;
+    pub const ITERATIONS: u64 = 0x30;
+    pub const MAGIC_FS: u64 = 0x34;
+    pub const MAGIC_GS: u64 = 0x38;
+    pub const SIGNALS: u64 = 0x58;
+    pub const GETPID_AGAIN: u64 = 0x60;
+    pub const USER_DESC: u64 = 0x100;
+    /// 8 records of (signo, trapno, csgsfs, rip), 32 bytes each.
+    pub const RECORDS: u64 = 0x200;
+    pub const TLS_MEM: u64 = 0x800;
+    pub const LDT_MEM: u64 = 0xa00;
+}
+
+global_asm!(
+    ".section .rodata.nt32,\"a\"",
+    ".p2align 4",
+    ".globl nt32_start",
+    "nt32_start:",
+    ".code64",
+    // Offset 0: the way back from 32-bit code (far return to 0x33 here).
+    "nt32_back:",
+    "    xor eax, eax",
+    "    mov fs, ax",
+    "    mov gs, ax",
+    "    mov rcx, 0x10010000",
+    "    mov rsp, qword ptr [rcx]",
+    // FS base back for musl (arch_prctl(ARCH_SET_FS, saved)); no TLS
+    // access before it.
+    "    mov rsi, qword ptr [rcx + 8]",
+    "    mov edi, 0x1002",
+    "    mov eax, 158",
+    "    syscall",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbp",
+    "    pop rbx",
+    "    ret",
+    // Offset 0x80: the 32-bit entry (an assembly error if the stub grew
+    // past it).
+    ".org nt32_start + 0x80",
+    ".code32",
+    // int $0x80 getpid
+    "    mov eax, 20",
+    "    int 0x80",
+    "    mov dword ptr [0x10010010], eax",
+    // int $0x80 set_thread_area(&desc): entry -1, written back
+    "    mov ebx, 0x10010100",
+    "    mov eax, 243",
+    "    int 0x80",
+    "    mov dword ptr [0x10010014], eax",
+    // FS = (entry << 3) | 3, then fs:[0]
+    "    mov eax, dword ptr [0x10010100]",
+    "    shl eax, 3",
+    "    or eax, 3",
+    "    mov fs, ax",
+    "    mov eax, dword ptr fs:[0]",
+    "    mov dword ptr [0x10010018], eax",
+    // GS = LDT entry 0 (0x07), then gs:[0]
+    "    mov eax, 7",
+    "    mov gs, ax",
+    "    mov eax, dword ptr gs:[0]",
+    "    mov dword ptr [0x1001001c], eax",
+    // Spin through preemptions: both bases must hold every time.
+    "    mov ecx, dword ptr [0x10010030]",
+    "2:",
+    "    mov eax, dword ptr fs:[0]",
+    "    cmp eax, dword ptr [0x10010034]",
+    "    jne 3f",
+    "    mov eax, dword ptr gs:[0]",
+    "    cmp eax, dword ptr [0x10010038]",
+    "    jne 3f",
+    "    dec ecx",
+    "    jnz 2b",
+    "    mov dword ptr [0x10010020], 1",
+    "3:",
+    // A signal from 32-bit code, back into it through rt_sigreturn.
+    "    ud2",
+    "    mov eax, dword ptr fs:[0]",
+    "    mov dword ptr [0x10010024], eax",
+    // Compat-mode SYSCALL (CSTAR) and SYSENTER: both refused as signals.
+    "    .byte 0x0f, 0x05",
+    "    mov dword ptr [0x10010028], 1",
+    "    .byte 0x0f, 0x34",
+    "    mov dword ptr [0x1001002c], 1",
+    "    mov eax, 20",
+    "    int 0x80",
+    "    mov dword ptr [0x10010060], eax",
+    // Back to 64-bit: far return to 0x33 at the stub below.
+    "    push 0x33",
+    "    push 0x10000000",
+    "    retf",
+    ".code64",
+    ".globl nt32_end",
+    "nt32_end:",
+    ".text",
+    ".p2align 4",
+    // nt_wow64_enter(eip): save the 64-bit state, DS/ES = 0x2b, the low
+    // stack, far return to 0x23:eip.
+    ".globl nt_wow64_enter",
+    "nt_wow64_enter:",
+    "    push rbx",
+    "    push rbp",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    mov rax, qword ptr fs:[0]",
+    "    mov rcx, 0x10010000",
+    "    mov qword ptr [rcx + 8], rax",
+    "    mov qword ptr [rcx], rsp",
+    "    mov eax, 0x2b",
+    "    mov ds, ax",
+    "    mov es, ax",
+    "    mov rsp, 0x10020000",
+    "    push 0x23",
+    "    push rdi",
+    "    retfq",
+    // The SIGILL / SIGSEGV handler of the 32-bit code: records (signo,
+    // trapno, csgsfs, rip) and skips the 2-byte instruction. Touches no TLS.
+    ".globl nt_wow64_handler",
+    "nt_wow64_handler:",
+    "    mov rcx, 0x10010000",
+    "    mov eax, dword ptr [rcx + 0x58]",
+    "    cmp eax, 8",
+    "    jae 4f",
+    "    shl eax, 5",
+    "    lea r8, [rcx + rax + 0x200]",
+    "    mov dword ptr [r8], edi",
+    "    mov dword ptr [r8 + 4], 0",
+    "    mov rax, qword ptr [rdx + 40 + 20 * 8]",
+    "    mov qword ptr [r8 + 8], rax",
+    "    mov rax, qword ptr [rdx + 40 + 18 * 8]",
+    "    mov qword ptr [r8 + 16], rax",
+    "    mov rax, qword ptr [rdx + 40 + 16 * 8]",
+    "    mov qword ptr [r8 + 24], rax",
+    "4:",
+    "    inc dword ptr [rcx + 0x58]",
+    "    add qword ptr [rdx + 40 + 16 * 8], 2",
+    "    ret",
+    // int $0x80 from 64-bit code: getpid.
+    ".globl nt_int80_getpid",
+    "nt_int80_getpid:",
+    "    push rbx",
+    "    mov eax, 20",
+    "    int 0x80",
+    "    pop rbx",
+    "    ret",
+);
+
+// SAFETY: these name the labels above. `nt32_start` / `nt32_end` bound the
+// 32-bit blob (used for their addresses only); `nt_wow64_enter` takes the
+// entry EIP in rdi, preserves the C ABI's callee-saved registers and
+// returns (from the blob's stub) with musl's FS base back; the handler is a
+// SA_SIGINFO handler; `nt_int80_getpid` returns the call's result in rax.
+unsafe extern "C" {
+    static nt32_start: u8;
+    static nt32_end: u8;
+    fn nt_wow64_enter(eip: u64);
+    fn nt_wow64_handler();
+    fn nt_int80_getpid() -> i64;
+}
+
+/// `int $0x80` with EAX = 20 from 64-bit code.
+pub fn int80_getpid() -> i64 {
+    // SAFETY: the stub only makes the call (clobbering rax, rbx saved).
+    unsafe { nt_int80_getpid() }
+}
+
+static WOW_TAKEN: AtomicU8 = AtomicU8::new(0);
+
+/// The fixed low pages: owned (mapped with `MAP_FIXED_NOREPLACE`, never a
+/// Rust reference) and unmapped on drop. One at a time.
+pub struct Wow64 {
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Wow64 {
+    /// Map the blob r-x at [`WOW_CODE`] and the data area rw- at
+    /// [`WOW_DATA`].
+    pub fn new() -> Result<Self, Errno> {
+        if WOW_TAKEN.swap(1, Ordering::AcqRel) != 0 {
+            return Err(EINVAL);
+        }
+        let noreplace = 0x10_0000;
+        let fail = |e| {
+            let _ = raw(nr::MUNMAP, [WOW_CODE, 4096, 0, 0, 0, 0]);
+            let _ = raw(nr::MUNMAP, [WOW_DATA, WOW_DATA_LEN, 0, 0, 0, 0]);
+            WOW_TAKEN.store(0, Ordering::Release);
+            e
+        };
+        ret(raw(nr::MMAP, [WOW_CODE, 4096, PROT_RW, 0x22 | noreplace, u64::MAX, 0])).map_err(fail)?;
+        ret(raw(nr::MMAP, [WOW_DATA, WOW_DATA_LEN, PROT_RW, 0x22 | noreplace, u64::MAX, 0])).map_err(fail)?;
+        let (start, end) = (&raw const nt32_start as u64, &raw const nt32_end as u64);
+        let len = (end - start) as usize;
+        if len > 4096 {
+            return Err(fail(EINVAL));
+        }
+        // SAFETY: the source is the blob in .rodata (`len` bytes between
+        // its labels); the destination is the page mapped rw- just above,
+        // which nothing else uses.
+        unsafe { std::ptr::copy_nonoverlapping(start as *const u8, WOW_CODE as *mut u8, len) };
+        ret(raw(nr::MPROTECT, [WOW_CODE, 4096, 5, 0, 0, 0])).map_err(fail)?;
+        Ok(Self { _not_send: PhantomData })
+    }
+
+    fn check(off: u64, len: u64) {
+        assert!(off.checked_add(len).is_some_and(|e| e <= 0x1000), "outside the result area");
+    }
+
+    pub fn read_u32(&self, off: u64) -> u32 {
+        Self::check(off, 4);
+        // SAFETY: inside the data area this value owns (mapped rw-).
+        unsafe { ((WOW_DATA + off) as *const u32).read_volatile() }
+    }
+
+    pub fn read_u64(&self, off: u64) -> u64 {
+        Self::check(off, 8);
+        // SAFETY: as `read_u32`.
+        unsafe { ((WOW_DATA + off) as *const u64).read_unaligned() }
+    }
+
+    pub fn write(&self, off: u64, data: &[u8]) {
+        Self::check(off, data.len() as u64);
+        // SAFETY: inside the data area this value owns (mapped rw-).
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (WOW_DATA + off) as *mut u8, data.len()) };
+    }
+
+    /// Install the asm handler for SIGILL and SIGSEGV.
+    pub fn install_handlers(&self) -> Result<(), Errno> {
+        const SA_SIGINFO: u64 = 4;
+        const SA_RESTORER: u64 = 0x0400_0000;
+        let act = [
+            nt_wow64_handler as *const () as usize as u64,
+            SA_SIGINFO | SA_RESTORER,
+            nt_restore_rt as *const () as usize as u64,
+            0,
+        ];
+        for signo in [4u64, 11] {
+            ret(raw(nr::RT_SIGACTION, [signo, act.as_ptr() as u64, 0, 8, 0, 0]))?;
+        }
+        Ok(())
+    }
+
+    /// Run the blob from its start: returns once it far-returned to 64-bit
+    /// code (the results are in the data area).
+    pub fn run(&self) {
+        // SAFETY: the blob is mapped r-x at WOW_CODE, the data area and its
+        // stack at WOW_DATA; the enter stub saves every callee-saved
+        // register and RSP there, and the blob's 64-bit stub restores them
+        // and musl's FS base before it returns here. Nothing of Rust runs
+        // in between (signals go to the asm handler, installed by the
+        // caller, which uses no TLS).
+        unsafe { nt_wow64_enter(WOW_CODE + 0x80) }
+    }
+}
+
+impl Drop for Wow64 {
+    fn drop(&mut self) {
+        let _ = raw(nr::MUNMAP, [WOW_CODE, 4096, 0, 0, 0, 0]);
+        let _ = raw(nr::MUNMAP, [WOW_DATA, WOW_DATA_LEN, 0, 0, 0, 0]);
+        WOW_TAKEN.store(0, Ordering::Release);
+    }
+}
+
+/// `set_thread_area` / `get_thread_area` / `modify_ldt` on a 16-byte
+/// `user_desc` buffer (the kernel reads and writes exactly that).
+pub fn set_thread_area(desc: &mut [u8; 16]) -> Result<u64, Errno> {
+    ret(raw(205, [desc.as_mut_ptr() as u64, 0, 0, 0, 0, 0]))
+}
+
+pub fn get_thread_area(desc: &mut [u8; 16]) -> Result<u64, Errno> {
+    ret(raw(211, [desc.as_mut_ptr() as u64, 0, 0, 0, 0, 0]))
+}
+
+/// `modify_ldt(func, buf, buf.len())`: the raw (unsigned int) result.
+pub fn modify_ldt(func: u64, buf: &mut [u8]) -> u64 {
+    raw(154, [func, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]) as u64
+}
+
+/// How [`forge_handler`] rewrites the frame it returns through.
+static FORGE: AtomicU8 = AtomicU8::new(0);
+
+/// A SIGILL handler that returns through a forged `REG_CSGSFS`: mode 1 =
+/// the kernel code selector, 2 = the 32-bit code selector with RIP left
+/// above 4 GiB. The kernel must end the process with SIGSEGV either way.
+extern "C" fn forge_handler(_sig: i32, _info: *const u8, uc: *mut u8) {
+    // SAFETY: the ucontext the kernel passed (gregs at byte 40, REG_CSGSFS
+    // = index 18), live until we return.
+    unsafe {
+        let csgsfs = uc.add(40 + 18 * 8).cast::<u64>();
+        let v = csgsfs.read_unaligned() & !0xffff;
+        let cs = if FORGE.load(Ordering::Acquire) == 1 { 0x08 } else { 0x23 };
+        csgsfs.write_unaligned(v | cs);
+        // Past the `ud2`: were the forged frame ever resumed, the probe
+        // would simply return (and the child report it).
+        let rip = uc.add(40 + 16 * 8).cast::<u64>();
+        rip.write_unaligned(rip.read_unaligned() + 2);
+    }
+}
+
+/// In a forked child: return from a `ud2` through a forged frame (see
+/// [`forge_handler`]). Returns only if the kernel resumed it.
+pub fn forged_sigreturn(mode: u8) -> Result<(), Errno> {
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    FORGE.store(mode, Ordering::Release);
+    let handler: extern "C" fn(i32, *const u8, *mut u8) = forge_handler;
+    let act =
+        [handler as *const () as usize as u64, SA_SIGINFO | SA_RESTORER, nt_restore_rt as *const () as usize as u64, 0];
+    ret(raw(nr::RT_SIGACTION, [4, act.as_ptr() as u64, 0, 8, 0, 0]))?;
+    // SAFETY: the handler moves RIP past the `ud2` to its `_end` label,
+    // which returns per the C ABI, if the kernel resumes at all.
+    unsafe { nt_fault_ud2() };
+    Ok(())
+}

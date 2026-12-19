@@ -47,6 +47,7 @@ mod port;
 pub mod power;
 pub mod pte;
 pub mod rtc;
+pub mod seg;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 pub mod serial;

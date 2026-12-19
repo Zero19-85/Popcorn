@@ -154,6 +154,25 @@ impl UserSpace for KSpace {
         // The handle is dropped only after every CPU stopped seeing the pages.
         let _ = self.0.unmap_user(va);
     }
+
+    fn set_ldt(&self, index: usize, d: seraph_frame::seg::Descriptor) -> Result<(), Errno> {
+        self.0.set_ldt_entry(index, d).map_err(ldt_errno)
+    }
+
+    fn ldt(&self, out: &mut [u64]) -> usize {
+        self.0.ldt_entries(out)
+    }
+
+    fn copy_ldt(&self, src: &Self) -> Result<(), Errno> {
+        self.0.copy_ldt_from(&src.0).map_err(ldt_errno)
+    }
+}
+
+fn ldt_errno(e: seraph_frame::paging::MapError) -> Errno {
+    match e {
+        seraph_frame::paging::MapError::Unsupported(_) => errno::EINVAL,
+        _ => errno::ENOMEM,
+    }
 }
 
 static ENTROPY: AtomicU64 = AtomicU64::new(0);

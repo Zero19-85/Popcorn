@@ -1171,7 +1171,24 @@ pub enum UserRmwError {
 struct ProcessRoot {
     root: u64,
     regions: SpinLock<BTreeMap<u64, UserRegion>>,
+    /// The process LDT (`modify_ldt`); a leaf lock.
+    ldt: SpinLock<Ldt>,
 }
+
+/// A process LDT: validated descriptors ([`crate::seg::Descriptor`]) and a
+/// key that is fresh whenever an entry changes, so `user::run` copies it into
+/// the entering CPU's LDT only when that CPU holds another version.
+#[derive(Default)]
+struct Ldt {
+    /// 0 = empty (no LDT at all); otherwise unique to these contents.
+    key: u64,
+    /// Entries `0..len` (the rest are empty).
+    entries: Option<alloc::boxed::Box<[u64; crate::seg::LDT_ENTRIES]>>,
+    len: usize,
+}
+
+/// Source of LDT keys (0 is "no LDT").
+static LDT_KEYS: AtomicU64 = AtomicU64::new(1);
 
 /// Process tables for `root`, using the kernel tables' mode and HHDM.
 fn process_tables(vm: &Vm, root: u64) -> Option<Tables> {
@@ -1280,7 +1297,11 @@ impl AddressSpace {
             tables.write(root, i, tables.read(tables.root, i));
         }
         drop(vm);
-        Ok(Self(Some(Arc::new(ProcessRoot { root, regions: SpinLock::new(BTreeMap::new()) }))))
+        Ok(Self(Some(Arc::new(ProcessRoot {
+            root,
+            regions: SpinLock::new(BTreeMap::new()),
+            ldt: SpinLock::new(Ldt::default()),
+        }))))
     }
 
     /// Physical address of the root table (what CR3 holds while it is active).
@@ -1294,6 +1315,98 @@ impl AddressSpace {
     /// Whether this is the kernel's own space.
     pub fn is_kernel(&self) -> bool {
         self.0.is_none()
+    }
+
+    /// Set LDT entry `index` (`modify_ldt` write). Threads of the process
+    /// see it on their next entry into Ring 3 (the frame then copies the LDT
+    /// into the entering CPU's own). The kernel space has no LDT.
+    pub fn set_ldt_entry(&self, index: usize, d: crate::seg::Descriptor) -> Result<(), MapError> {
+        let p = self.0.as_deref().ok_or(MapError::Unsupported("the kernel space has no LDT"))?;
+        if index >= crate::seg::LDT_ENTRIES {
+            return Err(MapError::Unsupported("LDT index out of range"));
+        }
+        // Allocate (or drop) the table outside the lock: retry if another
+        // thread emptied the LDT in between.
+        let mut fresh = None;
+        let mut old = None;
+        loop {
+            let mut ldt = p.ldt.lock();
+            if ldt.entries.is_none() {
+                if d.is_empty() {
+                    return Ok(());
+                }
+                if fresh.is_none() {
+                    drop(ldt);
+                    fresh = Some(alloc::boxed::Box::new([0u64; crate::seg::LDT_ENTRIES]));
+                    continue;
+                }
+                ldt.entries = fresh.take();
+            }
+            let Some(entries) = ldt.entries.as_mut() else { continue };
+            entries[index] = d.raw();
+            let len = (0..crate::seg::LDT_ENTRIES).rev().find(|&i| entries[i] != 0).map_or(0, |i| i + 1);
+            ldt.len = len;
+            if len == 0 {
+                old = ldt.entries.take();
+                ldt.key = 0;
+            } else {
+                ldt.key = LDT_KEYS.fetch_add(1, Ordering::Relaxed);
+            }
+            break;
+        }
+        drop(old);
+        drop(fresh);
+        Ok(())
+    }
+
+    /// Copy the LDT's raw entries into `out` (`modify_ldt` read); returns
+    /// how many entries the LDT has (entries past the last non-empty one are
+    /// not counted).
+    pub fn ldt_entries(&self, out: &mut [u64]) -> usize {
+        let Some(p) = self.0.as_deref() else { return 0 };
+        let ldt = p.ldt.lock();
+        if let Some(e) = ldt.entries.as_deref() {
+            let n = out.len().min(ldt.len);
+            out[..n].copy_from_slice(&e[..n]);
+        }
+        ldt.len
+    }
+
+    /// Give this space a copy of `other`'s LDT (fork).
+    pub fn copy_ldt_from(&self, other: &AddressSpace) -> Result<(), MapError> {
+        let mut buf = alloc::vec![0u64; crate::seg::LDT_ENTRIES];
+        let n = other.ldt_entries(&mut buf);
+        for (i, &raw) in buf[..n].iter().enumerate() {
+            if raw != 0 {
+                // Entries of an LDT are always valid descriptors.
+                self.set_ldt_entry(i, crate::seg::Descriptor::from_raw_ldt(raw))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the calling CPU's LDT hold this space's (interrupts must be off,
+    /// so only this CPU writes its copy). Returns the LDT key (0: none).
+    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+    pub(crate) fn sync_ldt(&self, cpu: &crate::smp::PerCpu) -> u64 {
+        let Some(p) = self.0.as_deref() else { return 0 };
+        let ldt = p.ldt.lock();
+        if cpu.ldt_key.load(Ordering::Relaxed) == ldt.key {
+            return ldt.key;
+        }
+        let stale = cpu.ldt_len.load(Ordering::Relaxed);
+        let n = ldt.len;
+        if let Some(e) = ldt.entries.as_deref() {
+            for (slot, &v) in cpu.ldt.iter().zip(&e[..n]) {
+                slot.store(v, Ordering::Relaxed);
+            }
+        }
+        for slot in cpu.ldt.iter().take(stale).skip(n) {
+            slot.store(0, Ordering::Relaxed);
+        }
+        cpu.ldt_len.store(n, Ordering::Relaxed);
+        cpu.ldt_key.store(ldt.key, Ordering::Relaxed);
+        ldt.key
     }
 
     fn user_root(&self, va: u64, pages: usize) -> Result<&ProcessRoot, MapError> {

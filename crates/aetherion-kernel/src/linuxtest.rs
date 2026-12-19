@@ -683,6 +683,42 @@ pub fn run() {
     kprintln!("selftest: linux OK");
 }
 
+/// Run `nt-test ARGS` three times (rights `rights`): each must exit 0 and
+/// leave no process, thread or personality residue; run 3 must leave
+/// every count as run 2 did.
+#[cfg_attr(not(feature = "selftest-compat"), allow(dead_code))]
+fn three_runs(what: &str, args: &[&str], rights: Rights) {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let pid = linux::spawn("/bin/nt-test", args, ENV, rights).expect("selftest: spawn nt-test");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test {what} run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!(
+            (snap.processes, snap.threads, snap.residue, snap.epolls),
+            (0, 0, (0, 0, 0), 0),
+            "selftest: {what} residue"
+        );
+        kprintln!("selftest: {what} run {run}: nt-test {what} exit 0");
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: {what} resources leaked between runs");
+    kprintln!("selftest: {what} third run left every count as the second: zero leaks");
+}
+
+/// The `compat` self-test (PUI-41..43): what Wine's pure WoW64 needs.
+#[cfg_attr(not(feature = "selftest-compat"), allow(dead_code))]
+pub fn compat() {
+    assert!(linux::agent().is_some(), "selftest: no Linux personality (is an AetherionFS volume attached?)");
+    three_runs("wow64", &["nt-test", "wow64"], Rights::READ);
+    kprintln!("selftest: compat OK");
+}
+
 /// BLAKE3 of the root image module's bytes, read where Limine left them.
 #[cfg_attr(not(feature = "selftest-ramroot"), allow(dead_code))]
 fn module_digest(module: &seraph_frame::boot::Module) -> cherub_fs::Digest {

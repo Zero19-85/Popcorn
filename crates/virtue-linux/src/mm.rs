@@ -403,6 +403,14 @@ pub trait UserSpace: Clone {
     /// Remove the mapping [`map_shared`](Self::map_shared) made at `va`
     /// (all CPUs stop seeing it first).
     fn unmap_shared(&self, va: u64);
+    /// Set LDT entry `index` (`modify_ldt`; an empty descriptor clears
+    /// it). Every thread of the space sees it from its next kernel entry.
+    fn set_ldt(&self, index: usize, d: seraph_frame::seg::Descriptor) -> Result<(), Errno>;
+    /// Copy the raw LDT descriptors into `out`; returns the LDT's length in
+    /// entries (0: no LDT).
+    fn ldt(&self, out: &mut [u64]) -> usize;
+    /// Give this fresh space a copy of `src`'s LDT (fork).
+    fn copy_ldt(&self, src: &Self) -> Result<(), Errno>;
 }
 
 /// What an area holds.
@@ -1797,6 +1805,10 @@ impl<S: UserSpace> Mm<S> {
         m.failed = self.failed.clone();
         m.brk_start = self.brk_start;
         m.brk = self.brk;
+        if let Err(e) = m.space.copy_ldt(&self.space) {
+            m.release();
+            return Err(e);
+        }
         let mut buf = alloc::vec![0u8; PAGE as usize];
         let copy = |m: &mut Mm<S>, page: u64, prot: Prot, buf: &[u8]| m.populate(page, prot, buf);
         for (&page, &prot) in &self.mapped {
@@ -2032,6 +2044,8 @@ pub(crate) mod mock {
         /// `map` refuses this address (no memory for page tables): the
         /// page is given back.
         pub refuse_map: Option<u64>,
+        /// The LDT (raw descriptors; empty: none).
+        pub ldt: Vec<u64>,
     }
 
     /// Shared so tests can inspect it after handing a clone to an `Mm`.
@@ -2082,6 +2096,31 @@ pub(crate) mod mock {
         }
         fn unmap_shared(&self, va: u64) {
             assert!(self.0.borrow_mut().shared.remove(&va).is_some(), "mock: unmap of unmapped shared {va:#x}");
+        }
+        fn set_ldt(&self, index: usize, d: seraph_frame::seg::Descriptor) -> Result<(), Errno> {
+            let mut s = self.0.borrow_mut();
+            if s.ldt.len() <= index {
+                if d.is_empty() {
+                    return Ok(());
+                }
+                s.ldt.resize(index + 1, 0);
+            }
+            s.ldt[index] = d.raw();
+            while s.ldt.last() == Some(&0) {
+                s.ldt.pop();
+            }
+            Ok(())
+        }
+        fn ldt(&self, out: &mut [u64]) -> usize {
+            let s = self.0.borrow();
+            let n = out.len().min(s.ldt.len());
+            out[..n].copy_from_slice(&s.ldt[..n]);
+            s.ldt.len()
+        }
+        fn copy_ldt(&self, src: &Self) -> Result<(), Errno> {
+            let l = src.0.borrow().ldt.clone();
+            self.0.borrow_mut().ldt = l;
+            Ok(())
         }
         fn alloc_page(&self, init: &[u8]) -> Result<Self::Page, Errno> {
             let mut s = self.0.borrow_mut();

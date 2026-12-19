@@ -15,8 +15,9 @@
 //!   [ pretcode = sa_restorer ]                       <- handler RSP (16n + 8)
 //! ```
 //!
-//! [`deliver`] saves the interrupted registers, segment bases are left as
-//! they are, the x87/SSE state and the caller-supplied mask into that frame
+//! [`deliver`] saves the interrupted registers (with the interrupted CS, GS,
+//! FS and SS in `REG_CSGSFS`: 0x23 for 32-bit code; segment bases are left
+//! as they are), the x87/SSE state and the caller-supplied mask into that frame
 //! (on the alternate stack if asked), then points RIP at the handler with
 //! `(signo, &info, &uc)` in RDI/RSI/RDX and a reset FPU. [`deliver_fault`]
 //! does the same for a CPU exception Ring 3 raised ([`crate::user::Exit::Fault`]):
@@ -29,7 +30,10 @@
 //! the restorer's `rt_sigreturn` asks for) validates and restores it: the
 //! general registers and RIP/RSP/RFLAGS are whatever the frame says (`user::run`
 //! refuses kernel-half RIP/RSP and sanitises RFLAGS on the next entry), CS/SS
-//! are always the user selectors, and the FPU image is loaded only if its
+//! are the frame's `REG_CSGSFS` values with RPL 3 forced, as on Linux (so a
+//! handler can return into 32-bit code: `user::run` refuses anything but a
+//! user code selector and a writable user stack segment, and a 32-bit RIP
+//! above 4 GiB), and the FPU image is loaded only if its
 //! MXCSR passes this CPU's MXCSR_MASK (a bad one would make `FXRSTOR64` #GP
 //! in Ring 0); otherwise nothing changes and the caller kills the thread.
 //! Both resume with `IRETQ`, so RCX/R11 come back exactly.
@@ -544,9 +548,8 @@ fn build(
     for (i, v) in gregs(ctx).into_iter().enumerate() {
         put(&mut f, mc + at::GREGS + i * 8, v);
     }
-    // cs, gs, fs, ss (16 bits each).
-    let csgsfs = u64::from(selector::USER_CODE) | (u64::from(selector::USER_DATA) << 48);
-    put(&mut f, mc + at::CSGSFS, csgsfs);
+    // cs, gs, fs, ss (16 bits each), as the interrupted code had them.
+    put(&mut f, mc + at::CSGSFS, ctx.segments().csgsfs());
     put(&mut f, mc + at::ERR, trap.error_code);
     put(&mut f, mc + at::TRAPNO, u64::from(trap.vector));
     put(&mut f, mc + at::OLDMASK, blocked);
@@ -564,6 +567,9 @@ fn build(
     r.rip = act.handler;
     r.rsp = frame;
     r.rflags &= !HANDLER_CLEARS;
+    // The handler is 64-bit code on the user stack segment (Linux's
+    // `__USER_CS` / `__USER_DS`); DS/ES/FS/GS stay as they were.
+    ctx.set_cs_ss(selector::USER_CODE, selector::USER_DATA);
     ctx.reset_fpu();
     ctx.resume_with_iret();
     Ok(Delivered { frame, on_altstack })
@@ -628,6 +634,10 @@ pub fn sigreturn(ctx: &mut UserContext, mem: &mut dyn UserMemory) -> Result<Rest
     (r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15) = (g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7));
     (r.rdi, r.rsi, r.rbp, r.rbx, r.rdx, r.rax, r.rcx, r.rsp) = (g(8), g(9), g(10), g(11), g(12), g(13), g(14), g(15));
     (r.rip, r.rflags) = (g(16), crate::user::sanitize_rflags(g(17)));
+    // CS and SS from REG_CSGSFS (RPL 3 forced); FS/GS are not restored, as
+    // on Linux x86-64. `user::run` validates both on the next entry.
+    let csgsfs = get(&uc, mc + at::CSGSFS);
+    ctx.set_cs_ss(csgsfs as u16, (csgsfs >> 48) as u16);
     ctx.copy_fpu_from(&next);
     ctx.resume_with_iret();
     let flags = u32::from_le_bytes([
@@ -914,5 +924,38 @@ mod tests {
         let csgsfs = mem.u64_at(c.regs.rdx + 40 + 18 * 8);
         assert_eq!(csgsfs & 0xffff, u64::from(selector::USER_CODE));
         assert_eq!(csgsfs >> 48, u64::from(selector::USER_DATA));
+    }
+
+    #[test]
+    fn a_32_bit_context_survives_a_signal() {
+        let mut c = ctx();
+        c.regs.rip = 0x1000_0005;
+        c.regs.rsp = 0x1001_0f00;
+        {
+            let s = c.segments_mut();
+            (s.cs, s.ss, s.ds, s.es, s.fs) = (selector::USER_CODE32, selector::USER_DATA, 0x2b, 0x2b, 0x63);
+        }
+        let mut mem = Flat::new(0x1000_0000, 0x2_0000);
+        let d = deliver(&mut c, &mut mem, 11, &SigInfo::fault(11, 1, 0), &act(), 0, AltStack::default()).unwrap();
+        let csgsfs = mem.u64_at(c.regs.rdx + 40 + 18 * 8);
+        assert_eq!(csgsfs, 0x23 | (0x2b << 48), "REG_CSGSFS = cs | ss << 48 (gs, fs 0 as on Linux)");
+        // The handler runs 64-bit on the user data segment; FS untouched.
+        let h = c.segments();
+        assert_eq!((h.cs, h.ss, h.fs, h.ds), (selector::USER_CODE, selector::USER_DATA, 0x63, 0x2b));
+        // Return: CS/SS come back from the frame.
+        c.regs.rsp = d.frame + 8;
+        sigreturn(&mut c, &mut mem).unwrap();
+        assert_eq!(
+            (c.segments().cs, c.segments().ss, c.regs.rip),
+            (selector::USER_CODE32, selector::USER_DATA, 0x1000_0005)
+        );
+        // A forged frame: RPL 3 is forced, `user::run` refuses what remains
+        // (a kernel code selector here).
+        let d = deliver(&mut c, &mut mem, 11, &SigInfo::fault(11, 1, 0), &act(), 0, AltStack::default()).unwrap();
+        let o = mem.range(c.regs.rdx + 40 + 18 * 8, 8).unwrap();
+        mem.bytes[o..o + 8].copy_from_slice(&(0x08u64 | (0x10 << 48)).to_le_bytes());
+        c.regs.rsp = d.frame + 8;
+        sigreturn(&mut c, &mut mem).unwrap();
+        assert_eq!((c.segments().cs, c.segments().ss), (0x0b, 0x13));
     }
 }

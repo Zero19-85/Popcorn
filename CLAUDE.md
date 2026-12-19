@@ -141,7 +141,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   then ICR_LOW) between two bounded delivery-status waits, counted in `apic::icr_timeouts()`
   (must stay 0); x2APIC sends are one WRMSR. INIT/SIPI stay with Limine MP (no real-mode code
   anywhere): Aetherion only ever sends fixed IPIs. No 8259, every I/O APIC pin masked. Vectors:
-  0x30 timer, 0x40..0xEF allocatable via `irq::alloc_vector`, 0xF0 shootdown, 0xF1 wake,
+  0x30 timer, 0x40..0xEF allocatable via `irq::alloc_vector` (except 0x80, the `int $0x80` gate), 0xF0 shootdown, 0xF1 wake,
   0xFE APIC error, 0xFF spurious. IPIs, MSI and MSI-X may only target *allocated* vectors
   on online CPUs (a device raising an exception vector would corrupt the trap frame);
   the frame composes every MSI message, and MSI-X tables are holes in driver BAR views.
@@ -152,9 +152,12 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   the timer (`Exit::Interrupted`; the IRQ was handled first). It refuses kernel-half RIP/RSP
   and the kernel space, sanitises RFLAGS (only CF/PF/AF/ZF/SF/DF/OF from the context; IF on;
   IOPL/NT/AC/TF/RF never), writes the per-CPU TSS.RSP0 and switches
-  CR3 there and back. SYSCALL MSRs: STAR `(0x13<<48)|(0x08<<32)` (RPL 3 in the SYSRET base: AMD loads SS = base + 8
-  without forcing RPL 3, and SS = 0x18 in Ring 3 made the next IRETQ to Ring 3 raise #GP(0x18)), LSTAR `syscall_entry`,
-  FMASK TF|IF|DF|IOPL|NT|AC|RF, CSTAR 0; SMEP/SMAP when CPUID has them (`user::init_cpu` on
+  CR3 there and back. SYSCALL MSRs: STAR `(0x23<<48)|(0x08<<32)` (Linux's: SYSRET loads CS = base + 16 = 0x33
+  and SS = base + 8 = 0x2b; RPL 3 in the base, because AMD loads SS without forcing RPL 3 and an RPL-0 SS
+  in Ring 3 made the next IRETQ to Ring 3 raise #GP), LSTAR `syscall_entry`,
+  FMASK TF|IF|DF|IOPL|NT|AC|RF, CSTAR `syscall32_entry` (PUI-41: a compat-mode `SYSCALL` on AMD never
+  runs a system call; it returns to `run` as `Exit::Fault` #UD with RIP back on the instruction, as
+  Intel raises it), `SYSENTER_CS/ESP/EIP` = 0 (SYSENTER raises #GP / #UD); SMEP/SMAP when CPUID has them (`user::init_cpu` on
   every CPU), and UMIP (CPUID 7.ECX[2]): Ring-3 SGDT/SIDT/SLDT/SMSW/STR raise #GP, so no program reads
   the GDT/IDT addresses (kernel image addresses; `UserFeatures::umip`, the `user` self-test runs an
   SGDT). `run` also loads the context's FS base (MSR) and user GS base (into
@@ -169,6 +172,27 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   never are), so it is right from user, kernel, and the SYSCALL/SYSRET windows. Keep all of
   that, and every SYSCALL/SYSRET/IRETQ-to-user path, inside `user.rs`/`idt.rs`. User ABI:
   `nr` in rax, args rdi, rsi, rdx, r10, r8, r9, result rax; rcx/r11 are clobbered.
+- **32-bit user segments (PUI-41, `frame::seg` + `user.rs`; for Wine's pure WoW64).** A context has
+  `Segments` (CS, SS, DS, ES, FS, GS as user code left them), three per-thread TLS descriptors
+  (GDT 12..=14, `set_tls` / `tls`: Linux's `set_thread_area`) and a `SyscallAbi`. `run` enters
+  CS 0x33 or **0x23 only with EIP <= 0xFFFF_FFFF**, SS only if `seg::check` finds a present DPL-3
+  *writable 32-bit data* descriptor (refused: `Refusal::BadSegment` / `BadRip`); DS/ES/FS/GS that do
+  not check are entered null. It installs the TLS slots in the per-CPU GDT, syncs the per-CPU LDT
+  from the address space (`AddressSpace::set_ldt_entry` / `ldt_entries` / `copy_ldt_from`; at most
+  `seg::LDT_ENTRIES` = 512 entries, a key per change so a CPU copies only what changed; other threads
+  see a change at their next kernel entry) and loads LDTR (null without an LDT). **Only 32-bit
+  data descriptors exist** in the TLS slots and the LDT (`seg::Descriptor::tls` / `ldt`: Linux's
+  `fill_ldt`, refusing code, conforming and 16-bit segments), so no 16-bit SS can ever leak ESP's
+  high half (Linux's espfix is never needed) and no user code segment but 0x23/0x33 exists. A
+  non-null FS/GS selector carries its base (no MSR write; the base shadow is invalidated);
+  `set_fs_base` / `set_gs_base` null the selector, as `ARCH_SET_FS` does. SYSRETQ only for CS 0x33 /
+  SS 0x2b after a 64-bit `SYSCALL`; everything else (0x23, `int $0x80`, a rewritten context) leaves
+  with IRETQ and the context's own CS/SS. `int $0x80` (vector 0x80, a DPL-3 gate, never allocatable
+  by `irq::alloc_vector`) returns as `Exit::Syscall` with `SyscallAbi::Int80` (`syscall()` then reads
+  EAX and EBX, ECX, EDX, ESI, EDI, EBP, 32 bits each). Signal frames save CS/SS in `REG_CSGSFS` (GS/FS
+  written 0, as Linux's), the handler runs on 0x33/0x2b with the other selectors kept, and
+  `rt_sigreturn` restores CS/SS from the frame with RPL 3 forced; `run` then refuses anything that
+  does not check. `reset_segments` (exec) clears it all.
 - **Signals and Syscall User Dispatch (`frame::signal`).** The frame owns the x86-64 Linux
   `rt_sigframe` layout (pretcode, 304-byte `ucontext_t` with `mcontext` gregs at +40, 128-byte
   `siginfo_t`, 64-byte-aligned 512-byte FXSAVE64 image; 128-byte red zone skipped; handler RSP
@@ -346,11 +370,12 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - Kernel is an ELF64 higher-half executable at `0xffffffff80000000`
   (`code-model=kernel`, `relocation-model=static`); `xtask` rejects anything else.
 - CPU tables (frame-owned, loaded in `_start` before anything else can fault):
-  GDT `null | kcode 0x08 | kdata 0x10 | udata 0x18 | ucode 0x20 | TSS 0x28` (no 32-bit
-  segments; user order fixed for `SYSRET` with STAR base 0x13). IST1 = #DF, IST2 = NMI,
-  IST3 = #MC. All 256 IDT vectors are present interrupt gates, DPL 0 except #BP (DPL 3, as on
-  Linux: a Ring-3 `int3` raises #BP, an `Exit::Fault` like any user exception; `int n` to any
-  other vector from Ring 3 raises #GP). Legacy 8259 PIC is masked.
+  GDT (Linux's user selectors, PUI-41) `null | kcode 0x08 | kdata 0x10 | - | ucode32 0x23 |
+  udata 0x2b | ucode64 0x33 | - | TSS 0x40 (2 slots) | LDT 0x50 (2 slots) | TLS 0x63 0x6b 0x73`
+  (STAR base 0x23; no 32-bit kernel segment, no 16-bit segment anywhere). IST1 = #DF, IST2 = NMI,
+  IST3 = #MC. All 256 IDT vectors are present interrupt gates, DPL 0 except #BP and 0x80 (DPL 3, as
+  on Linux: a Ring-3 `int3` raises #BP, an `Exit::Fault` like any user exception; `int $0x80` is the
+  i386 system call; `int n` to any other vector from Ring 3 raises #GP). Legacy 8259 PIC is masked.
 - The kernel runs on the frame's boot stack, not Limine's. Every kernel/IST stack has an
   unmapped guard page beneath it, so overflow becomes #PF → #DF on IST1, never a triple
   fault. Don't move #DF off its IST or remove guards; `selftest stack-overflow` checks this.
@@ -1063,7 +1088,13 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         reader child refused (src/net/provider.rs, safe), `links`: symbolic and hard links
                         (src/links.rs, safe), `wait`: `waitid` reaping spawned and forked children as a
                         shell does (src/wait.rs, safe), `locks`: record locks across processes as SQLite's WAL index takes them
-                        (src/locks.rs, safe), `signals`: asynchronous signals (a forked pty session
+                        (src/locks.rs, safe), `wow64` (PUI-41): 32-bit code copied to a fixed
+                        page below 4 GiB, entered by a far return to 0x23: `int $0x80` getpid +
+                        set_thread_area, FS from the TLS slot and GS from LDT entry 0 held across ~20
+                        preemptions, `ud2` / compat `SYSCALL` / `SYSENTER` as signals with `REG_CSGSFS`
+                        0x23 and back through `rt_sigreturn`, a forked child running it again, forged
+                        `rt_sigreturn` CS killed with SIGSEGV (src/wow64.rs, safe; the blob and its
+                        handlers in sys.rs), `signals`: asynchronous signals (a forked pty session
                         leader's SIGWINCH + ^C handlers, kill to itself, SIGCHLD, EINTR and SA_RESTART on a
                         pipe read, rt_sigsuspend, rt_sigpending + rt_sigtimedwait, tgkill to a thread;
                         src/signals.rs, safe), `landlock`: Landlock ABI 3 + directory scopes in a forked
@@ -1296,6 +1327,12 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # buffers, none failed, no backing
                                # left, the third run leaving every count as the second); reboot
                                # persistence),
+                               # compat/compat-amd (Linux image under VT-d/AMD-Vi, 4 GiB, PUI-41..43:
+                               # `nt-test wow64` 3 runs: 32-bit code on 0x23/0x2b with int $0x80 TLS
+                               # (FS 0x63) + an LDT GS, 10^9 iterations through preemptions, ud2 /
+                               # compat SYSCALL / SYSENTER as signals with REG_CSGSFS 0x23 and back via
+                               # rt_sigreturn, a forked child (inherited LDT), forged CS killed; zero
+                               # leaks, the third run leaving every count as the second),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
@@ -1590,6 +1627,23 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `rt_sigpending` reports pending & blocked, `rt_sigtimedwait` takes a signal of its set or blocks
   until one comes or its timeout (`EAGAIN`). Pending sets are in checkpoints (since personality
   `STATE_VERSION` 4). Counters: `signals_queued`, `signals_delivered`, `interrupted`, `restarted`.
+- **32-bit segment calls and `int $0x80`** (`linux-abi/i386.rs`, PUI-41; the complete Ring-3 contract
+  is `docs/abi/aetherion-compat.md`, self-contained: keep it in step with every change): an `int $0x80`
+  call is dispatched by its i386 number through `i386::native` (exit 1, read 3, write 4, getpid 20,
+  modify_ldt 123, sched_yield 158, gettid 224, set_thread_area 243, get_thread_area 244, exit_group 252);
+  any other i386 number is `ENOSYS` (logged once as an i386 call): there is no i386 personality, 32-bit
+  code calls the 64-bit side as pure WoW64 does. A restarted call (`SA_RESTART`) gets its i386 number
+  back (`i386::restart_nr`). Syscall User Dispatch sees the raw number, as Linux's. `set_thread_area`
+  (205; entry -1 picks the first free slot and writes it back first, `ESRCH` when none; Linux's
+  `tls_desc_okay`; slots 12..=14 else `EINVAL`), `get_thread_area` (211) and `modify_ldt` (154:
+  functions 0 read (at most 512 entries), 1 / 0x11 write (exactly 16 bytes), 2 `read_default_ldt`
+  (128 zero bytes); results as an unsigned int, as Linux's) work on the frame's TLS slots
+  (`UserContext`, per thread, copied by `clone`/`fork`) and LDT (per address space, through
+  `UserSpace::set_ldt` / `ldt` / `copy_ldt`; copied by `fork`, gone with `execve`'s new space).
+  **Deviations, all refusals:** code and 16-bit descriptors `EINVAL`; compat-mode `SYSCALL` and
+  `SYSENTER` are signals (SIGILL / SIGSEGV), never calls; a thread with segment state or a process
+  with an LDT is not checkpointable (`EOPNOTSUPP`: `Parked::segments`, the context image has no
+  selectors).
 - **`waitid`** (system call 247, PUI-40; `syscalls.rs` `waitid`, sharing `wait4`'s selection and
   reaping): `P_ALL`, `P_PID` (id > 0), `P_PGID` (id 0 = the caller's group; < 0 `EINVAL`); `WEXITED`
   reports exited and killed children as `SIGCHLD` with `CLD_EXITED` (`si_status` = the exit code's low
