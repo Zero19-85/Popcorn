@@ -83,8 +83,8 @@ fn put_big(w: &mut World, path: &str) -> [u8; 32] {
 #[test]
 fn limits_count_private_and_clean_pages_apart() {
     assert_eq!(crate::jobs::MAX_PROGRAM, 1 << 30, "1 GiB programs");
-    assert_eq!(MAX_PAGES as u64 * PAGE, 2 << 30, "2 GiB of private memory");
-    assert_eq!(MAX_CLEAN as u64 * PAGE, 2 << 30, "2 GiB of clean file pages");
+    assert_eq!(MAX_PAGES as u64 * PAGE, 64 << 30, "64 GiB of private memory");
+    assert_eq!(MAX_CLEAN as u64 * PAGE, 64 << 30, "64 GiB of clean file pages");
 }
 
 #[test]

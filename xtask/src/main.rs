@@ -1359,6 +1359,13 @@ const COMPAT_EXPECT: &[&str] = &[
     "selftest: wx run 3: nt-test wx exit 0",
     "selftest: wx third run left every count as the second: zero leaks",
     "0 W+X, 0 USER after",
+    "nt-test: bigmem: 2.5 GiB of private memory touched and verified",
+    "nt-test: bigmem: a child exhausting RAM was OOM-killed (SIGKILL)",
+    "selftest: bigmem run 3: nt-test bigmem exit 0",
+    "selftest: bigmem third run left every count as the second: zero leaks",
+    "selftest: bigmem oom: the second OOM kill left every count as the first: zero leaks",
+    "selftest: bigmem frame reserve ",
+    " user pages refused, 2 OOM kills, ",
     "selftest: compat OK",
     BOOT_COMPLETE,
 ];
@@ -2645,6 +2652,12 @@ fn git_commit() -> String {
 }
 const SELFTEST_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// A case's time limit: the compat cases touch and scrub some 10 GiB of guest
+/// RAM (PUI-43: 2.5 GiB three times, then a child exhausting 4 GiB).
+fn selftest_timeout(case: &SelfTest) -> Duration {
+    if case.feature == "compat" { Duration::from_secs(240) } else { SELFTEST_TIMEOUT }
+}
+
 fn selftest_names() -> String {
     SELFTESTS.iter().map(|c| c.name).collect::<Vec<_>>().join(" ")
 }
@@ -3201,7 +3214,7 @@ fn selftest(opts: &Opts) -> Result {
         let started = Instant::now();
         let shot = case.screenshot.then_some((qmp.as_path(), ppm.as_path()));
         let input = case.hid_input.then_some(qmp.as_path());
-        let (code, raw, taken) = run_watched(qemu_command(&case_opts, &media)?, SELFTEST_TIMEOUT, shot, input)?;
+        let (code, raw, taken) = run_watched(qemu_command(&case_opts, &media)?, selftest_timeout(case), shot, input)?;
         let log = strip_ansi(&raw);
         let log_path = logs.join(format!("{}.log", case.name));
         fs::write(&log_path, &log).map_err(|e| e.to_string())?;
@@ -3237,7 +3250,7 @@ fn selftest(opts: &Opts) -> Result {
         if problems.is_empty() && !case.reboot_expect.is_empty() {
             // Same image, same kernel: what the first boot left must be found.
             let again = SelfTest { expect: case.reboot_expect, reboot_expect: &[], ..**case };
-            let (code, raw) = run_captured(qemu_command(&case_opts, &media)?, SELFTEST_TIMEOUT)?;
+            let (code, raw) = run_captured(qemu_command(&case_opts, &media)?, selftest_timeout(case))?;
             let log = strip_ansi(&raw);
             fs::write(logs.join(format!("{}-reboot.log", case.name)), &log).map_err(|e| e.to_string())?;
             problems.extend(

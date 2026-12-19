@@ -724,6 +724,35 @@ pub fn compat() {
     let enabled = linux::snapshot().expect("personality").stats.wx_enabled;
     assert!(enabled >= 6, "selftest: wx opt-ins {enabled}");
     kprintln!("selftest: wx kernel half {} leaves, 0 W+X, 0 USER after {enabled} Ring-3 opt-ins", wx.leaves);
+    // PUI-43: past the old 2 GiB per-process limit, and an OOM kill at the
+    // kernel's frame reserve that leaves the kernel (and every count) intact.
+    three_runs("bigmem", &["nt-test", "bigmem"], Rights::READ);
+    let (_, refused0) = linux::user_reserve_stats();
+    let mut first = None;
+    for run in 1..=2u32 {
+        let args = ["nt-test", "bigmem", "oom"];
+        let pid = linux::spawn("/bin/nt-test", &args, ENV, Rights::READ).expect("selftest: spawn");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test bigmem oom run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: bigmem oom residue");
+        match first {
+            None => first = Some(usage()),
+            Some(u) => assert_eq!(usage(), u, "selftest: an OOM kill leaked"),
+        }
+    }
+    kprintln!("selftest: bigmem oom: the second OOM kill left every count as the first: zero leaks");
+    let (reserve, refused) = linux::user_reserve_stats();
+    let kills = linux::snapshot().expect("personality").stats.oom_kills;
+    assert!(refused > refused0 && kills >= 2, "selftest: bigmem: {refused} refusals, {kills} OOM kills");
+    let free = cherub_mm::frames().map_or(0, |a| a.bitmap().free_frames());
+    assert!(free > reserve, "selftest: bigmem: {free} frames free, reserve {reserve}");
+    kprintln!(
+        "selftest: bigmem frame reserve {} MiB held: {} user pages refused, {kills} OOM kills, {} MiB free after",
+        (reserve * 4096) >> 20,
+        refused - refused0,
+        (free * 4096) >> 20
+    );
     kprintln!("selftest: compat OK");
 }
 

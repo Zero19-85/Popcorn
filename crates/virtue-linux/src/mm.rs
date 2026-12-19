@@ -60,11 +60,14 @@ pub const STACK_TOP: u64 = crate::elf::USER_TOP;
 pub const STACK_SIZE: u64 = 8 << 20;
 /// `mmap` allocates downwards from here.
 pub const MMAP_TOP: u64 = STACK_TOP - STACK_SIZE - (1 << 30);
-/// Private pages one address space may hold (2 GiB): anonymous memory,
-/// heap, stack, written and parked pages.
-pub const MAX_PAGES: usize = 1 << 19;
-/// Clean file-backed pages one address space may hold (2 GiB).
-pub const MAX_CLEAN: usize = 1 << 19;
+/// Private pages one address space may hold (64 GiB, PUI-43): anonymous
+/// memory, heap, stack, written and parked pages. A bound on the
+/// bookkeeping (one map entry per page, about 1% of the memory it tracks),
+/// not a promise: the kernel's frame reserve refuses user pages first when
+/// RAM runs low (`ENOMEM`; a fault that cannot be served is an OOM kill).
+pub const MAX_PAGES: usize = 1 << 24;
+/// Clean file-backed pages one address space may hold (64 GiB).
+pub const MAX_CLEAN: usize = 1 << 24;
 /// A pinned backing's chunk (one digest each; AetherionFS's extent size).
 pub const CHUNK: u64 = 64 << 10;
 /// Pages one fill reads at most (the faulting page's 64 KiB window).
@@ -2087,6 +2090,8 @@ pub(crate) mod mock {
         pub ldt: Vec<u64>,
         /// W+X pages allowed (`enable_wx`).
         pub wx: bool,
+        /// `alloc_page` answers `ENOMEM` (the kernel's frame reserve).
+        pub refuse_alloc: bool,
     }
 
     /// Shared so tests can inspect it after handing a clone to an `Mm`.
@@ -2169,6 +2174,9 @@ pub(crate) mod mock {
         }
         fn alloc_page(&self, init: &[u8]) -> Result<Self::Page, Errno> {
             let mut s = self.0.borrow_mut();
+            if s.refuse_alloc {
+                return Err(ENOMEM);
+            }
             s.live += 1;
             s.allocs += 1;
             let mut p = Box::new([0u8; 4096]);

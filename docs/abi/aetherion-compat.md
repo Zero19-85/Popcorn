@@ -246,3 +246,26 @@ Without `ENABLE`, every W+X request is `EACCES`, as before.
   `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)` (after its
   registration) returns once every other CPU went through a serialising
   return, as on Linux.
+
+## 3. Memory limits (PUI-43)
+
+* A process may hold up to **64 GiB of private memory** (anonymous memory,
+  heap, stacks, written file copies) and **64 GiB of clean file pages**
+  (read-only program and file pages). Before v4.3.0 each limit was 2 GiB.
+  These limits bound the kernel's bookkeeping; RAM is the real limit.
+* Address space is not memory: `mmap` reserves address space and pages are
+  populated when first touched, as on Linux (overcommit). An `mmap` larger
+  than the free RAM succeeds.
+* The kernel keeps a **frame reserve** that user memory never takes: 1/32 of
+  the usable RAM, at least 8 MiB and at most 256 MiB.
+* When no page can be given:
+  * a page fault waits for memory and retries, every 10 ms for up to 2 s
+    (memory a dying process releases comes back in that time). Then the
+    process is **killed with `SIGKILL`**, as Linux's OOM killer does. No
+    handler runs, and the kill is logged (`/dev/kmsg`: `out of memory`).
+  * a system call that would populate a page (`read` into fresh memory, a
+    writable file `mmap`, ...) fails with `ENOMEM`.
+* **Deviation:** the OOM kill takes the process whose fault found no memory,
+  not the largest one. There is no `oom_score_adj`.
+* `/proc/meminfo` and `sysinfo` report the machine's usable RAM
+  (`MemTotal`) as before.

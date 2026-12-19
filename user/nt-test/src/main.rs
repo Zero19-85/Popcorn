@@ -117,6 +117,7 @@ type R = Result<(), ()>;
 mod abi;
 #[cfg(feature = "big")]
 mod big;
+mod bigmem;
 mod inet;
 mod kmsg;
 mod landlock;
@@ -161,6 +162,7 @@ fn main() -> ExitCode {
         Some("wait") => wait::run(),
         Some("wow64") => wow64::run(),
         Some("wx") => wx::run(),
+        Some("bigmem") => bigmem::run(args.get(2).map(String::as_str) == Some("oom")),
         Some("wx-exec") => wx::exec_child(),
         Some("wait-child") => wait::child(&args[2..]),
         Some("signals-child") => signals::child(),
@@ -176,7 +178,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | wow64 | wx | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

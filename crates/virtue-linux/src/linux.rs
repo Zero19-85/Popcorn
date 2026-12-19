@@ -467,6 +467,10 @@ pub struct Stats {
     pub mremap_moves: u64,
     /// Processes that enabled the W^X compatibility opt-in (PUI-42).
     pub wx_enabled: u64,
+    /// Processes killed because a page fault found no memory (PUI-43).
+    pub oom_kills: u64,
+    /// Faults that found no memory and slept to retry (PUI-43).
+    pub oom_waits: u64,
     /// Futex waits queued on shared memory (keyed by the memory, not the
     /// address space: other processes mapping it wake them).
     pub shared_futex_waits: u64,
@@ -854,6 +858,9 @@ pub struct Linux<S: UserSpace> {
     /// The clock at the start of the current dispatch (readiness of timed
     /// events: DRM page-flip / vblank completions).
     pub(crate) now: u64,
+    /// Threads whose page fault found no memory, with when it first did
+    /// (PUI-43: retried for [`OOM_GRACE_NS`] while other memory is released).
+    pub(crate) oom_since: BTreeMap<Id, u64>,
     /// `AF_UNIX` sockets and their bound names.
     pub(crate) unix: crate::unix::Sockets,
     /// The Ring-3 network provider and its sockets' rings.
@@ -931,6 +938,7 @@ impl<S: UserSpace> Linux<S> {
             adapt_on: false,
             adapt_events: Vec::new(),
             now: 0,
+            oom_since: BTreeMap::new(),
             unix: Default::default(),
             inetp: Default::default(),
             locks: Default::default(),
@@ -1707,6 +1715,7 @@ impl<S: UserSpace> Linux<S> {
         }
         let mut mapped = false;
         let mut unreadable = false;
+        let mut oom = false;
         if vector == 14 {
             let access = if error_code & 0x10 != 0 {
                 Access::Exec
@@ -1718,6 +1727,7 @@ impl<S: UserSpace> Linux<S> {
             match self.mm(tid).and_then(|m| m.fault(cr2, access)) {
                 Ok(()) => {
                     self.stats.page_faults += 1;
+                    self.forget_oom(tid);
                     return Ok(Step::Resume);
                 }
                 Err(EFILL) => {
@@ -1726,9 +1736,37 @@ impl<S: UserSpace> Linux<S> {
                     }
                 }
                 Err(crate::errno::EIO) => unreadable = true,
+                Err(crate::errno::ENOMEM) => oom = true,
                 Err(_) => {}
             }
             mapped = self.mm(tid).is_ok_and(|m| m.covers(cr2));
+        }
+        if oom {
+            // No page for an allowed access (the address space's page limit,
+            // or the kernel's frame reserve). A process that just died may
+            // still be giving its memory back (teardown runs after the lock,
+            // and every frame is scrubbed): retry for a while, as Linux's
+            // allocator does while an OOM victim exits. Then Linux's OOM
+            // kill, never a signal the program could mistake for its own bug.
+            let now = host.now_ns();
+            let threads = &self.threads;
+            self.oom_since.retain(|t, _| threads.contains_key(t));
+            // (A fresh map once empty: a `BTreeMap` keeps its root node.)
+            let since = *self.oom_since.entry(tid).or_insert(now);
+            if now.saturating_sub(since) < OOM_GRACE_NS {
+                self.stats.oom_waits += 1;
+                return Ok(Step::Wait { deadline: Some(now + OOM_RETRY_NS) });
+            }
+            self.forget_oom(tid);
+            let comm = self.procs.get(&pid).map(|p| p.comm.clone()).unwrap_or_default();
+            host.log(format_args!(
+                "linux: pid {pid} ({comm}) out of memory at {cr2:#x}: killed by signal 9 ({} private pages)",
+                self.mm(tid).map_or(0, |m| m.private_pages())
+            ));
+            self.stats.kills += 1;
+            self.stats.oom_kills += 1;
+            self.exit_group(host, pid, ExitStatus::Signal(sig::KILL), Some(tid));
+            return Ok(Step::Exit);
         }
         let mut f = crate::signals::classify(vector, cr2, ctx.regs.rip, mapped, ctx.x87_status(), ctx.mxcsr());
         if unreadable {
@@ -1763,6 +1801,14 @@ impl<S: UserSpace> Linux<S> {
         self.stats.kills += 1;
         self.exit_group(host, pid, ExitStatus::Signal(signo), Some(tid));
         Ok(Step::Exit)
+    }
+
+    /// `tid`'s fault no longer waits for memory (a map that empties is
+    /// replaced: a `BTreeMap` keeps its root node, a heap block).
+    fn forget_oom(&mut self, tid: Id) {
+        if self.oom_since.remove(&tid).is_some() && self.oom_since.is_empty() {
+            self.oom_since = BTreeMap::new();
+        }
     }
 
     /// Thread `tid`'s context cannot enter Ring 3 (e.g. a handler pointed
@@ -1971,6 +2017,12 @@ pub(crate) fn comm_of(path: &str) -> String {
 pub(crate) fn from_service(e: cherub_fs::service::ServiceError) -> Errno {
     crate::errno::from_service(e)
 }
+
+/// How long a thread whose page fault finds no memory keeps retrying
+/// before it is OOM-killed (PUI-43).
+pub const OOM_GRACE_NS: u64 = 2_000_000_000;
+/// Its sleep between retries.
+pub const OOM_RETRY_NS: u64 = 10_000_000;
 
 /// A process agent with its delegated capabilities.
 pub(crate) struct NewAgent {

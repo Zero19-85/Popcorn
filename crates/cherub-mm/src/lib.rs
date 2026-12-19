@@ -77,6 +77,14 @@ pub fn heap_capacity_pages(free_frames: u64) -> u64 {
     (free_frames / 4 / 512 * 512).clamp(1024, max)
 }
 
+/// Frames user memory may never take (PUI-43): 1/32 of the usable RAM,
+/// 8 MiB .. 256 MiB, so Ring-3 pages can never starve the kernel heap,
+/// page tables or device queues. User page allocations are refused (`ENOMEM`)
+/// once fewer frames than this are free.
+pub fn user_reserve_frames(ram_bytes: u64) -> u64 {
+    (ram_bytes / 32).clamp(8 << 20, 256 << 20) / PAGE_SIZE
+}
+
 /// Bring up the kernel heap (after paging is active) and register it as the
 /// global allocator's policy. Pages are backed on demand.
 pub fn init_heap() -> Result<&'static Heap, &'static str> {
@@ -276,6 +284,13 @@ mod tests {
         assert_eq!(validate(&overlap), Err(MapError::Overlap { index: 1 }));
         let unsorted = [r(0x2000, 0x10, MemoryKind::Reserved), r(0x1000, 0x10, MemoryKind::Reserved)];
         assert_eq!(validate(&unsorted), Err(MapError::Unsorted { index: 1 }));
+    }
+
+    #[test]
+    fn user_reserve_policy() {
+        assert_eq!(user_reserve_frames(0), (8 << 20) / 4096, "8 MiB floor");
+        assert_eq!(user_reserve_frames(4 << 30), (128 << 20) / 4096, "1/32 of 4 GiB");
+        assert_eq!(user_reserve_frames(64 << 30), (256 << 20) / 4096, "256 MiB cap");
     }
 
     #[test]

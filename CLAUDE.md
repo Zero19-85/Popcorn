@@ -1107,7 +1107,9 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         `rt_sigreturn` CS killed with SIGSEGV (src/wow64.rs, safe; the blob and its
                         handlers in sys.rs), `wx` (PUI-42): the W^X opt-in, generated code run and
                         rewritten in an rwx page, fork with and without kind 15, MDWE, execve
-                        (src/wx.rs, safe; `sys::Jit`), `signals`: asynchronous signals (a forked pty session
+                        (src/wx.rs, safe; `sys::Jit`), `bigmem [oom]` (PUI-43): 2.5 GiB of private
+                        memory, and a forked child exhausting RAM OOM-killed (src/bigmem.rs, safe),
+                        `signals`: asynchronous signals (a forked pty session
                         leader's SIGWINCH + ^C handlers, kill to itself, SIGCHLD, EINTR and SA_RESTART on a
                         pipe read, rt_sigsuspend, rt_sigpending + rt_sigtimedwait, tgkill to a thread;
                         src/signals.rs, safe), `landlock`: Landlock ABI 3 + directory scopes in a forked
@@ -1350,7 +1352,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # PR_AETHERION_WX: generated code in an rwx page returns 42, rewritten
                                # 43, shared rwx refused, a child rw- without the capability / rwx with
                                # it, MDWE refusing, execve back to W^X; zero leaks; the kernel W^X
-                               # audit still 0 W+X and 0 USER leaves),
+                               # audit still 0 W+X and 0 USER leaves; `nt-test bigmem` 3 runs: 2.5 GiB of
+                               # private memory touched, verified (VmRSS) and freed, zero leaks; then
+                               # `nt-test bigmem oom` twice: a forked child exhausting RAM is OOM-killed
+                               # (SIGKILL) at the kernel's frame reserve, the parent and kernel go on,
+                               # the second kill leaving every count as the first; 240 s limit),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
@@ -1738,9 +1744,18 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     mmaps, `mprotect` adding WRITE fills its range first), so `copy_out` never needs a fill.
     A writable private file mapping reads at most 64 MiB of the file (`MAX_FILE_MAP`; needing
     more -> `ENOMEM`, probed with one byte).
-  - Accounting: filled read-only pages are *clean* (`MAX_CLEAN`, 2 GiB), the rest *private*
-    (`MAX_PAGES`, 2 GiB); `PROT_NONE` drops a clean page (filled again later), adding WRITE makes
-    it private, `fork` copies private pages only (the child fills its own clean pages).
+  - Accounting: filled read-only pages are *clean* (`MAX_CLEAN`, 64 GiB), the rest *private*
+    (`MAX_PAGES`, 64 GiB, PUI-43; was 2 GiB each); `PROT_NONE` drops a clean page (filled again
+    later), adding WRITE makes it private, `fork` copies private pages only (the child fills its
+    own clean pages). The limits bound the bookkeeping (one map entry per page in the `Mm` and in
+    the frame's regions: about 1% of the memory tracked), RAM is the real limit: **the kernel's
+    frame reserve** (`cherub_mm::user_reserve_frames`: 1/32 of usable RAM, 8..256 MiB) is never
+    given to user pages (`KSpace::alloc_page` -> `ENOMEM`, counted in `linux::user_reserve_stats`),
+    so Ring 3 cannot starve the heap, page tables or drivers. A Ring-3 page fault that finds no
+    page (the reserve, or `MAX_PAGES`) first sleeps and retries (`Step::Wait`, 10 ms, for up to
+    `OOM_GRACE_NS` = 2 s: a dying process's memory is released and scrubbed after `LINUX` drops),
+    then is Linux's **OOM kill**: SIGKILL, logged `out of memory`, no handler
+    (`Stats::oom_kills`, `oom_waits`). A kernel copy that finds none answers `ENOMEM`.
   - A pinned program's file cannot be opened for writing or `O_TRUNC` nor truncated while it
     runs (`ETXTBSY`). Unlink and rename over a mapped file first fill every page of it in every
     address space (`before_removal`: a stat job, then fills; `EMMWAIT` blocks while a fork has

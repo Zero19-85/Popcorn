@@ -957,6 +957,41 @@ fn memory_is_demand_paged_and_accounted() {
 }
 
 #[test]
+fn a_fault_with_no_memory_is_an_oom_kill() {
+    let mut w = world();
+    let pid = w.start("/bin/prog", &["prog"], rw());
+    let a = w.call(pid, nr::MMAP, &[0, 1 << 20, 3, 0x22, u64::MAX, 0]) as u64;
+    let mut ctx = w.ctx[&pid].clone();
+    assert_eq!(w.fault_on(pid, &mut ctx, 14, 0x6, a), Step::Resume);
+    // The kernel refuses user pages (its frame reserve): SIGKILL, logged, no
+    // handler, nothing leaked.
+    w.h.spaces[0].0.borrow_mut().refuse_alloc = true;
+    let buf = w.scratch(pid, 4096);
+    assert_eq!(w.call(pid, nr::READ, &[u64::MAX, buf, 1]), -EBADF, "a copy into a mapped page still works");
+    // First it waits for memory (a dying process may be releasing some)...
+    let now = w.h.now;
+    let retry = Step::Wait { deadline: Some(now + crate::linux::OOM_RETRY_NS) };
+    assert_eq!(w.fault_on(pid, &mut ctx, 14, 0x6, a + 0x5000), retry);
+    assert_eq!(w.l.stats().oom_waits, 1);
+    // ... memory came back: served, and the wait forgotten.
+    w.h.spaces[0].0.borrow_mut().refuse_alloc = false;
+    assert_eq!(w.fault_on(pid, &mut ctx, 14, 0x6, a + 0x5000), Step::Resume);
+    assert!(w.l.oom_since.is_empty());
+    // Still none after the grace period: the kill.
+    w.h.spaces[0].0.borrow_mut().refuse_alloc = true;
+    assert!(matches!(w.fault_on(pid, &mut ctx, 14, 0x6, a + 0x9000), Step::Wait { .. }));
+    w.h.now += crate::linux::OOM_GRACE_NS;
+    assert_eq!(w.fault_on(pid, &mut ctx, 14, 0x6, a + 0x9000), Step::Exit);
+    w.h.spaces[0].0.borrow_mut().refuse_alloc = false;
+    w.pump();
+    w.ctx.remove(&pid);
+    assert_eq!(w.l.reap(pid), Some(ExitStatus::Signal(9)));
+    assert!(w.h.logs.iter().any(|l| l.contains("out of memory") && l.contains("killed by signal 9")));
+    assert_eq!(w.l.stats().oom_kills, 1);
+    w.assert_no_leaks();
+}
+
+#[test]
 fn files_read_write_seek_and_list() {
     let mut w = world();
     let pid = w.start("/bin/prog", &["prog"], rw());

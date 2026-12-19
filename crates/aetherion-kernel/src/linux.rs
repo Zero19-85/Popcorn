@@ -75,6 +75,31 @@ const PID_BASE: u64 = 1 << 32;
 #[derive(Clone, Debug)]
 pub struct KSpace(AddressSpace);
 
+/// The frame reserve user pages may not take, computed once from the
+/// memory map (`cherub_mm::user_reserve_frames`).
+fn user_reserve() -> u64 {
+    static RESERVE: AtomicU64 = AtomicU64::new(0);
+    match RESERVE.load(Ordering::Relaxed) {
+        0 => {
+            let ram =
+                seraph_frame::boot::info().map_or(0, |b| cherub_mm::MemoryStats::from_map(b.memory_map()).ram_total());
+            let r = cherub_mm::user_reserve_frames(ram);
+            RESERVE.store(r, Ordering::Relaxed);
+            r
+        }
+        r => r,
+    }
+}
+
+/// User pages refused because only the reserve was left.
+static USER_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// (reserve frames, user pages refused at the reserve).
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub fn user_reserve_stats() -> (u64, u64) {
+    (user_reserve(), USER_REFUSED.load(Ordering::Relaxed))
+}
+
 fn free(frame: PhysFrame) {
     if let Some(a) = cherub_mm::frames() {
         a.free(frame);
@@ -86,8 +111,15 @@ impl UserSpace for KSpace {
     type Shared = SharedMemory;
 
     fn alloc_page(&self, init: &[u8]) -> Result<PhysFrame, Errno> {
+        // The kernel's reserve first (PUI-43): user memory never takes the
+        // last frames the heap, page tables and drivers need.
+        let a = cherub_mm::frames().ok_or(errno::ENOMEM)?;
+        if a.bitmap().free_frames() <= user_reserve() {
+            USER_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return Err(errno::ENOMEM);
+        }
         // Claimed frames are zero (`mem::claim`).
-        let f = cherub_mm::frames().and_then(|a| a.alloc(PageSize::Size4K)).ok_or(errno::ENOMEM)?;
+        let f = a.alloc(PageSize::Size4K).ok_or(errno::ENOMEM)?;
         if !init.is_empty() && !f.write_bytes(0, init) {
             free(f);
             return Err(errno::EINVAL);
