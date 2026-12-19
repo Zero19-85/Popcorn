@@ -312,6 +312,9 @@ pub struct Config {
     /// The persistent `/data` volume (`Object::Volume`, READ | WRITE |
     /// EXECUTE | GRANT; capability kind 14), if the kernel serves one.
     pub data: Option<CapId>,
+    /// The W^X compatibility opt-in (`Object::WxCompat`, EXECUTE | GRANT;
+    /// capability kind 15, PUI-42): `prctl(PR_AETHERION_WX)` needs EXECUTE.
+    pub wx: Option<CapId>,
     /// Kernel intents (`Object::Intent`, EXECUTE | GRANT) every process may
     /// call through `/dev/aetherion-bus` (`sys.status`, `agent.query`,
     /// `net.status`).
@@ -462,6 +465,8 @@ pub struct Stats {
     pub checkpoint_forks: u64,
     /// `mremap` calls that moved a mapping (its pages carried, not copied).
     pub mremap_moves: u64,
+    /// Processes that enabled the W^X compatibility opt-in (PUI-42).
+    pub wx_enabled: u64,
     /// Futex waits queued on shared memory (keyed by the memory, not the
     /// address space: other processes mapping it wake them).
     pub shared_futex_waits: u64,
@@ -713,6 +718,10 @@ pub(crate) struct Proc {
     /// The `/data` volume (READ / WRITE / EXECUTE as the root volume's;
     /// `None` while directory scopes stand in for it).
     pub data: Option<CapId>,
+    /// The W^X compatibility opt-in (kind 15, EXECUTE): kernel-started
+    /// writers hold it; a forked child only under a child scope that keeps
+    /// it (`SET_CHILD_SCOPE(15, EXECUTE)`).
+    pub wx: Option<CapId>,
     /// Intents it may call (EXECUTE): the kernel's, granted and public ones.
     pub intents: Vec<CapId>,
     /// Masks for the capabilities of the processes it forks
@@ -1155,6 +1164,8 @@ impl<S: UserSpace> Linux<S> {
                 give(cfg.klog, kind::KERNEL_LOG, if writer { Rights::READ } else { Rights::NONE }).ok().flatten();
             // The `/data` volume: the same rights as the root volume.
             let data = give(cfg.data, kind::DATA_VOLUME, vol_rights).ok().flatten();
+            // The W^X compatibility opt-in (PUI-42): writers only.
+            let wx = give(cfg.wx, kind::WX_COMPAT, if writer { Rights::EXECUTE } else { Rights::NONE }).ok().flatten();
             let mut intents = Vec::new();
             for c in cfg.kintents.iter().copied() {
                 if let Ok(Some(c)) = give(c, kind::INTENT, Rights::EXECUTE) {
@@ -1179,6 +1190,7 @@ impl<S: UserSpace> Linux<S> {
                 inet,
                 klog,
                 data,
+                wx,
                 intents,
             })
         })
@@ -1368,6 +1380,7 @@ impl<S: UserSpace> Linux<S> {
             inet,
             klog,
             data,
+            wx,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &crate::caps::Scope::default()) {
@@ -1404,8 +1417,9 @@ impl<S: UserSpace> Linux<S> {
             inet,
             klog,
             data,
+            wx,
             intents,
-            scope: crate::caps::Scope::default(),
+            scope: crate::caps::Scope::initial(),
             scopes: Vec::new(),
             layers: 0,
             narrowed: false,
@@ -1976,6 +1990,7 @@ pub(crate) struct NewAgent {
     pub inet: Option<CapId>,
     pub klog: Option<CapId>,
     pub data: Option<CapId>,
+    pub wx: Option<CapId>,
     pub intents: Vec<CapId>,
     /// The process's rights (READ / WRITE) after the limits.
     pub rights: Rights,

@@ -104,7 +104,10 @@ impl UserSpace for KSpace {
     }
 
     fn map(&self, va: u64, page: PhysFrame, prot: Prot) -> Result<(), Errno> {
-        let access = if prot.contains(Prot::EXEC) && !prot.contains(Prot::WRITE) {
+        let access = if prot.is_wx() {
+            // PUI-42: refused by the frame unless the space opted in.
+            UserAccess::ReadWriteExecute
+        } else if prot.contains(Prot::EXEC) && !prot.contains(Prot::WRITE) {
             UserAccess::ReadExecute
         } else if prot.contains(Prot::WRITE) && !prot.contains(Prot::EXEC) {
             UserAccess::ReadWrite
@@ -114,6 +117,10 @@ impl UserSpace for KSpace {
             free(page);
             return Err(errno::EACCES);
         };
+        if access == UserAccess::ReadWriteExecute && !self.0.user_wx() {
+            free(page);
+            return Err(errno::EACCES);
+        }
         self.0.map_user_frame(va, page, access).map_err(|(_, f)| {
             free(f);
             errno::ENOMEM
@@ -165,6 +172,10 @@ impl UserSpace for KSpace {
 
     fn copy_ldt(&self, src: &Self) -> Result<(), Errno> {
         self.0.copy_ldt_from(&src.0).map_err(ldt_errno)
+    }
+
+    fn enable_wx(&self) -> Result<(), Errno> {
+        self.0.enable_user_wx().map_err(|_| errno::EACCES)
     }
 }
 
@@ -807,6 +818,10 @@ pub fn init() -> bool {
         // keeps the original.
         let init_klog = r.grant_original(init, Object::KernelLog(1), Rights::ALL)?;
         let klog = Some(r.delegate(init, init_klog, to_linux, Rights::READ | Rights::GRANT)?);
+        // PUI-42: the W^X compatibility opt-in (`PR_AETHERION_WX`); `init`
+        // keeps the original, so revoking it ends every grant at once.
+        let init_wx = r.grant_original(init, Object::WxCompat(1), Rights::ALL)?;
+        let wx = Some(r.delegate(init, init_wx, to_linux, Rights::EXECUTE | Rights::GRANT)?);
         // The persistent `/data` volume (capability kind 14), when the boot
         // disk's data partition is mounted; `init` keeps the original.
         let data = match data_cap {
@@ -844,6 +859,7 @@ pub fn init() -> bool {
             inet,
             klog,
             data,
+            wx,
             kintents,
         })
     })

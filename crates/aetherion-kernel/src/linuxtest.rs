@@ -716,6 +716,14 @@ fn three_runs(what: &str, args: &[&str], rights: Rights) {
 pub fn compat() {
     assert!(linux::agent().is_some(), "selftest: no Linux personality (is an AetherionFS volume attached?)");
     three_runs("wow64", &["nt-test", "wow64"], Rights::READ);
+    // PUI-42: the W^X opt-in (a writer holds kind 15). Ring-0 W^X is
+    // untouched: the kernel half still has no W+X and no USER leaf.
+    three_runs("wx", &["nt-test", "wx"], Rights::READ | Rights::WRITE);
+    let wx = seraph_frame::paging::audit_kernel_wx().expect("selftest: kernel W^X audit");
+    assert_eq!((wx.writable_executable, wx.user), (0, 0), "selftest: kernel W^X violated");
+    let enabled = linux::snapshot().expect("personality").stats.wx_enabled;
+    assert!(enabled >= 6, "selftest: wx opt-ins {enabled}");
+    kprintln!("selftest: wx kernel half {} leaves, 0 W+X, 0 USER after {enabled} Ring-3 opt-ins", wx.leaves);
     kprintln!("selftest: compat OK");
 }
 

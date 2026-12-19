@@ -78,6 +78,7 @@ it (a *reader*); a capability is only given if the machine has the object
 | 12   | `INET_PROVIDER` | EXECUTE              | —            | registering as the `/dev/aetherion-inet` network provider |
 | 13   | `KERNEL_LOG`    | READ                 | —            | `/dev/kmsg` and `syslog(2)` (the kernel's record log, read-only) |
 | 14   | `DATA_VOLUME`   | READ, WRITE, EXECUTE | READ         | files under `/data` (the boot stick's persistent volume, when it has one); EXECUTE: directory snapshots there and unlocking an encrypted one (`/dev/aetherion-data`, `aetherion-data.md`). A forked child's never carries EXECUTE |
+| 15   | `WX_COMPAT`     | EXECUTE              | —            | `prctl(PR_AETHERION_WX, ENABLE)`: private W+X mappings (`aetherion-compat.md` section 2). Not in a process's default child scope: a forked child holds it only after `SET_CHILD_SCOPE(15, EXECUTE)`; `SET_CHILD_SCOPE(0, ..)` leaves kind 15 unchanged |
 | 16   | `INTENT`        | EXECUTE              | EXECUTE      | calling one intent (one capability per intent) |
 
 A process starts with one `INTENT` capability per kernel intent

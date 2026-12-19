@@ -96,7 +96,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   area, rw- NX, exposed only as `&[AtomicU64]`) unmaps with a shootdown *before* releasing its
   frames. User pages go only through `AddressSpace::map_user_frame` (an owned `PhysFrame`) /
   `map_user_shared` (a `SharedMemory` handle the space keeps alive), into the user half
-  `[USER_MIN, user_top())`, r--/rw-/r-x (`UserAccess`, no RWX); user tables carry the USER
+  `[USER_MIN, user_top())`, r--/rw-/r-x (`UserAccess`; `ReadWriteExecute` only in a space that
+  called `AddressSpace::enable_user_wx`, next bullet but one); user tables carry the USER
   bit and `map_leaf` refuses a user/supervisor mix. The top user page `[user_top(), user_limit())`
   is reserved as on Linux (`TASK_SIZE_MAX` = 2^47 - 4096 with 4-level paging): mapping it is
   `MapError::Reserved`, `read_user`/`write_user` refuse it, so no instruction can end at the
@@ -113,6 +114,14 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   top-level entry later, and never free a table that hangs directly off a root (empty
   lower tables *are* freed on unmap).
 - W^X holds by construction: `PageFlags` has no RWX constructor. Keep it that way.
+- **The one user W^X hatch (PUI-42).** `AddressSpace::enable_user_wx` (one way, refused for the
+  kernel space) lets `map_user_frame` take `UserAccess::ReadWriteExecute` for a private owned 4 KiB
+  frame; the leaf comes from `pte::encode_user_rwx_leaf` (`pub(crate)`: PRESENT|WRITABLE|USER, no
+  NX, never 2M/1G), never from `PageFlags`, so no kernel mapping can be RWX and SMEP keeps Ring 0
+  off every such page. Shared memory (`map_user_shared`) is never executable. `audit_kernel_wx`
+  must stay 0 W+X and 0 USER in the kernel half. The personality decides who may call it (next:
+  capability kind 15). Never add a second RWX encoding, a kernel RWX path or a way to clear the
+  flag on a live space.
 - **Heap: frame validates, mm decides.** `frame::heap::Arena` keeps 2 bits per 16-byte
   granule (allocated, end-of-block); unmapped pages are all-ones so nothing can be claimed
   there. The mm policy only names ranges and calls `Arena::claim`, receiving an
@@ -528,7 +537,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (`usb::logs()`) it gets READ|WRITE|GRANT on `Object::Logs(1)` (`/dev/aetherion-logs`, the record
   files from `usb::log_files`; `init` keeps the original). It always gets EXECUTE|GRANT on
   `Object::InetProvider(1)` (`/dev/aetherion-inet`) and READ|GRANT on `Object::KernelLog(1)`
-  (`/dev/kmsg`, `syslog`; `init` keeps both originals). When `/data` is mounted it gets
+  (`/dev/kmsg`, `syslog`; `init` keeps both originals), and EXECUTE|GRANT on `Object::WxCompat(1)`
+  (capability kind 15, `prctl(PR_AETHERION_WX)`, PUI-42; `init` keeps the original). When `/data` is mounted it gets
   READ|WRITE|EXECUTE|GRANT on `Object::Volume(2)` (`Config::data`; `init` keeps the original). The mesh starts later, so `linux::attach_net` (right
   after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` and
   READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/aetherion-net`, `Linux::set_net`) and
@@ -772,7 +782,8 @@ crates/ophanim-agent    safe processes/threads/agents: budgets, hash-chained aud
                         Object::BlockLane, Object::KvPool (READ status/read, WRITE alloc/write/free,
                         EXECUTE evict/restore), Object::Accel (READ results, EXECUTE submit),
                         Object::ExtRuntime/ExtHost/Extension, Object::Snap/Checkpoint,
-                        Object::Hypervisor/Vm/PciDevice and Object::Net/NetPolicy/Stream;
+                        Object::Hypervisor/Vm/PciDevice, Object::Net/NetPolicy/Stream and
+                        Object::WxCompat (the Ring-3 W^X opt-in, PUI-42);
                         budgets: CPU slices, tokens, RAM, spawns, VramBytes, AccelMicros (Budget::new
                         leaves the last two at 0; Budget::with sets them); ntsync.rs: NT semaphores/
                         mutexes (owner, abandonment)/events with atomic wait-any/wait-all queues;
@@ -1094,7 +1105,9 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         preemptions, `ud2` / compat `SYSCALL` / `SYSENTER` as signals with `REG_CSGSFS`
                         0x23 and back through `rt_sigreturn`, a forked child running it again, forged
                         `rt_sigreturn` CS killed with SIGSEGV (src/wow64.rs, safe; the blob and its
-                        handlers in sys.rs), `signals`: asynchronous signals (a forked pty session
+                        handlers in sys.rs), `wx` (PUI-42): the W^X opt-in, generated code run and
+                        rewritten in an rwx page, fork with and without kind 15, MDWE, execve
+                        (src/wx.rs, safe; `sys::Jit`), `signals`: asynchronous signals (a forked pty session
                         leader's SIGWINCH + ^C handlers, kill to itself, SIGCHLD, EINTR and SA_RESTART on a
                         pipe read, rt_sigsuspend, rt_sigpending + rt_sigtimedwait, tgkill to a thread;
                         src/signals.rs, safe), `landlock`: Landlock ABI 3 + directory scopes in a forked
@@ -1332,7 +1345,12 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # (FS 0x63) + an LDT GS, 10^9 iterations through preemptions, ud2 /
                                # compat SYSCALL / SYSENTER as signals with REG_CSGSFS 0x23 and back via
                                # rt_sigreturn, a forked child (inherited LDT), forged CS killed; zero
-                               # leaks, the third run leaving every count as the second),
+                               # leaks, the third run leaving every count as the second; `nt-test wx`
+                               # 3 runs: W+X refused by default and to a child without kind 15, then
+                               # PR_AETHERION_WX: generated code in an rwx page returns 42, rewritten
+                               # 43, shared rwx refused, a child rw- without the capability / rwx with
+                               # it, MDWE refusing, execve back to W^X; zero leaks; the kernel W^X
+                               # audit still 0 W+X and 0 USER leaves),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
@@ -1593,9 +1611,22 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   signal is masked there). During a soft-start trial the handler runs first; only a fault that
   would kill is contained. There is no job control: stop signals kill (by default; SIGTSTP/TTIN/
   TTOU can be handled or ignored, SIGSTOP cannot), no `^Z`.
-  `execve` clears the SUD configuration and resets handled signals. W^X is absolute: no W+X
-  segment, mmap or mprotect, ever (DRM dumb buffers, memfds and shared file mappings are
-  `MAP_SHARED` rw-/r--, never executable; device mappings cannot be mprotect'ed or mremap'ed).
+  `execve` clears the SUD configuration and resets handled signals. W^X is absolute except for
+  the opt-in below: no W+X segment (ELF loading is always strict), and no W+X mmap or mprotect
+  (DRM dumb buffers, memfds and shared file mappings are `MAP_SHARED` rw-/r--, never executable;
+  device mappings cannot be mprotect'ed or mremap'ed). **W^X opt-in (PUI-42, `linux-abi/wx.rs`,
+  ABI in `docs/abi/aetherion-compat.md` section 2):** `prctl(PR_AETHERION_WX = 0x5043_0002,
+  ENABLE 1 | GET 2, 0, 0, 0)`; ENABLE needs EXECUTE on the process's `Object::WxCompat`
+  (capability kind 15, `caps::kind::WX_COMPAT`; `init` holds the original, the personality
+  EXECUTE|GRANT, kernel-started writers EXECUTE; **not** in a process's default child scope
+  (`Scope::initial`), so a child gets it only after `SET_CHILD_SCOPE(15, EXECUTE)`, and
+  `SET_CHILD_SCOPE(0, ..)` leaves kind 15 alone), and is refused under MDWE `REFUSE_EXEC_GAIN`
+  (`EPERM` both). Then `mmap`/`mprotect` accept W+X for **private** memory only (anonymous or a
+  private file copy); shared, device and Win32-native (`NtAllocateVirtualMemory`) memory stay
+  refused. The flag lives in the `Mm` (all threads, vfork), is kept by `fork` only when the child
+  receives the capability (else its W+X areas and pages are rw-), dies with `execve`; MDWE refuses
+  W+X mmap/mprotect even then. An opted-in process is not checkpointable (`EOPNOTSUPP`). Counted in
+  `Stats::wx_enabled`, logged per process.
   Each syscall dispatch sets `Linux::now` (deadlines, the vblank clock) and ends with `shm_sweep`.
   `rename`/`renameat`/`renameat2` (NOREPLACE, EXCHANGE) are one AetherionFS job (WRITE on the
   volume; across `/proc`, `/sys`, `/dev` -> `EXDEV`; a directory into itself -> `EINVAL`); open
@@ -1733,7 +1764,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   - `PR_SET_MDWE` / `PR_GET_MDWE` (Linux 6.6): `REFUSE_EXEC_GAIN` makes `mprotect` adding
     `PROT_EXEC` to a mapping without it `EACCES` (new `PROT_EXEC` mappings stay allowed);
     `NO_INHERIT` (only with `REFUSE_EXEC_GAIN`) clears the flags at fork and execve; set flags never
-    change (`EPERM`). On top of W^X, which stays absolute.
+    change (`EPERM`). On top of W^X; with the PUI-42 opt-in, MDWE also refuses every W+X `mmap` /
+    `mprotect` (Linux's `map_deny_write_exec`) and the opt-in itself.
   - `membarrier`: `QUERY` (no RSEQ commands), per-process registrations (`Proc::membarrier`, kept
     by fork, cleared by execve), `GET_REGISTRATIONS`; a private expedited barrier without its
     registration -> `EPERM`. A barrier is a `HostJob::Membarrier` (`smp::barrier_all`, `LINUX`

@@ -91,8 +91,11 @@ pub mod kind {
     /// The persistent `/data` volume (a second AetherionFS volume on the
     /// boot disk's data partition).
     pub const DATA_VOLUME: u32 = 14;
+    /// The W^X compatibility opt-in (`prctl(PR_AETHERION_WX)`, EXECUTE;
+    /// PUI-42). Not in a process's default child scope.
+    pub const WX_COMPAT: u32 = 15;
     /// The last capability kind (kinds are `VOLUME..=LAST`).
-    pub const LAST: u32 = DATA_VOLUME;
+    pub const LAST: u32 = WX_COMPAT;
     /// An intent (EXECUTE invokes it).
     pub const INTENT: u32 = 16;
 }
@@ -102,7 +105,7 @@ pub const ENTRY: usize = 16;
 /// The rights the ABI names.
 const MASK: u8 = 0b111;
 
-/// Per-kind rights masks (index = kind; 0 and 15 unused).
+/// Per-kind rights masks (index = kind; 0 unused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scope(pub [Rights; 17]);
 
@@ -113,6 +116,16 @@ impl Default for Scope {
 }
 
 impl Scope {
+    /// A process's own child scope when it starts: everything but the W^X
+    /// compatibility opt-in (kind 15), which a parent passes on only on
+    /// purpose (`SET_CHILD_SCOPE(15, EXECUTE)`). [`Scope::default`] (all
+    /// rights) is the limit for a process the kernel starts.
+    pub fn initial() -> Self {
+        let mut s = Self::default();
+        s.0[kind::WX_COMPAT as usize] = Rights::NONE;
+        s
+    }
+
     /// The mask for `kind`.
     pub fn get(&self, kind: u32) -> Rights {
         self.0.get(kind as usize).copied().unwrap_or(Rights::NONE)
@@ -131,7 +144,7 @@ fn abi_rights(bits: u64) -> Result<Rights, Errno> {
 }
 
 impl Proc {
-    /// The capability of `kind` (1..=14).
+    /// The capability of `kind` (1..=15).
     pub(crate) fn cap_of(&self, kind: u32) -> Option<CapId> {
         match kind {
             kind::VOLUME => self.vol,
@@ -148,6 +161,7 @@ impl Proc {
             kind::INET_PROVIDER => self.inet,
             kind::KERNEL_LOG => self.klog,
             kind::DATA_VOLUME => self.data,
+            kind::WX_COMPAT => self.wx,
             _ => None,
         }
     }
@@ -168,6 +182,7 @@ impl Proc {
             kind::INET_PROVIDER => &mut self.inet,
             kind::KERNEL_LOG => &mut self.klog,
             kind::DATA_VOLUME => &mut self.data,
+            kind::WX_COMPAT => &mut self.wx,
             _ => return None,
         })
     }
@@ -209,7 +224,11 @@ impl<S: UserSpace> Linux<S> {
                 let mask = abi_rights(a[3])?;
                 let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
                 if k == 0 {
+                    // Every kind but the W^X opt-in, which is only ever
+                    // passed on by name.
+                    let wx = p.scope.get(kind::WX_COMPAT);
                     p.scope = Scope([mask; 17]);
+                    p.scope.0[kind::WX_COMPAT as usize] = wx;
                 } else if valid(k) || k == kind::INTENT {
                     p.scope.0[k as usize] = mask;
                 } else {
@@ -326,6 +345,7 @@ impl<S: UserSpace> Linux<S> {
             kind::INET_PROVIDER => cfg.inet,
             kind::KERNEL_LOG => cfg.klog,
             kind::DATA_VOLUME => cfg.data,
+            kind::WX_COMPAT => cfg.wx,
             _ => cfg.app,
         };
         let p = self.procs.get(&pid).ok_or(ESRCH)?;

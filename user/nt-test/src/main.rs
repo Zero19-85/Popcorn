@@ -127,6 +127,7 @@ mod shfutex;
 mod signals;
 mod wait;
 mod wow64;
+mod wx;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -159,6 +160,8 @@ fn main() -> ExitCode {
         Some("shfutex") => shfutex::run(),
         Some("wait") => wait::run(),
         Some("wow64") => wow64::run(),
+        Some("wx") => wx::run(),
+        Some("wx-exec") => wx::exec_child(),
         Some("wait-child") => wait::child(&args[2..]),
         Some("signals-child") => signals::child(),
         Some("links-child") => links::child(args.get(2).map_or("-", String::as_str)),
@@ -173,7 +176,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | wow64 | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | wow64 | wx | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

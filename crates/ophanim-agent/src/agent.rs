@@ -176,6 +176,10 @@ pub enum Object {
     /// The kernel's record log (`/dev/kmsg`, `syslog`: READ = read the
     /// boot's records). Never writable: Ring 3 cannot add kernel records.
     KernelLog(u64),
+    /// The Ring-3 W^X compatibility opt-in (PUI-42; EXECUTE = a process may
+    /// `prctl(PR_AETHERION_WX, ENABLE)` and then map private W+X pages).
+    /// Ring-0 W^X is never affected.
+    WxCompat(u64),
 }
 
 /// Lifecycle of a live agent.

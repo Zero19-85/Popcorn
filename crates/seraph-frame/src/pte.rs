@@ -123,6 +123,16 @@ pub const fn encode_leaf(pa: u64, size: PageSize, flags: PageFlags) -> u64 {
     e
 }
 
+/// Encode a 4 KiB **user** leaf that is writable *and* executable: the
+/// opt-in W^X compatibility hatch of PUI-42 (`UserAccess::ReadWriteExecute`
+/// in an [`AddressSpace`](crate::paging::AddressSpace) that enabled it).
+/// Deliberately not a [`PageFlags`]: no kernel mapping can be built RWX, and
+/// this entry always carries the USER bit, so SMEP keeps Ring 0 from ever
+/// executing it.
+pub(crate) const fn encode_user_rwx_leaf(pa: u64) -> u64 {
+    (pa & bits::ADDR) | bits::PRESENT | bits::ACCESSED | bits::WRITABLE | bits::DIRTY | bits::USER
+}
+
 /// Encode a non-leaf entry pointing at the table at `pa`. Permissions are
 /// left maximal here and restricted by the leaves (x86 ANDs W, ORs NX down the walk).
 pub const fn encode_table(pa: u64) -> u64 {
@@ -168,6 +178,16 @@ pub const fn decode_leaf(e: u64, size: PageSize) -> Leaf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_user_rwx_leaf_is_user_only() {
+        let e = encode_user_rwx_leaf(0x1234_5000 | 0xfff);
+        assert_eq!(e & bits::ADDR, 0x1234_5000);
+        assert_ne!(e & bits::USER, 0, "always USER: SMEP keeps Ring 0 off it");
+        assert_ne!(e & bits::WRITABLE, 0);
+        assert_eq!(e & bits::NO_EXECUTE, 0);
+        assert_eq!(e & bits::HUGE, 0, "4 KiB only");
+    }
 
     #[test]
     fn no_flags_constant_is_writable_and_executable() {

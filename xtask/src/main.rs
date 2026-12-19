@@ -1354,6 +1354,11 @@ const COMPAT_EXPECT: &[&str] = &[
     "forged rt_sigreturn CS 0x08 and 0x23 above 4 GiB killed by SIGSEGV",
     "selftest: wow64 run 3: nt-test wow64 exit 0",
     "selftest: wow64 third run left every count as the second: zero leaks",
+    "nt-test: wx: W+X refused by default (mmap, mprotect, a child EPERM), PR_AETHERION_WX enabled",
+    "returned 42, rewritten in place 43; shared rwx refused; a child without kind 15 sees rw-, with it rwx (44) and MDWE refusing; execve starts W^X",
+    "selftest: wx run 3: nt-test wx exit 0",
+    "selftest: wx third run left every count as the second: zero leaks",
+    "0 W+X, 0 USER after",
     "selftest: compat OK",
     BOOT_COMPLETE,
 ];

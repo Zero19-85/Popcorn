@@ -157,3 +157,92 @@ or LDT. A process with any of them is refused with `EOPNOTSUPP`. That means
 a thread that is in or was last in 32-bit code, holds a TLS slot, has
 non-null data selectors or made an `int $0x80` call, or a process whose LDT
 is not empty. It is refused rather than restored wrong.
+
+## 2. The W^X compatibility opt-in (PUI-42)
+
+Aetherion's user memory is W^X: no page is ever writable and executable at
+once. Wine's pure WoW64 (its 32-bit code generators and thunks) needs a few
+writable code pages. A process may opt out, on purpose, if it holds the
+capability for it. Ring-0 W^X is not affected in any way.
+
+### 2.1 The capability: kind 15
+
+* Kind **15** (`WX_COMPAT`) in `prctl(PR_AETHERION_CAPS)` (see
+  `aetherion-bus.md`: `LIST`, `RESTRICT`, child scopes). The right that
+  counts is **EXECUTE** (4).
+* A process the kernel starts with write access to the volume holds
+  EXECUTE. A reader holds nothing.
+* A forked child receives it only if its parent's child scope keeps it.
+  * A process's child scope starts **without** kind 15
+    (`GET_CHILD_SCOPE(15)` answers 0). A launcher passes it on by name:
+    `prctl(PR_AETHERION_CAPS, SET_CHILD_SCOPE, 15, 4)`.
+  * `SET_CHILD_SCOPE(0, mask)` ("every kind") leaves kind 15 unchanged.
+  * A child's own child scope is inherited, so a whole Wine process tree
+    keeps it once its launcher set it.
+* `RESTRICT(15, 0)` drops it for good. Revoking it above the personality
+  (the kernel's `init` holds the original) ends every grant at once.
+
+### 2.2 `prctl(PR_AETHERION_WX)`
+
+`prctl(0x5043_0002, op, 0, 0, 0)`. Non-zero `arg3..arg5`: `EINVAL`.
+
+| `op` | Name | Result |
+|---|---|---|
+| 1 | `ENABLE` | 0. Already enabled: 0. |
+| 2 | `GET` | 1 when enabled, else 0. |
+| other | | `EINVAL` |
+
+`ENABLE` fails with `EPERM` (logged) when:
+
+* the process holds no live kind-15 capability with EXECUTE, or
+* `PR_SET_MDWE` with `PR_MDWE_REFUSE_EXEC_GAIN` is set: a process that asked
+  for strictness keeps it.
+
+### 2.3 What it allows
+
+After `ENABLE`, `mmap` and `mprotect` accept `PROT_READ | PROT_WRITE |
+PROT_EXEC` (and `PROT_WRITE | PROT_EXEC`) for **private** memory:
+
+* `MAP_PRIVATE | MAP_ANONYMOUS` mappings;
+* `MAP_PRIVATE` mappings of a regular file (a private copy).
+
+Still `EACCES`, opted in or not:
+
+* `MAP_SHARED` anything (anonymous, files, memfds): shared memory is never
+  executable;
+* device mappings (`/dev/dri`, lanes, `/dev/aetherion-net`,
+  `/dev/aetherion-inet`) and memfds (even mapped private);
+* any W+X `mmap` or `mprotect` once MDWE `REFUSE_EXEC_GAIN` is set (Linux's
+  rule);
+* W+X ELF segments: `execve` stays strict;
+* the native Win32 fast paths (`NtAllocateVirtualMemory` /
+  `NtProtectVirtualMemory` with an RWX protection:
+  `STATUS_DYNAMIC_CODE_BLOCKED`).
+
+Without `ENABLE`, every W+X request is `EACCES`, as before.
+
+### 2.4 Lifetime
+
+* The opt-in belongs to the process's memory: every thread sees it
+  (`CLONE_VM` and `vfork` children share it).
+* `fork`: the child keeps it only if it receives the kind-15 capability
+  (2.1). Otherwise its copies of W+X mappings are `rw-` (contents kept) and
+  it starts W^X.
+* `execve` (a new memory) ends it: `GET` answers 0, and the program may
+  `ENABLE` again if it holds the capability.
+* It is never turned off otherwise.
+* **Deviation:** an opted-in process cannot be checkpointed (`EOPNOTSUPP`).
+
+### 2.5 What does not change
+
+* The kernel half has no writable-and-executable and no user-accessible
+  page. The boot measurement's W^X statement (PCR 10) covers the kernel half
+  and stays true.
+* W+X user pages carry the user bit, so SMEP keeps the kernel from ever
+  executing them. SMAP keeps the kernel from reading them except through its
+  checked copies.
+* Instruction fetches are coherent with the same thread's stores (x86).
+  Code written for other threads needs cross-modifying synchronisation:
+  `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)` (after its
+  registration) returns once every other CPU went through a serialising
+  return, as on Linux.

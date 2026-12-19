@@ -502,6 +502,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
     let pol_cap = reg.grant_original(me, Object::NetPolicy(1), Rights::READ | Rights::WRITE | Rights::GRANT).unwrap();
     let inet_cap = reg.grant_original(me, Object::InetProvider(1), Rights::EXECUTE | Rights::GRANT).unwrap();
     let klog_cap = reg.grant_original(me, Object::KernelLog(1), Rights::READ | Rights::GRANT).unwrap();
+    let wx_cap = reg.grant_original(me, Object::WxCompat(1), Rights::EXECUTE | Rights::GRANT).unwrap();
     // The bus: the kernel's namespaces are init's there; here the
     // personality owns them (it only needs the delegated copies).
     let mut bus = dominion_bus::Bus::new();
@@ -527,6 +528,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         inet: Some(inet_cap),
         klog: Some(klog_cap),
         data: None,
+        wx: Some(wx_cap),
         app: Some(app_ns),
         kintents: [Some(status_cap), None, None, None],
     });
@@ -3889,3 +3891,6 @@ mod hardlinks;
 
 #[path = "tests_i386.rs"]
 mod i386;
+
+#[path = "tests_wx.rs"]
+mod wx;

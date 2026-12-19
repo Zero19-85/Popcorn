@@ -480,8 +480,9 @@ pub(crate) enum Key {
     Fs(FsJob),
     Attest(crate::attest::AttestJob),
     Load(LoadJob),
-    /// Copy address space `mm` (checked out while it runs).
-    Fork(u64),
+    /// Copy address space `mm` (checked out while it runs); `wx`: the
+    /// child keeps the W^X opt-in (PUI-42).
+    Fork(u64, bool),
     Gpu(GpuJob),
     /// Serve up to `max` entries of lane `lane` (`write`: the caller may write).
     Lane {
@@ -567,6 +568,7 @@ enum Work<S: UserSpace> {
     Fork {
         mm: u64,
         parent: Box<Mm<S>>,
+        wx: bool,
     },
     Gpu(GpuJob),
     Lane {
@@ -670,8 +672,8 @@ impl<S: UserSpace> Job<S> {
             Work::Fs(j) => Done::Fs(run_fs(host, j)),
             Work::Attest(j) => Done::Attest(crate::attest::run(host, j)),
             Work::Load(j, tally) => Done::Load(load(host, &j, &tally).map(Box::new)),
-            Work::Fork { mm, parent } => {
-                let child = host.new_space().and_then(|space| parent.fork(space)).map(Box::new);
+            Work::Fork { mm, parent, wx } => {
+                let child = host.new_space().and_then(|space| parent.fork(space, wx)).map(Box::new);
                 Done::Fork { mm, parent, child }
             }
             Work::Gpu(j) => Done::Gpu(run_gpu(host, j)),
@@ -1756,8 +1758,8 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// A copy of address space `mm` for the current caller.
-    pub(crate) fn fork_job(&mut self, mm: u64) -> Result<Mm<S>, Errno> {
-        match self.job(Key::Fork(mm))? {
+    pub(crate) fn fork_job(&mut self, mm: u64, wx: bool) -> Result<Mm<S>, Errno> {
+        match self.job(Key::Fork(mm, wx))? {
             Served::Fork(r) => r.map(|m| *m),
             _ => Err(EIO),
         }
@@ -1841,10 +1843,10 @@ impl<S: UserSpace> Linux<S> {
             }
             Key::Shim { pid, shim, args } => Work::Shim { pid: *pid, shim: *shim, args: args.clone() },
             Key::Host(j) => Work::Host(j.clone()),
-            Key::Fork(mm) => {
+            Key::Fork(mm, wx) => {
                 let slot = self.mms.get_mut(mm).ok_or(*mm)?;
                 match slot.mm.take() {
-                    Some(parent) => Work::Fork { mm: *mm, parent: Box::new(parent) },
+                    Some(parent) => Work::Fork { mm: *mm, parent: Box::new(parent), wx: *wx },
                     None => {
                         slot.waiters.insert(who);
                         return Err(*mm);

@@ -2075,3 +2075,92 @@ pub fn forged_sigreturn(mode: u8) -> Result<(), Errno> {
     unsafe { nt_fault_ud2() };
     Ok(())
 }
+
+// ---- `nt-test wx`: the W^X compatibility opt-in (PUI-42) -------------------------
+
+/// `prctl(PR_AETHERION_WX, op, 0, 0, 0)`: ENABLE 1, GET 2.
+pub fn wx_prctl(op: u64) -> Result<u64, Errno> {
+    ret(raw(nr::PRCTL, [0x5043_0002, op, 0, 0, 0, 0]))
+}
+
+/// `mmap(NULL, 4096, prot, flags | MAP_ANONYMOUS, -1, 0)` and unmap it at
+/// once: whether such a mapping is allowed.
+pub fn anon_probe(prot: u64, flags: u64) -> Result<(), Errno> {
+    let a = ret(raw(nr::MMAP, [0, 4096, prot, flags | 0x20, u64::MAX, 0]))?;
+    let _ = raw(nr::MUNMAP, [a, 4096, 0, 0, 0, 0]);
+    Ok(())
+}
+
+/// One private anonymous page of generated code: `mov eax, imm32; ret` at
+/// offset 0, written only by [`Jit::set_return`] and run only by
+/// [`Jit::call`]. No Rust reference ever points into it. Unmapped on drop.
+pub struct Jit {
+    addr: u64,
+    prot: u64,
+    armed: bool,
+}
+
+impl Jit {
+    /// The page, mapped `prot` (`PROT_READ|WRITE|EXEC` needs the opt-in).
+    pub fn new(prot: u64) -> Result<Self, Errno> {
+        let addr = ret(raw(nr::MMAP, [0, 4096, prot, 0x22, u64::MAX, 0]))?;
+        Ok(Self { addr, prot, armed: false })
+    }
+
+    pub fn addr(&self) -> u64 {
+        self.addr
+    }
+
+    /// `mprotect` it.
+    pub fn protect(&mut self, prot: u64) -> Result<(), Errno> {
+        ret(raw(nr::MPROTECT, [self.addr, 4096, prot, 0, 0, 0]))?;
+        self.prot = prot;
+        Ok(())
+    }
+
+    /// Write `mov eax, v; ret` (needs PROT_WRITE): code that touches no
+    /// memory and returns `v`.
+    pub fn set_return(&mut self, v: u32) -> Result<(), Errno> {
+        if self.prot & 2 == 0 {
+            return Err(EINVAL);
+        }
+        let mut code = [0xb8, 0, 0, 0, 0, 0xc3];
+        code[1..5].copy_from_slice(&v.to_le_bytes());
+        for (i, b) in code.iter().enumerate() {
+            // SAFETY: the page is ours, mapped writable (checked above), and
+            // no Rust reference points into it; a volatile byte store.
+            unsafe { std::ptr::write_volatile((self.addr + i as u64) as *mut u8, *b) };
+        }
+        self.armed = true;
+        Ok(())
+    }
+
+    /// Run the generated code: `Some(eax)`, or `None` when nothing was
+    /// written or the page is not executable (as far as this process set it;
+    /// a page the kernel made rw- faults with SIGSEGV, killing the process).
+    pub fn call(&self) -> Option<u32> {
+        if !self.armed || self.prot & 4 == 0 {
+            return None;
+        }
+        let r: u32;
+        // SAFETY: offset 0 holds exactly `mov eax, imm32; ret`
+        // (`set_return`): it reads and writes no memory, clobbers only eax,
+        // and returns to the call site. x86 keeps instruction fetches
+        // coherent with this thread's earlier stores.
+        unsafe {
+            asm!("call {f}", f = in(reg) self.addr, lateout("eax") r, clobber_abi("C"));
+        }
+        Some(r)
+    }
+}
+
+impl Drop for Jit {
+    fn drop(&mut self) {
+        let _ = raw(nr::MUNMAP, [self.addr, 4096, 0, 0, 0, 0]);
+    }
+}
+
+/// `prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN)`.
+pub fn mdwe_refuse_exec_gain() -> Result<u64, Errno> {
+    ret(raw(nr::PRCTL, [65, 1, 0, 0, 0, 0]))
+}

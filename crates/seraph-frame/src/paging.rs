@@ -25,7 +25,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::fmt;
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::addr::{PageSize, PagingMode, best_page_size, table_index};
 use crate::cpu;
@@ -285,6 +285,24 @@ impl Tables {
         src: &dyn FrameSource,
         stats: &mut MapStats,
     ) -> Result<(), MapError> {
+        self.map_leaf_as(va, pa, size, flags, user, None, src, stats)
+    }
+
+    /// [`map_leaf`](Self::map_leaf); `rwx` = `Some(true)` maps a user RWX
+    /// leaf instead of `flags` (only [`AddressSpace::map_user_frame`] asks,
+    /// for a space that enabled it).
+    #[allow(clippy::too_many_arguments)]
+    fn map_leaf_as(
+        &self,
+        va: u64,
+        pa: u64,
+        size: PageSize,
+        flags: PageFlags,
+        user: bool,
+        rwx: Option<bool>,
+        src: &dyn FrameSource,
+        stats: &mut MapStats,
+    ) -> Result<(), MapError> {
         let user_bit = if user { bits::USER } else { 0 };
         if !self.mode.is_canonical(va) {
             return Err(MapError::NotCanonical);
@@ -317,7 +335,13 @@ impl Tables {
         if self.read(table, index) & bits::PRESENT != 0 {
             return Err(MapError::AlreadyMapped);
         }
-        self.write(table, index, pte::encode_leaf(pa, size, flags) | user_bit);
+        let leaf = match rwx {
+            // A user RWX leaf (PUI-42): 4 KiB, USER, never through `PageFlags`.
+            Some(true) if user && matches!(size, PageSize::Size4K) => pte::encode_user_rwx_leaf(pa),
+            Some(true) => return Err(MapError::Unsupported("W+X is user-only, 4 KiB")),
+            _ => pte::encode_leaf(pa, size, flags) | user_bit,
+        };
+        self.write(table, index, leaf);
         stats.add(size);
         Ok(())
     }
@@ -1126,15 +1150,26 @@ pub enum UserAccess {
     ReadWrite,
     /// r-x
     ReadExecute,
+    /// rwx: only in a space that called
+    /// [`AddressSpace::enable_user_wx`] (PUI-42, the WoW64 compatibility
+    /// hatch); refused everywhere else. Never shared, never in the kernel.
+    ReadWriteExecute,
 }
 
 impl UserAccess {
+    /// The leaf permissions; `ReadWriteExecute` has none (it is encoded
+    /// apart, `pte::encode_user_rwx_leaf`).
     fn flags(self) -> PageFlags {
         match self {
             Self::ReadOnly => PageFlags::READ_ONLY,
-            Self::ReadWrite => PageFlags::READ_WRITE,
+            Self::ReadWrite | Self::ReadWriteExecute => PageFlags::READ_WRITE,
             Self::ReadExecute => PageFlags::READ_EXECUTE,
         }
+    }
+
+    /// Writable by user code (and by [`AddressSpace::write_user`]).
+    pub const fn writable(self) -> bool {
+        matches!(self, Self::ReadWrite | Self::ReadWriteExecute)
     }
 }
 
@@ -1173,6 +1208,8 @@ struct ProcessRoot {
     regions: SpinLock<BTreeMap<u64, UserRegion>>,
     /// The process LDT (`modify_ldt`); a leaf lock.
     ldt: SpinLock<Ldt>,
+    /// W+X user pages allowed (PUI-42; set once, never cleared).
+    user_wx: AtomicBool,
 }
 
 /// A process LDT: validated descriptors ([`crate::seg::Descriptor`]) and a
@@ -1301,6 +1338,7 @@ impl AddressSpace {
             root,
             regions: SpinLock::new(BTreeMap::new()),
             ldt: SpinLock::new(Ldt::default()),
+            user_wx: AtomicBool::new(false),
         }))))
     }
 
@@ -1440,8 +1478,12 @@ impl AddressSpace {
         let (Some(t), Some(src)) = (process_tables(&vm, p.root), vm.src) else {
             return Err((MapError::NotActive, frame));
         };
-        if let Err(e) =
-            t.map_leaf(va, frame.start(), PageSize::Size4K, access.flags(), true, src, &mut MapStats::default())
+        let rwx = access == UserAccess::ReadWriteExecute;
+        if rwx && !p.user_wx.load(Ordering::Acquire) {
+            return Err((MapError::Unsupported("W+X user page without the W^X compatibility opt-in"), frame));
+        }
+        let stats = &mut MapStats::default();
+        if let Err(e) = t.map_leaf_as(va, frame.start(), PageSize::Size4K, access.flags(), true, Some(rwx), src, stats)
         {
             return Err((e, frame));
         }
@@ -1559,7 +1601,7 @@ impl AddressSpace {
         let frame_at = |page: u64| -> Option<&PhysFrame> {
             let (start, r) = regions.range(..=page).next_back()?;
             let inside = page < start + r.pages as u64 * 4096;
-            let allowed = !write || r.access == UserAccess::ReadWrite;
+            let allowed = !write || r.access.writable();
             match &r.backing {
                 UserBacking::Private(f) if inside && allowed => Some(f),
                 _ => None,
@@ -1585,6 +1627,22 @@ impl AddressSpace {
             cur += n as u64;
         }
         Ok(())
+    }
+
+    /// PUI-42: let this space map W+X user pages
+    /// ([`UserAccess::ReadWriteExecute`], private 4 KiB frames only). One
+    /// way: a space never loses it (the personality starts a fresh space at
+    /// `execve`). The kernel half is untouched: kernel W^X stays absolute
+    /// (`audit_kernel_wx`), and SMEP keeps Ring 0 from running user pages.
+    pub fn enable_user_wx(&self) -> Result<(), MapError> {
+        let p = self.0.as_deref().ok_or(MapError::Unsupported("the kernel space never holds W+X pages"))?;
+        p.user_wx.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Whether [`enable_user_wx`](Self::enable_user_wx) was called.
+    pub fn user_wx(&self) -> bool {
+        self.0.as_deref().is_some_and(|p| p.user_wx.load(Ordering::Acquire))
     }
 
     /// Access of the user page mapped at `va` (page-aligned), if any.

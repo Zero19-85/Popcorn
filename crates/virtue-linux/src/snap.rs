@@ -523,7 +523,9 @@ impl<S: UserSpace> Linux<S> {
         // rather than lost.
         let segments =
             p.threads.iter().any(|t| self.threads.get(t).and_then(|t| t.parked.as_ref()).is_some_and(|k| k.segments));
-        if segments || mm.space().ldt(&mut []) != 0 {
+        // Neither is the W^X opt-in (PUI-42): a restore would run W+X
+        // pages in a space that never opted in.
+        if segments || mm.space().ldt(&mut []) != 0 || mm.wx() {
             return Err(EOPNOTSUPP);
         }
         Ok(p.mm)
@@ -827,6 +829,7 @@ impl<S: UserSpace> Linux<S> {
             inet,
             klog,
             data,
+            wx,
             intents,
             rights: _,
         } = match self.new_agent(host, &inst.proc.comm, inst.proc.rights, &crate::caps::Scope::default()) {
@@ -866,8 +869,9 @@ impl<S: UserSpace> Linux<S> {
             inet,
             klog,
             data,
+            wx,
             intents,
-            scope: crate::caps::Scope::default(),
+            scope: crate::caps::Scope::initial(),
             scopes: Vec::new(),
             layers: 0,
             narrowed: false,

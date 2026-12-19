@@ -88,6 +88,7 @@ pub mod unix;
 pub mod vfs;
 mod waitq;
 pub mod win32;
+pub mod wx;
 
 #[cfg(test)]
 mod tests;

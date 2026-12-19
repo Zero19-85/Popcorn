@@ -881,10 +881,11 @@ impl<S: UserSpace> Linux<S> {
             }
             nr::MPROTECT => {
                 let prot = Prot::from_linux(a[2])?;
-                // MDWE: no mapping gains PROT_EXEC it was not mapped with.
+                // MDWE: no mapping gains PROT_EXEC it was not mapped with,
+                // and none becomes W+X (Linux's `map_deny_write_exec`).
                 if self.procs.get(&pid).is_some_and(|p| p.mdwe & mdwe::REFUSE_EXEC_GAIN != 0)
                     && prot.contains(Prot::EXEC)
-                    && self.mm(tid)?.gains(a[0], a[1], Prot::EXEC)
+                    && (prot.is_wx() || self.mm(tid)?.gains(a[0], a[1], Prot::EXEC))
                 {
                     return Err(EACCES);
                 }
@@ -938,6 +939,7 @@ impl<S: UserSpace> Linux<S> {
             crate::i386::call::GET_THREAD_AREA => self.get_thread_area(tid, ctx, a[0]),
             crate::i386::call::MODIFY_LDT => crate::i386::as_int(self.modify_ldt(tid, a[0], a[1], a[2])),
             nr::PRCTL if a[0] == crate::caps::PR_AETHERION_CAPS => self.caps_prctl(host, tid, pid, a),
+            nr::PRCTL if a[0] == crate::wx::PR_AETHERION_WX => self.wx_prctl(host, tid, pid, a),
             crate::landlock::call::CREATE_RULESET => self.landlock_create_ruleset(host, tid, pid, a[0], a[1], a[2]),
             crate::landlock::call::ADD_RULE => self.landlock_add_rule(tid, pid, a),
             crate::landlock::call::RESTRICT_SELF => self.landlock_restrict_self(host, pid, a),
@@ -1586,6 +1588,15 @@ impl<S: UserSpace> Linux<S> {
         if (fixed || noreplace) && addr.is_multiple_of(PAGE) && addr < crate::elf::USER_BOTTOM {
             return Err(EPERM);
         }
+        // W+X only for private memory of a process that opted in (PUI-42),
+        // never under MDWE (Linux's `map_deny_write_exec`).
+        if prot.is_wx() {
+            let pid = self.pid_of(tid)?;
+            let strict = self.procs.get(&pid).ok_or(ESRCH)?.mdwe & mdwe::REFUSE_EXEC_GAIN != 0;
+            if flags & 3 == SHARED || strict || !self.mm(tid)?.wx() {
+                return Err(EACCES);
+            }
+        }
         if flags & ANON != 0 && flags & 3 == SHARED && prot != Prot::NONE {
             // Anonymous shared memory: shared with fork children (a
             // PROT_NONE reservation stays a private one: nothing is stored).
@@ -1636,7 +1647,7 @@ impl<S: UserSpace> Linux<S> {
             let c = self.cache_for(host, file)?;
             return self.shm_mmap(host, tid, c, addr, len, prot, shared, fixed, off);
         }
-        if prot.is_wx() {
+        if prot.is_wx() && !self.mm(tid)?.wx() {
             return Err(EACCES);
         }
         // Read-only: pieces of the file, each page filled on demand from the
@@ -1782,8 +1793,13 @@ impl<S: UserSpace> Linux<S> {
         // fork: copy the address space first (a job; the parent's space is
         // checked out meanwhile). Nothing below runs before it is done.
         let forked = if flags & (cf::THREAD | cf::VM) == 0 {
-            let parent_mm = self.procs.get(&pid).ok_or(ESRCH)?.mm;
-            Some(self.fork_job(parent_mm)?)
+            let parent = self.procs.get(&pid).ok_or(ESRCH)?;
+            let parent_mm = parent.mm;
+            // The W^X opt-in (PUI-42) survives only into a child that
+            // receives the capability (its parent's child scope keeps kind 15).
+            let wx = parent.child_limits().get(crate::caps::kind::WX_COMPAT).contains(cherub_cap::Rights::EXECUTE)
+                && self.may_wx(host, pid);
+            Some(self.fork_job(parent_mm, wx)?)
         } else {
             None
         };
@@ -1828,7 +1844,7 @@ impl<S: UserSpace> Linux<S> {
         // A child holds at most its parent's rights, masked by the parent's
         // child scope (`PR_AETHERION_CAPS`).
         let (limits, scope) = (parent.child_limits(), parent.scope);
-        let narrowed = parent.narrowed || scope != crate::caps::Scope::default();
+        let narrowed = parent.narrowed || scope != crate::caps::Scope::initial();
         let crate::linux::NewAgent {
             agent,
             to: to_agent,
@@ -1846,6 +1862,7 @@ impl<S: UserSpace> Linux<S> {
             inet,
             klog,
             data,
+            wx,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &limits) {
@@ -1907,6 +1924,7 @@ impl<S: UserSpace> Linux<S> {
             inet,
             klog,
             data,
+            wx,
             intents,
             scope,
             scopes: Vec::new(),

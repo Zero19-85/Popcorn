@@ -411,6 +411,8 @@ pub trait UserSpace: Clone {
     fn ldt(&self, out: &mut [u64]) -> usize;
     /// Give this fresh space a copy of `src`'s LDT (fork).
     fn copy_ldt(&self, src: &Self) -> Result<(), Errno>;
+    /// PUI-42: let this space hold W+X private pages from now on (one way).
+    fn enable_wx(&self) -> Result<(), Errno>;
 }
 
 /// What an area holds.
@@ -481,6 +483,9 @@ pub struct Mm<S: UserSpace> {
     pub prefilled: u64,
     /// Areas `mremap` moved (pages carried, never copied).
     pub moved_areas: u64,
+    /// PUI-42: W+X private areas allowed (`PR_AETHERION_WX`; one way, gone
+    /// with the memory at `execve`).
+    wx: bool,
 }
 
 impl<S: UserSpace> core::fmt::Debug for Mm<S> {
@@ -531,7 +536,30 @@ impl<S: UserSpace> Mm<S> {
             file_fills: 0,
             prefilled: 0,
             moved_areas: 0,
+            wx: false,
         }
+    }
+
+    /// PUI-42: whether W+X private areas are allowed
+    /// ([`enable_wx`](Self::enable_wx)).
+    pub fn wx(&self) -> bool {
+        self.wx
+    }
+
+    /// PUI-42: allow W+X private (anonymous or file-copy) areas in this
+    /// memory from now on. Shared and device memory stay never executable;
+    /// the ELF loader's strict W^X is untouched.
+    pub fn enable_wx(&mut self) -> Result<(), Errno> {
+        if !self.wx {
+            self.space.enable_wx()?;
+            self.wx = true;
+        }
+        Ok(())
+    }
+
+    /// Whether any area is W+X right now.
+    pub fn has_wx(&self) -> bool {
+        self.vmas.values().any(|v| v.prot.is_wx())
     }
 
     /// The underlying space.
@@ -1039,7 +1067,7 @@ impl<S: UserSpace> Mm<S> {
         fixed: bool,
         noreplace: bool,
     ) -> Result<u64, Errno> {
-        if prot.is_wx() {
+        if prot.is_wx() && !self.wx {
             return Err(EACCES);
         }
         if len == 0 {
@@ -1311,12 +1339,14 @@ impl<S: UserSpace> Mm<S> {
         self.moved_areas += 1;
     }
 
-    /// `mprotect`: the whole range must be mapped; never W+X.
+    /// `mprotect`: the whole range must be mapped; never W+X unless the
+    /// memory opted in ([`enable_wx`](Self::enable_wx)), and device
+    /// mappings never.
     pub fn mprotect(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), Errno> {
         if !addr.is_multiple_of(PAGE) {
             return Err(EINVAL);
         }
-        if prot.is_wx() {
+        if prot.is_wx() && !self.wx {
             return Err(EACCES);
         }
         let end = addr.checked_add(page_up(len)).filter(|&e| e <= USER_TOP).ok_or(ENOMEM)?;
@@ -1797,10 +1827,18 @@ impl<S: UserSpace> Mm<S> {
     /// A private copy of this memory in `space` (fork): areas, break, file
     /// pieces and every private page's contents. Clean file pages are not
     /// copied: the child fills them from the same backing when it touches
-    /// them.
-    pub fn fork(&self, space: S) -> Result<Mm<S>, Errno> {
+    /// them. `wx`: the child keeps the W^X opt-in (PUI-42: the parent has it
+    /// and the child receives the capability); otherwise every W+X area and
+    /// page of the parent is rw- in the child.
+    pub fn fork(&self, space: S, wx: bool) -> Result<Mm<S>, Errno> {
         let mut m = Mm::new(space);
-        m.vmas = self.vmas.clone();
+        let wx = wx && self.wx;
+        if wx && let Err(e) = m.enable_wx() {
+            m.release();
+            return Err(e);
+        }
+        let strip = |p: Prot| if p.is_wx() && !wx { Prot::RW } else { p };
+        m.vmas = self.vmas.iter().map(|(&s, v)| (s, Vma { prot: strip(v.prot), ..*v })).collect();
         m.pieces = self.pieces.clone();
         m.failed = self.failed.clone();
         m.brk_start = self.brk_start;
@@ -1815,6 +1853,7 @@ impl<S: UserSpace> Mm<S> {
             if self.clean.contains(&page) {
                 continue;
             }
+            let prot = strip(prot);
             if let Err(e) =
                 self.space.read(page, &mut buf).map_err(|_| EFAULT).and_then(|()| copy(&mut m, page, prot, &buf))
             {
@@ -2046,6 +2085,8 @@ pub(crate) mod mock {
         pub refuse_map: Option<u64>,
         /// The LDT (raw descriptors; empty: none).
         pub ldt: Vec<u64>,
+        /// W+X pages allowed (`enable_wx`).
+        pub wx: bool,
     }
 
     /// Shared so tests can inspect it after handing a clone to an `Mm`.
@@ -2122,6 +2163,10 @@ pub(crate) mod mock {
             self.0.borrow_mut().ldt = l;
             Ok(())
         }
+        fn enable_wx(&self) -> Result<(), Errno> {
+            self.0.borrow_mut().wx = true;
+            Ok(())
+        }
         fn alloc_page(&self, init: &[u8]) -> Result<Self::Page, Errno> {
             let mut s = self.0.borrow_mut();
             s.live += 1;
@@ -2137,7 +2182,8 @@ pub(crate) mod mock {
             out.copy_from_slice(&page[..out.len()]);
         }
         fn map(&self, va: u64, page: Self::Page, prot: Prot) -> Result<(), Errno> {
-            assert!(prot != Prot::NONE && !prot.is_wx(), "mock: bad prot {prot:?}");
+            assert!(prot != Prot::NONE, "mock: bad prot {prot:?}");
+            assert!(!prot.is_wx() || self.0.borrow().wx, "mock: W+X page without the opt-in at {va:#x}");
             if self.0.borrow().refuse_map == Some(va) {
                 self.free_page(page);
                 return Err(ENOMEM);
@@ -2522,7 +2568,7 @@ mod tests {
         m.copy_out(a + PAGE, b"hidden").unwrap();
         m.mprotect(a + PAGE, PAGE, Prot::NONE).unwrap();
         let s2 = MockSpace::default();
-        let mut c = m.fork(s2.clone()).unwrap();
+        let mut c = m.fork(s2.clone(), false).unwrap();
         c.copy_out(a, b"child!").unwrap();
         let mut b = [0u8; 6];
         m.copy_in(a, &mut b).unwrap();
